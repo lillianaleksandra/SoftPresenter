@@ -126,6 +126,8 @@ fn fit_name(fit: sp_model::ImageFit) -> &'static str {
 fn link_name(link: sp_model::TextLink) -> &'static str {
     use sp_model::TextLink;
     match link {
+        TextLink::Main => t("inspector.link.main", "Main"),
+        TextLink::Translation => t("inspector.link.translation", "Translation"),
         TextLink::Clock => t("inspector.link.clock", "Clock"),
         TextLink::Date => t("inspector.link.date", "Date"),
         TextLink::Timer { .. } => t("inspector.link.timer_kind", "Timer"),
@@ -981,6 +983,58 @@ fn ndi_source(
     });
 }
 
+/// What a text box of a theme can be, as the theme editor offers it: the words of a song
+/// (Main, Translation) or a Bible's verse and its reference (Bible 1, Reference 1, Bible 2,
+/// Reference 2). Each is a role the app already knows, so a song's words and the Bible page's
+/// first two translations find their boxes with no more setting up; Main and Bible 1 are the
+/// same box, as are Translation and Bible 2. The second part is the name the box is given.
+fn role_presets() -> [(sp_model::Role, String); 6] {
+    use sp_model::Role;
+    [
+        (Role::primary(), crate::editor::role_label(&Role::primary())),
+        (Role::translation(), crate::editor::role_label(&Role::translation())),
+        (Role::primary(), t("inspector.role.bible1", "Bible 1").to_owned()),
+        (Role::reference(), t("inspector.role.reference1", "Reference 1").to_owned()),
+        (Role::translation(), t("inspector.role.bible2", "Bible 2").to_owned()),
+        (Role::translation_reference(), t("inspector.role.reference2", "Reference 2").to_owned()),
+    ]
+}
+
+/// A theme's text box says what it is for: a choice of what [`role_presets`] lists. A role
+/// another box has is not offered. Choosing one gives the box its role and its name.
+fn role_picker(ui: &mut egui::Ui, object: &mut sp_model::Object, taken: &[sp_model::Role]) {
+    let presets = role_presets();
+    let current_name = crate::editor::object_name(object);
+    let current = presets
+        .iter()
+        .position(|(role, name)| object.role.as_ref() == Some(role) && current_name == *name);
+    let shown = match (current, &object.role) {
+        (Some(at), _) => presets[at].1.clone(),
+        (None, Some(role)) => crate::editor::role_label(role),
+        (None, None) => t("inspector.role.none", "Not chosen").to_owned(),
+    };
+    let mut chosen = None;
+    ui.label(egui::RichText::new(t("inspector.role", "USED FOR")).size(10.5).strong().color(DIM));
+    egui::ComboBox::from_id_salt("theme box role").selected_text(shown).width(ui.available_width()).show_ui(
+        ui,
+        |ui| {
+            for (at, (role, name)) in presets.iter().enumerate() {
+                let free = !taken.contains(role);
+                if ui.add_enabled(free, egui::Button::selectable(current == Some(at), name.as_str())).clicked() {
+                    chosen = Some(at);
+                }
+            }
+        },
+    );
+    if let Some(at) = chosen {
+        let (role, name) = &presets[at];
+        object.role = Some(role.clone());
+        // Main and Translation keep the role's own label, which a theme saves as no name.
+        object.name = if *name == crate::editor::role_label(role) { role.label() } else { name.clone() };
+    }
+    ui.add_space(4.0);
+}
+
 fn shape_tab(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) {
     let stage = state.editing.as_ref().is_some_and(crate::stage_editor::is_stage) && state.theme_edit.is_none();
     let for_theme = state.theme_edit.is_some() || stage;
@@ -992,7 +1046,18 @@ fn shape_tab(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) {
     let address = &mut state.inspector.address;
     let (ndi_view, ndi_installed, ndi_download) = (&mut state.ndi, state.ndi_available, &mut state.ndi_download);
     let mirror_view = &state.mirror;
+    let in_theme = state.theme_edit.is_some();
     let Some(draft) = state.editing.as_mut() else { return };
+    // The roles the theme's other text boxes already have: a role is one box's alone.
+    let taken_roles: Vec<sp_model::Role> = draft.selected.map_or_else(Vec::new, |id| {
+        draft
+            .slide
+            .objects
+            .iter()
+            .filter(|other| other.id != id && matches!(other.kind, ObjectKind::Text { .. }))
+            .filter_map(|other| other.role.clone())
+            .collect()
+    });
     let themed = draft.selected_object().map(|object| object_frame(&draft.slide, object, theme));
     let (Some(frame), Some(object)) = (themed, draft.selected_object_mut()) else {
         return nothing_selected(ui);
@@ -1257,6 +1322,9 @@ fn shape_tab(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) {
 
     // Not in the reference layout, but needed until objects can be managed from the slide itself.
     ui.label(egui::RichText::new(t("inspector.object", "OBJECT")).size(10.5).strong().color(DIM));
+    if in_theme && matches!(object.kind, ObjectKind::Text { .. }) {
+        role_picker(ui, object, &taken_roles);
+    }
     let hint = t("inspector.object.name", "Name");
     let mut name = crate::editor::object_name(object);
     if ui.add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY).hint_text(hint)).changed() {
@@ -1557,6 +1625,13 @@ fn text_tab(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) {
         }
         if link.is_some() {
             spans.clear();
+        }
+        // Main and Translation also say which language the box is, so a theme draws it in that
+        // language's box.
+        match link {
+            Some(sp_model::TextLink::Main) => object.role = Some(sp_model::Role::primary()),
+            Some(sp_model::TextLink::Translation) => object.role = Some(sp_model::Role::translation()),
+            _ => {}
         }
         object.link = link;
     }

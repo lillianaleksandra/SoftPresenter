@@ -290,6 +290,16 @@ pub struct Look {
     pub props: bool,
     pub messages: bool,
     pub announcements: bool,
+    /// Whether a song's translation is drawn here. Off, the screen shows only the main
+    /// language of songs: a lower third that has no box for the translation would otherwise
+    /// draw it over the main words. Bible slides are chosen by `bible_first` and `bible_second`.
+    pub translation: bool,
+    /// Whether a Bible slide's first Bible (its verse, the Main box, and its reference) is drawn
+    /// here.
+    pub bible_first: bool,
+    /// Whether a Bible slide's second Bible (the Translation box and its reference) is drawn
+    /// here: a stream that shows two Bibles but no translation of the songs.
+    pub bible_second: bool,
     pub color: Rgba,
     /// Left, top, right, bottom, in slide units.
     pub mask: [f32; 4],
@@ -347,6 +357,9 @@ impl Default for Look {
             props: true,
             messages: true,
             announcements: true,
+            translation: true,
+            bible_first: true,
+            bible_second: true,
             color: Rgba::BLACK,
             mask: [0.0; 4],
             see_through: None,

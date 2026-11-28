@@ -532,11 +532,13 @@ fn base_box() -> BoxStyle {
     }
 }
 
-/// All the words on a slide, each box's on its own lines.
-fn words(slide: &Slide) -> String {
+/// The words on a slide, each box's on its own lines: every box's, or only the main
+/// language's or the translation's, as an item says.
+fn words(slide: &Slide, which: sp_model::StageWords) -> String {
     slide
         .texts()
         .into_iter()
+        .filter(|(role, _)| which.includes(role.as_ref()))
         .map(|(_, text)| text)
         .filter(|text| !text.trim().is_empty())
         .collect::<Vec<_>>()
@@ -601,7 +603,7 @@ fn item_value(
             let value = timer.text(std::time::Instant::now(), crate::timers::seconds_into_day());
             Some(format!("{}  {value}", timer.name))
         }
-        NOW => now.map(words),
+        NOW => now.map(|now| words(now, shows.words)),
         NOTES => now
             .and_then(|now| now.notes.as_deref())
             .filter(|notes| !notes.trim().is_empty())
@@ -609,7 +611,7 @@ fn item_value(
         TITLE => about.title.clone(),
         GROUP => about.group.clone().filter(|group| !group.trim().is_empty()),
         NEXT_LABEL => next.map(|_| t("tools.stage.next_word", "NEXT").to_owned()),
-        NEXT => next.map(words),
+        NEXT => next.map(|next| words(next, shows.words)),
         MESSAGE => overlay.stage_message.clone().filter(|message| !message.trim().is_empty()),
         _ => None,
     }
@@ -790,6 +792,33 @@ mod tests {
                 total.as_secs_f64() * 1000.0 / f64::from(rounds),
                 built.as_secs_f64() * 1000.0 / f64::from(rounds)
             );
+        }
+    }
+
+    #[test]
+    fn an_item_can_show_only_the_main_words_or_only_the_translation() {
+        let song = sp_model::parse_song_text("S", "One\n--\nОдин\n\nTwo\n--\nДва\n");
+        let (now, next) = (song.slide(0).unwrap().1, song.slide(1).unwrap().1);
+        let none = About::default();
+        let mut layout = builtin_layouts()[0].clone();
+        let shown = |layout: &ThemeTemplate, role: &str| {
+            slide(Some(now), Some(next), &crate::output::Overlay::default(), &none, layout)
+                .objects
+                .iter()
+                .find(|o| o.role == Some(Role(role.to_owned())))
+                .and_then(|o| o.as_text())
+                .map(str::to_owned)
+        };
+        for (which, now_words, next_words) in [
+            (sp_model::StageWords::All, "One\nОдин", "Two\nДва"),
+            (sp_model::StageWords::Main, "One", "Two"),
+            (sp_model::StageWords::Translation, "Один", "Два"),
+        ] {
+            for object in layout.objects.iter_mut().filter(|o| matches!(item_of(o), Some(NOW | NEXT))) {
+                object.shows.words = which;
+            }
+            assert_eq!(shown(&layout, NOW).as_deref(), Some(now_words));
+            assert_eq!(shown(&layout, NEXT).as_deref(), Some(next_words));
         }
     }
 

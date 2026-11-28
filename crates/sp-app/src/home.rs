@@ -6830,6 +6830,26 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(t("screens.look.words", "Words")).color(TEXT_DIM));
+                ui.add_space(8.0);
+                ui.checkbox(&mut look.translation, t("screens.look.translation", "Song translation")).on_hover_text(t(
+                    "screens.look.translation.hover",
+                    "Untick to show only the main words of songs on this screen, for a lower third",
+                ));
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(t("screens.look.bible", "Bible")).color(TEXT_DIM));
+                ui.add_space(8.0);
+                let hint = t(
+                    "screens.look.bible.hover",
+                    "Which Bibles this screen shows, each with its reference: the first (Main) and the second (Translation)",
+                );
+                ui.checkbox(&mut look.bible_first, t("screens.look.bible1", "Bible 1")).on_hover_text(hint);
+                ui.checkbox(&mut look.bible_second, t("screens.look.bible2", "Bible 2")).on_hover_text(hint);
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(t("screens.look.colour", "Colour")).color(TEXT_DIM)).on_hover_text(t(
                     "screens.look.colour.hover",
                     "Shown where nothing is drawn: around the slide, and when the screen is clear",
