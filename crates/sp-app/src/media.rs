@@ -110,11 +110,38 @@ pub struct Playlist {
     /// missing ones back into it, whatever it has been renamed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sample: bool,
+    /// How many seconds each picture stays up when the playlist plays, on the media layer or the
+    /// Announcements layer (a video plays to its end).
+    #[serde(default = "eight_seconds", skip_serializing_if = "is_eight_seconds")]
+    pub picture_seconds: u32,
+}
+
+/// How long a picture of a playing media playlist stays up, until the playlist is told otherwise.
+pub const PICTURE_SECONDS: u32 = 8;
+
+fn eight_seconds() -> u32 {
+    PICTURE_SECONDS
+}
+
+fn is_eight_seconds(seconds: &u32) -> bool {
+    *seconds == PICTURE_SECONDS
 }
 
 impl Playlist {
     pub fn new(name: String) -> Playlist {
-        Playlist { id: sp_model::Uuid::new_v4(), name, files: Vec::new(), folder: None, sample: false }
+        Playlist {
+            id: sp_model::Uuid::new_v4(),
+            name,
+            files: Vec::new(),
+            folder: None,
+            sample: false,
+            picture_seconds: PICTURE_SECONDS,
+        }
+    }
+
+    /// How long each of its pictures stays up when it plays, in seconds (at least one).
+    pub fn picture_time(&self) -> f32 {
+        self.picture_seconds.clamp(1, 3600) as f32
     }
 
     pub fn has(&self, path: &Path) -> bool {

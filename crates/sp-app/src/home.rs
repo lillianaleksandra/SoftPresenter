@@ -610,6 +610,9 @@ pub struct HomeState {
     pub message_selected: Option<sp_model::Uuid>,
     /// True when the media bin is folded away (View > Media Bin).
     pub media_hidden: bool,
+    /// How much taller than its one row the media bin has been pulled up (by the grip on its top
+    /// edge), in points: more rows of its pictures and videos show.
+    pub media_strip_extra: f32,
     /// How large the Edit view shows the slide: 0 fits it to the window, otherwise how many
     /// screen pixels each of the slide's pixels takes. How far it has been moved when it is
     /// larger than the window, and whether the grid shows.
@@ -2115,6 +2118,7 @@ impl Default for HomeState {
             messages_changed: false,
             message_selected: None,
             media_hidden: false,
+            media_strip_extra: 0.0,
             edit_zoom: 0.0,
             edit_pan: egui::Vec2::ZERO,
             edit_grid: false,
