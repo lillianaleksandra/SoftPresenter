@@ -636,6 +636,9 @@ pub struct HomeState {
     pub message_selected: Option<sp_model::Uuid>,
     /// True when the media bin is folded away (View > Media Bin).
     pub media_hidden: bool,
+    /// How much taller than its one row the media bin has been pulled up (by the grip on its top
+    /// edge), in points: more rows of its pictures and videos show.
+    pub media_strip_extra: f32,
     /// How large the Edit view shows the slide: 0 fits it to the window, otherwise how many
     /// screen pixels each of the slide's pixels takes. How far it has been moved when it is
     /// larger than the window, and whether the grid shows.
@@ -2181,6 +2184,7 @@ impl Default for HomeState {
             messages_changed: false,
             message_selected: None,
             media_hidden: false,
+            media_strip_extra: 0.0,
             edit_zoom: 0.0,
             edit_pan: egui::Vec2::ZERO,
             edit_grid: false,
@@ -7225,6 +7229,26 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
                 ui.add_space(4.0);
                 voxlive_row(ui, &mut look.voxlive, index);
             }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(t("screens.look.words", "Words")).color(TEXT_DIM));
+                ui.add_space(8.0);
+                ui.checkbox(&mut look.translation, t("screens.look.translation", "Song translation")).hint(t(
+                    "screens.look.translation.hover",
+                    "Untick to show only the main words of songs on this screen, for a lower third",
+                ));
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(t("screens.look.bible", "Bible")).color(TEXT_DIM));
+                ui.add_space(8.0);
+                let hint = t(
+                    "screens.look.bible.hover",
+                    "Which Bibles this screen shows, each with its reference: the first (Main) and the second (Translation)",
+                );
+                ui.checkbox(&mut look.bible_first, t("screens.look.bible1", "Bible 1")).hint(hint);
+                ui.checkbox(&mut look.bible_second, t("screens.look.bible2", "Bible 2")).hint(hint);
+            });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(t("screens.look.colour", "Colour")).color(TEXT_DIM)).hint(t(

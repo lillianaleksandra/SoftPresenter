@@ -3582,6 +3582,15 @@ impl App {
         }
     }
 
+    /// How long a picture of a media playlist stays up when it plays: the playlist's own time,
+    /// 8 seconds unless it was set.
+    pub(crate) fn playlist_picture_seconds(&self, id: Uuid) -> f32 {
+        self.running
+            .as_ref()
+            .and_then(|running| running.home_state.media_playlists.iter().find(|playlist| playlist.id == id))
+            .map_or(PICTURE_SECONDS, media::Playlist::picture_time)
+    }
+
     /// The media bin places of a media playlist's files, in its order (as its view shows them).
     fn playlist_media(&self, id: Uuid) -> Vec<usize> {
         let Some(running) = self.running.as_ref() else { return Vec::new() };
@@ -3601,7 +3610,7 @@ impl App {
             && self.show.media().get(cycle.shown).is_some_and(|item| media::is_video(&item.path))
             && items > 1
             && self.cycle_failed + 1 < items
-            && (!now || cycle.since.elapsed() >= Duration::from_secs_f32(PICTURE_SECONDS))
+            && (!now || cycle.since.elapsed() >= Duration::from_secs_f32(self.playlist_picture_seconds(cycle.playlist)))
     }
 
     /// Whether a media playlist playing shows the media on screen (and so comes back to it each
@@ -3639,7 +3648,8 @@ impl App {
         }
     }
 
-    /// Moves a playing media playlist on: a picture after 8 seconds, a video when it ends (or
+    /// Moves a playing media playlist on: a picture after the playlist's own seconds (8 unless set
+    /// in its menu), a video when it ends (or
     /// when it never starts or can't play: `media::video_done`). It stops if the operator puts
     /// other media on, or clears it. Says when to look again.
     fn tick_media_cycle(&mut self) -> Option<Instant> {
@@ -3651,7 +3661,7 @@ impl App {
         }
         let items = self.playlist_media(id);
         let is_video = self.show.media().get(shown).is_some_and(|item| media::is_video(&item.path));
-        let dwelt = since.elapsed() >= Duration::from_secs_f32(PICTURE_SECONDS);
+        let dwelt = since.elapsed() >= Duration::from_secs_f32(self.playlist_picture_seconds(id));
         let (done, wont_play) = if is_video {
             // One video on its own loops, so it never ends; with others, it plays to its end, or
             // is gone on from when it never starts or can't play, once it has been up as long

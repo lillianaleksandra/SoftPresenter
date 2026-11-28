@@ -5,7 +5,15 @@ Versions are numbered 0.x until version 1, and until then things may still chang
 
 ## Unreleased
 
-Nothing yet.
+Choosing which words go to which screen (Main, Translation, Bible 1 and Bible 2), a media bin you can pull up to show more rows, and how many seconds each picture of a media playlist stays up.
+
+### New
+
+- **Choose what words a screen shows.** Settings › Screens › Look has a Words row with a Song translation tick and a Bible row with Bible 1 and Bible 2 ticks, so a lower third for a stream can leave out the translation of songs and still show both Bibles with their references, or only the first. To set up a stream screen, open its card in Settings › Screens, pick its theme under Theme, set Background to See-through, untick Song translation, and tick Bible 1 and Bible 2 for two Bibles (or only Bible 1 for one). Bible 1 is the Main box and its reference, Bible 2 the Translation box and its reference; a third or fourth Bible on the Bible page is not controlled by these ticks. Everything is ticked for every screen to begin with, so nothing changes until you untick one. The stream's theme needs a Bible template with the boxes you want on the stream: in the Theme Editor, give each box of a template what it Holds (Main and Reference for the first Bible, Translation and Translation reference for the second), then right-click the template and make it the Bible template; with no box for Bible 2, its words are drawn over Bible 1's.
+- **Choose which words a stage item shows.** In the stage layout editor (Edit › Stage), a Current Slide or Next Slide object has Words: All, Main or Translation. Set Current Slide to Main for a stage screen that shows only the main language while the audience screen shows both; a slide with no such box leaves the object empty. Layouts saved before keep showing every box.
+- **Linked Text: Main and Translation.** On the Text tab, the Shows row can show a slide's main words or its translation. On a stage layout, add a text box and choose Main under Shows to show only the main words of the slide on screen, or Translation for only the translation. Choosing one also marks the box as that language, so a theme draws it in that language's box; a box that has words of its own keeps them, and one that only says [Main] or [Translation] takes the words from the slide's other boxes.
+- **Pull up the media bin.** The Media strip has a grip on its top edge: drag it up to show more rows of pictures and videos, down to show fewer, and double-click it to put the strip back. The pictures wrap into rows, the mouse wheel and the scroll bar move up and down when they don't all fit, and dragging to reorder works across rows. The height is not kept when SoftPresenter is closed.
+- **Seconds per picture.** A media playlist's menu, beside MEDIA, has Seconds per picture, from 1 to 3600, 8 unless set. It is how long each picture of that playlist stays up when it plays on the media layer or on the Announcements layer; a video plays to its end, and a video that can't play is passed over after the same time.
 
 ## 0.9.0-dev.30 — 28 November 2026 (development build)
 

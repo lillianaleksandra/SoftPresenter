@@ -157,6 +157,8 @@ fn fit_name(fit: sp_model::ImageFit) -> &'static str {
 pub fn link_name(link: sp_model::TextLink) -> &'static str {
     use sp_model::TextLink;
     match link {
+        TextLink::Main => t("inspector.link.main", "Main"),
+        TextLink::Translation => t("inspector.link.translation", "Translation"),
         TextLink::Clock => t("inspector.link.clock", "Clock"),
         TextLink::Date => t("inspector.link.date", "Date"),
         TextLink::Timer { .. } => t("inspector.link.timer_kind", "Timer"),
@@ -2653,6 +2655,13 @@ fn text_tab(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) {
             }
             if link.is_some() {
                 spans.clear();
+            }
+            // Main and Translation also say which language the box is, so a theme draws it in
+            // that language's box.
+            match link {
+                Some(sp_model::TextLink::Main) => object.role = Some(sp_model::Role::primary()),
+                Some(sp_model::TextLink::Translation) => object.role = Some(sp_model::Role::translation()),
+                _ => {}
             }
             object.link = link;
         }

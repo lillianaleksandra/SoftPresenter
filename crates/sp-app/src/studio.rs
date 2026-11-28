@@ -2752,23 +2752,48 @@ pub fn paint_rows_moving(
     paint_moving(painter, rows, moving, slot, ground, false);
 }
 
-/// Where among tiles side by side (left to right) one dragged with the pointer at `x` would go:
-/// how many tiles are left of that place, by which half of a tile the pointer is over.
-pub fn drop_slot_across(tiles: &[Rect], x: f32) -> usize {
-    tiles.iter().filter(|tile| tile.center().x < x).count()
+/// Where among tiles laid out in rows (left to right, row after row) one dragged with the
+/// pointer at `at` would go: the row nearest the pointer (by the tiles' middles), then how many
+/// tiles of that row are left of the pointer, by which half of a tile it is over. Gives the
+/// place among all the tiles, and the height of the row's middle, for [`paint_tiles_moving`].
+pub fn drop_slot_across(tiles: &[Rect], at: egui::Pos2) -> (usize, f32) {
+    let nearest = |a: &f32, b: &f32| (a - at.y).abs().total_cmp(&(b - at.y).abs());
+    let Some(row_y) = tiles.iter().map(|tile| tile.center().y).min_by(nearest) else { return (0, 0.0) };
+    let in_row = |tile: &&Rect| (tile.center().y - row_y).abs() < 1.0;
+    let first = tiles.iter().position(|tile| in_row(&tile)).unwrap_or(0);
+    let before = tiles.iter().filter(in_row).filter(|tile| tile.center().x < at.x).count();
+    (first + before, row_y)
 }
 
-/// As [`paint_rows_moving`], for tiles side by side (the media strip's): the ink line stands
-/// upright, midway between two tiles (`slot`, from [`drop_slot_across`]), 3 wide and as tall as
-/// the tiles, and the tiles being moved show at 35%.
+/// As [`paint_rows_moving`], for tiles laid out in rows (the media strip's): the ink line stands
+/// upright, midway between two tiles of the row the pointer is in (`slot` and that row's height,
+/// from [`drop_slot_across`]), [`TILE_INK_LINE`] wide and as tall as the tiles, and the tiles
+/// being moved show at 35%.
 pub fn paint_tiles_moving(
     painter: &egui::Painter,
     tiles: &[Rect],
     moving: impl Fn(usize) -> bool,
-    slot: usize,
+    (slot, row_y): (usize, f32),
     ground: Color32,
 ) {
-    paint_moving(painter, tiles, moving, slot, ground, true);
+    for (at, tile) in tiles.iter().enumerate() {
+        if moving(at) {
+            painter.rect_filled(tile.expand(3.0), RADIUS, ground.gamma_multiply(1.0 - TILE_MOVING_SHOWS));
+        }
+    }
+    let in_row = |tile: &Rect| (tile.center().y - row_y).abs() < 1.0;
+    let Some(first) = tiles.iter().position(in_row) else { return };
+    let last = tiles.iter().rposition(in_row).unwrap_or(first);
+    let x = if slot <= first {
+        tiles[first].min.x
+    } else if slot > last {
+        tiles[last].max.x
+    } else {
+        (tiles[slot - 1].max.x + tiles[slot].min.x) / 2.0
+    };
+    let row = tiles[first];
+    let line = Rect::from_min_max(pos2(x - TILE_INK_LINE / 2.0, row.min.y), pos2(x + TILE_INK_LINE / 2.0, row.max.y));
+    painter.rect_filled(line, 2.0, TEXT);
 }
 
 /// How wide the ink line between the media strip's tiles is, and how much of a tile being
@@ -6455,7 +6480,10 @@ pub fn media_strip(
     // opened by itself while a file is being dropped.
     let folded = state.media_hidden && !crate::file_drop::media_coming(state);
     let empty = show.media().is_empty();
-    let height = if folded { 30.0 } else { MEDIA_STRIP_HEIGHT } + GAP;
+    // Pulled up by the grip on its top edge, as far as a little over half the window.
+    let room = (ui.ctx().content_rect().height() * 0.6 - MEDIA_STRIP_HEIGHT).max(0.0);
+    state.media_strip_extra = state.media_strip_extra.clamp(0.0, room);
+    let height = if folded { 30.0 } else { MEDIA_STRIP_HEIGHT + state.media_strip_extra } + GAP;
     let margin =
         if folded { egui::Margin::symmetric(20, 0) } else { egui::Margin { left: 20, right: 20, top: 4, bottom: 14 } };
     // The foot of the middle column: its lower corners are the column's.
@@ -6479,6 +6507,24 @@ pub fn media_strip(
         }
         let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
         let middle = head.center().y;
+        if !folded {
+            // A grip on the top edge: drag it up to show more rows of the bin, down to show
+            // fewer; a double click puts it back.
+            let grip_area = Rect::from_min_size(pos2(head.center().x - 60.0, area.min.y), vec2(120.0, 14.0));
+            let grip = ui
+                .interact(grip_area, ui.scope_id().with("media grip"), Sense::click_and_drag())
+                .on_hover_cursor(egui::CursorIcon::ResizeVertical)
+                .hint(t("media.grip", "Drag up to show more pictures and videos, down to show fewer"));
+            if grip.dragged() {
+                state.media_strip_extra = (state.media_strip_extra - grip.drag_delta().y).clamp(0.0, room);
+            }
+            if grip.double_clicked() {
+                state.media_strip_extra = 0.0;
+            }
+            let ink = if grip.hovered() || grip.dragged() { TEXT_DIM } else { TEXT_FAINT };
+            let pill = Rect::from_center_size(pos2(head.center().x, area.min.y + 7.0), vec2(36.0, 4.0));
+            ui.painter().rect_filled(pill, 2.0, ink);
+        }
         let label = cap(ui, pos2(head.min.x, middle), Align2::LEFT_CENTER, t("media.title", "Media"), TEXT_DIM);
         // Holding the modifier: the key that numbers the pictures and videos, after the label.
         let mut label = label;
@@ -6575,21 +6621,21 @@ pub fn media_strip(
             };
             let reorders = shown.as_ref().is_none_or(crate::media::Playlist::arranged_by_hand);
             state.picked_media.retain(|at| order.contains(at));
-            // A mouse's wheel turns only up and down, and the window has no scroll bars: the row
-            // scrolls only along, so the wheel scrolls it along (the toolkit's own switch for an
-            // area that scrolls one way), and every picture can be reached without a trackpad.
+            // A mouse's wheel turns only up and down, and the window has no scroll bars: the rows
+            // scroll up and down with the wheel (the toolkit's own switch makes the wheel scroll
+            // an area that scrolls one way), so every picture can be reached without a trackpad.
             ui.style_mut().always_scroll_the_only_direction = true;
             let scroll = egui::scroll_area::ScrollSource::MOUSE_WHEEL | egui::scroll_area::ScrollSource::SCROLL_BAR;
-            egui::ScrollArea::horizontal().id_salt("media row").scroll_source(scroll).auto_shrink([false, false]).show(
+            egui::ScrollArea::vertical().id_salt("media row").scroll_source(scroll).auto_shrink([false, false]).show(
                 ui,
                 |ui| {
                     let mut placed: Vec<(usize, Rect)> = Vec::new();
                     // Room round the row, so the ring of an item on screen or picked out is
                     // not cut off at the edges.
                     ui.add_space(3.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.add_space(3.0);
-                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
                         let several = state.picked_media.len() > 1;
                         for (index, item) in order.iter().map(|at| (*at, &show.media()[*at])) {
                             // A tile, its ⋯ and the menus they open go by the item, not by its
@@ -6771,7 +6817,7 @@ fn sweep_media(
         if let (Some(moving), Some(at)) = (moving, pointer)
             && moved(at)
         {
-            let slot = drop_slot_across(&tiles, at.x);
+            let (slot, _) = drop_slot_across(&tiles, at);
             move_in_strip(state, show, placed, &moving, slot);
         }
         state.sweep = None;
@@ -6791,7 +6837,7 @@ fn sweep_media(
     }
     if let Some(moving) = moving {
         if moved(at) {
-            let slot = drop_slot_across(&tiles, at.x);
+            let slot = drop_slot_across(&tiles, at);
             paint_tiles_moving(ui.painter(), &tiles, |place| moving.contains(&placed[place].0), slot, SHELF);
             let words = match moving.as_slice() {
                 [one] => show.media().get(*one).map(|item| item.name.clone()).unwrap_or_default(),
@@ -6888,11 +6934,11 @@ pub(crate) fn move_media_one(state: &mut HomeState, show: &Show, index: usize, r
 /// While something is dragged in the media strip, it scrolls when the pointer is near its ends.
 fn scroll_strip_at_ends(ui: &mut egui::Ui, bin: Rect, at: egui::Pos2) {
     let edge = 30.0;
-    if at.x < bin.min.x + edge {
-        ui.scroll_with_delta(vec2(10.0, 0.0));
+    if at.y < bin.min.y + edge {
+        ui.scroll_with_delta(vec2(0.0, 10.0));
         ui.ctx().request_repaint();
-    } else if at.x > bin.max.x - edge {
-        ui.scroll_with_delta(vec2(-10.0, 0.0));
+    } else if at.y > bin.max.y - edge {
+        ui.scroll_with_delta(vec2(0.0, -10.0));
         ui.ctx().request_repaint();
     }
 }
@@ -7322,6 +7368,23 @@ fn media_playlist_menu(show: &Show, state: &mut HomeState, picker: &egui::Respon
                     }
                 }
                 ui.separator();
+                // How long each picture stays up when the playlist plays, on the media layer or
+                // the Announcements layer.
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(t("media.picture_seconds", "Seconds per picture")).color(TEXT_DIM));
+                    let seconds = ui
+                        .add(
+                            egui::DragValue::new(&mut state.media_playlists[at].picture_seconds)
+                                .range(1..=3600)
+                                .speed(0.2)
+                                .suffix(" s"),
+                        )
+                        .hint(t(
+                            "media.picture_seconds.hint",
+                            "How long each picture stays up when this playlist plays, here or on the Announcements layer. A video plays to its end.",
+                        ));
+                    state.media_playlists_changed |= seconds.changed();
+                });
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(t("media.name", "Name")).color(TEXT_DIM));
                     let field = ui.add(
@@ -7540,6 +7603,17 @@ pub mod tests {
 
     use super::*;
     use crate::home::{Picking, Sweep};
+
+    #[test]
+    fn a_drop_among_tiles_in_rows_goes_in_the_row_under_the_pointer() {
+        let tile = |col: f32, row: f32| Rect::from_min_size(pos2(col * 100.0, row * 100.0), vec2(90.0, 90.0));
+        let tiles = [tile(0.0, 0.0), tile(1.0, 0.0), tile(2.0, 0.0), tile(0.0, 1.0), tile(1.0, 1.0)];
+        assert_eq!(drop_slot_across(&tiles, pos2(95.0, 40.0)).0, 1, "between the first two of the first row");
+        assert_eq!(drop_slot_across(&tiles, pos2(500.0, 40.0)).0, 3, "past the end of the first row");
+        assert_eq!(drop_slot_across(&tiles, pos2(5.0, 140.0)).0, 3, "left of the second row's first");
+        assert_eq!(drop_slot_across(&tiles, pos2(100.0, 140.0)).0, 4, "between the second row's two");
+        assert_eq!(drop_slot_across(&[], pos2(0.0, 0.0)).0, 0);
+    }
 
     #[test]
     fn menus_and_dropdowns_stay_dark_when_the_computer_is_light() {
