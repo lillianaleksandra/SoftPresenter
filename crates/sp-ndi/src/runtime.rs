@@ -26,96 +26,32 @@ use std::sync::{Mutex, OnceLock};
 
 use libloading::Library;
 
-/// What the operator is told when the runtime can't be found: the app downloads NDI itself,
-/// from NDI's own server, on every system.
-pub const NOT_INSTALLED: &str =
-    "NDI isn't installed on this computer. Install NDI in Settings \u{203a} Integrations gets it (free, from NDI).";
+/// What the operator is told when the runtime can't be found. NDI Tools, which installs the
+/// runtime on a Mac or on Windows, doesn't exist for Linux: there the app downloads NDI itself.
+pub const NOT_INSTALLED: &str = not_installed(cfg!(target_os = "linux"));
 
-/// The folder of the app's own where it keeps the runtime it downloaded.
+/// The words of [`NOT_INSTALLED`], on Linux or elsewhere.
+const fn not_installed(linux: bool) -> &'static str {
+    if linux {
+        "NDI isn't installed on this computer. Download NDI\u{2026} in the Screens window gets it (free, from NDI)."
+    } else {
+        "NDI isn't installed on this computer. Install NDI Tools (free, from https://ndi.video/), then turn this screen on again."
+    }
+}
+
+/// The folder of the app's own where it keeps the runtime it downloaded (Linux only).
 static OWN_FOLDER: OnceLock<PathBuf> = OnceLock::new();
 
-/// The name NDI's runtime has on this system, which it is kept under in the app's own folder.
-pub const RUNTIME_NAME: &str = if cfg!(target_os = "macos") {
-    "libndi.dylib"
-} else if cfg!(windows) {
-    "Processing.NDI.Lib.x64.dll"
-} else {
-    "libndi.so.6"
-};
-
-/// Says where the app keeps the runtime it downloads itself. It is looked in right after the
-/// folder `NDI_RUNTIME_DIR_V6` names, on every system. Only the first call counts.
+/// Says where the app keeps the runtime it downloads itself on Linux, where NDI Tools doesn't
+/// exist. It is looked in right after the folder `NDI_RUNTIME_DIR_V6` names. Only the first
+/// call counts.
 pub fn set_own_folder(folder: PathBuf) {
     let _ = OWN_FOLDER.set(folder);
-}
-
-/// Whether a runtime in the app's own folder is the one the app put there: yes, no, or (only
-/// when it may not wait) not known yet.
-pub type OwnCheck = Box<dyn Fn(&Path, bool) -> Option<bool> + Send + Sync>;
-
-static OWN_CHECK: OnceLock<OwnCheck> = OnceLock::new();
-
-/// Gives the check a runtime in the app's own folder must pass each time before it counts or
-/// is opened: that folder is the user's data, which other programs and a syncing service can
-/// write to, so what is in it is never taken on trust. The check is told whether it may wait
-/// (when the runtime is about to be opened, on NDI's own thread) or must answer at once (when
-/// the window only asks whether NDI is here). A runtime that doesn't pass is as if it weren't
-/// there. Only the first call counts.
-pub fn set_own_check(check: OwnCheck) {
-    let _ = OWN_CHECK.set(check);
-}
-
-/// The first of `places` that is a file and, where it is in the app's own folder, passes the
-/// check.
-fn first_trusted<'a>(
-    places: &'a [PathBuf],
-    own: Option<&Path>,
-    check: Option<&OwnCheck>,
-    may_wait: bool,
-) -> Option<&'a PathBuf> {
-    places.iter().find(|path| {
-        path.is_file()
-            && match (own, check) {
-                (Some(own), Some(check)) if path.starts_with(own) => check(path, may_wait) == Some(true),
-                _ => true,
-            }
-    })
 }
 
 /// The file the runtime was opened from, once it has been. It stays open until the app quits.
 pub fn opened_from() -> Option<&'static Path> {
     RUNTIME.get().map(|runtime| runtime.path.as_path())
-}
-
-/// The version the open runtime says it is ("6.1.1"), once it has been opened and if it says.
-pub fn version() -> Option<&'static str> {
-    RUNTIME.get().and_then(|runtime| runtime.version.as_deref())
-}
-
-/// The version of the runtime on this computer, opening it to ask if it isn't open yet (which
-/// may take a moment, and keeps it open until the app quits: never call this on the window's
-/// thread or the screens'). None without a runtime, or from one that doesn't say.
-pub fn ask_version() -> Option<String> {
-    get().ok().and_then(|runtime| runtime.version.clone())
-}
-
-/// The version in what `NDIlib_version` answers. NDI's runtimes answer a line that ends with
-/// it, after the system and when it was built: "NDI SDK APPLE 09:16:25 Dec 20 2024 6.1.1",
-/// "NDI SDK APPLE 12:49:17 Apr 13 2026 6.3.2.0" (both read from NDI's own runtimes). A fourth
-/// number that is 0 is left off, as NDI leaves it off wherever it names a version. None for
-/// anything whose last word isn't two to four numbers with dots between them.
-fn version_of(answer: &str) -> Option<String> {
-    let last = answer.split_whitespace().next_back()?;
-    let mut parts: Vec<&str> = last.split('.').collect();
-    let numbers =
-        parts.iter().all(|part| !part.is_empty() && part.len() <= 5 && part.bytes().all(|b| b.is_ascii_digit()));
-    if !numbers || !(2..=4).contains(&parts.len()) {
-        return None;
-    }
-    if parts.len() == 4 && parts[3] == "0" {
-        parts.pop();
-    }
-    Some(parts.join("."))
 }
 
 /// `NDIlib_send_create_t`.
@@ -228,7 +164,6 @@ struct Receiving {
 }
 
 type Initialize = unsafe extern "C" fn() -> bool;
-type Version = unsafe extern "C" fn() -> *const c_char;
 type SendCreateFn = unsafe extern "C" fn(*const SendCreate) -> *mut c_void;
 type SendDestroy = unsafe extern "C" fn(*mut c_void);
 type SendVideo = unsafe extern "C" fn(*mut c_void, *const VideoFrame);
@@ -241,8 +176,6 @@ pub struct Runtime {
     _library: Library,
     /// Where the library was opened from.
     path: PathBuf,
-    /// The version it says it is, if it says.
-    version: Option<String>,
     send_create: SendCreateFn,
     send_destroy: SendDestroy,
     send_video: SendVideo,
@@ -296,15 +229,21 @@ fn ndi_tools_runtimes(applications: &std::path::Path, name: &str) -> Vec<PathBuf
 }
 
 pub fn locate() -> Option<PathBuf> {
-    first_trusted(&places(), OWN_FOLDER.get().map(PathBuf::as_path), OWN_CHECK.get(), false).cloned()
+    places().into_iter().find(|path| path.is_file())
 }
 
-/// Where the runtime may be, in the order to try: the folder NDI's own variable names, the copy
-/// the app downloaded into its own folder, a copy inside the app, where NDI's runtime installer puts it,
+/// Where the runtime may be, in the order to try: the folder NDI's own variable names, on Linux
+/// the copy the app downloaded, a copy inside the app, where NDI's runtime installer puts it,
 /// the SDK's copy, and on a Mac with NDI Tools but not the runtime installer, the copy inside
 /// one of NDI's own apps.
 fn places() -> Vec<PathBuf> {
-    let name = RUNTIME_NAME;
+    let name = if cfg!(target_os = "macos") {
+        "libndi.dylib"
+    } else if cfg!(windows) {
+        "Processing.NDI.Lib.x64.dll"
+    } else {
+        "libndi.so.6"
+    };
     // NDI 5's runtime has the same functions this app uses (create, send, destroy, the
     // connection count) and the same frame layouts, so it works as well as NDI 6's.
     let name_v5 = if cfg!(target_os = "linux") { "libndi.so.5" } else { name };
@@ -316,7 +255,9 @@ fn places() -> Vec<PathBuf> {
     if let Some(folder) = std::env::var_os("NDI_RUNTIME_DIR_V6") {
         places.push(PathBuf::from(folder).join(name));
     }
-    if let Some(folder) = OWN_FOLDER.get() {
+    if cfg!(target_os = "linux")
+        && let Some(folder) = OWN_FOLDER.get()
+    {
         places.push(folder.join(name));
     }
     if let Some(folder) = std::env::var_os("NDI_RUNTIME_DIR_V5") {
@@ -412,67 +353,12 @@ mod places_tests {
 
 /// Opens the first runtime found in `places` and starts it.
 fn open(places: &[PathBuf]) -> Result<Runtime, String> {
-    open_first(places, OWN_FOLDER.get().map(PathBuf::as_path), OWN_CHECK.get(), open_at, &mut note_skipped)
-}
-
-/// Why runtimes in the app's own folder were passed over, for the app to put in its log.
-static SKIPPED: Mutex<(Vec<String>, String)> = Mutex::new((Vec::new(), String::new()));
-
-/// Notes why a runtime in the app's own folder was passed over, once for each reason in a row.
-fn note_skipped(why: String) {
-    if let Ok(mut skipped) = SKIPPED.lock()
-        && skipped.1 != why
-    {
-        skipped.1.clone_from(&why);
-        skipped.0.push(why);
-    }
-}
-
-/// Why runtimes in the app's own folder were passed over since this was last asked, each said
-/// once: for the app's log.
-pub fn take_skipped() -> Vec<String> {
-    SKIPPED.lock().map(|mut skipped| std::mem::take(&mut skipped.0)).unwrap_or_default()
-}
-
-/// Opens (with `load`) the first of `places` that is a file. A runtime in the app's own folder
-/// must pass the check first, and one there that doesn't pass, or can't be opened, is passed
-/// over with its reason told to `skipped`, and the next place is tried: a bad file in the
-/// app's folder never stands in the way of a good NDI the computer has. Any other runtime that
-/// can't be opened is the answer, as before.
-fn open_first<R>(
-    places: &[PathBuf],
-    own: Option<&Path>,
-    check: Option<&OwnCheck>,
-    load: impl Fn(&Path) -> Result<R, String>,
-    skipped: &mut dyn FnMut(String),
-) -> Result<R, String> {
-    for path in places.iter().filter(|path| path.is_file()) {
-        let is_own = own.is_some_and(|own| path.starts_with(own));
-        if is_own
-            && let Some(check) = check
-            && check(path, true) != Some(true)
-        {
-            skipped(format!(
-                "the NDI at {} is not the one SoftPresenter installed, so it was not opened",
-                path.display()
-            ));
-            continue;
-        }
-        match load(path) {
-            Ok(runtime) => return Ok(runtime),
-            Err(why) if is_own => skipped(why),
-            Err(why) => return Err(why),
-        }
-    }
-    Err(NOT_INSTALLED.to_owned())
-}
-
-/// Opens the runtime at `path`.
-fn open_at(path: &Path) -> Result<Runtime, String> {
+    let Some(path) = places.iter().find(|path| path.is_file()) else {
+        return Err(NOT_INSTALLED.to_owned());
+    };
     // SAFETY: the file is NDI's runtime, found where NDI installs it, where the operator's
-    // NDI_RUNTIME_DIR_V6 points, or in the app's own folder where the app put it, taken unchanged
-    // from NDI's own download once the operator accepted NDI's licence, and checked just now to
-    // be that file still (`set_own_check`: NDI's signature on a Mac, its noted hash on Linux); opening it runs only its own
+    // NDI_RUNTIME_DIR_V6 points, or on Linux where the app put it, taken unchanged from NDI's
+    // own SDK download once the operator accepted NDI's licence; opening it runs only its own
     // set-up, which NDI documents as safe to do on any thread.
     let library = unsafe { Library::new(path) }
         .map_err(|e| format!("The NDI runtime at {} could not be opened: {e}", path.display()))?;
@@ -520,23 +406,9 @@ fn open_at(path: &Path) -> Result<Runtime, String> {
     if !unsafe { initialize() } {
         return Err("NDI can't run on this computer's processor.".to_owned());
     }
-    // SAFETY: as above: a function the runtime exports, read as its signature in
-    // `Processing.NDI.Lib.h` (`const char* NDIlib_version(void)`). It takes nothing and answers
-    // a text ending in a zero byte that lives as long as the library, which stays open; the
-    // text is copied before anything else is asked of the library. A runtime without the
-    // function, or one that answers nothing, has no version to show.
-    let version = unsafe {
-        library.get::<Version>(b"NDIlib_version\0").ok().and_then(|function| {
-            let answer = (*function)();
-            (!answer.is_null()).then(|| std::ffi::CStr::from_ptr(answer).to_string_lossy().into_owned())
-        })
-    }
-    .as_deref()
-    .and_then(version_of);
     Ok(Runtime {
         _library: library,
-        path: path.to_path_buf(),
-        version,
+        path: path.clone(),
         send_create,
         send_destroy,
         send_video,
@@ -891,102 +763,13 @@ mod tests {
         let nowhere = vec![PathBuf::from("/nonexistent/libndi.dylib")];
         let problem = open(&nowhere).err().unwrap();
         assert_eq!(problem, NOT_INSTALLED);
-        // The app's own download, on every system.
-        assert!(NOT_INSTALLED.contains("isn't installed") && NOT_INSTALLED.contains("Install NDI in Settings"));
-        assert!(!NOT_INSTALLED.contains("NDI Tools"));
-    }
-
-    #[test]
-    fn the_version_is_the_last_word_of_what_the_runtime_answers() {
-        // Both lines were read from NDI's own runtimes for the Mac.
-        assert_eq!(version_of("NDI SDK APPLE 09:16:25 Dec 20 2024 6.1.1").as_deref(), Some("6.1.1"));
-        assert_eq!(version_of("NDI SDK APPLE 12:49:17 Apr 13 2026 6.3.2.0").as_deref(), Some("6.3.2"));
-        assert_eq!(version_of("NDI SDK LINUX 6.2.0.3").as_deref(), Some("6.2.0.3"));
-        assert_eq!(version_of("5.6").as_deref(), Some("5.6"));
-        for other in ["", "NDI SDK", "6", "6.1.x", "1.2.3.4.5", "6..1", "NDI 6.1.1 beta", "123456.1"] {
-            assert_eq!(version_of(other), None, "{other:?}");
-        }
-    }
-
-    #[test]
-    fn the_apps_own_folder_is_looked_in_on_every_system() {
-        // Only the first call counts, and no other test sets it.
-        set_own_folder(PathBuf::from("/softpresenter-test/NDI"));
-        if std::env::var_os("SOFTPRESENTER_HIDE_NDI").is_none() {
-            assert!(places().contains(&PathBuf::from("/softpresenter-test/NDI").join(RUNTIME_NAME)));
-        }
-    }
-
-    #[test]
-    fn a_runtime_in_the_apps_own_folder_counts_only_when_it_passes_the_check() {
-        let folder = std::env::temp_dir().join(format!("softpresenter-ndi-trusted-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        let (own, system) = (folder.join("own"), folder.join("system"));
-        for place in [&own, &system] {
-            std::fs::create_dir_all(place).unwrap();
-            std::fs::write(place.join("libndi"), b"a stand-in").unwrap();
-        }
-        let places = vec![own.join("libndi"), system.join("libndi")];
-        let says = |answer: Option<bool>| -> OwnCheck { Box::new(move |_: &Path, _: bool| answer) };
-        let first = |check: Option<&OwnCheck>, may_wait| first_trusted(&places, Some(&own), check, may_wait).cloned();
-        // Passed: the app's own comes first, as before.
-        assert_eq!(first(Some(&says(Some(true))), true), Some(places[0].clone()));
-        // Refused, or not known yet: it is as if it weren't there, and the next place is taken.
-        assert_eq!(first(Some(&says(Some(false))), true), Some(places[1].clone()));
-        assert_eq!(first(Some(&says(None)), false), Some(places[1].clone()));
-        // Refused with nothing else on the computer: NDI isn't installed.
-        assert_eq!(first_trusted(&places[..1], Some(&own), Some(&says(Some(false))), true), None);
-        // The check is asked only of the app's own folder, and is told whether it may wait.
-        let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let noting: OwnCheck = {
-            let asked = asked.clone();
-            Box::new(move |path: &Path, may_wait: bool| {
-                asked.lock().unwrap().push((path.to_path_buf(), may_wait));
-                Some(false)
-            })
-        };
-        assert_eq!(first(Some(&noting), true), Some(places[1].clone()));
-        assert_eq!(*asked.lock().unwrap(), [(places[0].clone(), true)]);
-        // With no check given (a system that keeps nothing there), nothing changes.
-        assert_eq!(first(None, false), Some(places[0].clone()));
-        let _ = std::fs::remove_dir_all(&folder);
-    }
-
-    #[test]
-    fn a_bad_runtime_in_the_apps_folder_never_stands_in_the_way_of_the_computers_own() {
-        let folder = std::env::temp_dir().join(format!("softpresenter-ndi-fall-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        let (own, system) = (folder.join("own"), folder.join("system"));
-        for place in [&own, &system] {
-            std::fs::create_dir_all(place).unwrap();
-            std::fs::write(place.join("libndi"), b"a stand-in").unwrap();
-        }
-        let places = vec![own.join("libndi"), system.join("libndi")];
-        let passes: OwnCheck = Box::new(|_: &Path, _: bool| Some(true));
-        let refuses: OwnCheck = Box::new(|_: &Path, _: bool| Some(false));
-        let loads = |path: &Path| Ok::<PathBuf, String>(path.to_path_buf());
-        let own_breaks = |path: &Path| {
-            if path.starts_with(&own) { Err("it could not be opened".to_owned()) } else { Ok(path.to_path_buf()) }
-        };
-        let mut said = Vec::new();
-        // Good: the app's own is opened, and nothing is said.
-        let opened = open_first(&places, Some(&own), Some(&passes), loads, &mut |why| said.push(why));
-        assert_eq!((opened, said.len()), (Ok(places[0].clone()), 0));
-        // Refused by the check: never loaded, the computer's own is opened, and it is said why.
-        let opened = open_first(&places, Some(&own), Some(&refuses), loads, &mut |why| said.push(why));
-        assert_eq!(opened, Ok(places[1].clone()));
-        assert!(said.pop().unwrap().contains("not the one SoftPresenter installed"));
-        // Passed the check but can't be opened: the same.
-        let opened = open_first(&places, Some(&own), Some(&passes), own_breaks, &mut |why| said.push(why));
-        assert_eq!(opened, Ok(places[1].clone()));
-        assert_eq!(said.pop().as_deref(), Some("it could not be opened"));
-        // With no other NDI on the computer, NDI isn't installed.
-        let opened = open_first(&places[..1], Some(&own), Some(&refuses), loads, &mut |why| said.push(why));
-        assert_eq!(opened, Err(NOT_INSTALLED.to_owned()));
-        // The computer's own NDI failing is still said as it is: nothing stands behind it.
-        let breaks = |_: &Path| Err::<PathBuf, String>("too old".to_owned());
-        assert_eq!(open_first(&places[1..], Some(&own), Some(&passes), breaks, &mut |_| {}), Err("too old".to_owned()));
-        let _ = std::fs::remove_dir_all(&folder);
+        // NDI Tools on a Mac and on Windows; on Linux, where NDI Tools doesn't exist, the app's
+        // own download.
+        let elsewhere = not_installed(false);
+        assert!(elsewhere.contains("isn't installed") && elsewhere.contains("https://ndi.video/"));
+        let linux = not_installed(true);
+        assert!(linux.contains("isn't installed") && linux.contains("Download NDI\u{2026}"));
+        assert!(!linux.contains("NDI Tools"));
     }
 
     #[test]

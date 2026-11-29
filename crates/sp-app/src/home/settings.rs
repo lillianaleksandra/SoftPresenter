@@ -7,9 +7,8 @@ use egui::{Align, Align2, FontId, Frame, Layout, Rect, Sense, Stroke, StrokeKind
 use sp_engine::Show;
 
 use super::{HomeState, Page, open_page};
-use crate::quick_help::Hint;
 
-pub(crate) mod find_card;
+mod find_card;
 pub(crate) mod keys_card;
 pub(crate) mod parts;
 mod screens_page;
@@ -254,7 +253,6 @@ const CAPS_SPACING: f32 = 0.575;
 /// The Settings window's contents: the list of pages down the left, in a panel of its own, and the
 /// chosen page beside it, as the home window's columns are.
 pub fn settings_ui(ui: &mut egui::Ui, state: &mut HomeState, show: &Show) {
-    crate::quick_help::set_on(ui.ctx(), state.quick_help);
     egui::CentralPanel::default().frame(Frame::new().fill(BG).inner_margin(GAP)).show(ui, |ui| {
         let whole = ui.max_rect();
         let list = Rect::from_min_size(whole.min, vec2(LIST_WIDTH, whole.height()));
@@ -284,10 +282,6 @@ pub fn settings_ui(ui: &mut egui::Ui, state: &mut HomeState, show: &Show) {
     }
     // The What's new window, over the whole of Settings, from About.
     crate::whats_new::window(ui.ctx(), &mut state.whats_new);
-    // The Install NDI window, from NDI's card.
-    crate::ndi_download::window::window(ui.ctx(), &mut state.ndi_download, crate::ndi_download::Place::Settings);
-    // The Request an Integration window, from the last card of Integrations.
-    crate::integration_request::window(ui.ctx(), &mut state.integration_request);
 }
 
 /// The list: "Settings", the groups and their rows, and Set up SoftPresenter under them.
@@ -340,8 +334,18 @@ fn pane_list(ui: &mut egui::Ui, state: &mut HomeState, show: &Show) {
         let wide = ui.painter().layout_no_wrap(words.clone(), font.clone(), TEXT).size().x + 26.0;
         let (place, _) = ui.allocate_exact_size(vec2(panel.width(), 30.0), Sense::hover());
         let button = Rect::from_min_size(pos2(left + 10.0, place.min.y), vec2(wide, 30.0));
-        let hint = t("settings.set_up.hint_five", "Run the first-start setup again: languages, songs, Bibles, screens");
-        if flat_button(ui, button, ui.scope_id().with("set up"), &words, font, Flat::Plain, true).hint(hint).clicked() {
+        let hint = if crate::setup::System::THIS == crate::setup::System::Linux {
+            t("settings.set_up.hint", "Run the first-start setup again: screens, songs, Bibles")
+        } else {
+            t(
+                "settings.set_up.hint_permissions",
+                "Run the first-start setup again: screens, songs, Bibles, permissions",
+            )
+        };
+        if flat_button(ui, button, ui.scope_id().with("set up"), &words, font, Flat::Plain, true)
+            .on_hover_text(hint)
+            .clicked()
+        {
             state.preferences_open = false;
             state.menu_asked = Some(crate::menubar::Action::SetUp);
         }
@@ -353,9 +357,7 @@ fn pane_list(ui: &mut egui::Ui, state: &mut HomeState, show: &Show) {
 /// on, and a word or two in the fixed-width face). True when clicked.
 fn list_row(ui: &mut egui::Ui, row: Rect, pane: Pane, state: &HomeState, show: &Show) -> bool {
     let chosen = state.preferences_pane == pane;
-    let response = ui
-        .interact(row, ui.scope_id().with(("settings pane", pane as u8)), Sense::click())
-        .hint(t("quickhelp.settings.page", "Open this page of Settings."));
+    let response = ui.interact(row, ui.scope_id().with(("settings pane", pane as u8)), Sense::click());
     if chosen {
         ui.painter().rect_filled(row, RADIUS, CARD);
     } else if response.hovered() {
@@ -437,23 +439,7 @@ fn pane_contents(ui: &mut egui::Ui, state: &mut HomeState, show: &Show, pane: Pa
         Pane::Language => language_page(ui),
         Pane::Integrations => {
             let songbooks = crate::catalog::offered().then_some(&mut state.songbooks);
-            let ndi = crate::integrations::Ndi {
-                download: &mut state.ndi_download,
-                found: state.ndi_available,
-                open: &mut state.ndi_card_open,
-            };
-            // NDI's page has a key to Screens, where NDI is chosen for a screen.
-            if crate::integrations::pane(
-                ui,
-                &mut state.voxlive,
-                &mut state.canva,
-                songbooks,
-                &mut state.timelychurch,
-                ndi,
-                &mut state.integration_request,
-            ) {
-                state.preferences_pane = Pane::Screens;
-            }
+            crate::integrations::pane(ui, &mut state.voxlive, &mut state.canva, songbooks, &mut state.timelychurch);
         }
         Pane::AiAssistants => crate::mcp::pane::page(ui, &mut state.mcp),
         Pane::PhoneRemote => crate::remote::pane::pane(ui, &mut state.remote),
@@ -498,8 +484,7 @@ fn slides_page(ui: &mut egui::Ui, state: &mut HomeState, show: &Show) {
                 t("settings.continuous.about", "Next at the end of a song opens the one after it"),
                 size,
                 |ui, place| {
-                    let note = t("settings.continuous.about", "Next at the end of a song opens the one after it");
-                    if on_off(ui, place, ui.scope_id().with("continuous"), state.continuous).hint(note).clicked() {
+                    if on_off(ui, place, ui.scope_id().with("continuous"), state.continuous).clicked() {
                         state.continuous = !state.continuous;
                     }
                 },
@@ -535,13 +520,7 @@ fn slides_page(ui: &mut egui::Ui, state: &mut HomeState, show: &Show) {
             // Measured first, then drawn at the row's end.
             let size = vec2(crate::studio::pill_switch_width(ui, &labels, &look), look.height + 2.0 * look.inset);
             row(ui, t("settings.window.shown_as", "Slides are shown as"), "", size, |ui, place| {
-                let hints = [
-                    t("quickhelp.slides.view.grid", "Show the slides as a grid of pictures."),
-                    t("quickhelp.slides.view.words", "Show the slides as a list of their words."),
-                    t("quickhelp.slides.view.table", "Show the slides as a table, with their groups and keys."),
-                ];
-                let (_, clicked) =
-                    crate::studio::pill_switch(ui, "slide view", place.min, &labels, &hints, chosen, &look);
+                let (_, clicked) = crate::studio::pill_switch(ui, "slide view", place.min, &labels, &[], chosen, &look);
                 if let Some(at) = clicked {
                     state.slide_view = views[at];
                 }
@@ -551,8 +530,8 @@ fn slides_page(ui: &mut egui::Ui, state: &mut HomeState, show: &Show) {
     );
 }
 
-/// The Interface size row: Automatic, 80%, 90%, 100%, 125%, 150% or 175%, and what the windows
-/// are drawn at now (which a fixed size the main window has no room for is not). The switch goes under
+/// The Interface size row: Automatic, 100%, 125%, 150% or 175%, and what the windows are drawn
+/// at now (which a fixed size the main window has no room for is not). The switch goes under
 /// the words when the page is too narrow for both.
 fn interface_size_row(ui: &mut egui::Ui, state: &mut HomeState, look: &crate::studio::SwitchLook) {
     use crate::interface_size::InterfaceSize;
@@ -578,16 +557,14 @@ fn interface_size_row(ui: &mut egui::Ui, state: &mut HomeState, look: &crate::st
     let size = vec2(crate::studio::pill_switch_width(ui, &labels, look), look.height + 2.0 * look.inset);
     let title = t("settings.size", "Interface size");
     let mut clicked = None;
-    // Quick Help: each size says what the row says.
-    let hints = vec![note.as_str(); labels.len()];
     if ui.available_width() - size.x - 16.0 >= 220.0 {
         row(ui, title, &note, size, |ui, place| {
-            clicked = crate::studio::pill_switch(ui, "interface size", place.min, &labels, &hints, chosen, look).1;
+            clicked = crate::studio::pill_switch(ui, "interface size", place.min, &labels, &[], chosen, look).1;
         });
     } else {
         row(ui, title, &note, egui::Vec2::ZERO, |_, _| {});
         let (place, _) = ui.allocate_exact_size(vec2(ui.available_width(), size.y + 12.0), Sense::hover());
-        clicked = crate::studio::pill_switch(ui, "interface size", place.min, &labels, &hints, chosen, look).1;
+        clicked = crate::studio::pill_switch(ui, "interface size", place.min, &labels, &[], chosen, look).1;
     }
     if let Some(at) = clicked {
         state.interface_size = InterfaceSize::ALL[at];
@@ -601,33 +578,12 @@ fn copyright(ui: &mut egui::Ui, state: &mut HomeState, show: &Show) {
     let width = ui.available_width();
     let choices = [C::FirstSlide, C::LastSlide, C::EverySlide, C::Never];
     let keys = [
-        (
-            t("settings.copyright.first", "First slide"),
-            [true, false, false],
-            t("quickhelp.copyright.first", "Show the copyright line on a song\u{2019}s first slide."),
-        ),
-        (
-            t("settings.copyright.last", "Last slide"),
-            [false, false, true],
-            t("quickhelp.copyright.last", "Show the copyright line on a song\u{2019}s last slide."),
-        ),
-        (
-            t("settings.copyright.every", "Every slide"),
-            [true, true, true],
-            t("quickhelp.copyright.every", "Show the copyright line on every slide of a song."),
-        ),
-        (
-            t("settings.copyright.never", "Nowhere"),
-            [false, false, false],
-            t("quickhelp.copyright.never", "Never show the copyright line."),
-        ),
+        (t("settings.copyright.first", "First slide"), [true, false, false]),
+        (t("settings.copyright.last", "Last slide"), [false, false, true]),
+        (t("settings.copyright.every", "Every slide"), [true, true, true]),
+        (t("settings.copyright.never", "Nowhere"), [false, false, false]),
     ]
-    .map(|(name, marked, hint)| Pick {
-        picture: Picture::Strip(marked),
-        name: name.to_owned(),
-        line: String::new(),
-        hint: hint.to_owned(),
-    });
+    .map(|(name, marked)| Pick { picture: Picture::Strip(marked), name: name.to_owned(), line: String::new() });
     // The keys beside the slide while all four fit there with no word broken, else under it.
     let beside = width - 340.0 >= parts::row_width(ui, &keys).max(320.0);
     let slide = vec2(320.0f32.min(width), 320.0f32.min(width) * 9.0 / 16.0);
@@ -674,10 +630,6 @@ fn licence(ui: &mut egui::Ui, state: &mut HomeState) {
                 .text_color(TEXT)
                 .margin(egui::Margin::ZERO),
         );
-        let field = field.hint(t(
-            "quickhelp.slides.licence",
-            "Your church\u{2019}s CCLI licence number, shown in the copyright line.",
-        ));
         if field.has_focus() {
             ui.painter().rect_stroke(place, RADIUS, Stroke::new(1.5, TEXT_FAINT), StrokeKind::Inside);
         }
@@ -722,7 +674,7 @@ fn sample_slide(ui: &mut egui::Ui, state: &HomeState, show: &Show, size: egui::V
         painter.rect_stroke(band, 4.0, Stroke::new(1.0, TEXT_FAINT), StrokeKind::Outside);
         painter.galley(pos2(band.center().x - galley.size().x / 2.0, band.min.y + 2.0), galley, TEXT);
     }
-    response.hint(t(
+    response.on_hover_text(t(
         "settings.copyright.details",
         "A song's writer, publisher and CCLI song number are set with the Info icon in its header.",
     ));
@@ -752,11 +704,7 @@ fn end_of_a_song(ui: &mut egui::Ui, state: &mut HomeState, show: &Show) {
             ),
             size,
             |ui, place| {
-                let note = t(
-                    "settings.slides.end.note",
-                    "A mark under the words of a song\u{2019}s last slide as sung, on the audience screens",
-                );
-                if on_off(ui, place, ui.scope_id().with("end mark"), state.end_mark).hint(note).clicked() {
+                if on_off(ui, place, ui.scope_id().with("end mark"), state.end_mark).clicked() {
                     state.end_mark = !state.end_mark;
                 }
             },
@@ -783,8 +731,7 @@ fn end_of_a_song(ui: &mut egui::Ui, state: &mut HomeState, show: &Show) {
         let tall = if beside { key.y.max(note.size().y) } else { key.y + 6.0 + note.size().y };
         let (place, _) = ui.allocate_exact_size(vec2(room, tall), Sense::hover());
         let at = Rect::from_min_size(place.min, key);
-        let hint = t("quickhelp.slides.end_look", "Choose the end mark\u{2019}s sign, size, colour and place.");
-        if parts::key(ui, at, ui.scope_id().with("end look"), words, false).hint(hint).clicked() {
+        if parts::key(ui, at, ui.scope_id().with("end look"), words, false).clicked() {
             crate::end_look::open(state, main, crate::end_look::Door::Settings);
         }
         let note_at = if beside {
@@ -832,7 +779,6 @@ fn transitions(ui: &mut egui::Ui, state: &mut HomeState) {
             } else {
                 String::new()
             },
-            hint: t("quickhelp.transition.pick", "Change slides this way.").to_owned(),
         })
         .collect();
     keys.push(if other {
@@ -840,16 +786,12 @@ fn transitions(ui: &mut egui::Ui, state: &mut HomeState) {
             picture: Picture::Transition(None),
             name: crate::studio::transition_name(now.kind).to_owned(),
             line: time(now),
-            hint: t("quickhelp.transition.sheet", "Every kind of change between slides, with its time and direction.")
-                .to_owned(),
         }
     } else {
         Pick {
             picture: Picture::Transition(None),
             name: t("settings.transition.more", "More\u{2026}").to_owned(),
             line: t("settings.transition.more.about", "Every kind, its time and direction").to_owned(),
-            hint: t("quickhelp.transition.sheet", "Every kind of change between slides, with its time and direction.")
-                .to_owned(),
         }
     });
     let chosen = three.iter().position(|kind| *kind == now.kind).or(Some(3));
@@ -885,14 +827,11 @@ fn language_page(ui: &mut egui::Ui) {
                         picture: Picture::Computer,
                         name: t("settings.language.this_computer", "This computer\u{2019}s").to_owned(),
                         line: crate::i18n::computer().unwrap_or(crate::i18n::Language::English).own_name().to_owned(),
-                        hint: t("quickhelp.language.computer", "Use the language this computer is set to.").to_owned(),
                     },
                     Choice::Is(language) => Pick {
                         picture: Picture::Flag(*language),
                         name: language.own_name().to_owned(),
                         line: String::new(),
-                        hint: t("quickhelp.language.pick", "SoftPresenter\u{2019}s own words in this language.")
-                            .to_owned(),
                     },
                 })
                 .collect();
@@ -927,8 +866,7 @@ fn keys_page(ui: &mut egui::Ui, state: &mut HomeState) {
             let label = t("keys.show_on_buttons", "Show keys on buttons");
             let about = t("settings.keys.buttons.note", "A small tag beside each button with its key");
             row(ui, label, about, size, |ui, place| {
-                let switch = on_off(ui, place, ui.scope_id().with("keys on buttons"), state.keys_on_buttons);
-                if switch.hint(about).clicked() {
+                if on_off(ui, place, ui.scope_id().with("keys on buttons"), state.keys_on_buttons).clicked() {
                     state.keys_on_buttons = !state.keys_on_buttons;
                 }
             });
@@ -1095,8 +1033,9 @@ fn command_line_page(ui: &mut egui::Ui, state: &mut HomeState) {
                 if let (Some(words), Some(wide)) = (install, install_size) {
                     let rect = Rect::from_min_size(pos2(x, place.min.y), wide);
                     let hint = t("settings.cli.install.hint", "Puts sp (and softpresenter) where a terminal finds it");
-                    clicked_install =
-                        parts::key(ui, rect, ui.scope_id().with("install sp"), words, false).hint(hint).clicked();
+                    clicked_install = parts::key(ui, rect, ui.scope_id().with("install sp"), words, false)
+                        .on_hover_text(hint)
+                        .clicked();
                     x += wide.x + 8.0;
                 }
                 if let Some(wide) = remove_size {
@@ -1106,7 +1045,7 @@ fn command_line_page(ui: &mut egui::Ui, state: &mut HomeState) {
                         "Takes sp and softpresenter away again, with anything SoftPresenter added for them",
                     );
                     clicked_remove = parts::key(ui, rect, ui.scope_id().with("remove sp"), remove_words, quiet_remove)
-                        .hint(hint)
+                        .on_hover_text(hint)
                         .clicked();
                 }
             });
@@ -1154,7 +1093,7 @@ fn song_files_page(ui: &mut egui::Ui, state: &mut HomeState) {
             let size = parts::key_size(ui, reload);
             let note = t("settings.song_files.reload.hint", "Brings in songs and themes changed outside the app");
             row(ui, t("settings.song_files.again", "Read them again"), note, size, |ui, place| {
-                if parts::key(ui, place, ui.scope_id().with("reload songs"), reload, false).hint(note).clicked() {
+                if parts::key(ui, place, ui.scope_id().with("reload songs"), reload, false).clicked() {
                     state.menu_asked = Some(crate::menubar::Action::ReloadSongs);
                 }
             });
@@ -1180,10 +1119,11 @@ fn about_page(ui: &mut egui::Ui, state: &mut HomeState) {
     );
     let mut opened = None;
     card(ui, "SoftPresenter", &version, None, |ui| {
-        crate::updates::row(ui, state);
+        updates_row(ui, state);
         // A pre-release says so under Updates, as the setup's first step does.
         if let Some((heading, about)) = crate::updates::pre_release_words(crate::updates::VERSION) {
-            let updates = t("settings.about.prerelease.updates", "Check Now, above, tells you when one is out.");
+            let updates =
+                t("settings.about.prerelease.updates", "Check for updates, above, tells you when one is out.");
             row(ui, &heading, &format!("{about} {updates}"), vec2(0.0, 30.0), |_, _| {});
         }
         for (label, key, note, page) in [
@@ -1214,7 +1154,7 @@ fn about_page(ui: &mut egui::Ui, state: &mut HomeState) {
         ] {
             let size = parts::key_size(ui, key);
             row(ui, label, note, size, |ui, place| {
-                if parts::key(ui, place, ui.scope_id().with(("about", key)), key, false).hint(note).clicked() {
+                if parts::key(ui, place, ui.scope_id().with(("about", key)), key, false).clicked() {
                     opened = Some(page);
                 }
             });
@@ -1227,6 +1167,42 @@ fn about_page(ui: &mut egui::Ui, state: &mut HomeState) {
         None => {}
     }
     crate::reports::ui::settings_card(ui, state);
+}
+
+/// Settings › About's Updates row: what the last Check for Updates found and when, and the key
+/// that checks (greyed, saying so, while a check runs); once a newer version was found on GitHub,
+/// a row under it with the key that opens its download page. The same as the Mac's app menu
+/// item, which opens this page; on Windows and Linux, which have no menu bar, this is its place.
+fn updates_row(ui: &mut egui::Ui, state: &mut HomeState) {
+    let now = crate::updates::status();
+    let font = FontId::proportional(12.5);
+    let check = t("settings.updates.check", "Check for updates");
+    let checking = t("settings.updates.checking", "Checking\u{2026}");
+    let line = crate::updates::line(&now, state.clock.known());
+    // The key keeps one width whichever it says.
+    let size = vec2(crate::studio::widest(ui, &[check, checking], &font) + 26.0, 30.0);
+    row(ui, t("settings.updates.label", "Updates"), &line, size, |ui, place| {
+        let words = if now.checking { checking } else { check };
+        let id = ui.scope_id().with("updates check");
+        if flat_button(ui, place, id, words, font, Flat::Plain, !now.checking).clicked() {
+            state.menu_asked = Some(crate::menubar::Action::CheckForUpdates);
+        }
+    });
+    let Some((crate::updates::Found::Newer { version, page }, _)) = &now.last else { return };
+    let open = t("settings.updates.open", "Open the download page");
+    let label = tf("settings.updates.download", "SoftPresenter {version}", &[("version", version)]);
+    let note = t("settings.updates.download.about", "Its page on GitHub, where it is downloaded from");
+    row(ui, &label, note, parts::key_size(ui, open), |ui, place| {
+        if parts::key(ui, place, ui.scope_id().with("updates open"), open, false).clicked()
+            && let Err(e) = crate::canva::open_page(page)
+        {
+            state.notices.trouble(tf(
+                "settings.about.not_opened",
+                "Could not open the web page: {error}",
+                &[("error", &e.to_string())],
+            ));
+        }
+    });
 }
 
 /// Settings › Groups: each group's colour, name, the key that jumps to it and how many slides of
@@ -1535,7 +1511,7 @@ mod tests {
         let place =
             |words: &str| crate::studio::tests::place_on_top(&drawn, words).unwrap_or_else(|| panic!("{words}"));
         let computer = place("This computer\u{2019}s");
-        for name in ["English", "Deutsch", "Español", "Русский", "Українська"] {
+        for name in ["English", "Español", "Русский", "Українська"] {
             assert!(place(name).x > computer.x, "{name} comes after the computer's");
         }
         drawn.drop_without_applying_deltas();
@@ -1548,8 +1524,7 @@ mod tests {
         let mut state = HomeState { preferences_pane: Pane::Integrations, ..HomeState::default() };
         state.timelychurch.offered = false;
         let drawn = crate::studio::tests::drawn(&ctx, vec![], |ui| settings_ui(ui, &mut state, &show));
-        for name in ["VoxLive", "Canva Sync", "TimelyChurch", "Don\u{2019}t see what your church uses?", "COMING SOON"]
-        {
+        for name in ["VoxLive", "Canva Sync", "TimelyChurch", "More to come", "COMING SOON"] {
             assert!(crate::studio::tests::place_of(&drawn, name).is_some(), "{name}");
         }
         drawn.drop_without_applying_deltas();
@@ -1561,12 +1536,6 @@ mod tests {
         // The page has the way back.
         assert!(click_last(&ctx, &mut state, &show, "Integrations"));
         assert!(!state.canva.open);
-        // The last card asks for requests, and opens the window for one over Settings.
-        assert!(click(&ctx, &mut state, &show, "Request an Integration\u{2026}"));
-        assert!(state.integration_request.shown);
-        let drawn = crate::studio::tests::drawn(&ctx, vec![], |ui| settings_ui(ui, &mut state, &show));
-        assert!(crate::studio::tests::place_of(&drawn, "What should it do in SoftPresenter?").is_some());
-        drawn.drop_without_applying_deltas();
     }
 
     /// Every piece of words a frame drew, with the rectangle it took.
@@ -1733,51 +1702,6 @@ mod tests {
                             "{language:?}, {pane:?}: \u{201c}{words}\u{201d} ends at {}",
                             rect.max.x
                         );
-                    }
-                }
-            });
-        }
-    }
-
-    /// Interface size offers seven sizes, Automatic then 80% to 175%, left to right on one row,
-    /// each inside the page at Settings' least width and at the width it opens at, in every
-    /// language.
-    #[test]
-    fn interface_size_offers_seven_sizes_inside_the_page_in_every_language() {
-        use crate::i18n::Language;
-        use crate::interface_size::InterfaceSize;
-        for language in Language::ALL {
-            crate::i18n::with_language(language, || {
-                let labels: Vec<String> = InterfaceSize::ALL
-                    .iter()
-                    .map(|size| match size {
-                        InterfaceSize::Automatic => t("settings.size.automatic", "Automatic").to_owned(),
-                        InterfaceSize::Percent(n) => crate::i18n::percent(u64::from(*n)),
-                    })
-                    .collect();
-                assert_eq!(labels.len(), 7);
-                for width in [820.0, 1040.0] {
-                    let said = format!("{language:?} at {width}");
-                    let right = width - GAP - 28.0;
-                    let drawn = settings_at(width, Pane::Slides);
-                    // The switch is the page's last card's last row: the last of each label drawn.
-                    let places: Vec<Rect> = labels
-                        .iter()
-                        .map(|label| {
-                            drawn
-                                .iter()
-                                .rfind(|(words, _)| words == label)
-                                .map(|(_, rect)| *rect)
-                                .unwrap_or_else(|| panic!("{said}: {label} isn't drawn"))
-                        })
-                        .collect();
-                    for (label, rect) in labels.iter().zip(&places) {
-                        assert!(rect.max.x <= right + 0.5, "{said}: \u{201c}{label}\u{201d} ends at {}", rect.max.x);
-                    }
-                    for pair in places.windows(2) {
-                        assert!(pair[0].max.x <= pair[1].min.x, "{said}: out of order or over each other: {places:?}");
-                        let (a, b) = (pair[0], pair[1]);
-                        assert!(a.min.y < b.max.y && b.min.y < a.max.y, "{said}: one row: {places:?}");
                     }
                 }
             });

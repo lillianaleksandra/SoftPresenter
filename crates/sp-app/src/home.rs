@@ -17,7 +17,6 @@ use crate::key_table::KeyAction;
 use crate::screens::{Kind, Output, Screen};
 
 use crate::icons::{self, Icon};
-use crate::quick_help::Hint;
 
 mod import_sheet;
 pub(crate) mod settings;
@@ -102,15 +101,13 @@ impl ItemPicks {
 }
 
 /// A slide picked to go on screen next by Enter (see [`HomeState::pick`]): where it is; in the
-/// Bible view, the passage it is in, as the page names what it shows; the slide on screen when
-/// it was picked; and, for a slide picked by a click on a tile under an arrangement, its place
-/// in the order sung (a group sung again is the same slide at several places).
+/// Bible view, the passage it is in, as the page names what it shows; and the slide on screen
+/// when it was picked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Picked {
     pub at: SlideRef,
     pub passage: Option<String>,
     pub live_then: Option<SlideRef>,
-    pub step: Option<usize>,
 }
 
 /// A drag across a list that picks out what it passes over. It starts on an item (or, in the
@@ -401,28 +398,16 @@ pub struct HomeState {
     /// Keys on Buttons, or the switch in the list of keys; kept with the preferences), and
     /// whether a testing aid shows them for a picture without changing the setting.
     pub keys_on_buttons: bool,
-    /// Whether Quick Help is on: each control says what it does under the pointer (the top bar's
-    /// ? key; kept with the preferences, off on a new install). See `quick_help`.
-    pub quick_help: bool,
     /// What each key that runs the show does (Settings › Keys; kept with the preferences).
     pub keys: crate::key_table::KeyTable,
-    /// What puts a slide on screen with the pointer, once the person has chosen (Settings › Keys'
-    /// Show a slide with; kept with the preferences); none until then, when it follows the key
-    /// layout ([`HomeState::slide_click`]).
-    pub slide_click_chosen: Option<crate::key_table::SlideClick>,
-    /// The slide a plain click last landed on (its tile's or its verse's id), and when: a
-    /// double-click counts only when its first click was on the slide its second is on
-    /// ([`HomeState::second_click_on`]).
-    pub slide_clicked: Option<(egui::Id, f64)>,
     /// Show Selected or Add to Playlist, from an F row pressed while the find box or Scripture
     /// Lookup has the keyboard (`typed_key` in `main.rs`), for that field to carry out on what is
     /// typed as it next draws: its Return (the find box's Command-Return, for Add), then Enter
     /// (`enter_after`) or Bible's Add. Let go of at the end of the frame if no field took it, so
     /// it is never carried out later.
     pub typed_key: Option<KeyAction>,
-    /// Enter, asked by the find box or Scripture Lookup for Show Selected, or by a verse
-    /// double-clicked in the Bible view's keypad or lists: the app does it once the window has
-    /// drawn and what was opened is in the show (`App::enter_key`).
+    /// Enter, asked by the find box or Scripture Lookup for Show Selected: the app does it once
+    /// the window has drawn and what was opened is in the show (`App::enter_key`).
     pub enter_after: bool,
     /// How large the operator's windows draw everything (Settings › Slides › In your window),
     /// and the factor the home window draws at now, for the setting to say.
@@ -481,17 +466,6 @@ pub struct HomeState {
     /// Where each result the find box lists was drawn last, in the list's order (for a testing
     /// aid to drag one, and for tests).
     pub find_rows: Vec<Rect>,
-    /// Where the Updates row's key (or the bar in its place) was drawn last, in Settings › About
-    /// (for tests).
-    pub updates_key: Option<Rect>,
-    /// Where the Updates row's bar was drawn last, while a version comes down (for tests).
-    pub updates_bar: Option<Rect>,
-    /// Where each tile of the media strip was drawn last, in the strip's order (for tests, and to
-    /// aim a testing aid's drag).
-    pub media_tiles: Vec<Rect>,
-    /// The media bin's places changed since the last frame, so a tile being carried by the
-    /// pointer ([`MediaDrag`], which holds a place) is let go at the next one.
-    pub media_carry_stale: bool,
     /// Where the list under the find box was drawn last, its foot line included (for tests).
     pub find_list: Option<Rect>,
     /// The find box's Bible results, and the Bible view's Search's verses as they are typed,
@@ -645,10 +619,6 @@ pub struct HomeState {
     pub edit_zoom: f32,
     pub edit_pan: egui::Vec2,
     pub edit_grid: bool,
-    /// What the Edit view draws behind the slide being edited (kept between runs), and whether
-    /// a picture is on the media layer now, for its last choice (set by the app).
-    pub edit_backdrop: EditBackdrop,
-    pub media_on_screen: bool,
     /// The stage layouts, and true when they have changed and are to be saved.
     pub stage_layouts: Vec<sp_model::ThemeTemplate>,
     pub stage_layouts_changed: bool,
@@ -690,9 +660,6 @@ pub struct HomeState {
     pub setup_request: Option<crate::setup::SetupRequest>,
     /// True once the setup has been seen, so it isn't shown again at the next start.
     pub setup_done: bool,
-    /// The languages the church shows, as the setup's Languages step was answered, the one on
-    /// top first; empty until it is (`songbooks::church_languages`).
-    pub church_languages: Vec<String>,
     /// The song catalog's songbooks as the setup and Settings show them (`songbooks`).
     pub songbooks: crate::songbooks::View,
     /// The free songbooks shared by churches, as their window and the setup show them
@@ -716,13 +683,8 @@ pub struct HomeState {
     pub ndi_available: bool,
     /// The NDI sources found, and which are wanted and not sending (for the inspector).
     pub ndi: crate::ndi_in::NdiView,
-    /// Installing NDI, as far as it has got, and the NDI the app installed.
+    /// Download NDI… on Linux, as far as it has got, and the NDI the app installed.
     pub ndi_download: crate::ndi_download::NdiDownload,
-    /// True while NDI's page is open in Settings › Integrations.
-    pub ndi_card_open: bool,
-    /// Request an Integration (the last card of Settings › Integrations): its window, what is
-    /// typed in it, and the request on its way.
-    pub integration_request: crate::integration_request::IntegrationRequest,
     /// The DeckLink devices found, and how the driver stands (no devices without it).
     pub decklink: sp_decklink::Found,
     /// The Edit view's right-hand panel.
@@ -743,10 +705,6 @@ pub struct HomeState {
     pub version_asks: Vec<crate::versions::Ask>,
     /// The templates of the theme songs use, by id and name, for a slide's Template menu.
     pub song_templates: Vec<(sp_model::Uuid, String)>,
-    /// The group the song's slide open in the Edit view is in, by its name and colour, for the
-    /// inspector's Group row: set before the inspector is drawn (the group is the song's, not
-    /// the slide's, so the draft doesn't have it).
-    pub edited_slide_group: Option<(String, Rgba)>,
     /// The template being renamed in the Theme Editor, and its name as typed so far.
     pub renaming_template: Option<(usize, String)>,
     /// Each theme's two layouts as boxes, for the pictures in the theme picker.
@@ -905,16 +863,6 @@ pub struct BiblePage {
     pub template: Option<sp_model::Uuid>,
     /// Bibles being downloaded.
     pub downloads: crate::bible_store::Downloads,
-    /// Bibles the setup's Bibles step chose that were still to download, each with the row it
-    /// is for (0 on top, 1 below): the row takes it once it is on the shelf (`setup::place_downloaded`).
-    pub wanted: Vec<(String, usize)>,
-    /// The setup chose one translation whose Bible is still to download: the row below is
-    /// emptied only once that Bible has taken the top row, so a download that fails leaves the
-    /// Bible page as it was.
-    pub wanted_alone: bool,
-    /// Bibles the setup asked for whose download ended without them, each with its row: the
-    /// setup's Ready step says so, with Try Again.
-    pub wanted_failed: Vec<(String, usize)>,
     /// The two places among the show's presentations kept for Bible passages. A new passage
     /// goes into the one that is not on screen, so looking up the next verses never changes
     /// what the audience sees.
@@ -972,8 +920,8 @@ pub struct BiblePage {
     /// The numbering `list_chapter` and `list_from` are in; another lets go of `list_from`.
     pub list_numbering: Option<sp_bible::Numbering>,
     pub list_scroll: bool,
-    /// A slide of the passage just looked up to put on screen once the app has it (a slide of a
-    /// playlist's Bible passage clicked in the Service view), by its place in the passage.
+    /// A slide of the passage just looked up to put on screen once the app has it (a verse
+    /// double-clicked in the lists), by its place in the passage.
     pub go_live: Option<usize>,
     /// Two verses made with the choices of the moment, for the Options panel's preview when
     /// no passage is showing, and the choices they were made with.
@@ -1023,9 +971,6 @@ impl Default for BiblePage {
             box_labels: layout_labels(&Theme::builtin_bible(), 0),
             template: None,
             downloads: crate::bible_store::Downloads::default(),
-            wanted: Vec::new(),
-            wanted_alone: false,
-            wanted_failed: Vec::new(),
             slots: None,
             showing: 0,
             shown: String::new(),
@@ -1279,7 +1224,7 @@ impl BiblePage {
         crate::bible::build_passage(&lookup, &choices, &options, self.template)
     }
 
-    /// A passage typed as on the page (in English, Russian, Ukrainian or German, read in that language's
+    /// A passage typed as on the page (in English, Russian or Ukrainian, read in that language's
     /// numbering), made with the page's translations and options as looking it up would make
     /// it, but leaving the page as it is: its slides, and the passage as a playlist keeps it
     /// (named and numbered in the language typed, as Add to keeps a passage looked up).
@@ -1407,20 +1352,13 @@ impl BiblePage {
         let Ok(range) = sp_bible::parse_reference_in(&self.shown, &lead.info.language) else { return };
         let Some(page) = self.page_bible_for(range.start.book) else { return };
         let there = crate::bible::renumber(range, lead.info.numbering, page.info.numbering, &in_use);
-        // A verse a Shift-click runs from, counted in another numbering, is let go of. With none
-        // known yet (the session's first lookup) it was counted as this one: the verse clicked
-        // just now, numbered as the keypad and the lists number it.
+        // A verse a Shift-click runs from, counted in another numbering, is let go of.
         if self.list_numbering != Some(page.info.numbering) {
-            if self.list_numbering.is_some() {
-                self.list_from = None;
-            }
             self.list_numbering = Some(page.info.numbering);
+            self.list_from = None;
         }
-        // Another chapter, however it came (the History, typed, a playlist's, `sp bible`): a
-        // verse a Shift-click would run from was of the chapter before, and is let go of.
         if (there.start.book, there.start.chapter) != (self.list_book, self.list_chapter) {
             (self.list_book, self.list_chapter) = (there.start.book, there.start.chapter);
-            self.list_from = None;
             self.list_scroll = true;
         }
     }
@@ -1434,6 +1372,17 @@ impl BiblePage {
         let lookup = crate::bible::renumbered(&name, numbering, &in_use);
         let language = self.names_language();
         self.open_in(lookup, Some(language), live);
+    }
+
+    /// The place among the slides made for the passage shown of a verse, as the first
+    /// translation numbers it: its place among their verses with a slide a verse, else the one
+    /// slide. `None` when they don't hold it.
+    pub fn slide_of(&mut self, verse: sp_bible::VerseRef) -> Option<usize> {
+        let lead = self.lead().and_then(|lead| self.shelf.get(lead).ok())?;
+        let deck = sp_bible::parse_reference_in(&self.held[self.showing].deck, &lead.info.language).ok()?;
+        let places = lead.verses(deck);
+        let at = places.iter().position(|(place, _)| *place == verse)?;
+        Some(if self.options.break_on_new_verse { at } else { 0 })
     }
 
     /// The Bible in use whose numbers a reference typed this way is read in: the first of the
@@ -1455,14 +1404,6 @@ impl BiblePage {
     /// its chapter's, or all of them.
     pub fn passage_slides(&self) -> std::ops::Range<usize> {
         self.held[self.showing].slides.clone()
-    }
-
-    /// The slides of the passage asked for among those the page last made for the presentation
-    /// at `presentation`, when that is one of its two places: a verse among its chapter's, or all
-    /// of them (see `place_passage` in `main.rs`).
-    pub fn asked_slides(&self, presentation: usize) -> Option<std::ops::Range<usize>> {
-        let place = self.slots?.iter().position(|slot| *slot == presentation)?;
-        Some(self.held[place].slides.clone())
     }
 
     /// The place of the passage asked for's slides among those of the presentation `deck` at
@@ -2124,10 +2065,7 @@ impl Default for HomeState {
             pick_scroll: 0,
             numbers: None,
             keys_on_buttons: false,
-            quick_help: false,
             keys: crate::key_table::KeyTable::default(),
-            slide_click_chosen: None,
-            slide_clicked: None,
             typed_key: None,
             enter_after: false,
             interface_size: crate::interface_size::InterfaceSize::Automatic,
@@ -2147,10 +2085,6 @@ impl Default for HomeState {
             import_menu_request: false,
             live_menu: None,
 
-            media_tiles: Vec::new(),
-            media_carry_stale: false,
-            updates_key: None,
-            updates_bar: None,
             media_playlists: Vec::new(),
             media_playlist_shown: None,
             media_playlists_changed: false,
@@ -2188,8 +2122,6 @@ impl Default for HomeState {
             edit_zoom: 0.0,
             edit_pan: egui::Vec2::ZERO,
             edit_grid: false,
-            edit_backdrop: EditBackdrop::default(),
-            media_on_screen: false,
             stage_layouts: crate::stage::builtin_layouts(),
             stage_layouts_changed: false,
             stage_editor_open: false,
@@ -2210,7 +2142,6 @@ impl Default for HomeState {
             setup: None,
             setup_request: None,
             setup_done: false,
-            church_languages: Vec::new(),
             songbooks: crate::songbooks::View::default(),
             free_songbooks: crate::free_songbooks::View::default(),
             catalog: crate::catalog_songs::CatalogSongs::default(),
@@ -2223,8 +2154,6 @@ impl Default for HomeState {
             ndi_available: true,
             ndi: crate::ndi_in::NdiView::default(),
             ndi_download: crate::ndi_download::NdiDownload::default(),
-            ndi_card_open: false,
-            integration_request: crate::integration_request::IntegrationRequest::default(),
             decklink: sp_decklink::Found { driver: sp_decklink::Driver::Looking, devices: Vec::new() },
             inspector: crate::inspector::InspectorState::default(),
             theme_edit: None,
@@ -2237,7 +2166,6 @@ impl Default for HomeState {
             version_switch: crate::versions::Switch::default(),
             version_asks: Vec::new(),
             song_templates: Vec::new(),
-            edited_slide_group: None,
             renaming_template: None,
             theme_layouts: Vec::new(),
             bible_layout: 0,
@@ -2373,102 +2301,6 @@ impl HomeState {
         (in_view && there.is_some_and(|(_, slide)| slide.enabled) && !moved_on && show.live() != Some(at)).then_some(at)
     }
 
-    /// Whether the arrows only move the pick: the Bible view open (no editor) and nothing on
-    /// screen. Then → and ← (and ↓ and ↑) never put anything on screen, whatever was on last (the
-    /// owner's rule, 2026-11-28); Enter puts the verse they pick on. See `bible_arrow_pick`,
-    /// `bible_pick_keys` and `pick_key_press` in `main.rs`.
-    pub fn bible_arrows_pick(&self, show: &Show) -> bool {
-        self.bible_view_now() && self.edit_kind().is_none() && show.live().is_none()
-    }
-
-    /// The verse of the Bible view's passage that was on screen until the slides were cleared,
-    /// outlined grey, while the arrows only move the pick (`bible_arrows_pick`) and nothing is
-    /// picked: where they move a pick from. Only while the place still holds the passage the page
-    /// shows (a passage looked up since lets go of the slide last on screen: see `place_passage`
-    /// in `main.rs`).
-    pub fn cleared_verse(&self, show: &Show) -> Option<SlideRef> {
-        if !self.bible_arrows_pick(show) || self.pick(show).is_some() {
-            return None;
-        }
-        let slot = self.bible.slots.map(|slots| slots[self.bible.showing])?;
-        let passage = show
-            .presentations()
-            .get(slot)
-            .filter(|passage| passage.title == self.bible.held[self.bible.showing].deck)?;
-        show.cursor().filter(|at| at.presentation == slot && at.slide < passage.slide_count())
-    }
-
-    /// What Next (`forward`) or Previous does in the Bible view, as `App::decide_step` carries it
-    /// out for the keys, `sp` and the line under the preview (not in an editor, nor for a remote
-    /// page's own playlist): with a verse picked and nothing on screen, nothing, and it says to
-    /// press Enter (`running::held_for_enter`); with nothing on screen, nothing picked and no verse
-    /// of the passage shown cleared (a passage just looked up, or one whose pick went with another
-    /// view), Next puts the passage's first verse on, the one asked for, rather than whatever came
-    /// after the slide on screen last, and Previous does nothing: going back puts no new words on
-    /// screen (the owner's rules, 2026-11-28); otherwise the show steps, on from the slide on
-    /// screen or the verse cleared. While a passage just made waits to go into its place, nothing
-    /// (`Stay`).
-    pub fn bible_step(&self, show: &Show, forward: bool) -> crate::running::Do {
-        // A passage just made still waits to go into its place (`sp playlist go`, then `sp next`
-        // before the window draws): nothing steps from the cursor the place held before.
-        if self.bible.pending.is_some() {
-            return crate::running::Do::Stay(crate::running::End::Slide { last: forward });
-        }
-        let showing = show.live().is_some();
-        if let Some(said) = crate::running::held_for_enter(self.picked_word(show), showing) {
-            return said;
-        }
-        if self.cleared_verse(show).is_none()
-            && let Some(first) = self.bible_arrow_pick(show, forward)
-        {
-            return if forward {
-                crate::running::Do::Show(Command::GoTo(first))
-            } else {
-                crate::running::Do::Stay(crate::running::End::Slide { last: false })
-            };
-        }
-        crate::running::Do::Show(if forward { Command::Next } else { Command::Previous })
-    }
-
-    /// Where → or ← picks while the arrows only move the pick (`bible_arrows_pick`) and nothing
-    /// is picked, `forward` for one doing Next: the verse after or before the one cleared
-    /// (`cleared_verse`), else the passage's first verse (among its chapter's slides). `None` at
-    /// either end, or with no passage shown.
-    pub fn bible_arrow_pick(&self, show: &Show, forward: bool) -> Option<SlideRef> {
-        if !self.bible_arrows_pick(show) || self.pick(show).is_some() || self.bible.shown.is_empty() {
-            return None;
-        }
-        let slot = self.bible.slots.map(|slots| slots[self.bible.showing])?;
-        // Only once the place holds the passage the page shows (not while one just made waits
-        // to go in), as `cleared_verse` asks.
-        let passage = show
-            .presentations()
-            .get(slot)
-            .filter(|passage| passage.slide_count() > 0 && passage.title == self.bible.held[self.bible.showing].deck)?;
-        let slide = match self.cleared_verse(show) {
-            Some(at) => crate::running::pick_beside(&passage.order(), at.slide, forward)?,
-            None => Some(self.bible.passage_slides().start).filter(|first| *first < passage.slide_count())?,
-        };
-        Some(SlideRef { presentation: slot, slide })
-    }
-
-    /// What puts the slide picked on screen (Enter, Show Selected, Space taking the pick): to the
-    /// place in the order sung it was clicked at, while that place is still that slide, so the
-    /// next slide is the one after that place; otherwise the slide, as ever.
-    pub fn pick_command(&self, show: &Show) -> Option<Command> {
-        let at = self.pick(show)?;
-        let song = show.presentations().get(at.presentation);
-        let step = self
-            .picked
-            .as_ref()
-            .and_then(|picked| picked.step)
-            .filter(|step| song.is_some_and(|song| song.order().get(*step) == Some(&at.slide)));
-        Some(match step {
-            Some(step) => Command::GoToStep { presentation: at.presentation, step },
-            None => Command::GoTo(at),
-        })
-    }
-
     /// What the slide picked is, for the refusal's cue that says Enter puts it on screen.
     pub fn picked_word(&self, show: &Show) -> Option<&'static str> {
         self.pick(show)?;
@@ -2479,7 +2311,7 @@ impl HomeState {
     /// passage the Bible view shows (`bible`), or a slide of the song chosen.
     pub fn set_pick(&mut self, show: &Show, at: SlideRef, bible: bool) {
         let passage = bible.then(|| self.bible.shown.clone());
-        self.picked = Some(Picked { at, passage, live_then: show.live(), step: None });
+        self.picked = Some(Picked { at, passage, live_then: show.live() });
         self.pick_scroll = 12;
     }
 
@@ -2666,7 +2498,6 @@ impl HomeState {
     /// Escape closes only the thing on top.
     pub fn escape_taken_above_find(&self, ctx: &egui::Context) -> bool {
         egui::Popup::is_any_open(ctx)
-            || (self.inspector.panel.is_some() && self.editing.is_some())
             || self.key_sheet
             || crate::end_look::over_the_operators_window(self)
             || self.alert_open()
@@ -2674,36 +2505,6 @@ impl HomeState {
             || self.setup.is_some()
             || !self.bible.options.details.is_empty()
             || self.free_songbooks.open
-    }
-
-    /// The media bin was put in another order (`order`: each place it had, in the order they
-    /// have now): everything here that names a bin item by its place follows it, so the same
-    /// pictures stay picked out, and a Delete question open meanwhile still asks about them.
-    pub fn media_moved(&mut self, order: &[usize]) {
-        let now = |at: &usize| crate::media::place_after_move(*at, order);
-        self.media_places_changed(now);
-    }
-
-    /// An item was taken out of the media bin, from wherever (its menu, Delete, `sp`, the
-    /// phone, a folder followed): as [`HomeState::media_moved`], and the item itself is no
-    /// longer picked out or asked about.
-    pub fn media_removed(&mut self, index: usize) {
-        self.media_places_changed(|at: &usize| crate::media::place_after_removal(*at, index));
-    }
-
-    /// The bin's places changed: `now` says where the item at a place is now, if it is still
-    /// there. What is picked out and what Delete asks about follow. A drag under way in the
-    /// strip is let go, and a tile being carried to a slide is dropped from the pointer at the
-    /// next frame: both hold a place from before, and where the pointer lets go is no longer
-    /// what was aimed at.
-    fn media_places_changed(&mut self, now: impl Fn(&usize) -> Option<usize>) {
-        self.picked_media = self.picked_media.iter().filter_map(&now).collect();
-        self.media_anchor = self.media_anchor.as_ref().and_then(&now);
-        self.confirm_delete_media = self.confirm_delete_media.iter().filter_map(&now).collect();
-        if self.sweep.is_some_and(|sweep| sweep.list == Picking::Media) {
-            self.sweep = None;
-        }
-        self.media_carry_stale = true;
     }
 
     /// Whether an Escape pressed in the Edit view has something there to do, which it does
@@ -2770,7 +2571,6 @@ impl HomeState {
             start_audience_off: false,
             stage_off: !self.stage_on,
             setup_done: self.setup_done,
-            church_languages: self.church_languages.clone(),
             bible_lists_hidden: !self.bible.lists_open,
             bible_rows_open: self.bible.rows_open,
             bible_view: match self.bible.view {
@@ -2787,11 +2587,8 @@ impl HomeState {
             playlist_in_front: self.playlist_open,
             song_order: self.song_order.name().to_owned(),
             keys_on_buttons: self.keys_on_buttons,
-            quick_help: self.quick_help,
             keys: self.keys.clone(),
-            slide_click: self.slide_click_chosen.map_or_else(String::new, |click| click.code().to_owned()),
             screens_details: self.screens_details,
-            edit_backdrop: self.edit_backdrop.code().to_owned(),
             language: crate::i18n::choice().code().to_owned(),
             import_as: self.import_as.clone(),
             interface_size: self.interface_size.code(),
@@ -2822,64 +2619,22 @@ impl HomeState {
         self.ccli_licence = prefs.ccli_licence.clone();
         self.stage_on = !prefs.stage_off;
         self.setup_done = prefs.setup_done;
-        self.church_languages = prefs.church_languages.clone();
-        crate::songbooks::set_church_languages(&self.church_languages);
         self.bible.lists_open = !prefs.bible_lists_hidden;
         self.bible.rows_open = prefs.bible_rows_open;
         self.bible.view = if prefs.bible_view == "slides" { BibleView::Slides } else { BibleView::Page };
         self.bible.books = if prefs.bible_books == "lists" { BookPicker::Lists } else { BookPicker::Keypad };
         self.bible.read_in = match prefs.bible_language.as_str() {
-            language @ ("en" | "ru" | "uk" | "de") => Some(language.to_owned()),
+            language @ ("en" | "ru" | "uk") => Some(language.to_owned()),
             _ => None,
         };
         self.playlist_open = prefs.playlist_in_front;
         self.song_order = crate::kept::SongOrder::named(&prefs.song_order);
         self.keys_on_buttons = prefs.keys_on_buttons;
-        self.quick_help = prefs.quick_help;
         self.keys = prefs.keys.clone();
-        self.slide_click_chosen = crate::key_table::SlideClick::from_code(&prefs.slide_click);
         self.screens_details = prefs.screens_details;
-        self.edit_backdrop = EditBackdrop::from_code(&prefs.edit_backdrop);
         crate::i18n::set_choice(crate::i18n::Choice::from_code(&prefs.language));
         self.import_as = prefs.import_as.clone();
         self.interface_size = crate::interface_size::InterfaceSize::from_code(&prefs.interface_size);
-    }
-
-    /// What puts a slide on screen with the pointer (Settings › Keys' Show a slide with): the
-    /// person's choice, or until they choose, the key layout's (a double-click with Like
-    /// SoftProjector, one click with Standard).
-    pub fn slide_click(&self) -> crate::key_table::SlideClick {
-        self.slide_click_chosen.unwrap_or_else(|| self.keys.style.slide_click())
-    }
-
-    /// Notes a plain click on the slide `id` at `time`, and says whether it was on that same
-    /// slide within the toolkit's double-click time (`within`) before, as the first click of a
-    /// double-click is; this slide clicked longer ago doesn't count, so a first click on
-    /// something else (a gap, a bar) never makes it one.
-    pub fn second_click_on(&mut self, id: egui::Id, time: f64, within: f64) -> bool {
-        let same = self.slide_clicked.is_some_and(|(was, at)| was == id && (0.0..within).contains(&(time - at)));
-        self.slide_clicked = Some((id, time));
-        same
-    }
-
-    /// The person chooses what puts a slide on screen (Settings › Keys): it stays, whatever the
-    /// key layout is set to later.
-    pub fn choose_slide_click(&mut self, click: crate::key_table::SlideClick) {
-        self.slide_click_chosen = Some(click);
-    }
-
-    /// Coming from SoftProjector (`true`) or not, as the first-time setup asks: the key layout
-    /// becomes Like SoftProjector (or Standard), and Show a slide with goes back to following
-    /// it, a double-click (or one click), forgetting a choice made in Settings › Keys. A layout
-    /// already chosen is left as it is, with any rows changed by hand in it; changing the layout
-    /// sets every row to the new layout's, as the Key layout switch does.
-    pub fn set_coming_from_softprojector(&mut self, coming: bool) {
-        let style =
-            if coming { crate::key_table::KeyStyle::SoftProjector } else { crate::key_table::KeyStyle::SoftPresenter };
-        if self.keys.style != style {
-            self.keys.set_style(style);
-        }
-        self.slide_click_chosen = None;
     }
 
     /// How long a new picture takes to fade in on the output; zero when slides cut.
@@ -2927,18 +2682,6 @@ pub fn home_ui(
     preview: Preview,
     canvas: Option<TextureId>,
 ) -> Vec<Command> {
-    // A panel of the inspector belongs to the Edit view: however the editor was left (a tab of
-    // the toolbar, Go to the Slide on Screen, a command from the phone or `sp`, an import
-    // ending), no panel is left open behind it to take the Service view's Escape.
-    if state.editing.is_none() {
-        state.inspector.panel = None;
-    }
-    // A tile carried from the media strip holds its place in the bin: once the bin's places
-    // have changed under it, it is let go rather than dropped as another picture.
-    if std::mem::take(&mut state.media_carry_stale) && egui::DragAndDrop::has_payload_of_type::<MediaDrag>(ui.ctx()) {
-        egui::DragAndDrop::clear_payload(ui.ctx());
-    }
-    crate::quick_help::set_on(ui.ctx(), state.quick_help);
     let commands = home_view(ui, show, state, theme, thumb, preview, canvas);
     // A key's ask that no field took (it went before it drew) is let go of, never carried out
     // later.
@@ -2994,13 +2737,7 @@ fn home_view(
     // A press that ends on a slider or a menu leaves the keyboard to the show again.
     release_focus(ui.ctx());
     crate::studio::toolbar(ui, show, state, &mut commands);
-    // The Install NDI window, opened from the setup's Screens step or from an NDI Source box,
-    // stands in the setup's place while it is shown; left, the setup is back at its step.
-    let installing_ndi = state.ndi_download.shown_in() == Some(crate::ndi_download::Place::Home);
-    if !installing_ndi {
-        crate::setup::setup_ui(ui.ctx(), show, state, &mut commands);
-    }
-    crate::ndi_download::window::window(ui.ctx(), &mut state.ndi_download, crate::ndi_download::Place::Home);
+    crate::setup::setup_ui(ui.ctx(), show, state, &mut commands);
     if ui.input(|input| command_key(input, egui::Key::Comma, false)) {
         state.preferences_open = true;
     }
@@ -3031,13 +2768,6 @@ fn home_view(
     {
         let bible = &mut state.bible;
         crate::bible::collect_downloads(&mut bible.options, &mut bible.shelf, &mut bible.downloads);
-    }
-    // One the setup chose takes its row once it is here; one that didn't come is said.
-    for name in crate::setup::place_downloaded(&mut state.bible) {
-        state.notices.trouble(crate::setup::bible_failed_words(&name));
-    }
-    {
-        let bible = &mut state.bible;
         if bible.options.manage_open {
             crate::bible::manage_bibles(ui.ctx(), &mut bible.options, &mut bible.shelf, &mut bible.downloads);
         }
@@ -3704,10 +3434,6 @@ fn edit_view(
                         let selected = draft.is_selected(object.id);
                         let (row, response) =
                             ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click_and_drag());
-                        let response = response.hint(t(
-                            "quickhelp.edit.object",
-                            "Pick this box on the slide. Double-click to rename it; drag to change what is in front.",
-                        ));
                         let shown = if theme_mode || stage_mode {
                             crate::editor::object_name(object)
                         } else {
@@ -3836,7 +3562,7 @@ fn edit_view(
                                     );
                                 }
                             }
-                            if mark.hint(if on { to_clear } else { to_set }).clicked() {
+                            if mark.on_hover_text(if on { to_clear } else { to_set }).clicked() {
                                 asked = Some((object.id, if index == 0 { Ask::Hide(!on) } else { Ask::Lock(!on) }));
                             }
                         }
@@ -3957,12 +3683,7 @@ fn edit_view(
 
     crate::studio::round_corners(ui, crate::studio::column_panel(left.response.rect, Column::Left));
 
-    // Right: the inspector, the whole height of the column. It says which group the slide is in.
-    state.edited_slide_group =
-        state.editing.as_ref().filter(|_| state.edit_kind() == Some(EditKind::Slides)).and_then(|draft| {
-            let song = show.presentations().get(draft.at.presentation)?;
-            song.slide(draft.at.slide).map(|(group, _)| (group.name.clone(), group.color))
-        });
+    // Right: the inspector, the whole height of the column.
     let mut leave = false;
     crate::studio::edit_column(ui, state, |ui, state| {
         leave = crate::inspector::inspector(ui, state, theme);
@@ -4004,8 +3725,7 @@ fn edit_view(
                         format!("{:.0}%", state.edit_zoom * 100.0)
                     };
                     ui.menu_button(egui::RichText::new(shown).size(11.5), |ui| {
-                        if ui.add(egui::Button::selectable(state.edit_zoom <= 0.0, t("edit.zoom.fit", "Fit"))).clicked()
-                        {
+                        if ui.add(egui::Button::selectable(state.edit_zoom <= 0.0, t("edit.zoom.fit", "Fit"))).clicked() {
                             state.edit_zoom = 0.0;
                             state.edit_pan = egui::Vec2::ZERO;
                             ui.close();
@@ -4020,7 +3740,7 @@ fn edit_view(
                         }
                     })
                     .response
-                    .hint(t(
+                    .on_hover_text(t(
                         "edit.zoom.hint",
                         "How large the slide is shown. Pinch to zoom; scroll to move a zoomed slide.",
                     ));
@@ -4029,41 +3749,27 @@ fn edit_view(
                             state.edit_grid,
                             egui::RichText::new(t("edit.grid", "Grid")).size(11.5),
                         ))
-                        .hint(t("edit.grid.hint", "Show a grid that boxes snap to"))
+                        .on_hover_text(t("edit.grid.hint", "Show a grid that boxes snap to"))
                         .clicked()
                     {
                         state.edit_grid = !state.edit_grid;
                     }
-                    backdrop_key(ui, state);
                 });
             });
         });
         let area = ui.available_rect_before_wrap();
         let ruler = 16.0;
-        // Fitted, the slide and the Add toolbar over it fill the room, centred together;
-        // zoomed, the slide is its own size, moved by scrolling. A pinch zooms from wherever it
-        // is. A template's and a stage layout's name (and a layout's Undo and Redo) have a line
-        // of their own at the top.
+        // Fitted, the slide fills the room under the tools; zoomed, it is its own size, moved by
+        // scrolling. A pinch zooms from wherever it is. The object tools are placed first: when
+        // their words need a second row, the slide goes under it.
         let inner = canvas_inner(area, ruler);
         let title = theme_canvas_title(state).filter(|_| theme_mode);
-        let editor = if theme_mode {
-            crate::add_bar::Editor::Template
-        } else if stage_mode {
-            crate::add_bar::Editor::Stage
-        } else {
-            crate::add_bar::Editor::Slide
-        };
-        let kinds = crate::add_bar::kinds(editor);
-        let room = canvas_room(inner, theme_mode || stage_mode);
-        // The well may stand into the canvas's margins, short of its edges; which form its
-        // keys take follows that room and the window's width, never a click.
-        let window = ui.ctx().content_rect().width();
-        let keys_room = room.width() + 2.0 * (CANVAS_MARGIN - 8.0);
-        let plan = crate::add_bar::Plan::of(ui, &kinds, keys_room, window);
-        // For the tests that measure a drawn frame: the room the keys' form was chosen for.
-        #[cfg(test)]
-        ui.data_mut(|data| data.insert_temp(crate::add_bar::well_id().with("room"), (keys_room, window)));
-        let (fitted_bar, fitted_centre, fit_width) = crate::add_bar::fit(room, plan.size());
+        let title_room = title.as_ref().map(|(name, _)| {
+            ui.painter().layout_no_wrap(name.clone(), theme_title_font(), crate::studio::TEXT).size().x + 14.0
+        });
+        let tool_places =
+            (!stage_mode).then(|| tool_bars(&tool_widths(ui), inner, title_room.or(theme_mode.then_some(0.0))));
+        let (room, fit_width) = canvas_room(inner, tool_places.as_deref().map_or(TOOLS_ONE_ROW, |b| tools_tall(b, inner)));
         let pixels = ui.ctx().pixels_per_point();
         let canvas_area = Rect::from_min_max(area.min + vec2(ruler, ruler), area.max);
         if ui.rect_contains_pointer(canvas_area) {
@@ -4077,6 +3783,7 @@ fn edit_view(
             }
         }
         let width = if state.edit_zoom > 0.0 { sp_model::SLIDE_WIDTH * state.edit_zoom / pixels } else { fit_width };
+        let fitted_centre = fitted_slide_centre(inner, room, fit_width);
         if state.edit_zoom <= 0.0 {
             state.edit_pan = egui::Vec2::ZERO;
         }
@@ -4126,10 +3833,7 @@ fn edit_view(
         ui.painter().rect_stroke(safe, 0.0, Stroke::new(1.0, Color32::from_white_alpha(38)), StrokeKind::Inside);
         let to_slide = |p: egui::Pos2| ((p.x - slide.min.x) / scale, (p.y - slide.min.y) / scale);
         let to_screen = |f: SlideRect| Rect::from_min_size(slide.min + vec2(f.x, f.y) * scale, vec2(f.w, f.h) * scale);
-        let response = ui.interact(area, ui.scope_id().with("canvas"), Sense::click_and_drag()).hint(t(
-            "quickhelp.edit.canvas",
-            "The slide being edited. Pick a box to change it, and drag it or its corners to move or size it.",
-        ));
+        let response = ui.interact(area, ui.scope_id().with("canvas"), Sense::click_and_drag());
         let for_theme = state.theme_edit.is_some();
         // A picture or video dragged over the editor is put on the slide when dropped.
         if state.drop_hover && state.file_drag.has(crate::file_drop::Kind::Media) {
@@ -4141,13 +3845,7 @@ fn edit_view(
             } else {
                 t("edit.drop.slide", "Drop to put it on the slide")
             };
-            painter.text(
-                slide.center(),
-                Align2::CENTER_CENTER,
-                words,
-                crate::studio::semibold(16.0),
-                crate::studio::TEXT,
-            );
+            painter.text(slide.center(), Align2::CENTER_CENTER, words, crate::studio::semibold(16.0), crate::studio::TEXT);
         }
         // A press on the slide makes Delete and the other keys act on its boxes again.
         if response.drag_started() || response.clicked() || response.secondary_clicked() {
@@ -4240,7 +3938,7 @@ fn edit_view(
                     // Greyed until a look is copied, saying so.
                     let paste_style =
                         ui.add_enabled(style_copied, egui::Button::new(t("edit.canvas.paste_style", "Paste Style")));
-                    if paste_style.reason(copy_a_style()).clicked() {
+                    if paste_style.on_disabled_hover_text(copy_a_style()).clicked() {
                         asked.set(Some(A::PasteStyle));
                         ui.close();
                     }
@@ -4341,13 +4039,12 @@ fn edit_view(
                     let field_id = ui.scope_id().with(("typing on the slide", id));
                     if started {
                         draft.typing_range = None;
-                        draft.typing_backup =
-                            Some((object.as_text().unwrap_or_default().to_owned(), object.spans().to_vec()));
+                        draft.typing_backup = Some((object.as_text().unwrap_or_default().to_owned(), object.spans().to_vec()));
                     }
                     // After a control in the inspector took the keyboard to style words, the
                     // field takes it back with the same words selected.
-                    let refocus =
-                        std::mem::take(&mut draft.typing_refocus) | std::mem::take(&mut state.inspector.refocus_typing);
+                    let refocus = std::mem::take(&mut draft.typing_refocus)
+                        | std::mem::take(&mut state.inspector.refocus_typing);
                     if refocus && let Some((from, to)) = draft.typing_range {
                         let mut edit = egui::text_edit::TextEditState::load(ui.ctx(), field_id).unwrap_or_default();
                         edit.cursor.set_char_range(Some(egui::text::CCursorRange::two(
@@ -4371,9 +4068,7 @@ fn edit_view(
                         .font(FontId::proportional(size))
                         .align(Align2::CENTER_TOP)
                         .desired_width(rect.width() - 16.0);
-                    let field = ui
-                        .put(rect.shrink(8.0), field)
-                        .hint(t("quickhelp.edit.typing", "The box\u{2019}s words, typed here on the slide."));
+                    let field = ui.put(rect.shrink(8.0), field);
                     if started || refocus {
                         field.request_focus();
                     }
@@ -4390,13 +4085,9 @@ fn edit_view(
                     // Command-B, I and U change the words typed in (no menu bar takes them).
                     if field.has_focus() {
                         let key = ui.input(|input| {
-                            [
-                                (egui::Key::B, EditRequest::Bold),
-                                (egui::Key::I, EditRequest::Italic),
-                                (egui::Key::U, EditRequest::Underline),
-                            ]
-                            .into_iter()
-                            .find(|(key, _)| input.modifiers.command && input.key_pressed(*key))
+                            [(egui::Key::B, EditRequest::Bold), (egui::Key::I, EditRequest::Italic), (egui::Key::U, EditRequest::Underline)]
+                                .into_iter()
+                                .find(|(key, _)| input.modifiers.command && input.key_pressed(*key))
                         });
                         if let Some((_, request)) = key {
                             shortcut = Some(request);
@@ -4423,24 +4114,112 @@ fn edit_view(
             state.edit_request = shortcut;
         }
 
-        // Over a template, its name; over a stage layout, its name, Undo and Redo.
-        if let Some(title) = title {
-            paint_theme_canvas_title(ui, title, inner);
-        }
+        // On a stage layout: its name, and one Add menu (with the items it can show live and
+        // the screens' pictures), Undo and Redo.
         if stage_mode {
             stage_tools(ui, state, inner, at.slide);
+        } else if let Some(tools) = tool_places.as_deref() {
+        // The object tools, the same for a song's slide and a theme's layout: a text box, the
+        // shapes, and pictures and videos, in a row over the slide, or two when their words
+        // need it (`tool_bars`). In the Theme Editor they stand at the right, leaving the left
+        // for what is on the canvas.
+        if let Some(title) = title {
+            // Beside the first row of tools, or alone in it.
+            let first_row = tools.iter().find(|tool| tool.min.y <= inner.min.y + TOOL_GAP + 0.5);
+            paint_theme_canvas_title(ui, title, inner, first_row.map_or(inner.max.x, |tool| tool.min.x - 14.0));
         }
-        // The Add toolbar: fitted, centred over the slide; zoomed, at the top left of the slide's
-        // room, the slide moving under it. Its keys are drawn after the
-        // canvas, so a press on one never reaches the slide.
-        let zoomed = state.edit_zoom > 0.0;
-        let bar = plan.lay_out(if zoomed {
-            let at = pos2(canvas_area.min.x, if theme_mode || stage_mode { room.min.y } else { canvas_area.min.y });
-            crate::add_bar::pinned(at)
-        } else {
-            fitted_bar
+        // A picture from a file.
+        let picture_bar = tools[2];
+        let picture = ui.interact(picture_bar, ui.scope_id().with("add picture"), Sense::click());
+        crate::studio::paint_button(ui.painter(), picture_bar, picture.hovered());
+        ui.painter().text(picture_bar.center(), Align2::CENTER_CENTER, tool_words(2), tool_font(), crate::studio::TEXT);
+        if picture
+            .on_hover_text(t(
+                "edit.tools.media.hint",
+                "Put a picture or video from a file on the slide (a video plays in its box when the slide is on screen)",
+            ))
+            .clicked()
+        {
+            state.picture_request = true;
+        }
+        // A live web page, in a box.
+        let web_bar = tools[3];
+        let web = ui.interact(web_bar, ui.scope_id().with("add web page"), Sense::click());
+        crate::studio::paint_button(ui.painter(), web_bar, web.hovered());
+        ui.painter().text(web_bar.center(), Align2::CENTER_CENTER, tool_words(3), tool_font(), crate::studio::TEXT);
+        if web
+            .on_hover_text(t(
+                "edit.tools.web.hint",
+                "Put a live web page on the slide, in a box (it shows while the slide is on screen)",
+            ))
+            .clicked()
+            && let Some(draft) = state.editing.as_mut()
+        {
+            draft.add_web();
+            // The inspector's Shape tab, where the address field is, and it takes the keyboard,
+            // ready for the address.
+            state.inspector.tab = crate::inspector::InspectorTab::Shape;
+            ui.data_mut(|data| data.insert_temp(egui::Id::unique("web address focus"), true));
+        }
+        // A live NDI source, in a box, set up the same way.
+        let ndi_bar = tools[4];
+        let ndi = ui.interact(ndi_bar, ui.scope_id().with("add ndi source"), Sense::click());
+        crate::studio::paint_button(ui.painter(), ndi_bar, ndi.hovered());
+        ui.painter().text(ndi_bar.center(), Align2::CENTER_CENTER, tool_words(4), tool_font(), crate::studio::TEXT);
+        if ndi
+            .on_hover_text(t(
+                "edit.tools.ndi.hint",
+                "Put a live NDI source on the slide, in a box (it shows while the slide is on screen)",
+            ))
+            .clicked()
+            && let Some(draft) = state.editing.as_mut()
+        {
+            draft.add_ndi();
+            // The inspector's Shape tab, where the Source field is, and it takes the keyboard,
+            // ready for a choice.
+            state.inspector.tab = crate::inspector::InspectorTab::Shape;
+            ui.data_mut(|data| data.insert_temp(egui::Id::unique("ndi source focus"), true));
+        }
+        // AirPlay: the screen of an iPhone, iPad or Mac that is showing it to this computer, in a box.
+        let mirror_bar = tools[5];
+        let mirror = ui.interact(mirror_bar, ui.scope_id().with("add phone screen"), Sense::click());
+        crate::studio::paint_button(ui.painter(), mirror_bar, mirror.hovered());
+        ui.painter().text(mirror_bar.center(), Align2::CENTER_CENTER, tool_words(5), tool_font(), crate::studio::TEXT);
+        if mirror
+            .on_hover_text(t(
+                "edit.tools.mirror.hint",
+                "Put a box on the slide for the screen of an iPhone, iPad or Mac that shows it to this computer (it shows while the slide is on screen)",
+            ))
+            .clicked()
+            && let Some(draft) = state.editing.as_mut()
+        {
+            draft.add_mirror();
+            state.inspector.tab = crate::inspector::InspectorTab::Shape;
+        }
+        let shapes_bar = tools[1];
+        let shapes = ui.interact(shapes_bar, ui.scope_id().with("add shape"), Sense::click());
+        crate::studio::paint_button(ui.painter(), shapes_bar, shapes.hovered());
+        ui.painter().text(shapes_bar.center(), Align2::CENTER_CENTER, tool_words(1), tool_font(), crate::studio::TEXT);
+        let shapes = shapes.on_hover_text(t("edit.tools.shapes.hint", "Add a shape. Each has a key: O R E G L H P S D A"));
+        egui::Popup::menu(&shapes).show(|ui| {
+            for (shape, key) in sp_model::Shape::ALL.into_iter().zip(SHAPE_KEYS) {
+                if ui.add(egui::Button::new(crate::editor::shape_name(shape)).shortcut_text(key.to_string())).clicked()
+                    && let Some(draft) = state.editing.as_mut()
+                {
+                    draft.add_shape(shape);
+                }
+            }
         });
-        crate::add_bar::show(ui, state, editor, &bar);
+        let bar = tools[0];
+        let add = ui.interact(bar, ui.scope_id().with("add text"), Sense::click());
+        crate::studio::paint_button(ui.painter(), bar, add.hovered());
+        ui.painter().text(bar.center(), Align2::CENTER_CENTER, tool_words(0), tool_font(), crate::studio::TEXT);
+        if add.on_hover_text(t("edit.tools.text.hint", "Add a text box to the slide")).clicked()
+            && let Some(draft) = state.editing.as_mut()
+        {
+            draft.add_text();
+        }
+        }
     });
     crate::studio::round_corners(ui, middle);
 
@@ -4570,13 +4349,12 @@ fn theme_title_font() -> FontId {
     crate::studio::semibold(16.0)
 }
 
-/// Paints the name of what is on the theme canvas (see [`theme_canvas_title`]) at the left of
-/// the line over the canvas room `inner`, cut at its right; then, where there is room, what it
-/// is in small capitals.
-fn paint_theme_canvas_title(ui: &egui::Ui, (name, what): (String, String), inner: Rect) {
-    let right = inner.max.x;
+/// Paints the name of what is on the theme canvas (see [`theme_canvas_title`]) at its top left,
+/// in the room before `right` that the tools leave it; then, where there is room before
+/// `right`, what it is in small capitals.
+fn paint_theme_canvas_title(ui: &egui::Ui, (name, what): (String, String), inner: Rect, right: f32) {
     let y = inner.min.y + 22.0;
-    let room = Rect::from_min_max(inner.min, pos2(right, inner.min.y + TITLE_ROW));
+    let room = Rect::from_min_max(inner.min, pos2(right, inner.min.y + TOOLS_ONE_ROW));
     let title = ui.painter().with_clip_rect(room).text(
         pos2(inner.min.x, y),
         Align2::LEFT_CENTER,
@@ -4601,14 +4379,15 @@ fn paint_theme_canvas_title(ui: &egui::Ui, (name, what): (String, String), inner
     }
 }
 
-/// The line over a stage layout's canvas: the layout's name at the left, and Undo and Redo at
-/// the right. What a layout can hold is added from the Add toolbar under it (`add_bar`).
+/// The tools over a stage layout's canvas: the layout's name at the left, and at the right Add
+/// (a menu of everything a layout can hold), Undo and Redo.
 fn stage_tools(ui: &mut egui::Ui, state: &mut HomeState, inner: Rect, layout: usize) {
     let y = inner.min.y + 22.0;
     let redo_bar = Rect::from_min_size(pos2(inner.max.x - 72.0, y - 15.0), vec2(72.0, 30.0));
     let undo_bar = redo_bar.translate(vec2(-80.0, 0.0));
+    let add_bar = Rect::from_min_size(pos2(undo_bar.min.x - 88.0, y - 15.0), vec2(80.0, 30.0));
     let name = state.stage_layouts.get(layout).map(|layout| layout.name.clone()).unwrap_or_default();
-    let room = Rect::from_min_max(pos2(inner.min.x, inner.min.y), pos2(undo_bar.min.x - 14.0, inner.min.y + 44.0));
+    let room = Rect::from_min_max(pos2(inner.min.x, inner.min.y), pos2(add_bar.min.x - 14.0, inner.min.y + 44.0));
     let title = ui.painter().with_clip_rect(room).text(
         pos2(inner.min.x, y),
         Align2::LEFT_CENTER,
@@ -4616,7 +4395,7 @@ fn stage_tools(ui: &mut egui::Ui, state: &mut HomeState, inner: Rect, layout: us
         crate::studio::semibold(16.0),
         crate::studio::TEXT,
     );
-    // The words' own width, so a longer wording never runs under Undo.
+    // The words' own width, so a longer wording never runs under Add.
     let what = t("edit.stage.layout", "Stage layout");
     let look = crate::studio::Lettering::cap(crate::studio::TEXT_FAINT);
     let wide = crate::studio::spaced(ui, &what.to_uppercase(), look.font.clone(), look.ink, look.spacing).size().x;
@@ -4624,7 +4403,30 @@ fn stage_tools(ui: &mut egui::Ui, state: &mut HomeState, inner: Rect, layout: us
         let at = pos2(title.max.x + 8.0, y + 1.0);
         crate::studio::cap(ui, at, Align2::LEFT_CENTER, what, crate::studio::TEXT_FAINT);
     }
+    let screens = crate::stage_editor::audience_screens(state);
+    let add = ui.interact(add_bar, ui.scope_id().with("stage add"), Sense::click());
+    crate::studio::paint_button(ui.painter(), add_bar, add.hovered());
     let font = crate::studio::semibold(12.5);
+    ui.painter().text(
+        add_bar.center(),
+        Align2::CENTER_CENTER,
+        t("edit.stage.add", "Add ▾"),
+        font.clone(),
+        crate::studio::TEXT,
+    );
+    let add = add.on_hover_text(t(
+        "edit.stage.add.hint",
+        "Add words, a shape, a picture, something the stage shows live, or a screen's picture",
+    ));
+    let mut wants_picture = false;
+    egui::Popup::menu(&add).show(|ui| {
+        if let Some(draft) = state.editing.as_mut() {
+            wants_picture = crate::stage_editor::add_menu(ui, draft, &screens);
+        }
+    });
+    if wants_picture {
+        state.picture_request = true;
+    }
     // They take the Edit view's steps in turn, as Command-Z does: the layout's own changes, and
     // a layout deleted from the list; greyed when there is none, saying so.
     let (undo_hint, redo_hint) = (
@@ -4639,7 +4441,7 @@ fn stage_tools(ui: &mut egui::Ui, state: &mut HomeState, inner: Rect, layout: us
         let look = crate::studio::Flat::Plain;
         let enabled = state.can_undo(!back);
         let pressed = crate::studio::flat_button(ui, bar, id, words, font.clone(), look, enabled);
-        if pressed.hint_or_greyed(hint, (!enabled).then(|| nothing_to(!back))).clicked() {
+        if pressed.on_hover_text(if enabled { hint } else { nothing_to(!back) }).clicked() {
             use crate::menubar::Action;
             state.menu_asked = Some(if back { Action::Undo } else { Action::Redo });
         }
@@ -4716,11 +4518,7 @@ fn slide_list_head(
                 let look =
                     crate::studio::PlainRow { icon: Icon::Document, name: Some(title), tag: None, on: is_open, greyed };
                 let row = crate::studio::plain_row(ui, &look).0;
-                let row = if greyed {
-                    row.greyed(no_slides_yet(title))
-                } else {
-                    row.hint(t("quickhelp.edit.song", "Edit this song\u{2019}s slides."))
-                };
+                let row = if greyed { row.on_hover_text(no_slides_yet(title)) } else { row };
                 if row.clicked() && !is_open {
                     open = Some(SlideRef { presentation: *song, slide: 0 });
                 }
@@ -4889,7 +4687,6 @@ fn slide_list(
                     open: index == at.slide,
                     live: live == Some(index),
                     renaming: renaming_on == Some(index),
-                    hint: t("quickhelp.edit.slide", "Edit this slide. Drag it to another place in the song."),
                 };
                 let (response, places) = crate::studio::list_picture(ui, list, index, &look);
                 rows.push(response.rect);
@@ -4952,7 +4749,7 @@ fn slide_list(
                 response.context_menu(|ui| {
                     // Greyed, a choice says why when hovered.
                     let mut item = |ui: &mut egui::Ui, words: &str, can: bool, why: &str, choice: SlideChoice| {
-                        if ui.add_enabled(can, egui::Button::new(words)).reason(why).clicked() {
+                        if ui.add_enabled(can, egui::Button::new(words)).on_disabled_hover_text(why).clicked() {
                             chose = Some(choice);
                             ui.close();
                         }
@@ -5113,7 +4910,6 @@ fn prop_list(ui: &mut egui::Ui, state: &mut HomeState, thumb: &mut crate::studio
                     open: open == Some(index),
                     live: state.props_live.iter().any(|(live, _)| *live == prop.id),
                     renaming,
-                    hint: t("quickhelp.edit.prop", "Edit this prop. Its menu is on a right-click."),
                 };
                 let (response, places) = crate::studio::list_picture(ui, list, index, &look);
                 rows.push(response.rect);
@@ -5452,15 +5248,6 @@ pub enum SlideRequest {
     Edit(Vec<(usize, Slide)>),
 }
 
-/// Whether the screens are drawn again after a change to a song's slides asked for from a
-/// slide's menu or the editor, when the change touched the song on screen. A change of group
-/// made in the Edit view with Live Edit off is the one that isn't: a group changes nothing on
-/// the screens by itself, and drawing them again would put up the words changed in the editor
-/// that Live Edit off is keeping back.
-pub fn slide_request_redraws_screens(request: &SlideRequest, editing: bool, live_edit: bool) -> bool {
-    !(matches!(request, SlideRequest::Group(..)) && editing && !live_edit)
-}
-
 /// Where the slide at `place` of a song is once `deleted` (places in the song, in any order)
 /// have gone: the slides before it that went are taken off. For a slide that went itself, the
 /// place of the first slide after it that stayed.
@@ -5539,9 +5326,6 @@ pub enum MediaRequest {
     AddSamples,
     /// Take these items out of the bin (the files stay where they are).
     Delete(Vec<usize>),
-    /// Put these items of the bin together at a place in All Media's order (how many of the
-    /// bin's items are before it): the files and what is on screen stay as they are.
-    Move(Vec<usize>, usize),
     /// A slide showing this media item, added to the song shown after its chosen slide.
     AddAsSlide(usize),
     /// How an item fills the screen, and whether a video loops.
@@ -5625,186 +5409,31 @@ pub enum SongRequest {
     Delete,
 }
 
-/// The group names a slide's Group menu, and Insert Group in Edit Words, offer: each a key and
-/// its English, said in the language set ([`group_names`]). Each name, in each language, starts
-/// with a word the group keys and colours know (`sp_model::group_name_in_english`), so «Куплет 2»
-/// jumps with S and is coloured as "Verse 2" is.
-const GROUP_NAMES: [(&str, &str); 19] = [
-    tk("slides.group.verse_1", "Verse 1"),
-    tk("slides.group.verse_2", "Verse 2"),
-    tk("slides.group.verse_3", "Verse 3"),
-    tk("slides.group.verse_4", "Verse 4"),
-    tk("slides.group.verse_5", "Verse 5"),
-    tk("slides.group.verse_6", "Verse 6"),
-    tk("slides.group.chorus", "Chorus"),
-    tk("slides.group.chorus_2", "Chorus 2"),
-    tk("slides.group.chorus_3", "Chorus 3"),
-    tk("slides.group.chorus_4", "Chorus 4"),
-    tk("slides.group.bridge", "Bridge"),
-    tk("slides.group.bridge_2", "Bridge 2"),
-    tk("slides.group.bridge_3", "Bridge 3"),
-    tk("slides.group.prechorus", "Pre-chorus"),
-    tk("slides.group.tag", "Tag"),
-    tk("slides.group.intro", "Intro"),
-    tk("slides.group.ending", "Ending"),
-    tk("slides.group.outro", "Outro"),
-    tk("slides.group.interlude", "Interlude"),
+/// The group names a slide's Group menu offers.
+const GROUP_NAMES: [&str; 19] = [
+    "Verse 1",
+    "Verse 2",
+    "Verse 3",
+    "Verse 4",
+    "Verse 5",
+    "Verse 6",
+    "Chorus",
+    "Chorus 2",
+    "Chorus 3",
+    "Chorus 4",
+    "Bridge",
+    "Bridge 2",
+    "Bridge 3",
+    "Pre-chorus",
+    "Tag",
+    "Intro",
+    "Ending",
+    "Outro",
+    "Interlude",
 ];
 
-/// The group names the Group menu offers, in the language set. A group takes the name in the
-/// language it was given in and keeps it (it is the church's from then on, so `sp` prints it as
-/// saved): the groups of songs you already have keep their names.
-pub fn group_names() -> impl Iterator<Item = &'static str> {
-    GROUP_NAMES.into_iter().map(|(key, english)| crate::i18n::tg(key, english))
-}
-
-/// What the Edit view draws behind the slide being edited, where the slide is see-through or
-/// plain black. A view of the editor only: the slide, its theme, the small pictures and the
-/// screens are as ever. A theme's own background colour or picture shows as on a screen.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum EditBackdrop {
-    /// Two dark greys in squares, so see-through parts, shadows and outlines show.
-    #[default]
-    Checkered,
-    /// Black, as a screen has it.
-    AsOnScreen,
-    /// A light grey, for dark words and shadows.
-    Light,
-    /// The picture on the media layer now; Checkered while there is none.
-    Media,
-}
-
-impl EditBackdrop {
-    /// The four, in the order its menu offers them.
-    pub const ALL: [EditBackdrop; 4] =
-        [EditBackdrop::Checkered, EditBackdrop::AsOnScreen, EditBackdrop::Light, EditBackdrop::Media];
-    /// The checker's two greys, and the light grey.
-    pub const CHECKER: [Rgba; 2] =
-        [Rgba { r: 0x1c, g: 0x1c, b: 0x1c, a: 255 }, Rgba { r: 0x2a, g: 0x2a, b: 0x2a, a: 255 }];
-    pub const LIGHT: Rgba = Rgba { r: 0xb9, g: 0xb9, b: 0xb9, a: 255 };
-    /// The side of a checker square, in slide units: 28 points where the slide is drawn about
-    /// 670 points wide, as in a window of 1440 by 900.
-    pub const SQUARE: f32 = 80.0;
-
-    /// The word the preferences keep it by.
-    pub fn code(self) -> &'static str {
-        match self {
-            EditBackdrop::Checkered => "checkered",
-            EditBackdrop::AsOnScreen => "screen",
-            EditBackdrop::Light => "light",
-            EditBackdrop::Media => "media",
-        }
-    }
-
-    /// The backdrop kept as `code`; anything else (a file from before it) is Checkered.
-    pub fn from_code(code: &str) -> EditBackdrop {
-        EditBackdrop::ALL.into_iter().find(|backdrop| backdrop.code() == code).unwrap_or_default()
-    }
-
-    /// Its name in the menu, in the language set.
-    pub fn name(self) -> &'static str {
-        match self {
-            EditBackdrop::Checkered => t("edit.backdrop.checkered", "Checkered"),
-            EditBackdrop::AsOnScreen => t("edit.backdrop.screen", "As on Screen"),
-            EditBackdrop::Light => t("edit.backdrop.light", "Light"),
-            EditBackdrop::Media => t("edit.backdrop.media", "The Media on Screen"),
-        }
-    }
-
-    /// What the renderer draws for it behind the slide (`None`: black, as on a screen), given
-    /// whether a picture is on the media layer: without one, The Media on Screen is Checkered.
-    pub fn drawn(self, media: bool) -> Option<sp_render::EditorBackdrop> {
-        let checker = sp_render::EditorBackdrop::Checker { square: Self::SQUARE, colours: Self::CHECKER };
-        match self {
-            EditBackdrop::AsOnScreen => None,
-            EditBackdrop::Light => Some(sp_render::EditorBackdrop::Colour(Self::LIGHT)),
-            EditBackdrop::Checkered => Some(checker),
-            // The media itself is drawn behind the slide, over black as on a screen.
-            EditBackdrop::Media => (!media).then_some(checker),
-        }
-    }
-}
-
-/// The key beside Grid that says, as a small swatch, what shows behind the slide being edited,
-/// and opens the four choices, the one in use ticked. The Media on Screen is greyed, and says
-/// why, while no picture is on the media layer.
-fn backdrop_key(ui: &mut egui::Ui, state: &mut HomeState) {
-    let (cell, key) = ui.allocate_exact_size(vec2(BACKDROP_KEY, ui.spacing().interact_size.y), Sense::click());
-    crate::studio::paint_flat(ui.painter(), cell, 9.0, crate::studio::Flat::Plain, key.hovered());
-    let swatch = Rect::from_center_size(cell.center(), vec2(16.0, 12.0));
-    let painter = ui.painter().with_clip_rect(swatch);
-    match state.edit_backdrop.drawn(state.media_on_screen) {
-        None => {
-            painter.rect_filled(swatch, 2.0, Color32::BLACK);
-        }
-        Some(sp_render::EditorBackdrop::Colour(colour)) => {
-            painter.rect_filled(swatch, 2.0, color32(colour));
-        }
-        Some(sp_render::EditorBackdrop::Checker { colours, .. }) => {
-            painter.rect_filled(swatch, 2.0, color32(colours[0]));
-            // A lighter second grey than the slide's own, so the squares read at this size.
-            for (column, row) in [(0, 0), (2, 0), (1, 1), (3, 1), (0, 2), (2, 2)] {
-                let at = swatch.min + vec2(column as f32 * 4.0, row as f32 * 4.0);
-                painter.rect_filled(Rect::from_min_size(at, vec2(4.0, 4.0)), 0.0, Color32::from_gray(0x5a));
-            }
-        }
-    }
-    ui.painter().rect_stroke(swatch, 2.0, Stroke::new(1.0, crate::studio::LINE), egui::StrokeKind::Outside);
-    let hint =
-        t("edit.backdrop.hint", "Backdrop: what shows behind the slide while you edit. It never goes on the screens.");
-    key.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, hint));
-    let key = key.hint(hint);
-    egui::Popup::menu(&key).show(|ui| {
-        for backdrop in EditBackdrop::ALL {
-            let can = backdrop != EditBackdrop::Media || state.media_on_screen;
-            let choice = egui::Button::selectable(state.edit_backdrop == backdrop, backdrop.name());
-            let why = t("edit.backdrop.media.none", "No media is on screen");
-            if ui.add_enabled(can, choice).reason(why).clicked() {
-                state.edit_backdrop = backdrop;
-                ui.close();
-            }
-            if !can {
-                ui.label(egui::RichText::new(why).size(11.0).color(crate::studio::TEXT_FAINT));
-            }
-        }
-    });
-}
-
-/// How wide the backdrop's key is.
-const BACKDROP_KEY: f32 = 34.0;
-
-/// The colour of a group's dot, as the slides' strips draw it.
-pub fn group_dot_colour(colour: Rgba) -> Color32 {
-    slides::dot_colour(colour)
-}
-
-/// The name of the one group a new song made with no words has: "Verse 1" in the language set.
-pub fn first_group_name() -> &'static str {
-    let (key, english) = GROUP_NAMES[0];
-    crate::i18n::tg(key, english)
-}
-
-/// The labels a slide's Label menu offers, each a key and its English, said in the language set;
-/// a slide keeps its label in the language it was given in.
-pub const SLIDE_LABELS: [(&str, &str); 4] = [
-    tk("slides.label.blank", "Blank Slide"),
-    tk("slides.label.instrumental", "Instrumental"),
-    tk("slides.label.repeat", "Repeat"),
-    tk("slides.label.spoken", "Spoken Word"),
-];
-
-/// A slide's label in the language set, where it is one of the app's four ([`SLIDE_LABELS`]) in
-/// English, as songs labelled in English keep them; any other label, one given in another
-/// language included, is said as it is.
-pub fn slide_label_words(label: &str) -> &str {
-    match label {
-        "Blank Slide" => t("slides.label.blank", "Blank Slide"),
-        "Instrumental" => t("slides.label.instrumental", "Instrumental"),
-        "Repeat" => t("slides.label.repeat", "Repeat"),
-        "Spoken Word" => t("slides.label.spoken", "Spoken Word"),
-        other => other,
-    }
-}
+/// The labels a slide's Label menu offers.
+const SLIDE_LABELS: [&str; 4] = ["Blank Slide", "Instrumental", "Repeat", "Spoken Word"];
 
 /// What an object is called in the Objects list: the name it was given, or, until it is given
 /// one (a box still has the name the app gave it, "Text 2" or "Texto 2" in whichever language it
@@ -5845,7 +5474,7 @@ fn reflow_editor(ui: &mut egui::Ui, title: &str, state: &mut HomeState) {
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let rebuild = t("edit.words.done.hint", "Rebuild the slides from these words");
-                if ui.button(t("edit.words.done", "Done")).hint(rebuild).clicked() {
+                if ui.button(t("edit.words.done", "Done")).on_hover_text(rebuild).clicked() {
                     done = Some(true);
                 }
                 if ui.button(t("edit.words.cancel", "Cancel")).clicked() {
@@ -5861,7 +5490,7 @@ fn reflow_editor(ui: &mut egui::Ui, title: &str, state: &mut HomeState) {
                     text.insert_str(at, what);
                 };
                 ui.menu_button(t("edit.words.insert_group", "Insert Group"), |ui| {
-                    for name in group_names() {
+                    for name in GROUP_NAMES {
                         if ui.button(name).clicked() {
                             insert(&format!("\n[{name}]\n"));
                             ui.close();
@@ -5869,7 +5498,11 @@ fn reflow_editor(ui: &mut egui::Ui, title: &str, state: &mut HomeState) {
                     }
                 });
                 let slide_break = t("edit.words.insert_break", "Insert Slide Break");
-                if ui.button(slide_break).hint(t("edit.words.insert_break.hint", "Start a new slide here")).clicked() {
+                if ui
+                    .button(slide_break)
+                    .on_hover_text(t("edit.words.insert_break.hint", "Start a new slide here"))
+                    .clicked()
+                {
                     insert("\n\n");
                 }
             });
@@ -5892,11 +5525,7 @@ fn reflow_editor(ui: &mut egui::Ui, title: &str, state: &mut HomeState) {
                     .desired_width(f32::INFINITY)
                     .desired_rows(24)
                     .lock_focus(true),
-            )
-            .hint(t(
-                "quickhelp.edit.words",
-                "All the song\u{2019}s words at once, as text: a blank line starts a new slide.",
-            ));
+            );
         });
     });
     match done {
@@ -6709,21 +6338,16 @@ pub(crate) fn language_menu(ui: &mut egui::Ui) {
             ui.painter().layout_no_wrap(language_choice_name(*choice), font.clone(), egui::Color32::WHITE).size().x
         })
         .fold(0.0, f32::max);
-    egui::ComboBox::from_id_salt("app language")
-        .selected_text(language_choice_name(now))
-        .width(widest + 44.0)
-        .show_ui(ui, |ui| {
+    egui::ComboBox::from_id_salt("app language").selected_text(language_choice_name(now)).width(widest + 44.0).show_ui(
+        ui,
+        |ui| {
             for choice in Choice::ALL {
                 if ui.add(egui::Button::selectable(now == choice, language_choice_name(choice))).clicked() {
                     crate::i18n::set_choice(choice);
                 }
             }
-        })
-        .response
-        .hint(t(
-            "quickhelp.language.menu",
-            "The language of SoftPresenter\u{2019}s own words: buttons, menus and messages.",
-        ));
+        },
+    );
 }
 
 /// How the Language card writes a choice: "The computer's language (Español)" for the first
@@ -6749,7 +6373,7 @@ pub(crate) fn switch(ui: &mut egui::Ui, on: bool, hint: &str) -> bool {
     ui.painter().rect_filled(rect, 10.0, track);
     let knob = pos2(egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, how_far), rect.center().y);
     ui.painter().circle_filled(knob, 8.0, Color32::WHITE);
-    response.hint(hint).clicked()
+    response.on_hover_text(hint).clicked()
 }
 
 /// Where the Screens window keeps the screen its − asked to remove, while the question is open.
@@ -6791,7 +6415,6 @@ fn confirm_remove_screen(ui: &mut egui::Ui, state: &mut HomeState) -> bool {
 /// saved, as they are made. `output_on` is whether the audience output is on; switching it is
 /// returned as a command.
 pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> Vec<Command> {
-    crate::quick_help::set_on(ui.ctx(), state.quick_help);
     use crate::studio::{ACCENT, CARD, HOVER, LINE, PANEL, TEXT, TEXT_DIM, TEXT_FAINT};
     let mut commands = Vec::new();
     let mut changed = confirm_remove_screen(ui, state);
@@ -6812,8 +6435,8 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
                     let remove = ui
                         .add_enabled_ui(!only, |ui| ui.add_sized(small, egui::Button::new("−")))
                         .inner
-                        .hint(t("screens.list.remove.hover", "Remove the selected screen"))
-                        .reason(t("screens.list.remove.always_one", "There is always one audience screen"));
+                        .on_hover_text(t("screens.list.remove.hover", "Remove the selected screen"))
+                        .on_disabled_hover_text(t("screens.list.remove.always_one", "There is always one audience screen"));
                     // Undo can't bring a screen back, so it asks first (see `confirm_remove_screen`).
                     if remove.clicked()
                         && !only
@@ -6824,7 +6447,7 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let identify = ui
                             .add(egui::Button::selectable(state.identify, t("screens.list.identify", "Identify")))
-                            .hint(t(
+                            .on_hover_text(t(
                                 "screens.list.identify.hover",
                                 "Mark each screen with its name and its own colour, to tell them apart; the colours are shown here beside the screens",
                             ));
@@ -6874,7 +6497,7 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
                             }
                             let add = ui
                                 .add_sized(vec2(22.0, 20.0), egui::Button::new("+").frame(false))
-                                .hint(add_hint);
+                                .on_hover_text(add_hint);
                             if add.clicked() {
                                 let name = crate::screens::next_name(&state.screens, kind);
                                 // A new screen goes nowhere until it is told where, so nothing
@@ -6899,7 +6522,6 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
                         any = true;
                         let shown = state.screen_status.get(index).is_some_and(|(_, shown)| *shown);
                         let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
-                        let response = response.hint(t("quickhelp.screens.row", "Choose this screen, to set it up."));
                         let selected = state.screen_selected == index;
                         if selected {
                             ui.painter().rect_filled(row, 6.0, ACCENT.gamma_multiply(0.35));
@@ -6994,11 +6616,7 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
             egui::Grid::new("screen settings").num_columns(2).spacing([16.0, 12.0]).min_col_width(84.0).show(ui, |ui| {
                 ui.label(egui::RichText::new(t("screens.row.name", "Name")).color(TEXT_DIM));
                 let mut name = screen.name.clone();
-                if ui
-                    .add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY))
-                    .hint(t("quickhelp.screens.name", "This screen\u{2019}s name, as the lists and Identify show it."))
-                    .changed()
-                {
+                if ui.add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY)).changed() {
                     state.screens[index].name = name;
                     changed = true;
                 }
@@ -7030,7 +6648,7 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
                             };
                             let mut entry = ui.add(egui::Button::selectable(on, label));
                             if is_ndi && !state.ndi_available {
-                                entry = entry.greyed(crate::screens::ndi_not_installed());
+                                entry = entry.on_hover_text(crate::screens::ndi_not_installed());
                             }
                             if entry.clicked() && !on {
                                 state.screens[index].choose_output(choice);
@@ -7038,9 +6656,7 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
                                 changed = true;
                             }
                         }
-                    })
-                    .response
-                    .hint(t("quickhelp.screens.output", "Send this screen to this display or output, or switch it off."));
+                    });
                 ui.end_row();
 
                 if let Output::Ndi(current) = &screen.output {
@@ -7049,9 +6665,7 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
                         Some((id, typed)) if *id == screen.id => typed.clone(),
                         _ => current.clone(),
                     };
-                    let field = ui
-                        .add(egui::TextEdit::singleline(&mut typed).desired_width(f32::INFINITY))
-                        .hint(t("quickhelp.screens.ndi_name", "The name this screen goes out under over NDI."));
+                    let field = ui.add(egui::TextEdit::singleline(&mut typed).desired_width(f32::INFINITY));
                     if field.changed() {
                         state.ndi_draft = Some((screen.id, typed.clone()));
                     }
@@ -7069,7 +6683,7 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
                         "screens.ndi.sound.hover",
                         "The sound of videos and audio playlists goes out with this screen's picture, as loud as the speakers play it. Turn it off for a screen that should be silent.",
                     );
-                    if ui.checkbox(&mut sound, t("screens.ndi.sound.send", "Send what plays")).hint(hover).changed() {
+                    if ui.checkbox(&mut sound, t("screens.ndi.sound.send", "Send what plays")).on_hover_text(hover).changed() {
                         state.screens[index].sound = sound;
                         changed = true;
                     }
@@ -7089,7 +6703,7 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
                             }
                         })
                         .response
-                        .hint(hover);
+                        .on_hover_text(hover);
                     if rate != screen.rate {
                         state.screens[index].rate = rate;
                         changed = true;
@@ -7149,23 +6763,25 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
             ui.add_space(6.0);
         }
         ui.label(egui::RichText::new(about).size(11.5).color(TEXT_DIM));
-        // Where NDI comes from, wherever it is chosen; and, without it, that it isn't installed,
-        // with the key that opens the Install NDI window.
+        // Where NDI comes from, wherever it is chosen; and, without it, that it isn't installed.
+        // On Linux, where NDI Tools doesn't exist, the app downloads NDI itself.
         if matches!(screen.output, Output::Ndi(_)) {
+            let download = crate::ndi_download::offered();
             ui.horizontal_wrapped(|ui| {
                 if !state.ndi_available {
-                    let words = t(
-                        "screens.ndi.cant_send",
-                        "NDI isn\u{2019}t installed on this computer, so this screen can\u{2019}t be sent yet.",
-                    );
+                    let words = if download {
+                        t("screens.ndi.not_installed", "NDI isn't installed on this computer.")
+                    } else {
+                        t(
+                            "screens.ndi.not_installed.install",
+                            "NDI isn't installed on this computer. Install NDI Tools (free), then turn this screen on again:",
+                        )
+                    };
                     ui.label(egui::RichText::new(words).size(11.5).color(Color32::from_rgb(255, 170, 120)));
-                    if ui.small_button(crate::ndi_download::install_key()).clicked() {
-                        state.ndi_download.open(crate::ndi_download::Place::Screens);
-                    }
                 }
-                ui.hyperlink_to(egui::RichText::new("ndi.video").size(11.5), sp_ndi::DOWNLOAD_URL)
-                        .hint(t("quickhelp.ndi.page", "Open NDI\u{2019}s download page in your browser."));
+                ui.hyperlink_to(egui::RichText::new("ndi.video").size(11.5), sp_ndi::DOWNLOAD_URL);
             });
+            crate::ndi_download::ui(ui, &mut state.ndi_download, state.ndi_available);
         }
         // An audience screen's look: which layers it shows, its colour, its covered edges.
         if screen.kind == Kind::Audience {
@@ -7175,7 +6791,7 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
             // The theme its slides are drawn with: the main theme, or one of its own.
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(t("screens.look.theme", "Theme")).color(TEXT_DIM))
-                    .hint(t("screens.look.theme.hover", "The same words, laid out by this theme on this screen"));
+                    .on_hover_text(t("screens.look.theme.hover", "The same words, laid out by this theme on this screen"));
                 ui.add_space(8.0);
                 let names = state.themes_shown();
                 let main_name = names.get(state.theme_for_songs).cloned().unwrap_or_default();
@@ -7186,22 +6802,17 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
                 let main_words = tf("screens.look.main_theme", "Main theme ({name})", &[("name", &main_name)]);
                 let shown = own_name.unwrap_or_else(|| main_words.clone());
                 let mut picked = None;
-                egui::ComboBox::from_id_salt(("screen theme", index))
-                    .selected_text(shown)
-                    .width(220.0)
-                    .show_ui(ui, |ui| {
-                        if ui.selectable_label(own.is_none(), main_words.as_str()).clicked() {
-                            picked = Some(None);
+                egui::ComboBox::from_id_salt(("screen theme", index)).selected_text(shown).width(220.0).show_ui(ui, |ui| {
+                    if ui.selectable_label(own.is_none(), main_words.as_str()).clicked() {
+                        picked = Some(None);
+                    }
+                    ui.separator();
+                    for (id, name) in state.theme_ids.iter().zip(&names) {
+                        if ui.selectable_label(own == Some(*id), name.as_str()).clicked() {
+                            picked = Some(Some(*id));
                         }
-                        ui.separator();
-                        for (id, name) in state.theme_ids.iter().zip(&names) {
-                            if ui.selectable_label(own == Some(*id), name.as_str()).clicked() {
-                                picked = Some(Some(*id));
-                            }
-                        }
-                    })
-                    .response
-                    .hint(t("screens.look.theme.hover", "The same words, laid out by this theme on this screen"));
+                    }
+                });
                 if let Some(theme) = picked
                     && theme != own
                 {
@@ -7210,30 +6821,22 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
                 }
             });
             ui.add_space(4.0);
-            let captions_offered = state.voxlive.captions_offered();
             let look = &mut state.screens[index].look;
             let before = *look;
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(t("screens.look.shows", "Shows")).color(TEXT_DIM));
                 ui.add_space(8.0);
-                let layer = t("quickhelp.screens.layer", "Show or hide this layer on this screen.");
-                ui.checkbox(&mut look.slides, t("screens.look.slides", "Slides")).hint(layer);
-                ui.checkbox(&mut look.media, t("screens.look.media", "Media")).hint(layer);
-                ui.checkbox(&mut look.props, t("screens.look.props", "Props")).hint(layer);
-                ui.checkbox(&mut look.messages, t("screens.look.messages", "Messages")).hint(layer);
-                ui.checkbox(&mut look.announcements, t("screens.look.announcements", "Announcements")).hint(layer);
+                ui.checkbox(&mut look.slides, t("screens.look.slides", "Slides"));
+                ui.checkbox(&mut look.media, t("screens.look.media", "Media"));
+                ui.checkbox(&mut look.props, t("screens.look.props", "Props"));
+                ui.checkbox(&mut look.messages, t("screens.look.messages", "Messages"));
+                ui.checkbox(&mut look.announcements, t("screens.look.announcements", "Announcements"));
             });
-            // VoxLive's captions, a line of its own under the layers, while VoxLive is connected
-            // and has screens.
-            if captions_offered {
-                ui.add_space(4.0);
-                voxlive_row(ui, &mut look.voxlive, index);
-            }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(t("screens.look.words", "Words")).color(TEXT_DIM));
                 ui.add_space(8.0);
-                ui.checkbox(&mut look.translation, t("screens.look.translation", "Song translation")).hint(t(
+                ui.checkbox(&mut look.translation, t("screens.look.translation", "Song translation")).on_hover_text(t(
                     "screens.look.translation.hover",
                     "Untick to show only the main words of songs on this screen, for a lower third",
                 ));
@@ -7246,32 +6849,25 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
                     "screens.look.bible.hover",
                     "Which Bibles this screen shows, each with its reference: the first (Main) and the second (Translation)",
                 );
-                ui.checkbox(&mut look.bible_first, t("screens.look.bible1", "Bible 1")).hint(hint);
-                ui.checkbox(&mut look.bible_second, t("screens.look.bible2", "Bible 2")).hint(hint);
+                ui.checkbox(&mut look.bible_first, t("screens.look.bible1", "Bible 1")).on_hover_text(hint);
+                ui.checkbox(&mut look.bible_second, t("screens.look.bible2", "Bible 2")).on_hover_text(hint);
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(t("screens.look.colour", "Colour")).color(TEXT_DIM)).hint(t(
+                ui.label(egui::RichText::new(t("screens.look.colour", "Colour")).color(TEXT_DIM)).on_hover_text(t(
                     "screens.look.colour.hover",
                     "Shown where nothing is drawn: around the slide, and when the screen is clear",
                 ));
                 ui.add_space(8.0);
                 let mut color = Color32::from_rgba_unmultiplied(look.color.r, look.color.g, look.color.b, 255);
-                if ui
-                    .color_edit_button_srgba(&mut color)
-                    .hint(t(
-                        "screens.look.colour.hover",
-                        "Shown where nothing is drawn: around the slide, and when the screen is clear",
-                    ))
-                    .changed()
-                {
+                if ui.color_edit_button_srgba(&mut color).changed() {
                     let [r, g, b, _] = color.to_srgba_unmultiplied();
                     look.color = sp_model::Rgba::rgb(r, g, b);
                 }
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(t("screens.look.edges", "Cover edges")).color(TEXT_DIM)).hint(t(
+                ui.label(egui::RichText::new(t("screens.look.edges", "Cover edges")).color(TEXT_DIM)).on_hover_text(t(
                     "screens.look.edges.hover",
                     "How much of each edge to cover, in the slide's pixels, for a screen that cuts them off",
                 ));
@@ -7283,11 +6879,7 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
                     t("screens.look.edge.bottom", "Bottom"),
                 ];
                 for (at, name) in sides.into_iter().enumerate() {
-                    ui.add(egui::DragValue::new(&mut look.mask[at]).range(0.0..=540.0).speed(1.0).prefix(format!("{name} ")))
-                        .hint(t(
-                            "screens.look.edges.hover",
-                            "How much of each edge to cover, in the slide's pixels, for a screen that cuts them off",
-                        ));
+                    ui.add(egui::DragValue::new(&mut look.mask[at]).range(0.0..=540.0).speed(1.0).prefix(format!("{name} ")));
                 }
             });
             if *look != before {
@@ -7295,7 +6887,7 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
             }
             let everything = t("screens.look.everything", "Show Everything");
             let everything_hover = t("screens.look.everything.hover", "Back to every layer, black, nothing covered");
-            if !look.shows_everything() && ui.small_button(everything).hint(everything_hover).clicked() {
+            if !look.shows_everything() && ui.small_button(everything).on_hover_text(everything_hover).clicked() {
                 *look = look.everything();
                 changed = true;
             }
@@ -7316,51 +6908,7 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
         });
     });
     state.screens_changed |= changed;
-    // The Install NDI window, from a screen sent over NDI where NDI isn't installed.
-    crate::ndi_download::window::window(ui.ctx(), &mut state.ndi_download, crate::ndi_download::Place::Screens);
     commands
-}
-
-/// The words under a screen's VoxLive captions switch, as it is now.
-fn voxlive_words(on: bool) -> &'static str {
-    if on {
-        t("screens.look.voxlive.on", "On: this screen shows the captions while VoxLive is live.")
-    } else {
-        t(
-            "screens.look.voxlive.off",
-            "Off: while captions are live elsewhere, this screen shows nothing in place of the slide.",
-        )
-    }
-}
-
-/// The size of the words under the VoxLive captions switch.
-const VOXLIVE_WORDS: f32 = 11.5;
-
-/// A screen's VoxLive captions switch, under its layers in the Screens window (the design's
-/// drawing, 28 November): "VoxLive captions" with the On/Off key, and under them what it does
-/// now, in a line of its own. That line keeps the room of the longer of its two sentences, so
-/// switching moves nothing below it.
-fn voxlive_row(ui: &mut egui::Ui, on: &mut bool, index: usize) {
-    use crate::studio::TEXT_DIM;
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(t("screens.look.voxlive", "VoxLive captions")).color(TEXT_DIM));
-        ui.add_space(8.0);
-        let (rect, _) = ui.allocate_exact_size(settings::parts::on_off_size(ui), egui::Sense::hover());
-        // Quick Help: the switch says what the line under it says.
-        if settings::parts::on_off(ui, rect, ui.scope_id().with(("screen voxlive", index)), *on)
-            .hint(voxlive_words(*on))
-            .clicked()
-        {
-            *on = !*on;
-        }
-    });
-    let width = ui.available_width();
-    let font = egui::FontId::proportional(VOXLIVE_WORDS);
-    let laid = |on: bool| ui.painter().layout(voxlive_words(on).to_owned(), font.clone(), TEXT_DIM, width);
-    let (shown, other) = (laid(*on), laid(!*on));
-    let height = shown.size().y.max(other.size().y);
-    let (place, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-    ui.painter().galley(place.min, shown, TEXT_DIM);
 }
 
 /// Says which of a song's fonts this computer does not have, and offers a place to look for
@@ -7377,7 +6925,7 @@ fn missing_font_notice(ui: &mut egui::Ui, missing: &[String]) {
         tf("dialogs.font.missing_many", "{n} missing fonts", &[("n", &crate::i18n::count(missing.len() as u64))])
     };
     let warning = Color32::from_rgb(240, 190, 40);
-    let notice = ui.menu_button(egui::RichText::new(label).size(12.0).color(warning), |ui| {
+    ui.menu_button(egui::RichText::new(label).size(12.0).color(warning), |ui| {
         ui.set_max_width(320.0);
         ui.label(t(
             "dialogs.font.about",
@@ -7389,7 +6937,7 @@ fn missing_font_notice(ui: &mut egui::Ui, missing: &[String]) {
                 ui.label(egui::RichText::new(family.as_str()).strong());
                 let query: String = family.chars().map(|c| if c == ' ' { '+' } else { c }).collect();
                 ui.hyperlink_to(t("dialogs.font.look", "Look for it"), format!("https://fonts.google.com/?query={query}"))
-                    .hint(t(
+                    .on_hover_text(t(
                         "dialogs.font.look.hint",
                         "Opens a font library in your browser. Not every font is free to download.",
                     ));
@@ -7399,10 +6947,6 @@ fn missing_font_notice(ui: &mut egui::Ui, missing: &[String]) {
         let restart = t("dialogs.font.restart", "After installing a font, restart SoftPresenter.");
         ui.label(egui::RichText::new(restart).size(11.5).color(DIM));
     });
-    notice.response.hint(t(
-        "quickhelp.slides.missing_font",
-        "This song uses a font this computer doesn\u{2019}t have: where to find it.",
-    ));
 }
 
 /// Asks before a theme is deleted, since it cannot be brought back.
@@ -7427,9 +6971,7 @@ fn new_song_sheet(ui: &mut egui::Ui, state: &mut HomeState) {
             ui.add_space(8.0);
             egui::Grid::new("new song").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
                 ui.label(egui::RichText::new(t("dialogs.new_song.title", "Title")).color(DIM));
-                let title = ui
-                    .add(egui::TextEdit::singleline(&mut sheet.title).desired_width(340.0))
-                    .hint(t("quickhelp.new_song.title", "The new song\u{2019}s title."));
+                let title = ui.add(egui::TextEdit::singleline(&mut sheet.title).desired_width(340.0));
                 if std::mem::take(&mut sheet.focus) {
                     title.request_focus();
                 }
@@ -7449,9 +6991,7 @@ fn new_song_sheet(ui: &mut egui::Ui, state: &mut HomeState) {
                             sheet.theme = Some(at);
                         }
                     }
-                })
-                .response
-                .hint(t("quickhelp.new_song.theme", "The theme the new song is drawn with."));
+                });
                 ui.end_row();
             });
             ui.add_space(8.0);
@@ -7465,8 +7005,7 @@ fn new_song_sheet(ui: &mut egui::Ui, state: &mut HomeState) {
                             "dialogs.new_song.words.example",
                             "[Verse 1]\nThe first slide's lines\n\nThe next slide\n\n[Chorus]\n…",
                         )),
-                )
-                .hint(t("quickhelp.new_song.words", "The song\u{2019}s words, if you have them: a blank line starts a new slide."));
+                );
             });
             ui.label(
                 egui::RichText::new(t(
@@ -7784,7 +7323,6 @@ fn theme_rows(ui: &mut egui::Ui, state: &mut HomeState) {
             // The built-in theme, first, stays there.
             let sense = if index == 0 { Sense::click() } else { Sense::click_and_drag() };
             let (response, start, right) = crate::studio::plain_row_sensing(ui, &look, sense);
-            let response = response.hint(t("quickhelp.themes.row", "Edit this theme. Its menu is on a right-click."));
             rows.push(response.rect);
             if response.dragged() {
                 dragging = Some(index);
@@ -7859,7 +7397,7 @@ fn theme_row_menu(ui: &mut egui::Ui, state: &mut HomeState, index: usize, start_
     let main = state.theme_for_songs == index;
     let make_main = ui
         .add_enabled(!main, egui::Button::new(t("themes.make_main", "Make It the Main Theme")))
-        .hint(t("themes.make_main.hint", "Songs and Bible slides are drawn with the main theme"));
+        .on_hover_text(t("themes.make_main.hint", "Songs and Bible slides are drawn with the main theme"));
     if make_main.clicked() {
         state.theme_request = Some(ThemeRequest::UseForSongs(index));
         ui.close();
@@ -7878,7 +7416,7 @@ fn theme_row_menu(ui: &mut egui::Ui, state: &mut HomeState, index: usize, start_
     }
     let delete = ui
         .add_enabled(!state.themes_kept.contains(&index), egui::Button::new(t("themes.delete", "Delete\u{2026}")))
-        .reason(kept_themes());
+        .on_disabled_hover_text(kept_themes());
     if delete.clicked() {
         state.confirm_delete_theme = Some(index);
         ui.close();
@@ -7896,7 +7434,7 @@ fn use_on_menu(ui: &mut egui::Ui, state: &mut HomeState, index: usize) {
         let mut on = screen.theme == id || (main && screen.theme.is_none());
         let tick = ui
             .add_enabled(!(main && on), egui::Checkbox::new(&mut on, screen.name.as_str()))
-            .reason(t("themes.use_on.follows", "Follows the main theme"));
+            .on_disabled_hover_text(t("themes.use_on.follows", "Follows the main theme"));
         if tick.clicked() {
             // On: this theme (the main one needs nothing of its own). Off: back to the main theme.
             screen.theme = if on && !main { id } else { None };
@@ -7980,7 +7518,7 @@ fn version_switch(ui: &mut egui::Ui, state: &mut HomeState) {
         "themes.version.add.hint",
         "Add a version to this theme: other templates for a moment in the service, such as the offering",
     );
-    if response.hint(hint).clicked() {
+    if response.on_hover_text(hint).clicked() {
         state.version_sheet = Some(VersionSheet::adding(state));
     }
 }
@@ -8005,9 +7543,7 @@ fn version_line(ui: &mut egui::Ui, state: &mut HomeState) {
                 .iter()
                 .any(|have| have.name == usual.name && (have.songs, have.bible) == (usual.songs, usual.bible))
         })
-        .map(|(at, usual)| {
-            (at, format!("{} ({})", usual.name, crate::i18n::in_a_list(used_for(usual.songs, usual.bible))))
-        })
+        .map(|(at, usual)| (at, format!("{} ({})", usual.name, used_for(usual.songs, usual.bible).to_lowercase())))
         .collect();
     let words = tf(
         "themes.version.about",
@@ -8026,7 +7562,7 @@ fn version_line(ui: &mut egui::Ui, state: &mut HomeState) {
     let more = crate::studio::more_button(ui, more, ui.scope_id().with(("version more", id)), true);
     egui::Popup::menu(&more).show(|ui| {
         let renames = t("themes.version.rename.hint", "Renames it in every theme that has it");
-        if ui.button(t("themes.version.rename", "Rename\u{2026}")).hint(renames).clicked() {
+        if ui.button(t("themes.version.rename", "Rename\u{2026}")).on_hover_text(renames).clicked() {
             state.version_sheet =
                 Some(VersionSheet { renaming: Some(id), name, songs: false, bible: false, focus: true });
             ui.close();
@@ -8048,7 +7584,7 @@ fn version_line(ui: &mut egui::Ui, state: &mut HomeState) {
         let hint = t("themes.version.remove.hint", "Its templates go with it; Undo puts them back");
         let remove =
             tf("themes.version.remove", "Remove It From {theme}", &[("theme", &crate::i18n::quoted(&theme_name))]);
-        if ui.button(remove).hint(hint).clicked() {
+        if ui.button(remove).on_hover_text(hint).clicked() {
             state.version_asks.push(crate::versions::Ask::Remove { theme, version: id });
             state.note_deleted_in_editor();
             ui.close();
@@ -8184,7 +7720,6 @@ fn template_pictures(
                     open,
                     live: false,
                     renaming,
-                    hint: t("quickhelp.edit.template", "Edit this layout of the theme. Its menu is on a right-click."),
                 };
                 let (response, places) = crate::studio::list_picture(ui, list, index, &look);
                 rows.push(response.rect);
@@ -8248,7 +7783,7 @@ fn template_pictures(
                         ] {
                             let on = (*songs, *bible) == wanted;
                             let words = used_for(wanted.0, wanted.1);
-                            if ui.add(egui::Button::selectable(on, words)).hint(hint).clicked() {
+                            if ui.add(egui::Button::selectable(on, words)).on_hover_text(hint).clicked() {
                                 used = Some((index, wanted.0, wanted.1));
                                 ui.close();
                             }
@@ -8265,7 +7800,7 @@ fn template_pictures(
                     }
                     if ui
                         .add_enabled(can_delete, egui::Button::new(t("themes.template.delete", "Delete")))
-                        .reason(one_template())
+                        .on_disabled_hover_text(one_template())
                         .clicked()
                     {
                         ask_delete = Some(index);
@@ -8450,7 +7985,7 @@ fn version_sheet(ui: &mut egui::Ui, state: &mut HomeState) {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (close, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
                 if crate::studio::quiet_icon(ui, close, ui.scope_id().with("close"), Icon::Close, 11.0, 0.7, None)
-                    .hint(t("themes.sheet.close", "Close"))
+                    .on_hover_text(t("themes.sheet.close", "Close"))
                     .clicked()
                 {
                     decided = Some(false);
@@ -8471,9 +8006,7 @@ fn version_sheet(ui: &mut egui::Ui, state: &mut HomeState) {
         ui.label(egui::RichText::new(t("themes.sheet.name", "Name")).size(12.5).color(TEXT));
         ui.horizontal(|ui| {
             let wide = if sheet.renaming.is_none() && !others.is_empty() { 424.0 - 38.0 } else { 424.0 };
-            let field = ui
-                .add(egui::TextEdit::singleline(&mut sheet.name).hint_text(t("themes.sheet.example", "Offering")).desired_width(wide))
-                .hint(t("quickhelp.themes.version_name", "The version\u{2019}s name, such as Offering."));
+            let field = ui.add(egui::TextEdit::singleline(&mut sheet.name).hint_text(t("themes.sheet.example", "Offering")).desired_width(wide));
             if std::mem::take(&mut sheet.focus) {
                 field.request_focus();
             }
@@ -8483,7 +8016,7 @@ fn version_sheet(ui: &mut egui::Ui, state: &mut HomeState) {
             // The names other themes' versions have, to take one.
             if sheet.renaming.is_none() && !others.is_empty() {
                 let pick = ui.add(egui::Button::new("\u{25be}").min_size(vec2(30.0, 24.0)));
-                egui::Popup::menu(&pick.hint(t("themes.sheet.others.hint", "The versions other themes have"))).show(|ui| {
+                egui::Popup::menu(&pick.on_hover_text(t("themes.sheet.others.hint", "The versions other themes have"))).show(|ui| {
                     for other in &others {
                         if ui.button(other.as_str()).clicked() {
                             sheet.name = other.clone();
@@ -8555,7 +8088,7 @@ fn version_sheet(ui: &mut egui::Ui, state: &mut HomeState) {
         }
         let yes = crate::studio::flat_button(ui, yes, ui.scope_id().with("yes"), yes_words, font, Flat::Main, ready);
         let yes = match &blocked {
-            Some(why) => yes.greyed(why.as_str()),
+            Some(why) => yes.on_hover_text(why.as_str()),
             None => yes,
         };
         if yes.clicked() {
@@ -8627,73 +8160,63 @@ fn target_menu(
         Some(role) => label_of(role),
         None => t("themes.target.none", "None").to_owned(),
     };
-    egui::ComboBox::from_id_salt(salt)
-        .selected_text(shown)
-        .width(width)
-        .height(360.0)
-        .truncate()
-        .show_ui(ui, |ui| {
-            let entry =
-                |ui: &mut egui::Ui, name: &str, lit: Option<&sp_model::Role>, chosen: bool, free: bool| -> bool {
-                    let (row, response) =
-                        ui.allocate_exact_size(vec2(170.0, 34.0), if free { Sense::click() } else { Sense::hover() });
-                    if chosen {
-                        ui.painter().rect_filled(row, 5.0, crate::studio::ACCENT.gamma_multiply(0.3));
-                    } else if free && response.hovered() {
-                        ui.painter().rect_filled(row, 5.0, crate::studio::HOVER);
-                    }
-                    let picture = Rect::from_min_size(row.min + vec2(4.0, 4.0), vec2(46.0, 26.0));
-                    box_diagram(ui.painter(), picture, boxes, lit);
-                    let ink = if free { crate::studio::TEXT } else { crate::studio::TEXT_FAINT };
-                    ui.painter().text(
-                        pos2(picture.max.x + 10.0, row.center().y),
-                        Align2::LEFT_CENTER,
-                        name,
-                        FontId::proportional(13.0),
-                        ink,
-                    );
-                    if !free {
-                        response.greyed(t("themes.target.taken", "Another translation is using this box"));
-                        return false;
-                    }
-                    response.clicked()
-                };
-            if entry(ui, t("themes.target.none", "None"), None, target.is_none(), true) {
-                *target = None;
+    egui::ComboBox::from_id_salt(salt).selected_text(shown).width(width).height(360.0).truncate().show_ui(ui, |ui| {
+        let entry = |ui: &mut egui::Ui, name: &str, lit: Option<&sp_model::Role>, chosen: bool, free: bool| -> bool {
+            let (row, response) =
+                ui.allocate_exact_size(vec2(170.0, 34.0), if free { Sense::click() } else { Sense::hover() });
+            if chosen {
+                ui.painter().rect_filled(row, 5.0, crate::studio::ACCENT.gamma_multiply(0.3));
+            } else if free && response.hovered() {
+                ui.painter().rect_filled(row, 5.0, crate::studio::HOVER);
+            }
+            let picture = Rect::from_min_size(row.min + vec2(4.0, 4.0), vec2(46.0, 26.0));
+            box_diagram(ui.painter(), picture, boxes, lit);
+            let ink = if free { crate::studio::TEXT } else { crate::studio::TEXT_FAINT };
+            ui.painter().text(
+                pos2(picture.max.x + 10.0, row.center().y),
+                Align2::LEFT_CENTER,
+                name,
+                FontId::proportional(13.0),
+                ink,
+            );
+            if !free {
+                response.on_hover_text(t("themes.target.taken", "Another translation is using this box"));
+                return false;
+            }
+            response.clicked()
+        };
+        if entry(ui, t("themes.target.none", "None"), None, target.is_none(), true) {
+            *target = None;
+            ui.close();
+        }
+        if let Some(with) = with_verse
+            && entry(ui, t("themes.target.with_verse", "With Verse"), Some(with), is_with_verse, true)
+        {
+            *target = Some(with.clone());
+            ui.close();
+        }
+        for (role, _) in boxes {
+            // In a reference menu the words' own box is reached by "With Verse".
+            if Some(role) == with_verse {
+                continue;
+            }
+            let chosen = target.as_ref() == Some(role);
+            let free = chosen || !taken.contains(role);
+            if entry(ui, &label_of(role), Some(role), chosen, free) {
+                *target = Some(role.clone());
                 ui.close();
             }
-            if let Some(with) = with_verse
-                && entry(ui, t("themes.target.with_verse", "With Verse"), Some(with), is_with_verse, true)
-            {
-                *target = Some(with.clone());
-                ui.close();
-            }
-            for (role, _) in boxes {
-                // In a reference menu the words' own box is reached by "With Verse".
-                if Some(role) == with_verse {
-                    continue;
-                }
-                let chosen = target.as_ref() == Some(role);
-                let free = chosen || !taken.contains(role);
-                if entry(ui, &label_of(role), Some(role), chosen, free) {
-                    *target = Some(role.clone());
-                    ui.close();
-                }
-            }
-        })
-        .response
-        .hint(t("quickhelp.bible.target", "The box of the theme this Bible\u{2019}s words, or its reference, go in."));
+        }
+    });
 }
 
 /// ↑ and ↓ in the Bible view. Under Slides they pick the verse before or after (see
 /// `running::move_pick`) and never put it on screen; Enter does. On the page, where the verses
 /// run down, ↓ is as → and ↑ as ←, by the owner's rules (`running::pick_key`, 2026-11-22): with a
 /// verse picked and nothing on screen they move the pick to the verse below or above; with
-/// something on screen they go on with it, as → and ← do (Enter takes the pick). With nothing on
-/// screen after a clear, they pick the verse below or above the one cleared (outlined grey;
-/// `HomeState::cleared_verse`). With none of these, both pick the passage's first verse. Not
-/// while something is typed, under a menu, the Options or the list of keys, or with a search's
-/// verses listed in place of the slides.
+/// something on screen they go on with it, as → and ← do (Enter takes the pick). With neither,
+/// both pick the passage's first verse. Not while something is typed, under a menu, the Options
+/// or the list of keys, or with a search's verses listed in place of the slides.
 fn bible_pick_keys(ui: &egui::Ui, show: &Show, state: &mut HomeState, commands: &mut Vec<Command>) {
     let free = !ui.ctx().text_edit_focused()
         && !state.typing_in_find()
@@ -8722,8 +8245,7 @@ fn bible_pick_keys(ui: &egui::Ui, show: &Show, state: &mut HomeState, commands: 
     let Some(slot) = state.bible.slots.map(|slots| slots[state.bible.showing]) else { return };
     let count = show.presentations().get(slot).map_or(0, |passage| passage.slide_count());
     let picked = state.pick(show).filter(|at| at.presentation == slot).map(|at| at.slide);
-    // The verse on screen, or the one cleared, which the pick moves on from.
-    let live = show.live().or(state.cleared_verse(show)).filter(|at| at.presentation == slot).map(|at| at.slide);
+    let live = show.live().filter(|at| at.presentation == slot).map(|at| at.slide);
     // With neither, the passage's first verse, among its chapter's slides when they were made.
     let first = state.bible.passage_slides().start;
     let moved = match (picked, live) {
@@ -8909,7 +8431,7 @@ fn bible_bar(
     if !state.bible.lists_open {
         let books = key(x, books_width - GAP, middle);
         if flat_button(ui, books, egui::Id::unique("bible books button"), books_words, font.clone(), Flat::Plain, true)
-            .hint(t("bible.bar.books.hint", "Bring the books, chapters and verses back"))
+            .on_hover_text(t("bible.bar.books.hint", "Bring the books, chapters and verses back"))
             .clicked()
         {
             state.bible.lists_open = true;
@@ -8923,13 +8445,13 @@ fn bible_bar(
     let on = key(x + STEP + 6.0, STEP, middle);
     let step_font = crate::studio::semibold(12.5);
     if flat_button(ui, back, egui::Id::unique("bible verse before"), "\u{2039}", step_font.clone(), Flat::Plain, shown)
-        .hint(t("bible.bar.longer_start", "A verse longer at the start"))
+        .on_hover_text(t("bible.bar.longer_start", "A verse longer at the start"))
         .clicked()
     {
         state.bible.step(false, live);
     }
     if flat_button(ui, on, egui::Id::unique("bible verse after"), "\u{203a}", step_font, Flat::Plain, shown)
-        .hint(t("bible.bar.longer_end", "A verse longer at the end"))
+        .on_hover_text(t("bible.bar.longer_end", "A verse longer at the end"))
         .clicked()
     {
         state.bible.step(true, live);
@@ -8971,7 +8493,7 @@ fn bible_bar(
         if open { Flat::On } else { Flat::Plain },
         true,
     )
-    .hint(t("bible.bar.options.hint", "How verses become slides, and which Bibles are installed"));
+    .on_hover_text(t("bible.bar.options.hint", "How verses become slides, and which Bibles are installed"));
     if button.clicked() {
         state.bible.options.open = !open;
     }
@@ -9007,7 +8529,7 @@ fn bible_bar(
 /// The Аа button: the language the operator reads the Bible page in (book names, the reference,
 /// the page's first translation, the find box's Bible rows), Auto or one with a Bible in use.
 /// 76 wide whatever it says, so nothing moves. Its menu: Auto with the language it reads in
-/// now, then English, Русский, Українська and Deutsch (one with no Bible in use greyed). The slides on
+/// now, then English, Русский and Українська (one with no Bible in use greyed). The slides on
 /// screen never change with it.
 fn bible_read_in(ui: &mut egui::Ui, state: &mut HomeState, rect: Rect) {
     use crate::studio::{Flat, TEXT, TEXT_FAINT, paint_flat};
@@ -9026,7 +8548,7 @@ fn bible_read_in(ui: &mut egui::Ui, state: &mut HomeState, rect: Rect) {
     let words_at = pos2(left + mark.size().x + 6.0, rect.center().y - words.size().y / 2.0);
     ui.painter().galley(pos2(left, rect.center().y - mark.size().y / 2.0), mark, TEXT_FAINT);
     ui.painter().galley(words_at, words, TEXT);
-    let response = response.hint(t(
+    let response = response.on_hover_text(t(
         "bible.read_in.hint",
         "The language you read this page in: book names, the reference and the verse text. The slides on screen don't change; they keep the translations line.",
     ));
@@ -9040,12 +8562,15 @@ fn bible_read_in(ui: &mut egui::Ui, state: &mut HomeState, rect: Rect) {
                 chosen.is_none(),
                 tf("bible.read_in.auto_is", "Auto \u{b7} {language}", &[("language", &auto)]),
             ))
-            .hint(t("bible.read_in.auto.hint", "The language typed, else the last one typed, else the computer's"))
+            .on_hover_text(t(
+                "bible.read_in.auto.hint",
+                "The language typed, else the last one typed, else the computer's",
+            ))
             .clicked()
         {
             picked = Some(None);
         }
-        for language in ["en", "ru", "uk", "de"] {
+        for language in ["en", "ru", "uk"] {
             let name = crate::bible::language_name(language);
             let has = in_use.iter().any(|have| have == language);
             let words = if has {
@@ -9107,12 +8632,12 @@ fn bible_add(ui: &mut egui::Ui, state: &mut HomeState, add: Rect, arrow: Rect) {
     ui.painter().text(arrow.center(), Align2::CENTER_CENTER, "\u{25be}", FontId::proportional(11.0), ink);
     let reading = state.bible.reading.clone();
     let response = response
-        .hint(tf(
+        .on_hover_text(tf(
             "bible.add.hint",
             "Add {reading} to {playlist}, to open again with these settings",
             &[("reading", &reading), ("playlist", &crate::i18n::quoted(&front))],
         ))
-        .reason(t("bible.add.first", "Look a passage up first"));
+        .on_disabled_hover_text(t("bible.add.first", "Look a passage up first"));
     if response.clicked()
         && let Some(saved) = saved.clone()
     {
@@ -9120,7 +8645,7 @@ fn bible_add(ui: &mut egui::Ui, state: &mut HomeState, add: Rect, arrow: Rect) {
         add_passage(state, Some(front), saved);
     }
     // The other playlists (Add already adds to the one in front), then a new one.
-    let open_arrow = open_arrow.hint(t("bible.add.elsewhere", "Add it to another playlist"));
+    let open_arrow = open_arrow.on_hover_text(t("bible.add.elsewhere", "Add it to another playlist"));
     egui::Popup::from_toggle_button_response(&open_arrow)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
@@ -9147,7 +8672,7 @@ fn bible_add(ui: &mut egui::Ui, state: &mut HomeState, add: Rect, arrow: Rect) {
                 ui.separator();
             }
             let new_hint = t("bible.add.new.hint", "A new playlist with this passage in it");
-            if ui.button(t("bible.add.new", "New Playlist\u{2026}")).hint(new_hint).clicked() {
+            if ui.button(t("bible.add.new", "New Playlist\u{2026}")).on_hover_text(new_hint).clicked() {
                 chosen = Some(None);
             }
             if let Some(playlist) = chosen {
@@ -9180,7 +8705,7 @@ pub(crate) fn add_passage(state: &mut HomeState, playlist: Option<usize>, saved:
     crate::studio::add_items(state, at, vec![item]);
 }
 
-/// The reference field: a reference in English, Russian, Ukrainian or German (whole names or short
+/// The reference field: a reference in English, Russian or Ukrainian (whole names or short
 /// forms), or words to find. The chapter follows what is typed a moment after typing stops;
 /// Return picks the passage's first verse and gives the keyboard back, for Enter. While a
 /// book's name is typed, the books it could be are offered under it. An F row set to Show
@@ -9222,7 +8747,7 @@ fn bible_field(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, rect: Rect
         .align(egui::RectAlign::BOTTOM_START)
         .max_height(240.0)
         .show(&mut place, field, |query| book_suggestions(query.text, &language));
-    let lookup = completion.text_edit.response.response.clone().hint(tf(
+    let lookup = completion.text_edit.response.response.clone().on_hover_text(tf(
         "bible.field.hint",
         "Type a reference, such as John 3:16, or words to find. Return picks its first verse, Enter puts it on screen; with nothing on screen the arrows pick another ({key} comes here)",
         &[("key", &crate::keys::hint_key("2"))],
@@ -9336,7 +8861,7 @@ fn bible_translations(ui: &mut egui::Ui, state: &mut HomeState) {
                 "{bible}: its words go in {verse}, its reference in {reference}",
                 &[("bible", &bible.name), ("verse", &goes(&row.verse)), ("reference", &goes(&row.reference))],
             );
-            if response.hint(hint).clicked() {
+            if response.on_hover_text(hint).clicked() {
                 open = true;
             }
             x = pill.max.x + 8.0;
@@ -9345,7 +8870,7 @@ fn bible_translations(ui: &mut egui::Ui, state: &mut HomeState) {
         let wide = flat_button_width(ui, &[words], &small, 9.0);
         let change = Rect::from_min_size(pos2(x, middle - 12.0), vec2(wide, 24.0));
         if flat_button(ui, change, egui::Id::unique("bible translations change"), words, small, Flat::Plain, true)
-            .hint(t("bible.translations.change.hint", "Choose the Bibles shown and the boxes they go in"))
+            .on_hover_text(t("bible.translations.change.hint", "Choose the Bibles shown and the boxes they go in"))
             .clicked()
         {
             open = true;
@@ -9426,7 +8951,7 @@ fn bible_translations(ui: &mut egui::Ui, state: &mut HomeState) {
                                 // row to None, give its Bible to the other, then pick again.
                                 if ui
                                     .add(egui::Button::selectable(row.bible.is_none(), t("bible.rows.none", "None")))
-                                    .hint(t(
+                                    .on_hover_text(t(
                                         "bible.rows.none.hint",
                                         "Show no Bible in this row, so its Bible can go to another row",
                                     ))
@@ -9444,7 +8969,7 @@ fn bible_translations(ui: &mut egui::Ui, state: &mut HomeState) {
                                         egui::Button::selectable(row.bible == Some(place), label),
                                     );
                                     if item
-                                        .reason(t(
+                                        .on_disabled_hover_text(t(
                                             "bible.rows.elsewhere",
                                             "Another row shows this Bible. Set that row to None first.",
                                         ))
@@ -9453,9 +8978,7 @@ fn bible_translations(ui: &mut egui::Ui, state: &mut HomeState) {
                                         row.bible = Some(place);
                                     }
                                 }
-                            })
-                            .response
-                            .hint(t("quickhelp.bible.translation", "The Bible this row shows."));
+                            });
                     });
                     cap_at(ui, verse_in, verse_cap);
                     column(ui, menu_width, &mut |ui| {
@@ -9496,7 +9019,7 @@ fn bible_translations(ui: &mut egui::Ui, state: &mut HomeState) {
                 let wide = flat_button_width(ui, &[words], &small, 9.0);
                 let rect = Rect::from_min_size(pos2(x, middle - 12.0), vec2(wide, 24.0));
                 if flat_button(ui, rect, egui::Id::unique("bible row add"), words, small.clone(), Flat::Plain, true)
-                    .hint(t("bible.rows.add.hint", "Show another Bible on the slides"))
+                    .on_hover_text(t("bible.rows.add.hint", "Show another Bible on the slides"))
                     .clicked()
                 {
                     add = true;
@@ -9511,7 +9034,7 @@ fn bible_translations(ui: &mut egui::Ui, state: &mut HomeState) {
             let wide = flat_button_width(ui, &[words], &small, 9.0);
             let rect = Rect::from_min_size(pos2(x, middle - 12.0), vec2(wide, 24.0));
             if flat_button(ui, rect, egui::Id::unique("bible manage"), words, small.clone(), Flat::Plain, true)
-                .hint(t("bible.rows.manage.hint", "Install and remove Bibles"))
+                .on_hover_text(t("bible.rows.manage.hint", "Install and remove Bibles"))
                 .clicked()
             {
                 manage = true;
@@ -9520,7 +9043,7 @@ fn bible_translations(ui: &mut egui::Ui, state: &mut HomeState) {
             let wide = flat_button_width(ui, &[done], &small, 9.0);
             let rect = Rect::from_min_size(pos2(foot.max.x - wide, middle - 12.0), vec2(wide, 24.0));
             if flat_button(ui, rect, egui::Id::unique("bible rows done"), done, small.clone(), Flat::Main, true)
-                .hint(t("bible.rows.done.hint", "Fold the translations away into one line"))
+                .on_hover_text(t("bible.rows.done.hint", "Fold the translations away into one line"))
                 .clicked()
             {
                 fold = true;
@@ -9603,8 +9126,8 @@ fn bible_row_extras(
     let ink = if licence.hovered() { Color32::WHITE } else { DIM };
     ui.painter().circle_stroke(mark.center(), 8.0, Stroke::new(1.2, ink));
     ui.painter().text(mark.center(), Align2::CENTER_CENTER, "i", crate::studio::semibold(11.5), ink);
-    let licence =
-        licence.hint(t("bible.licence.hint", "Licence: who holds the rights to this translation, and its terms"));
+    let licence = licence
+        .on_hover_text(t("bible.licence.hint", "Licence: who holds the rights to this translation, and its terms"));
     egui::Popup::from_toggle_button_response(&licence)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
@@ -9632,7 +9155,7 @@ fn bible_row_extras(
     if count > 1 {
         let id = egui::Id::unique(("bible row remove", index));
         if crate::studio::icon_button(ui, cell, id, Icon::Close, 1.0, false)
-            .hint(t("bible.rows.remove", "Take this translation off"))
+            .on_hover_text(t("bible.rows.remove", "Take this translation off"))
             .clicked()
         {
             *remove = Some(index);
@@ -9643,23 +9166,109 @@ fn bible_row_extras(
     }
 }
 
-/// The room the name over a template's or a stage layout's canvas takes at its top (a
-/// layout's Undo and Redo too), above the Add toolbar.
-const TITLE_ROW: f32 = 44.0;
+/// How far apart the object tools are, side by side and one row under another.
+const TOOL_GAP: f32 = 8.0;
+/// How tall an object tool is.
+const TOOL_TALL: f32 = 28.0;
+/// The narrowest an object tool is, so short words still make a tool of the usual size.
+const TOOL_WIDTH: f32 = 96.0;
+/// The room an object tool keeps either side of its words.
+const TOOL_PAD: f32 = 12.0;
+/// The room the tools over the canvas take at its top when they are in one row (a stage
+/// layout's always are).
+const TOOLS_ONE_ROW: f32 = 44.0;
+
+/// The words on the Edit view's object tools, left to right: Add Text, Shapes, Media…, Web Page,
+/// NDI Source and AirPlay.
+const TOOL_WORDS: [(&str, &str); 6] = [
+    tk("edit.add_text", "Add Text"),
+    tk("edit.tools.shapes", "Shapes ▾"),
+    tk("edit.tools.media", "Media…"),
+    tk("edit.tools.web", "Web Page"),
+    tk("edit.tools.ndi", "NDI Source"),
+    tk("edit.tools.mirror", "AirPlay"),
+];
+
+/// The words on the object tool at `place` (see [`TOOL_WORDS`]), in the language set.
+fn tool_words(place: usize) -> &'static str {
+    let (key, english) = TOOL_WORDS[place];
+    t(key, english)
+}
+
+/// The face of the object tools' words.
+fn tool_font() -> FontId {
+    crate::studio::semibold(12.5)
+}
+
+/// How wide each object tool is in the language set: its words and the room either side of
+/// them, and never narrower than [`TOOL_WIDTH`].
+fn tool_widths(ui: &egui::Ui) -> [f32; 6] {
+    std::array::from_fn(|place| {
+        crate::studio::flat_button_width(ui, &[tool_words(place)], &tool_font(), TOOL_PAD).max(TOOL_WIDTH)
+    })
+}
+
+/// Where the object tools go at the top of the canvas room `inner`, left to right in order,
+/// each as wide as `widths` says: in one row when they fit across the room, and otherwise in as
+/// many rows as they need, filled in order, so no tool's words are ever cut. Without a `title`
+/// each row is centred on the room, which is centred on the slide as drawn when it fits (not on
+/// the area round it, whose rulers take room at the left, and not moved by a zoomed slide's
+/// scrolling). In the Theme Editor, `title` is the room the name of what is open takes at the
+/// left of the first row: the rows stand against the room's right edge, the first leaving that
+/// room, and when not even one tool fits beside the name, the name has the first row to itself.
+fn tool_bars(widths: &[f32], inner: Rect, title: Option<f32>) -> Vec<Rect> {
+    let mut rows: Vec<Vec<f32>> = vec![Vec::new()];
+    for &width in widths {
+        let first = rows.len() == 1;
+        let room = if first { inner.width() - title.unwrap_or(0.0) } else { inner.width() };
+        let Some(row) = rows.last_mut() else { break };
+        let used: f32 = row.iter().map(|have| have + TOOL_GAP).sum();
+        // A tool wider than the whole room still has a row of its own.
+        if used + width <= room || (row.is_empty() && (title.is_none() || !first)) {
+            row.push(width);
+        } else {
+            rows.push(vec![width]);
+        }
+    }
+    let mut bars = Vec::with_capacity(widths.len());
+    for (n, row) in rows.iter().enumerate().filter(|(_, row)| !row.is_empty()) {
+        let across = row.iter().sum::<f32>() + TOOL_GAP * (row.len() - 1) as f32;
+        let left = if title.is_some() { inner.max.x - across } else { inner.center().x - across / 2.0 };
+        let top = inner.min.y + TOOL_GAP + n as f32 * (TOOL_TALL + TOOL_GAP);
+        let mut x = left.max(inner.min.x);
+        for &width in row {
+            bars.push(Rect::from_min_size(pos2(x, top), vec2(width, TOOL_TALL)));
+            x += width + TOOL_GAP;
+        }
+    }
+    bars
+}
+
+/// How much of the top of the canvas room `inner` the object tools in `bars` take, with the
+/// gap under their last row: [`TOOLS_ONE_ROW`] for one row, and a row's height more for each
+/// further row.
+fn tools_tall(bars: &[Rect], inner: Rect) -> f32 {
+    let bottom = bars.iter().map(|bar| bar.max.y).fold(inner.min.y, f32::max);
+    (bottom + TOOL_GAP - inner.min.y).max(TOOLS_ONE_ROW)
+}
 
 /// The Edit view's canvas in an `area` (the middle column's room, with `ruler` taken at the top
 /// and left): the room inside its margins.
 fn canvas_inner(area: Rect, ruler: f32) -> Rect {
-    Rect::from_min_max(area.min + vec2(ruler, ruler), area.max).shrink(CANVAS_MARGIN)
+    Rect::from_min_max(area.min + vec2(ruler, ruler), area.max).shrink(28.0)
 }
 
-/// The room the Edit view's canvas keeps clear inside its rulers and edges.
-const CANVAS_MARGIN: f32 = 28.0;
+/// The part of the canvas room `inner` under the tools, which take `tools` points at its top,
+/// and the width a slide fitted to it has.
+fn canvas_room(inner: Rect, tools: f32) -> (Rect, f32) {
+    let room = Rect::from_min_max(pos2(inner.min.x, inner.min.y + tools), inner.max);
+    let fit_width = inner.width().min(room.height() * 16.0 / 9.0).max(1.0);
+    (room, fit_width)
+}
 
-/// The room the Add toolbar and the slide share in the canvas room `inner`: all of it, or with
-/// a line taken at the top for the name over the canvas (`named`).
-fn canvas_room(inner: Rect, named: bool) -> Rect {
-    if named { Rect::from_min_max(pos2(inner.min.x, inner.min.y + TITLE_ROW), inner.max) } else { inner }
+/// Where the middle of a slide fitted to the canvas is.
+fn fitted_slide_centre(inner: Rect, room: Rect, fit_width: f32) -> egui::Pos2 {
+    pos2(inner.center().x, room.min.y + fit_width * 9.0 / 32.0)
 }
 
 /// The rulers along the top and left of the Edit view's canvas, in the slide's own pixels: a
@@ -10265,6 +9874,86 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_editors_object_tools_fit_their_words_and_take_a_second_row_rather_than_cut_them() {
+        use crate::i18n::{Language, with_language};
+        let ctx = crate::studio::tests::styled();
+        for language in [Language::English, Language::Spanish, Language::Russian, Language::Ukrainian] {
+            // Each tool is as wide as its words in the language, with room either side.
+            let mut widths = [0.0; 6];
+            let mut words = [0.0; 6];
+            let output = ctx.run_ui(RawInput::default(), |ui| {
+                with_language(language, || {
+                    widths = tool_widths(ui);
+                    words = std::array::from_fn(|n| crate::studio::widest(ui, &[tool_words(n)], &tool_font()));
+                });
+            });
+            output.drop_without_applying_deltas();
+            // Wide and narrow rooms, as a window of any size or the inspector's room taken from
+            // it leaves; over a song's slide (centred), and in the Theme Editor (at the right),
+            // with no name and with a name 200 points wide at the left.
+            for (left, width, height) in
+                [(0.0, 1000.0, 700.0), (370.0, 760.0, 640.0), (370.0, 420.0, 900.0), (12.0, 1500.0, 500.0)]
+            {
+                for title in [None, Some(0.0), Some(200.0)] {
+                    let area = Rect::from_min_size(pos2(left, 70.0), vec2(width, height));
+                    let inner = canvas_inner(area, 16.0);
+                    let tools = tool_bars(&widths, inner, title);
+                    let (room, fit) = canvas_room(inner, tools_tall(&tools, inner));
+                    let slide =
+                        Rect::from_center_size(fitted_slide_centre(inner, room, fit), vec2(fit, fit * 9.0 / 16.0));
+                    let at = format!("{language:?} in {area:?}, the name taking {title:?}");
+                    assert_eq!(tools.len(), 6, "{at}");
+                    for (n, tool) in tools.iter().enumerate() {
+                        assert!(tool.width() >= words[n] + 2.0 * TOOL_PAD - 0.01, "{at}: tool {n}'s words are cut");
+                        assert!(inner.contains_rect(*tool), "{at}: tool {n} {tool:?} out of the room {inner:?}");
+                        assert!(tool.max.y + TOOL_GAP <= slide.min.y + 0.01, "{at}: tool {n} over the slide");
+                    }
+                    // In order, left to right along a row and row under row, none over another.
+                    for pair in tools.windows(2) {
+                        let along = (pair[0].center().y - pair[1].center().y).abs() < 0.01;
+                        assert!(
+                            if along { pair[0].max.x < pair[1].min.x } else { pair[0].max.y < pair[1].min.y },
+                            "{at}: {pair:?}"
+                        );
+                    }
+                    // Each row is centred on the slide as drawn, or stands at the right.
+                    let mut rows: Vec<Rect> = Vec::new();
+                    for tool in &tools {
+                        match rows.last_mut() {
+                            Some(row) if (row.center().y - tool.center().y).abs() < 0.01 => *row = row.union(*tool),
+                            _ => rows.push(*tool),
+                        }
+                    }
+                    for row in &rows {
+                        if title.is_some() {
+                            assert!((row.max.x - inner.max.x).abs() < 0.01, "{at}: {row:?}");
+                        } else {
+                            assert!(
+                                (row.center().x - slide.center().x).abs() < 0.01,
+                                "{at}: {row:?} against {slide:?}"
+                            );
+                        }
+                    }
+                    // The name has its room at the left of the first row, or the row to itself.
+                    let name = title.unwrap_or(0.0);
+                    let first_row = inner.min.y + TOOL_GAP;
+                    match tools.iter().find(|tool| (tool.min.y - first_row).abs() < 0.01) {
+                        Some(first) => assert!(first.min.x - inner.min.x >= name - 0.01, "{at}: {first:?}"),
+                        None => assert!(name + widths[0] > inner.width(), "{at}: the name alone, with room for a tool"),
+                    }
+                    // One row where the room is wide enough for all six beside the name; the
+                    // narrow room needs more.
+                    let all = name + widths.iter().sum::<f32>() + 5.0 * TOOL_GAP;
+                    assert_eq!(rows.len() == 1 && rows[0].min.y < first_row + 0.01, all <= inner.width(), "{at}");
+                    if width == 420.0 {
+                        assert!(rows.len() >= 2, "{at}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn removing_a_bible_no_row_shows_keeps_every_translations_boxes() {
         let role = |name: &str| Some(sp_model::Role(name.to_owned()));
         let mut page = BiblePage { shelf: crate::bible::Shelf::shipped(), ..BiblePage::default() };
@@ -10769,12 +10458,7 @@ mod tests {
             (page(Some("en-US")).session_language(), page(Some("en-US")).names_language()),
             ("en".into(), "en".into())
         );
-        assert_eq!(page(Some("fr-FR")).names_language(), "en", "any other language: English");
-        // German with no German Bible in use: the session is German, the names the first Bible's.
-        assert_eq!(
-            (page(Some("de-AT")).session_language(), page(Some("de-AT")).names_language()),
-            ("de".into(), "ru".into())
-        );
+        assert_eq!(page(Some("de-DE")).names_language(), "en", "any other language: English");
         assert_eq!(page(None).names_language(), "en", "not read (yet): English");
         // Ukrainian with no Ukrainian Bible in use: the first Bible's language.
         let ukrainian = page(Some("uk-UA"));
@@ -10864,29 +10548,6 @@ mod tests {
         row: impl std::hash::Hash + std::fmt::Debug,
         time: f64,
     ) -> Vec<Command> {
-        clicks_on_list_row(ctx, show, state, row, time, 1)
-    }
-
-    /// The same with two clicks in quick succession: a double-click, the app taking what each
-    /// click looked up after its frame, as it does.
-    fn double_click_list_row(
-        ctx: &egui::Context,
-        show: &mut Show,
-        state: &mut HomeState,
-        row: impl std::hash::Hash + std::fmt::Debug,
-        time: f64,
-    ) -> Vec<Command> {
-        clicks_on_list_row(ctx, show, state, row, time, 2)
-    }
-
-    fn clicks_on_list_row(
-        ctx: &egui::Context,
-        show: &mut Show,
-        state: &mut HomeState,
-        row: impl std::hash::Hash + std::fmt::Debug,
-        time: f64,
-        clicks: usize,
-    ) -> Vec<Command> {
         let id = crate::bible::list_row_id(row);
         // Out of view (the keypad's verses under a long book's chapters): the column is
         // scrolled down to it, as the operator would, until the scrolling has settled.
@@ -10922,13 +10583,9 @@ mod tests {
             modifiers: Modifiers::NONE,
         };
         let mut commands = frame_then_app(ctx, show, state, vec![Event::PointerMoved(at)], time);
-        let mut clock = time;
-        for _ in 0..clicks {
-            commands.extend(frame_then_app(ctx, show, state, vec![press(true)], clock + 0.05));
-            commands.extend(frame_then_app(ctx, show, state, vec![press(false)], clock + 0.1));
-            clock += 0.1;
-        }
-        commands.extend(frame_then_app(ctx, show, state, vec![], clock + 0.05));
+        commands.extend(frame_then_app(ctx, show, state, vec![press(true)], time + 0.05));
+        commands.extend(frame_then_app(ctx, show, state, vec![press(false)], time + 0.1));
+        commands.extend(frame_then_app(ctx, show, state, vec![], time + 0.15));
         commands
     }
 
@@ -11092,255 +10749,58 @@ mod tests {
         assert!(state.prefs().bible_lists_hidden, "and stay hidden at the next start");
     }
 
-    /// A Bible view as the app starts it (the Russian Synodal first, the King James Version
-    /// second), its chapter open in the keypad or the lists, during a service: the first song's
-    /// first slide on screen.
-    fn bible_view_at(books: BookPicker, book: &str, chapter: u16) -> (egui::Context, Show, HomeState) {
-        let ctx = egui::Context::default();
-        let mut show = service_with_bible_places();
+    #[test]
+    fn a_double_click_in_the_lists_loads_the_chapter_and_picks_a_verse_without_putting_it_on() {
         let mut state = HomeState { bible_open: true, ..HomeState::default() };
-        state.bible.slots = Some([2, 3]);
-        state.bible.books = books;
-        state.bible.list_book = sp_bible::BOOKS.iter().position(|it| it.code == book).unwrap();
-        state.bible.list_chapter = chapter;
-        frame_then_app(&ctx, &mut show, &mut state, vec![], 0.0);
-        frame_then_app(&ctx, &mut show, &mut state, vec![], 0.05);
-        (ctx, show, state)
-    }
-
-    /// The name of the slide on screen (a Bible slide is named by its verses), if any.
-    fn live_slide_name(show: &Show) -> Option<String> {
-        let live = show.live()?;
-        show.presentations()[live.presentation].slide(live.slide).map(|(group, _)| group.name.clone())
-    }
-
-    #[test]
-    fn a_double_click_on_a_verse_is_one_click_and_enter() {
-        for (computer, books, kept) in [
-            (None, BookPicker::Keypad, "John 3:5"),
-            (None, BookPicker::Lists, "John 3:5"),
-            (Some("ru-RU"), BookPicker::Keypad, "От Иоанна 3:5"),
-            (Some("ru-RU"), BookPicker::Lists, "От Иоанна 3:5"),
-        ] {
-            let (ctx, mut show, mut state) = bible_view_at(books, "JOH", 3);
-            if let Some(computer) = computer {
-                state.bible.system_language = crate::system_language::SystemLanguage::answered(computer);
-            }
-            // A double-click on a chapter loads it, as one click does: nothing goes on screen.
-            let commands = double_click_list_row(&ctx, &mut show, &mut state, ("chapter", 3u16), 0.3);
-            assert!(!goes_on_screen(&commands), "{commands:?}");
-            assert_eq!(state.bible.shown, "От Иоанна 3:1-36");
-            assert_eq!(show.live(), Some(SlideRef { presentation: 0, slide: 0 }), "the song stays on screen");
-            let commands = double_click_list_row(&ctx, &mut show, &mut state, ("verse", 5u16), 1.0);
-            // The verse is the passage, as one click makes it (its slides its chapter's, a slide
-            // a verse), named so for the title, History and Add; and it is on screen, put on by
-            // Enter as after one click, not by the frame itself.
-            assert!(!goes_on_screen(&commands), "{commands:?}");
-            assert_eq!(state.bible.shown, "От Иоанна 3:5", "{computer:?} {books:?}");
-            assert_eq!(state.bible.saved().map(|saved| saved.lookup).as_deref(), Some(kept), "{computer:?}");
-            let slot = state.bible.slots.map(|slots| slots[state.bible.showing]).unwrap();
-            assert_eq!(show.presentations()[slot].slide_count(), 36);
-            assert_eq!(show.live(), Some(SlideRef { presentation: slot, slide: 4 }), "{computer:?} {books:?}");
-            assert_eq!(live_slide_name(&show).as_deref(), Some("От Иоанна 3:5"));
-            assert_eq!(state.pick(&show), None, "the pick went on screen");
-            // Space goes on to the next verse.
-            assert_eq!(press_step(&mut show, &state, true), None);
-            assert_eq!(live_slide_name(&show).as_deref(), Some("От Иоанна 3:6"), "{computer:?} {books:?}");
-
-            // One click on another verse, with a passage on screen: picked, in the other place,
-            // and nothing else goes on screen.
-            let commands = click_list_row(&ctx, &mut show, &mut state, ("verse", 7u16), 2.0);
-            assert!(!goes_on_screen(&commands), "{commands:?}");
-            assert_eq!(live_slide_name(&show).as_deref(), Some("От Иоанна 3:6"), "one click puts nothing on");
-            let other = state.bible.slots.map(|slots| slots[state.bible.showing]).unwrap();
-            assert_ne!(other, slot, "the passage on screen is left alone");
-            assert_eq!(state.pick(&show), Some(SlideRef { presentation: other, slide: 6 }));
-
-            // A double-click with a passage on screen: the new verse, from the other place.
-            double_click_list_row(&ctx, &mut show, &mut state, ("verse", 9u16), 3.0);
-            assert_eq!(show.live().map(|live| live.presentation), Some(other));
-            assert_eq!(live_slide_name(&show).as_deref(), Some("От Иоанна 3:9"), "{computer:?} {books:?}");
-        }
-    }
-
-    #[test]
-    fn quick_clicks_on_two_keys_are_two_clicks_and_put_nothing_on_screen() {
-        // A double-click is two clicks on the same place: a chapter and then a verse, or a verse
-        // and the one beside it, clicked quickly are each a click, and nothing goes on screen.
-        for books in [BookPicker::Keypad, BookPicker::Lists] {
-            for (first, second, then) in [
-                (("chapter", 3u16), ("verse", 5u16), "От Иоанна 3:5"),
-                (("verse", 5u16), ("verse", 6u16), "От Иоанна 3:6"),
-            ] {
-                let (ctx, mut show, mut state) = bible_view_at(books, "JOH", 3);
-                let at = |row| ctx.read_response(crate::bible::list_row_id(row)).expect("drawn").rect.center();
-                let (a, b) = (at(first), at(second));
-                let press = |pos, pressed| Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: Modifiers::NONE,
-                };
-                let mut commands = Vec::new();
-                for (events, time) in [
-                    (vec![Event::PointerMoved(a)], 1.0),
-                    (vec![press(a, true)], 1.05),
-                    (vec![press(a, false)], 1.1),
-                    (vec![Event::PointerMoved(b)], 1.12),
-                    (vec![press(b, true)], 1.15),
-                    (vec![press(b, false)], 1.2),
-                    (vec![], 1.25),
-                ] {
-                    commands.extend(frame_then_app(&ctx, &mut show, &mut state, events, time));
-                }
-                assert!(!goes_on_screen(&commands), "{books:?} {first:?} {second:?}: {commands:?}");
-                assert_eq!(show.live(), Some(SlideRef { presentation: 0, slide: 0 }), "{books:?} {first:?}");
-                assert_eq!(state.bible.shown, then, "the second click picked its verse");
-                let slot = state.bible.slots.map(|slots| slots[state.bible.showing]).unwrap();
-                assert_eq!(state.pick(&show).map(|at| at.presentation), Some(slot));
-            }
-        }
-    }
-
-    /// A Shift-click on a row of the Bible view's lists (on screen already), the app taking what
-    /// it looked up after each frame. Returns the commands the frames gave.
-    fn shift_click_list_row(
-        ctx: &egui::Context,
-        show: &mut Show,
-        state: &mut HomeState,
-        row: impl std::hash::Hash + std::fmt::Debug,
-        time: f64,
-    ) -> Vec<Command> {
-        let at = ctx.read_response(crate::bible::list_row_id(row)).expect("drawn").rect.center();
-        let press = |pressed| Event::PointerButton {
-            pos: at,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::SHIFT,
+        state.bible.slots = Some([0, 1]);
+        // A computer set to Russian: with nothing typed yet, the operator reads Russian.
+        state.bible.system_language = crate::system_language::SystemLanguage::answered("ru-RU");
+        state.bible.list_book = sp_bible::BOOKS.iter().position(|book| book.code == "JOH").unwrap();
+        state.bible.list_chapter = 3;
+        let ctx = egui::Context::default();
+        let show = show(3);
+        let mut clock = 0.0;
+        let mut run = |state: &mut HomeState, events: Vec<Event>| {
+            clock += 0.05;
+            let raw = RawInput { focused: true, time: Some(clock), events, ..input(None) };
+            let output = ctx.run_ui(raw, |ui| {
+                home_ui(ui, &show, state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
+            });
+            output.drop_without_applying_deltas();
         };
-        let mut commands = Vec::new();
-        for (events, when) in [
-            (vec![Event::ModifiersChanged(Modifiers::SHIFT), Event::PointerMoved(at)], time),
-            (vec![press(true)], time + 0.05),
-            (vec![press(false)], time + 0.1),
-            (vec![Event::ModifiersChanged(Modifiers::NONE)], time + 0.15),
-        ] {
-            commands.extend(frame_then_app(ctx, show, state, events, when));
-        }
-        commands
-    }
-
-    #[test]
-    fn a_shift_click_after_a_verse_still_takes_the_passage_and_puts_nothing_on() {
-        for books in [BookPicker::Keypad, BookPicker::Lists] {
-            let (ctx, mut show, mut state) = bible_view_at(books, "JOH", 3);
-            // The chapter looked up first, as in a service: the lists then know its numbering.
-            click_list_row(&ctx, &mut show, &mut state, ("chapter", 3u16), 0.5);
-            click_list_row(&ctx, &mut show, &mut state, ("verse", 2u16), 1.0);
-            let commands = shift_click_list_row(&ctx, &mut show, &mut state, ("verse", 4u16), 2.0);
-            assert_eq!(state.bible.shown, "От Иоанна 3:2-4", "{books:?}");
-            assert!(!goes_on_screen(&commands), "{commands:?}");
-            assert_eq!(show.live(), Some(SlideRef { presentation: 0, slide: 0 }), "the song stays on screen");
-        }
-    }
-
-    #[test]
-    fn the_first_verse_clicked_in_a_session_is_where_a_shift_click_runs_from() {
-        // Nothing looked up yet: the first click is on a verse, then a Shift-click on another.
-        // The first lookup used to let go of the verse just clicked (no numbering was known
-        // yet), so the Shift-click took its own verse alone.
-        for (books, computer) in [
-            (BookPicker::Keypad, None),
-            (BookPicker::Lists, None),
-            (BookPicker::Keypad, Some("ru-RU")),
-            (BookPicker::Lists, Some("ru-RU")),
-        ] {
-            let (ctx, mut show, mut state) = bible_view_at(books, "JOH", 3);
-            if let Some(computer) = computer {
-                state.bible.system_language = crate::system_language::SystemLanguage::answered(computer);
-            }
-            assert_eq!(state.bible.list_numbering, None, "nothing looked up yet");
-            click_list_row(&ctx, &mut show, &mut state, ("verse", 2u16), 1.0);
-            let commands = shift_click_list_row(&ctx, &mut show, &mut state, ("verse", 4u16), 2.0);
-            assert_eq!(state.bible.shown, "От Иоанна 3:2-4", "{books:?} {computer:?}");
-            assert!(!goes_on_screen(&commands), "{commands:?}");
-        }
-        // In a psalm the two numberings count differently: on an English computer the keypad
-        // counts as the King James Version does, and the passage is made in the Synodal's.
-        let (ctx, mut show, mut state) = bible_view_at(BookPicker::Lists, "PSA", 51);
-        click_list_row(&ctx, &mut show, &mut state, ("verse", 2u16), 1.0);
-        shift_click_list_row(&ctx, &mut show, &mut state, ("verse", 4u16), 2.0);
-        assert_eq!(state.bible.lookup, "Psalm 51:2-4", "the verses clicked, as the page counts them");
-        assert_eq!(state.bible.shown, "Псалтирь 50:4-6");
-    }
-
-    #[test]
-    fn a_passage_of_another_chapter_from_anywhere_lets_go_of_the_verse_a_shift_click_runs_from() {
-        let mut page = BiblePage { slots: Some([2, 3]), ..BiblePage::default() };
-        page.list_book = sp_bible::BOOKS.iter().position(|book| book.code == "JOH").unwrap();
-        page.list_chapter = 3;
-        crate::bible_page::choose(
-            &mut page,
-            crate::bible_page::Choice::Verse { verse: 2, shift: false, double: false },
-            None,
-        );
-        assert_eq!(page.list_from, Some(2), "a click on verse 2");
-        // The same chapter again, from the History: the verse stays where a Shift-click runs from.
-        page.open_kept("John 3:16".to_owned(), None, None);
-        assert_eq!((page.list_chapter, page.list_from), (3, Some(2)));
-        // Another chapter, from the History: let go of, as a click on a chapter lets go of it.
-        page.open_kept("John 4:1".to_owned(), None, None);
-        assert_eq!((page.list_chapter, page.list_from), (4, None));
-        // Typed in the reference field, and a playlist's passage, the same.
-        page.list_from = Some(2);
-        page.lookup = "Romans 8:1".to_owned();
-        page.look_up(None);
-        assert_eq!(page.list_from, None, "typed");
-        page.list_from = Some(2);
-        let saved = crate::service::SavedPassage { lookup: "John 1:1".to_owned(), ..page.settings() };
-        page.open_saved(&saved, None, SlidesOf::Passage);
-        assert_eq!(page.list_from, None, "a playlist's passage");
-    }
-
-    #[test]
-    fn a_double_click_with_one_slide_for_the_whole_passage_shows_the_verse_alone() {
-        // Options › The whole passage: one slide for the passage. A double-click used to make the
-        // whole chapter that one slide, from verse 1; it shows the verse double-clicked.
-        for books in [BookPicker::Keypad, BookPicker::Lists] {
-            let (ctx, mut show, mut state) = bible_view_at(books, "JOH", 3);
-            state.bible.options.break_on_new_verse = false;
-            double_click_list_row(&ctx, &mut show, &mut state, ("verse", 5u16), 1.0);
-            assert_eq!(state.bible.shown, "От Иоанна 3:5", "{books:?}");
-            let live = show.live().expect("on screen");
-            assert_eq!(Some(live.presentation), state.bible.slots.map(|slots| slots[state.bible.showing]));
-            assert_eq!(show.presentations()[live.presentation].slide_count(), 1);
-            assert_eq!(live_slide_name(&show).as_deref(), Some("От Иоанна 3:5"), "{books:?}");
-        }
-    }
-
-    #[test]
-    fn a_double_click_on_a_psalm_numbered_another_way_shows_that_verse() {
-        // An English computer reads the page in the King James Version's numbering; the Synodal,
-        // first, numbers the slides. Psalm 51:5 is its Psalm 50:7 (two verses of heading), and
-        // Psalm 10:5 is in its Psalm 9 (one psalm there).
-        let psalms = sp_bible::BOOKS.iter().position(|book| book.code == "PSA").unwrap();
-        for (chapter, slide, then, next) in
-            [(51u16, 6, "Псалтирь 50:7", "Псалтирь 50:8"), (10, 25, "Псалтирь 9:26", "Псалтирь 9:27")]
-        {
-            let (ctx, mut show, mut state) = bible_view_at(BookPicker::Lists, "PSA", chapter);
-            let (kjv, syn) = {
-                let bibles = state.bible.bibles_in_use();
-                (bibles[1].info.numbering, bibles[0].info.numbering)
+        run(&mut state, Vec::new());
+        run(&mut state, Vec::new());
+        let double_click = |run: &mut dyn FnMut(&mut HomeState, Vec<Event>), state: &mut HomeState, at: egui::Pos2| {
+            let press = |pressed| Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
             };
-            let asked = sp_bible::convert(sp_bible::VerseRef { book: psalms, chapter, verse: 5 }, kjv, syn);
-            assert_eq!(sp_bible::label_in("ru", asked, asked), then, "as the Bibles' numberings have it");
-            double_click_list_row(&ctx, &mut show, &mut state, ("verse", 5u16), 1.0);
-            let slot = state.bible.slots.map(|slots| slots[state.bible.showing]).unwrap();
-            assert_eq!(show.live(), Some(SlideRef { presentation: slot, slide }), "Psalm {chapter}");
-            assert_eq!(live_slide_name(&show).as_deref(), Some(then), "Psalm {chapter}:5");
-            assert_eq!(press_step(&mut show, &state, true), None);
-            assert_eq!(live_slide_name(&show).as_deref(), Some(next));
+            run(state, vec![Event::PointerMoved(at)]);
+            for _ in 0..2 {
+                run(state, vec![press(true)]);
+                run(state, vec![press(false)]);
+            }
+        };
+        // The chapter: all of it.
+        let chapter = ctx.read_response(crate::bible::list_row_id(("chapter", 3u16))).unwrap().rect.center();
+        double_click(&mut run, &mut state, chapter);
+        assert_eq!(state.bible.lookup, "От Иоанна 3:1-36");
+        assert_eq!(state.bible.go_live, None, "nothing goes on screen");
+        // A verse: its chapter, with its slide picked for Enter; nothing goes on screen. (A
+        // pause first, or the clicks would count on from the chapter's as a triple click.)
+        state.bible.pending = None;
+        for _ in 0..10 {
+            run(&mut state, Vec::new());
         }
+        let verse = ctx.read_response(crate::bible::list_row_id(("verse", 5u16))).unwrap().rect.center();
+        double_click(&mut run, &mut state, verse);
+        assert_eq!(state.bible.lookup, "От Иоанна 3:1-36");
+        assert!(state.bible.pending.is_some());
+        assert_eq!(state.bible.go_live, None, "nothing goes on screen");
+        let picked = state.picked.as_ref().map(|picked| picked.at.slide);
+        assert_eq!(picked, Some(4), "the fifth slide picked, one verse a slide");
     }
 
     /// Drags in the Service view's grid from one point to another, over a few frames.
@@ -11710,656 +11170,6 @@ mod tests {
         assert_eq!(template(&state).in_front, [rect]);
     }
 
-    /// The Edit view open on `editor`'s first slide, template or stage layout (a stage layout
-    /// opens at the first frame).
-    fn add_bar_state(show: &Show, editor: crate::add_bar::Editor) -> HomeState {
-        use crate::add_bar::Editor;
-        match editor {
-            Editor::Slide => HomeState {
-                editing: EditDraft::of(show, SlideRef { presentation: 0, slide: 0 }),
-                ..HomeState::default()
-            },
-            Editor::Template => {
-                let theme = Theme::builtin();
-                let draft = EditDraft::of_template(&theme.templates[0], 0);
-                HomeState { theme_edit: Some(ThemeEdit::of(0, theme)), editing: Some(draft), ..HomeState::default() }
-            }
-            Editor::Stage => HomeState { edit_kind_request: Some(EditKind::Stage), ..HomeState::default() },
-        }
-    }
-
-    /// What one frame of a window `window` points big drew, with `events`: the slide on the
-    /// canvas, each of the Add toolbar's keys by its kind, left to right and row under row, and
-    /// every piece of text with where it is.
-    struct AddBarFrame {
-        slide: Rect,
-        /// The ruler down the canvas's left, from the top of the one across it to the foot.
-        ruler: Rect,
-        keys: Vec<(crate::add_bar::Kind, Rect)>,
-        /// The toolbar's well.
-        well: Rect,
-        /// The form its keys took, and the room and the window's width it was chosen for.
-        form: Option<crate::add_bar::Form>,
-        room: (f32, f32),
-        texts: Vec<(String, Rect)>,
-    }
-
-    impl AddBarFrame {
-        /// Where `words` were drawn last (on top: in an open menu), and the whole of them.
-        fn place(&self, words: &str) -> Option<Rect> {
-            self.texts.iter().rfind(|(text, _)| text == words).map(|(_, rect)| *rect)
-        }
-
-        fn key(&self, kind: crate::add_bar::Kind) -> Rect {
-            self.keys.iter().find(|(have, _)| *have == kind).map(|(_, rect)| *rect).expect("the key is drawn")
-        }
-    }
-
-    fn add_bar_frame(
-        ctx: &egui::Context,
-        show: &Show,
-        state: &mut HomeState,
-        window: egui::Vec2,
-        events: Vec<Event>,
-        time: f64,
-    ) -> AddBarFrame {
-        fn walk(shape: &egui::Shape, texts: &mut Vec<(String, Rect)>, slides: &mut Vec<Rect>, blocks: &mut Vec<Rect>) {
-            match shape {
-                egui::Shape::Text(text) => texts.push((text.galley.text().to_owned(), text.visual_bounding_rect())),
-                egui::Shape::Rect(rect)
-                    if rect.fill == Color32::BLACK && (rect.rect.aspect_ratio() - 16.0 / 9.0).abs() < 0.01 =>
-                {
-                    slides.push(rect.rect);
-                }
-                egui::Shape::Rect(rect) if rect.fill == Color32::from_rgb(12, 12, 12) && rect.rect.width() == 16.0 => {
-                    slides.push(rect.rect);
-                }
-                // The well: a card 34 tall with corners of 10.
-                egui::Shape::Rect(rect)
-                    if (rect.rect.height() - crate::add_bar::WELL_TALL).abs() < 0.01
-                        && rect.fill == crate::studio::CARD
-                        && rect.corner_radius == egui::CornerRadius::same(10) =>
-                {
-                    blocks.push(rect.rect);
-                }
-                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, texts, slides, blocks)),
-                _ => {}
-            }
-        }
-        let raw = RawInput {
-            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), window)),
-            time: Some(time),
-            events,
-            ..RawInput::default()
-        };
-        let output = ctx.run_ui(raw, |ui| {
-            home_ui(ui, show, state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
-        });
-        let (mut texts, mut slides, mut blocks) = (Vec::new(), Vec::new(), Vec::new());
-        output.shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut texts, &mut slides, &mut blocks));
-        output.drop_without_applying_deltas();
-        let ruler = slides.iter().copied().rfind(|rect| rect.width() == 16.0).unwrap_or(Rect::NOTHING);
-        let slide =
-            slides.into_iter().filter(|rect| rect.width() > 16.0).max_by(|a, b| a.width().total_cmp(&b.width()));
-        let slide = slide.unwrap_or(Rect::NOTHING);
-        // The toolbar as this frame laid it out, and its well as this frame painted it: the two
-        // must agree.
-        let drawn = ctx.data_mut(|data| {
-            let drawn = data.get_temp::<crate::add_bar::Drawn>(crate::add_bar::well_id());
-            data.remove::<crate::add_bar::Drawn>(crate::add_bar::well_id());
-            drawn
-        });
-        let form = drawn.as_ref().map(|drawn| drawn.form);
-        let room = ctx.data(|data| data.get_temp::<(f32, f32)>(crate::add_bar::well_id().with("room")));
-        let room = room.unwrap_or_default();
-        let (well, keys) = drawn.map_or((Rect::NOTHING, Vec::new()), |drawn| (drawn.well, drawn.keys));
-        assert!(keys.is_empty() || blocks.contains(&well), "the well is painted where it is laid out: {well:?}");
-        AddBarFrame { slide, ruler, keys, well, form, room, texts }
-    }
-
-    /// Clicks once at `at` in a window `window` points big, and draws a frame after.
-    fn add_bar_click(
-        ctx: &egui::Context,
-        show: &Show,
-        state: &mut HomeState,
-        window: egui::Vec2,
-        at: egui::Pos2,
-        time: &mut f64,
-    ) -> AddBarFrame {
-        let press = |pressed| Event::PointerButton {
-            pos: at,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        for events in [vec![Event::PointerMoved(at)], vec![press(true)], vec![press(false)]] {
-            *time += 0.1;
-            add_bar_frame(ctx, show, state, window, events, *time);
-        }
-        *time += 0.1;
-        add_bar_frame(ctx, show, state, window, Vec::new(), *time)
-    }
-
-    /// The objects of what is open in the editor.
-    fn drafted(state: &HomeState) -> Vec<sp_model::Object> {
-        state.editing.as_ref().map(|draft| draft.slide.objects.clone()).unwrap_or_default()
-    }
-
-    /// The Add toolbar over each editor shows its kinds by name, left to right, after its
-    /// caption, and nothing of the Add menus it took the place of.
-    #[test]
-    fn the_add_toolbar_shows_each_editors_kinds_by_name_in_order() {
-        use crate::add_bar::{Editor, kinds};
-        let (ctx, show) = (crate::studio::tests::styled(), three_songs());
-        // A window with room for every name and the caption, whatever this computer's letters.
-        let window = vec2(2560.0, 1440.0);
-        for editor in [Editor::Slide, Editor::Template, Editor::Stage] {
-            let mut state = add_bar_state(&show, editor);
-            add_bar_frame(&ctx, &show, &mut state, window, vec![], 0.1);
-            let frame = add_bar_frame(&ctx, &show, &mut state, window, vec![], 0.2);
-            assert_eq!(frame.form, Some(crate::add_bar::Form::Wide), "{editor:?}: {:?}", frame.room);
-            let shown: Vec<_> = frame.keys.iter().map(|(kind, _)| *kind).collect();
-            assert_eq!(shown, kinds(editor), "{editor:?}");
-            for pair in frame.keys.windows(2) {
-                assert!(pair[0].1.max.x < pair[1].1.min.x && pair[0].1.min.y == pair[1].1.min.y, "{editor:?} {pair:?}");
-            }
-            for (kind, key) in &frame.keys {
-                let name = frame.texts.iter().find(|(text, rect)| text == kind.short() && key.contains_rect(*rect));
-                assert!(name.is_some(), "{editor:?}: {kind:?}'s name on its key");
-                // ▾ after the name of a key that opens a choice, and never on Media.
-                let (_, name) = name.expect("its name");
-                let marked = frame
-                    .texts
-                    .iter()
-                    .any(|(text, rect)| text == "\u{25be}" && key.contains_rect(*rect) && rect.min.x > name.max.x);
-                assert_eq!(marked, kind.chooses(), "{editor:?}: {kind:?}");
-                assert!(*kind != crate::add_bar::Kind::Picture || !marked, "Media opens the file window");
-            }
-            let caption = frame.place("ADD").expect("the caption");
-            assert!(caption.max.x < frame.keys[0].1.min.x && frame.keys[0].1.y_range().contains(caption.center().y));
-            for old in ["Add \u{25be}", "Shapes \u{25be}", "Media\u{2026}", "Add Text", "SHOWS LIVE"] {
-                assert!(frame.place(old).is_none(), "{editor:?} still says {old}");
-            }
-        }
-    }
-
-    /// One click adds what needs no choice, selected, and Undo takes it away; a key marked ▾
-    /// opens its choice under it, which adds what is chosen. Over a song's slide: Text, a
-    /// shape, linked text; a picture or video asks for its file.
-    #[test]
-    fn a_click_on_a_key_adds_and_a_key_with_a_choice_opens_it_under_the_key() {
-        use crate::add_bar::{Editor, Kind};
-        let (ctx, show) = (crate::studio::tests::styled(), three_songs());
-        let (window, mut time) = (vec2(1440.0, 900.0), 0.1);
-        let mut state = add_bar_state(&show, Editor::Slide);
-        let frame = add_bar_frame(&ctx, &show, &mut state, window, vec![], time);
-        let before = drafted(&state);
-        // Text: a text box, on top, selected, saying the sample words.
-        add_bar_click(&ctx, &show, &mut state, window, frame.key(Kind::Text).center(), &mut time);
-        let added = drafted(&state);
-        assert_eq!(added.len(), before.len() + 1);
-        let text = added.last().expect("added");
-        assert!(matches!(&text.kind, sp_model::ObjectKind::Text { text, .. } if text == "Text"));
-        assert_eq!(state.editing.as_ref().and_then(|draft| draft.selected), Some(text.id));
-        time += 0.1;
-        add_bar_frame(&ctx, &show, &mut state, window, vec![command_z(false)], time);
-        assert_eq!(drafted(&state), before, "Undo takes it away");
-        // Shape ▾: the shapes, under the key; a star chosen is added.
-        let shape = frame.key(Kind::Shape);
-        let open = add_bar_click(&ctx, &show, &mut state, window, shape.center(), &mut time);
-        let star = open.place(crate::editor::shape_name(sp_model::Shape::Star)).expect("the shapes are offered");
-        assert!(star.min.y > shape.max.y - 1.0, "under the key: {star:?} {shape:?}");
-        add_bar_click(&ctx, &show, &mut state, window, star.center(), &mut time);
-        assert!(matches!(
-            drafted(&state).last().map(|o| &o.kind),
-            Some(sp_model::ObjectKind::Shape { shape: sp_model::Shape::Star })
-        ));
-        // Linked Text ▾: what it can show; the clock chosen is a text box linked to it.
-        let open = add_bar_click(&ctx, &show, &mut state, window, frame.key(Kind::Linked).center(), &mut time);
-        let clock = open.place("Clock").expect("what linked text shows is offered");
-        add_bar_click(&ctx, &show, &mut state, window, clock.center(), &mut time);
-        let linked = drafted(&state).last().cloned().expect("added");
-        assert_eq!((linked.link, linked.name.as_str()), (Some(sp_model::TextLink::Clock), "Clock"));
-        assert_eq!(drafted(&state).len(), before.len() + 2);
-        // Undo takes them away in turn.
-        for (n, left) in [(1, before.len() + 1), (2, before.len())] {
-            time += 0.1;
-            add_bar_frame(&ctx, &show, &mut state, window, vec![command_z(false)], time);
-            assert_eq!(drafted(&state).len(), left, "undo {n}");
-        }
-        // Picture or Video: the file dialog's turn, nothing added yet.
-        add_bar_click(&ctx, &show, &mut state, window, frame.key(Kind::Picture).center(), &mut time);
-        assert!(state.picture_request);
-        assert_eq!(drafted(&state), before);
-        // Web Page: one click adds a box over the whole slide, just under the first words, so
-        // a click on the words still picks the words.
-        let had = drafted(&state);
-        add_bar_click(&ctx, &show, &mut state, window, frame.key(Kind::Web).center(), &mut time);
-        let now = drafted(&state);
-        assert_eq!(now.len(), had.len() + 1);
-        let web = now.iter().position(|o| matches!(o.kind, sp_model::ObjectKind::Web { .. })).expect("a web box");
-        let words = now.iter().position(|o| o.as_text().is_some()).expect("the words");
-        assert_eq!(web + 1, words, "just under the first words");
-        let whole = sp_model::SlideRect { x: 0.0, y: 0.0, w: sp_model::SLIDE_WIDTH, h: sp_model::SLIDE_HEIGHT };
-        assert_eq!(now[web].frame, Some(whole), "over the whole slide");
-        assert_eq!(state.editing.as_ref().and_then(|draft| draft.selected), Some(now[web].id), "and picked");
-        // Its address field has the keyboard now, so Undo is the field's until it is left.
-        assert_eq!(state.inspector.tab, crate::inspector::InspectorTab::Own, "its own tab, for the address");
-    }
-
-    /// Over a stage layout, Linked Text offers what the stage shows live and Screen Picture the
-    /// audience screens; over a template, A Box for Words offers the boxes it has none of yet,
-    /// and a shape added to it goes behind the words. Undo takes each away.
-    #[test]
-    fn a_stage_layouts_and_a_templates_own_keys_add_what_they_offer() {
-        use crate::add_bar::{Editor, Kind};
-        let (ctx, show) = (crate::studio::tests::styled(), three_songs());
-        let (window, mut time) = (vec2(1440.0, 900.0), 0.1);
-        let mut state = add_bar_state(&show, Editor::Stage);
-        add_bar_frame(&ctx, &show, &mut state, window, vec![], time);
-        let frame = add_bar_frame(&ctx, &show, &mut state, window, vec![], time + 0.05);
-        let before = drafted(&state).len();
-        let open = add_bar_click(&ctx, &show, &mut state, window, frame.key(Kind::Linked).center(), &mut time);
-        let timer = open.place("Timer").expect("the stage's items are offered");
-        add_bar_click(&ctx, &show, &mut state, window, timer.center(), &mut time);
-        assert_eq!(drafted(&state).last().and_then(crate::stage::item_of), Some("timer"));
-        let open = add_bar_click(&ctx, &show, &mut state, window, frame.key(Kind::Screen).center(), &mut time);
-        let main = open.place(crate::stage_editor::main_screen()).expect("the screens are offered");
-        add_bar_click(&ctx, &show, &mut state, window, main.center(), &mut time);
-        assert!(matches!(drafted(&state).last().map(|o| &o.kind), Some(sp_model::ObjectKind::Screen { .. })));
-        assert_eq!(drafted(&state).len(), before + 2);
-        assert!(state.stage_layouts_changed, "the layout takes them");
-        for left in [before + 1, before] {
-            time += 0.1;
-            add_bar_frame(&ctx, &show, &mut state, window, vec![command_z(false)], time);
-            assert_eq!(drafted(&state).len(), left);
-        }
-
-        let mut state = add_bar_state(&show, Editor::Template);
-        let frame = add_bar_frame(&ctx, &show, &mut state, window, vec![], time);
-        let template = |state: &HomeState| state.theme_edit.as_ref().expect("editing").theme.templates[0].clone();
-        let boxes = template(&state).boxes.len();
-        let open = add_bar_click(&ctx, &show, &mut state, window, frame.key(Kind::WordsBox).center(), &mut time);
-        // The template has a main box already: greyed, it adds none.
-        let main = open.place(&crate::editor::role_label(&sp_model::Role::primary())).expect("offered");
-        add_bar_click(&ctx, &show, &mut state, window, main.center(), &mut time);
-        assert_eq!(template(&state).boxes.len(), boxes);
-        let open = add_bar_click(&ctx, &show, &mut state, window, frame.key(Kind::WordsBox).center(), &mut time);
-        let role = sp_model::Role::translation_reference();
-        let wanted = open.place(&crate::editor::role_label(&role)).expect("offered");
-        add_bar_click(&ctx, &show, &mut state, window, wanted.center(), &mut time);
-        assert_eq!(template(&state).boxes.len(), boxes + 1);
-        assert!(template(&state).boxes.iter().any(|b| b.role == role), "the template has the box");
-        let open = add_bar_click(&ctx, &show, &mut state, window, frame.key(Kind::Shape).center(), &mut time);
-        let rectangle = open.place(crate::editor::shape_name(sp_model::Shape::Rectangle)).expect("offered");
-        add_bar_click(&ctx, &show, &mut state, window, rectangle.center(), &mut time);
-        assert_eq!((template(&state).objects.len(), template(&state).in_front.len()), (1, 0), "behind the words");
-        for (objects, boxes) in [(0, boxes + 1), (0, boxes)] {
-            time += 0.1;
-            add_bar_frame(&ctx, &show, &mut state, window, vec![command_z(false)], time);
-            assert_eq!((template(&state).objects.len(), template(&state).boxes.len()), (objects, boxes));
-        }
-    }
-
-    /// At the smallest window and the usual one, over every editor, in every language: every
-    /// key is inside the well and none over another, the well is over the slide (or no further
-    /// past it than the canvas's margins), centred on it and 34 points above it, and well and
-    /// slide are centred together down the canvas. The keys all have their names or all are
-    /// pictures, and which it is follows from the room and the letters of the computer the test
-    /// runs on: names only where they all fit at full size, pictures only where they don't.
-    #[test]
-    fn the_add_toolbar_fits_over_the_slide_at_the_smallest_window_in_every_language() {
-        use crate::add_bar::{Editor, KEY_TALL, OVER_SLIDE, WELL_TALL};
-        use crate::i18n::{Language, with_language};
-        let (ctx, show) = (crate::studio::tests::styled(), three_songs());
-        for language in Language::ALL {
-            for window in [vec2(1100.0, 700.0), vec2(1440.0, 900.0)] {
-                for editor in [Editor::Template, Editor::Stage, Editor::Slide] {
-                    let at = format!("{editor:?} in {window:?}, {language:?}");
-                    let mut state = add_bar_state(&show, editor);
-                    let frame = with_language(language, || {
-                        add_bar_frame(&ctx, &show, &mut state, window, vec![], 0.1);
-                        add_bar_frame(&ctx, &show, &mut state, window, vec![], 0.2)
-                    });
-                    let (slide, keys, well) = (frame.slide, &frame.keys, frame.well);
-                    assert!(slide.width() > 300.0, "{at}: {slide:?}");
-                    let kinds = crate::add_bar::kinds(editor);
-                    assert_eq!(keys.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(), kinds, "{at}: every key");
-                    assert_eq!(well.height(), WELL_TALL, "{at}");
-                    for (n, (kind, key)) in keys.iter().enumerate() {
-                        assert_eq!(key.height(), KEY_TALL, "{at}: {kind:?}");
-                        assert!(well.contains_rect(*key), "{at}: {kind:?} {key:?} out of {well:?}");
-                        assert!(keys[n + 1..].iter().all(|(_, b)| !key.intersects(b.shrink(0.5))), "{at}: {key:?}");
-                    }
-                    // Inside the middle column: right of the ruler down its left, and no further
-                    // past the slide than the canvas's margins.
-                    let over = slide.expand2(vec2(CANVAS_MARGIN + 0.5, 0.0));
-                    assert!(well.min.x >= over.min.x && well.max.x <= over.max.x, "{at}: {well:?} {slide:?}");
-                    assert!(well.min.x > frame.ruler.max.x, "{at}: {well:?} over the ruler");
-                    assert!((well.center().x - slide.center().x).abs() < 1.0, "{at}: centred over the slide");
-                    assert!((slide.min.y - well.max.y - OVER_SLIDE).abs() < 0.5, "{at}: {well:?} {slide:?}");
-                    // All names, or all pictures.
-                    let named: Vec<bool> = keys
-                        .iter()
-                        .map(|(kind, key)| {
-                            let short = with_language(language, || kind.short());
-                            let name = frame.texts.iter().find(|(text, rect)| text == short && key.intersects(*rect));
-                            if let Some((_, name)) = name {
-                                assert!(key.contains_rect(*name), "{at}: {kind:?}'s name {name:?} out of {key:?}");
-                                assert!(name.height() < 16.0, "{at}: {kind:?}'s name on one line");
-                            }
-                            name.is_some()
-                        })
-                        .collect();
-                    assert!(named.iter().all(|has| *has == named[0]), "{at}: never some of each: {named:?}");
-                    let caption = with_language(language, || t("editor.add.caption", "Add").to_uppercase());
-                    let caption = frame.texts.iter().any(|(text, rect)| *text == caption && well.contains_rect(*rect));
-                    // Which form it is follows from the room and this computer's own letters,
-                    // measured here: names only where they all fit at full size, the caption
-                    // only before names in a wide window where that fits too, and pictures
-                    // only where the names don't fit.
-                    use crate::add_bar::{Form, Plan};
-                    let (room, window_wide) = frame.room;
-                    let mut sizes = [0.0_f32; 3];
-                    let measuring = crate::studio::tests::styled();
-                    with_language(language, || {
-                        let measured = measuring.run_ui(RawInput::default(), |ui| {
-                            sizes = [Form::Wide, Form::Tight, Form::Pictures]
-                                .map(|form| Plan::in_form(ui, &kinds, form).size().x);
-                        });
-                        measured.drop_without_applying_deltas();
-                    });
-                    let [wide, tight, pictures] = sizes;
-                    let form = frame.form.expect("a form");
-                    assert_eq!(named[0], form != Form::Pictures, "{at}: names drawn in the forms that have them");
-                    assert_eq!(caption, form == Form::Wide, "{at}: the caption only in the wide form");
-                    assert_eq!(window_wide, window.x, "{at}");
-                    let size = match form {
-                        Form::Wide => {
-                            assert!(window.x >= 1250.0 && wide <= room + 0.01, "{at}: {wide} in {room}");
-                            wide
-                        }
-                        Form::Tight => {
-                            assert!(tight <= room + 0.01, "{at}: the names fit: {tight} in {room}");
-                            assert!(window.x < 1250.0 || wide > room, "{at}: the caption would fit: {wide} in {room}");
-                            tight
-                        }
-                        Form::Pictures => {
-                            assert!(tight > room, "{at}: the names would fit: {tight} in {room}");
-                            for (kind, key) in keys {
-                                assert_eq!(key.width() > KEY_TALL, kind.chooses(), "{at}: {kind:?} is a square");
-                            }
-                            pictures
-                        }
-                    };
-                    assert!(pictures <= room + 0.01, "{at}: pictures always fit: {pictures} in {room}");
-                    assert!((well.width() - size).abs() < 0.01, "{at}: the well is its form's size");
-                    // Over a slide, well and slide in the middle of the canvas: as much room
-                    // over the well as under the slide.
-                    if editor == Editor::Slide {
-                        let (top, bottom) = (frame.ruler.min.y + 16.0, frame.ruler.max.y);
-                        let (above, below) = (well.min.y - top, bottom - slide.max.y);
-                        assert!((above - below).abs() < 1.0, "{at}: {above} over, {below} under");
-                    }
-                }
-            }
-        }
-    }
-
-    /// Zoomed in, the well stays at the top left of the canvas wherever the slide is moved to
-    /// under it; a press between its keys never reaches the slide, a key still adds, and no key
-    /// changes size or place when it is pressed.
-    #[test]
-    fn zoomed_in_the_toolbar_stays_at_the_top_left_while_the_slide_moves_under_it() {
-        use crate::add_bar::{Editor, Kind};
-        let show = three_songs();
-        for window in [vec2(1440.0, 900.0), vec2(1100.0, 700.0)] {
-            let ctx = crate::studio::tests::styled();
-            let mut time = 0.1;
-            let mut state = add_bar_state(&show, Editor::Slide);
-            add_bar_frame(&ctx, &show, &mut state, window, vec![], time);
-            time += 0.1;
-            let fitted = add_bar_frame(&ctx, &show, &mut state, window, vec![], time);
-            state.edit_zoom = 2.0;
-            // Each frame's keys, well and slide.
-            type Seen = (Vec<(Kind, Rect)>, Rect, Rect);
-            let mut seen: Vec<Seen> = Vec::new();
-            for pan in [vec2(0.0, 0.0), vec2(-400.0, -300.0), vec2(400.0, 300.0), vec2(0.0, 0.0)] {
-                state.edit_pan = pan;
-                time += 0.1;
-                let frame = add_bar_frame(&ctx, &show, &mut state, window, vec![], time);
-                seen.push((frame.keys, frame.well, frame.slide));
-            }
-            // The first zoomed frame still has the fitted frame's record of the keys.
-            let (keys, well, _) = &seen[1];
-            assert_ne!(*well, fitted.well, "{window:?}: it moved to the corner");
-            assert!(seen[1..].iter().all(|(have, at, _)| have == keys && at == well), "{window:?}: it stays put");
-            assert!(seen[1].2 != seen[2].2, "{window:?}: the slide moved");
-            // At the top left of the canvas, just inside its rulers; the same keys as fitted.
-            let corner = pos2(fitted.ruler.max.x, fitted.ruler.min.y + 16.0);
-            assert!((well.min - corner).length() < 12.0, "{window:?}: {well:?} at {corner:?}");
-            assert_eq!(well.size(), fitted.well.size(), "{window:?}: the same well");
-            assert_eq!(keys.len(), fitted.keys.len(), "{window:?}");
-            // The slide is under the well: a press between two keys reaches neither.
-            state.edit_pan = egui::Vec2::ZERO;
-            let picked = state.editing.as_ref().and_then(|draft| draft.slide.objects.first()).map(|o| o.id);
-            if let Some(draft) = state.editing.as_mut() {
-                draft.select_only(picked);
-            }
-            state.picking = Picking::Slides;
-            let before = drafted(&state);
-            let gap = pos2(keys[0].1.max.x + crate::add_bar::KEY_GAP / 2.0, keys[0].1.center().y);
-            add_bar_click(&ctx, &show, &mut state, window, gap, &mut time);
-            assert_eq!(state.picking, Picking::Slides, "{window:?}: the canvas never had the press");
-            assert_eq!(state.editing.as_ref().and_then(|draft| draft.selected), picked);
-            assert_eq!(drafted(&state), before);
-            let after = add_bar_click(&ctx, &show, &mut state, window, keys[0].1.center(), &mut time);
-            assert_eq!(drafted(&state).len(), before.len() + 1, "{window:?}: Text adds");
-            assert_eq!((&after.keys, after.well), (keys, *well), "{window:?}: nothing changes size when clicked");
-        }
-    }
-
-    /// Fitted, a key pressed changes no key's size or place, with names or as pictures.
-    #[test]
-    fn no_key_of_the_add_toolbar_changes_size_when_clicked() {
-        use crate::add_bar::Editor;
-        let show = three_songs();
-        for window in [vec2(1440.0, 900.0), vec2(1100.0, 700.0)] {
-            let ctx = crate::studio::tests::styled();
-            let mut state = add_bar_state(&show, Editor::Slide);
-            let mut time = 0.1;
-            add_bar_frame(&ctx, &show, &mut state, window, vec![], time);
-            time += 0.1;
-            let before = add_bar_frame(&ctx, &show, &mut state, window, vec![], time);
-            for n in 0..before.keys.len() {
-                let after = add_bar_click(&ctx, &show, &mut state, window, before.keys[n].1.center(), &mut time);
-                assert_eq!((&after.keys, after.well), (&before.keys, before.well), "{window:?}: key {n}");
-                assert_eq!(after.slide, before.slide, "{window:?}: key {n}: the slide stays");
-                // Let go of any menu the key opened.
-                let escape = Event::Key {
-                    key: Key::Escape,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: Modifiers::NONE,
-                };
-                time += 0.1;
-                add_bar_frame(&ctx, &show, &mut state, window, vec![escape], time);
-                state.picture_request = false;
-            }
-        }
-    }
-
-    /// The keys over the Edit view's lists (Add, Duplicate, Delete, ↑, ↓), in every language at
-    /// the smallest window and the usual one: the three names all show, at the app's key size,
-    /// or none does and all five keys are 28-point pictures. Never some of each, and never
-    /// smaller lettering.
-    #[test]
-    fn the_list_keys_show_their_names_at_full_size_or_are_all_pictures() {
-        use crate::i18n::{Language, with_language};
-        fn walk(shape: &egui::Shape, into: &mut Vec<(String, f32, Rect)>) {
-            match shape {
-                egui::Shape::Text(text) => {
-                    let size = text.galley.job.sections.first().map_or(0.0, |section| section.format.font_id.size);
-                    into.push((text.galley.text().to_owned(), size, text.visual_bounding_rect()));
-                }
-                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, into)),
-                _ => {}
-            }
-        }
-        let show = three_songs();
-        let mut forms = Vec::new();
-        for language in Language::ALL {
-            for window in [vec2(1100.0, 700.0), vec2(1440.0, 900.0)] {
-                let at = format!("{language:?} in {window:?}");
-                let ctx = crate::studio::tests::styled();
-                let editing = EditDraft::of(&show, SlideRef { presentation: 0, slide: 0 });
-                let mut state = HomeState { editing, ..HomeState::default() };
-                let mut texts = Vec::new();
-                let mut places = None;
-                with_language(language, || {
-                    for n in 1..=2 {
-                        let raw = RawInput {
-                            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), window)),
-                            time: Some(f64::from(n) * 0.1),
-                            ..RawInput::default()
-                        };
-                        let output = ctx.run_ui(raw, |ui| {
-                            home_ui(ui, &show, &mut state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
-                        });
-                        // Where this frame put the keys, and in which form.
-                        places = ctx
-                            .data(|data| data.get_temp::<([Rect; 5], bool, f32)>(crate::studio::list_keys_drawn_id()));
-                        texts.clear();
-                        output.shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut texts));
-                        output.drop_without_applying_deltas();
-                    }
-                });
-                let names = with_language(language, || {
-                    [t("edit.list.add", "Add"), t("edit.list.duplicate", "Duplicate"), t("edit.list.delete", "Delete")]
-                });
-                // In the left column, under its heading: the keys' own words.
-                let column = Rect::from_min_max(pos2(0.0, 52.0), pos2(crate::studio::LEFT_WIDTH + 12.0, 320.0));
-                let drawn: Vec<Option<&(String, f32, Rect)>> = names
-                    .iter()
-                    .map(|name| texts.iter().find(|(said, _, place)| said == name && column.contains_rect(*place)))
-                    .collect();
-                let (keys, named, across) = places.expect("laid out");
-                // Names only where the three fit at the app's key size with their least padding
-                // (3 either side), measured with this computer's own letters.
-                let mut words = 0.0;
-                let measuring = crate::studio::tests::styled();
-                let measured = measuring.run_ui(RawInput::default(), |ui| {
-                    let font = crate::studio::list_key_font();
-                    words = names.iter().map(|name| crate::studio::widest(ui, &[name], &font)).sum::<f32>();
-                });
-                measured.drop_without_applying_deltas();
-                let room = across - 16.0 - 2.0 * 26.0 - 4.0 * 4.0;
-                assert_eq!(named, words + 18.0 <= room, "{at}: names where they fit: {words} in {room}");
-                assert!(drawn.iter().all(|name| name.is_some() == named), "{at}: all names or none: {drawn:?}");
-                for (_, size, _) in drawn.iter().flatten() {
-                    assert_eq!(*size, 12.5, "{at}: the app's key size, never smaller");
-                }
-                if named {
-                    let (first, last) = (drawn[0].expect("Add").2, drawn[2].expect("Delete").2);
-                    assert!(first.min.x > 10.0 && last.max.x < crate::studio::LEFT_WIDTH, "{at}: inside the column");
-                    assert!(drawn[0].expect("Add").2.max.x < drawn[1].expect("Duplicate").2.min.x, "{at}");
-                    assert!(drawn[1].expect("Duplicate").2.max.x < last.min.x, "{at}");
-                } else {
-                    for key in keys {
-                        assert_eq!(key.size(), vec2(28.0, 28.0), "{at}: a 28-point picture key");
-                    }
-                }
-                assert!(keys[0].min.x > 10.0, "{at}: inside the column: {keys:?}");
-                assert!(keys[4].max.x < 10.0 + crate::studio::LEFT_WIDTH, "{at}: the five fit the column: {keys:?}");
-                for pair in keys.windows(2) {
-                    assert!(pair[0].max.x < pair[1].min.x, "{at}: side by side: {keys:?}");
-                }
-                forms.push((language, named));
-            }
-        }
-        // The form is the same at both window sizes, since the column is as wide in both.
-        for pair in forms.chunks(2) {
-            assert_eq!(pair[0].1, pair[1].1, "{:?}: one form whatever the window", pair[0].0);
-        }
-    }
-
-    /// The list keys' choice of names or pictures comes from the left column's own width, which
-    /// is fixed in points: it is the same at window widths of 1100, 1280 and 1440, and at each
-    /// Interface size it is decided once, the same in every frame, and as the test's own measure
-    /// at that size says. (Letters are measured at the size's pixels, so one size may differ
-    /// from another by a hair; within a size nothing flips.)
-    #[test]
-    fn the_list_keys_choice_holds_as_the_window_is_resized_and_within_an_interface_size() {
-        use crate::i18n::{Language, with_language};
-        use crate::interface_size::{InterfaceSize, home_zoom};
-        let show = three_songs();
-        // One frame's choice and the room it was made for, in a window `window` points big
-        // drawn at `zoom`.
-        let frames = |language: Language, window: egui::Vec2, zoom: f32, count: usize| {
-            let ctx = crate::studio::tests::styled();
-            ctx.set_zoom_factor(zoom);
-            let editing = EditDraft::of(&show, SlideRef { presentation: 0, slide: 0 });
-            let mut state = HomeState { editing, ..HomeState::default() };
-            let mut seen = Vec::new();
-            with_language(language, || {
-                for n in 1..=count {
-                    let raw = RawInput {
-                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), window / zoom)),
-                        time: Some(n as f64 * 0.1),
-                        ..RawInput::default()
-                    };
-                    let output = ctx.run_ui(raw, |ui| {
-                        home_ui(ui, &show, &mut state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
-                    });
-                    output.drop_without_applying_deltas();
-                    let drawn =
-                        ctx.data(|data| data.get_temp::<([Rect; 5], bool, f32)>(crate::studio::list_keys_drawn_id()));
-                    let (_, named, across) = drawn.expect("the keys are drawn");
-                    seen.push((named, across));
-                }
-            });
-            seen
-        };
-        for language in Language::ALL {
-            // Resizing: the column is as wide in points whatever the window, and so is the choice.
-            let sizes = [vec2(1100.0, 700.0), vec2(1280.0, 800.0), vec2(1440.0, 900.0)];
-            let resized: Vec<(bool, f32)> = sizes.iter().map(|window| frames(language, *window, 1.0, 2)[1]).collect();
-            assert!(resized.iter().all(|seen| *seen == resized[0]), "{language:?}: {resized:?}");
-            // Each Interface size, in a window with room for them all: one choice, every frame.
-            let window = vec2(2560.0, 1440.0);
-            for size in InterfaceSize::ALL {
-                let zoom = home_zoom(size, window);
-                let seen = frames(language, window, zoom, 6);
-                assert!(seen.iter().all(|frame| *frame == seen[0]), "{language:?} {size:?}: it flips: {seen:?}");
-                // Under 100% the column falls on whole pixels of a zoom under 1, so its width in
-                // points may differ by up to one of them (202 pixels at 90% are 224.4 points);
-                // at 100% and above it is the same to the point.
-                let pixel = if zoom < 1.0 { 1.0 / zoom } else { 0.0 };
-                assert!(
-                    (seen[0].1 - resized[0].1).abs() <= pixel,
-                    "{language:?} {size:?}: the column's width in points, {} against {}",
-                    seen[0].1,
-                    resized[0].1
-                );
-                // As this size's own letters measure.
-                let names = with_language(language, || {
-                    [t("edit.list.add", "Add"), t("edit.list.duplicate", "Duplicate"), t("edit.list.delete", "Delete")]
-                });
-                let measuring = crate::studio::tests::styled();
-                measuring.set_zoom_factor(zoom);
-                let mut words = 0.0;
-                let measured = measuring.run_ui(RawInput::default(), |ui| {
-                    let font = crate::studio::list_key_font();
-                    words = names.iter().map(|name| crate::studio::widest(ui, &[name], &font)).sum::<f32>();
-                });
-                measured.drop_without_applying_deltas();
-                let room = seen[0].1 - 16.0 - 2.0 * 26.0 - 4.0 * 4.0;
-                assert_eq!(seen[0].0, words + 18.0 <= room, "{language:?} {size:?}: {words} in {room}");
-            }
-        }
-    }
-
     /// The song editor's Objects list is dragged the same way, with no rule about text boxes:
     /// a shape goes between the main language and the translation, one undo step.
     #[test]
@@ -12417,41 +11227,20 @@ mod tests {
     /// size Automatic gives it, as the window's toolkit is given them (a Retina display): in the
     /// window's own points, left to right, with the factor and the pixels to the point it drew at.
     fn columns_in(show: &Show, window: egui::Vec2) -> (Vec<Rect>, f32, f32) {
-        let (columns, zoom, pixels, _) =
-            home_at_size(show, window, crate::interface_size::InterfaceSize::Automatic, 2.0);
-        (columns, zoom, pixels)
-    }
-
-    /// Each piece of text a frame drew, in the layout's points: its words, where, and the room it
-    /// was clipped to.
-    type ClippedWords = Vec<(String, Rect, Rect)>;
-
-    /// As [`columns_in`], at the interface size `size` on a display of `native` pixels a point,
-    /// with each piece of text the frame drew.
-    fn home_at_size(
-        show: &Show,
-        window: egui::Vec2,
-        size: crate::interface_size::InterfaceSize,
-        native: f32,
-    ) -> (Vec<Rect>, f32, f32, ClippedWords) {
-        use crate::interface_size::home_zoom;
-        fn walk(shape: &egui::Shape, clip: Rect, into: &mut Vec<Rect>, texts: &mut ClippedWords) {
+        use crate::interface_size::{InterfaceSize, home_zoom};
+        fn walk(shape: &egui::Shape, into: &mut Vec<Rect>) {
             match shape {
                 egui::Shape::Rect(rect) if rect.fill == crate::studio::PANEL => into.push(rect.rect),
-                egui::Shape::Text(text) => {
-                    texts.push((text.galley.text().to_owned(), text.visual_bounding_rect(), clip));
-                }
-                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, clip, into, texts)),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, into)),
                 _ => {}
             }
         }
-        let zoom = home_zoom(size, window);
+        let zoom = home_zoom(InterfaceSize::Automatic, window);
         let ctx = egui::Context::default();
         crate::studio::apply_style(&ctx);
         ctx.options_mut(|options| options.zoom_factor = zoom);
-        let mut state = HomeState { interface_size: size, ..HomeState::default() };
+        let mut state = HomeState::default();
         let mut panels = Vec::new();
-        let mut texts = Vec::new();
         for frame in 0..3 {
             let mut raw = RawInput {
                 // As egui-winit gives it: the window's size over the factor.
@@ -12459,13 +11248,12 @@ mod tests {
                 time: Some(f64::from(frame) * 0.1),
                 ..RawInput::default()
             };
-            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(native);
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(2.0);
             let output = ctx.run_ui(raw, |ui| {
                 home_ui(ui, show, &mut state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
             });
             panels.clear();
-            texts.clear();
-            output.shapes.iter().for_each(|clipped| walk(&clipped.shape, clipped.clip_rect, &mut panels, &mut texts));
+            output.shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut panels));
             output.drop_without_applying_deltas();
         }
         // The columns run from under the top bar to the foot of the window.
@@ -12479,67 +11267,7 @@ mod tests {
             .collect();
         columns.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
         columns.dedup_by(|a, b| (a.min.x - b.min.x).abs() < 1.0);
-        (columns, zoom, ctx.pixels_per_point(), texts)
-    }
-
-    /// The owner, full screen on the church's Mac mini: "i think its too zoomed". At 80% and 90%
-    /// a 1920 × 1080 window on a display of 1 pixel a point is laid out with more points than it
-    /// has pixels (2400 × 1350 at 80%), and nothing is drawn past its edges: the same three
-    /// columns, the side ones as many points wide as at 100% (so fewer of the window's pixels),
-    /// none over another, and every word inside the window.
-    #[test]
-    fn a_smaller_interface_size_draws_the_home_window_whole_with_more_room() {
-        use crate::interface_size::InterfaceSize;
-        let show = three_songs();
-        let window = egui::vec2(1920.0, 1080.0);
-        let (at_100, zoom, pixels, _) = home_at_size(&show, window, InterfaceSize::Percent(100), 1.0);
-        assert_eq!((zoom, pixels), (1.0, 1.0));
-        assert_eq!(at_100.len(), 3, "the three columns at 100%: {at_100:?}");
-        for (percent, factor) in [(80, 0.8f32), (90, 0.9f32)] {
-            let said = format!("{percent}%");
-            let (columns, zoom, pixels, texts) = home_at_size(&show, window, InterfaceSize::Percent(percent), 1.0);
-            // Drawn at what was chosen: not held back to 100%.
-            assert!((zoom - factor).abs() < 0.001 && (pixels - factor).abs() < 0.001, "{said}: {zoom} {pixels}");
-            let laid_out = window / zoom;
-            assert!(laid_out.x > window.x && laid_out.y > window.y, "{said}: more room, {laid_out:?}");
-            // The three columns, left to right, inside the window and none over another.
-            assert_eq!(columns.len(), 3, "{said}: {columns:?}");
-            for column in &columns {
-                assert!(column.min.x >= -0.5 && column.max.x <= window.x + 0.5, "{said}: {column:?}");
-                assert!(column.min.y >= -0.5 && column.max.y <= window.y + 0.5, "{said}: {column:?}");
-                assert!(column.width() > 0.0 && column.height() > window.y * 0.6, "{said}: {column:?}");
-            }
-            for pair in columns.windows(2) {
-                assert!(pair[0].max.x <= pair[1].min.x + 0.5, "{said}: {:?} runs over {:?}", pair[0], pair[1]);
-            }
-            // The side columns keep their width in points, so they take less of the window than
-            // at 100% (in its pixels, that much smaller), and the middle more.
-            for side in [0, 2] {
-                let points = columns[side].width() / zoom;
-                assert!((points - at_100[side].width()).abs() < 1.0, "{said}: column {side} is {points} points");
-                assert!(columns[side].width() < at_100[side].width() - 1.0, "{said}: column {side}");
-            }
-            assert!(columns[1].width() > at_100[1].width(), "{said}: the middle column");
-            // Every word drawn where it can be seen is inside the window, and inside the room it
-            // was clipped to across (a word cut off at a column's edge would be past it).
-            let screen = Rect::from_min_size(pos2(0.0, 0.0), laid_out);
-            let seen: Vec<&(String, Rect, Rect)> =
-                texts.iter().filter(|(words, rect, clip)| !words.trim().is_empty() && rect.intersects(*clip)).collect();
-            assert!(seen.len() > 10, "{said}: words drawn: {}", seen.len());
-            let mut past = Vec::new();
-            for (words, rect, clip) in seen {
-                let shown = rect.intersect(*clip);
-                let inside = shown.min.x >= screen.min.x - 0.5
-                    && shown.max.x <= screen.max.x + 0.5
-                    && shown.min.y >= screen.min.y - 0.5
-                    && shown.max.y <= screen.max.y + 0.5;
-                let across = rect.min.x >= clip.min.x - 1.0 && rect.max.x <= clip.max.x + 1.0;
-                if !inside || !across {
-                    past.push(format!("\u{201c}{words}\u{201d} at {rect:?}, clipped to {clip:?}"));
-                }
-            }
-            assert!(past.is_empty(), "{said}, the window {screen:?}:\n{}", past.join("\n"));
-        }
+        (columns, zoom, ctx.pixels_per_point())
     }
 
     #[test]
@@ -12911,373 +11639,6 @@ mod tests {
         assert!(state.confirm_delete_songs.is_empty() && state.picked_songs.is_empty());
     }
 
-    /// Three pictures in the bin, the second on screen.
-    fn show_with_three_media() -> Show {
-        let mut show = show(3);
-        for name in ["a.png", "b.png", "c.png"] {
-            show.add_media(sp_model::MediaItem::new(name.into(), name.into()));
-        }
-        show.apply(Command::ShowMedia(1));
-        show
-    }
-
-    /// The media strip's tiles, as one frame draws them.
-    fn media_tiles(show: &Show, state: &mut HomeState) -> Vec<Rect> {
-        frame_with(&egui::Context::default(), show, state, None);
-        state.media_tiles.clone()
-    }
-
-    #[test]
-    fn a_tile_dragged_in_all_media_is_asked_to_move_where_the_line_is() {
-        let show = show_with_three_media();
-        let mut state = HomeState::default();
-        let tiles = media_tiles(&show, &mut state);
-        assert_eq!(tiles.len(), 3);
-        // The third let go over the first's near half: before it.
-        drag_in_grid(&mut state, &show, tiles[2].center(), tiles[0].left_center() + vec2(3.0, 0.0));
-        assert_eq!(state.media_request, Some(MediaRequest::Move(vec![2], 0)));
-        assert!(state.sweep.is_none(), "the drag is over");
-        // The first let go over the second's far half: after it.
-        state.media_request = None;
-        drag_in_grid(&mut state, &show, tiles[0].center(), tiles[1].right_center() - vec2(3.0, 0.0));
-        assert_eq!(state.media_request, Some(MediaRequest::Move(vec![0], 2)));
-        // Dragging never shows anything: the picture on screen is the one it was.
-        assert_eq!(show.live_media(), Some(1));
-    }
-
-    #[test]
-    fn a_mouse_wheel_over_the_strip_scrolls_through_sixty_pictures_to_the_last() {
-        let mut show = show(3);
-        for n in 0..60 {
-            let name = format!("{n}.png");
-            show.add_media(sp_model::MediaItem::new(name.clone(), name.into()));
-        }
-        let ctx = egui::Context::default();
-        let mut state = HomeState::default();
-        let mut clock = 0.0;
-        let mut run = |state: &mut HomeState, events: Vec<Event>| {
-            clock += 0.05;
-            let raw = RawInput { focused: true, time: Some(clock), events, ..input(None) };
-            let output = ctx.run_ui(raw, |ui| {
-                home_ui(ui, &show, state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
-            });
-            output.drop_without_applying_deltas();
-        };
-        run(&mut state, Vec::new());
-        run(&mut state, Vec::new());
-        assert_eq!(state.media_tiles.len(), 60);
-        let window = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
-        let (first, last) = (state.media_tiles[0], state.media_tiles[59]);
-        assert!(!window.contains(last.center()), "the last picture starts out of sight");
-        // A wheel that only turns up and down, with the pointer over the strip.
-        let over = first.center();
-        let wheel = |down: f32| Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            delta: vec2(0.0, -down),
-            modifiers: Modifiers::NONE,
-            phase: egui::TouchPhase::Move,
-            source: egui::MouseWheelSource::Wheel,
-        };
-        run(&mut state, vec![Event::PointerMoved(over)]);
-        // Turned down, the row moves on towards its end, until the last picture is in sight.
-        let mut turns = 0;
-        while !window.contains(state.media_tiles[59].center()) && turns < 400 {
-            run(&mut state, vec![wheel(120.0)]);
-            for _ in 0..4 {
-                run(&mut state, Vec::new());
-            }
-            turns += 1;
-        }
-        let shown_last = state.media_tiles[59];
-        assert!(window.contains(shown_last.center()), "the last picture is reached by the wheel: {shown_last:?}");
-        assert!(state.media_tiles[0].max.x < first.min.x, "and the first has gone off the start");
-        // Turned back up, the row comes back to its start.
-        for _ in 0..400 {
-            run(&mut state, vec![wheel(-120.0)]);
-            for _ in 0..4 {
-                run(&mut state, Vec::new());
-            }
-            if (state.media_tiles[0].min.x - first.min.x).abs() < 0.5 {
-                break;
-            }
-        }
-        assert!((state.media_tiles[0].min.x - first.min.x).abs() < 0.5, "back at the start");
-        // Nothing was shown, picked or moved by scrolling.
-        assert!(state.media_request.is_none() && state.picked_media.is_empty());
-        // Away from the strip the wheel leaves the row alone (it scrolls what is under it).
-        let before = state.media_tiles[0].min.x;
-        run(&mut state, vec![Event::PointerMoved(pos2(640.0, 200.0)), wheel(120.0)]);
-        for _ in 0..4 {
-            run(&mut state, Vec::new());
-        }
-        assert_eq!(state.media_tiles[0].min.x, before);
-    }
-
-    #[test]
-    fn a_tile_held_at_the_strips_end_scrolls_all_media_as_it_does_a_media_playlist() {
-        // Many more pictures than the strip has room for.
-        let mut show = show(3);
-        for n in 0..60 {
-            let name = format!("{n}.png");
-            show.add_media(sp_model::MediaItem::new(name.clone(), name.into()));
-        }
-        let by_hand = |show: &Show| {
-            let mut playlist = crate::media::Playlist::new("Loop".to_owned());
-            playlist.files = show.media().iter().map(|item| item.path.clone()).collect();
-            HomeState {
-                media_playlist_shown: Some(playlist.id),
-                media_playlists: vec![playlist],
-                ..HomeState::default()
-            }
-        };
-        for mut state in [HomeState::default(), by_hand(&show)] {
-            let ctx = egui::Context::default();
-            let mut clock = 0.0;
-            let mut run = |state: &mut HomeState, events: Vec<Event>| {
-                clock += 0.05;
-                let raw = RawInput { focused: true, time: Some(clock), events, ..input(None) };
-                let output = ctx.run_ui(raw, |ui| {
-                    home_ui(ui, &show, state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
-                });
-                output.drop_without_applying_deltas();
-            };
-            run(&mut state, Vec::new());
-            run(&mut state, Vec::new());
-            let from = state.media_tiles[0].center();
-            let press = |pos, pressed| Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: Modifiers::NONE,
-            };
-            run(&mut state, vec![Event::PointerMoved(from)]);
-            run(&mut state, vec![press(from, true)]);
-            run(&mut state, vec![Event::PointerMoved(from + vec2(30.0, 0.0))]);
-            let before = state.media_tiles[1].min.x;
-            // The pointer walks right, resting a few frames at each step, until it is near the
-            // strip's end (wherever this window's layout puts it) and the row starts to move; it
-            // stops if it leaves the strip, where the tile is carried instead.
-            let mut moved = false;
-            let mut x = from.x + 30.0;
-            while x < 1280.0 && !moved {
-                x += 20.0;
-                for _ in 0..3 {
-                    run(&mut state, vec![Event::PointerMoved(pos2(x, from.y))]);
-                }
-                moved = state.media_tiles[1].min.x < before - 1.0;
-                if state.sweep.is_none_or(|sweep| sweep.carried) {
-                    break;
-                }
-            }
-            assert!(
-                moved,
-                "the row scrolls under a tile held at the strip's end (playlist: {})",
-                state.media_playlist_shown.is_some()
-            );
-            assert!(state.media_request.is_none() && !state.media_playlists_changed, "nothing moves before the drop");
-        }
-    }
-
-    #[test]
-    fn a_tile_let_go_on_itself_or_beside_where_it_was_moves_nothing() {
-        let show = show_with_three_media();
-        let mut state = HomeState::default();
-        let tiles = media_tiles(&show, &mut state);
-        for to in [
-            tiles[1].center() + vec2(20.0, 4.0),
-            tiles[1].left_center() + vec2(3.0, 0.0),
-            tiles[0].right_center() - vec2(3.0, 0.0),
-            tiles[2].left_center() + vec2(3.0, 0.0),
-        ] {
-            drag_in_grid(&mut state, &show, tiles[1].center(), to);
-            assert_eq!(state.media_request, None, "let go at {to:?}");
-            assert!(!state.media_playlists_changed);
-        }
-    }
-
-    #[test]
-    fn a_tile_dragged_in_a_media_playlist_moves_in_it_alone_and_not_in_one_that_follows_a_folder() {
-        let show = show_with_three_media();
-        let mut playlist = crate::media::Playlist::new("Loop".to_owned());
-        playlist.files = vec!["c.png".into(), "a.png".into()];
-        let mut state = HomeState {
-            media_playlist_shown: Some(playlist.id),
-            media_playlists: vec![playlist],
-            ..HomeState::default()
-        };
-        let tiles = media_tiles(&show, &mut state);
-        assert_eq!(tiles.len(), 2);
-        drag_in_grid(&mut state, &show, tiles[1].center(), tiles[0].left_center() + vec2(3.0, 0.0));
-        let files = |state: &HomeState| state.media_playlists[0].files.clone();
-        assert_eq!(files(&state), [std::path::PathBuf::from("a.png"), "c.png".into()]);
-        assert!(state.media_playlists_changed);
-        assert_eq!(state.media_request, None, "the bin's own order is left alone");
-        // One that follows a folder keeps the folder's order.
-        state.media_playlists[0].folder = Some("/a".into());
-        state.media_playlists_changed = false;
-        drag_in_grid(&mut state, &show, tiles[1].center(), tiles[0].left_center() + vec2(3.0, 0.0));
-        assert_eq!(files(&state), [std::path::PathBuf::from("a.png"), "c.png".into()]);
-        assert!(!state.media_playlists_changed && state.media_request.is_none());
-    }
-
-    #[test]
-    fn a_move_keeps_the_same_pictures_picked_out_and_asked_about() {
-        let mut state = HomeState {
-            picked_media: vec![0, 2],
-            media_anchor: Some(2),
-            confirm_delete_media: vec![2],
-            ..HomeState::default()
-        };
-        // The third dragged to the front: it is the first now, and the first the second.
-        state.media_moved(&crate::media::moved_order(3, &[2], 0));
-        assert_eq!(state.picked_media, vec![1, 0]);
-        assert_eq!(state.media_anchor, Some(0));
-        assert_eq!(state.confirm_delete_media, vec![0], "Delete still asks about the picture it asked about");
-    }
-
-    #[test]
-    fn a_picture_taken_out_from_elsewhere_leaves_delete_asking_about_the_others_only() {
-        // Delete is asking about the first and the third; the first is taken out meanwhile
-        // (from `sp`, the phone, or a folder followed).
-        let mut state = HomeState {
-            picked_media: vec![0, 2],
-            media_anchor: Some(0),
-            confirm_delete_media: vec![0, 2],
-            ..HomeState::default()
-        };
-        state.media_removed(0);
-        assert_eq!(state.confirm_delete_media, vec![1], "the third, where it is now, and not the one gone");
-        assert_eq!((state.picked_media.clone(), state.media_anchor), (vec![1], None));
-        // Return then deletes that one picture.
-        let (ctx, mut show) = (egui::Context::default(), show_with_three_media());
-        show.remove_media(0);
-        frame_with(&ctx, &show, &mut state, Some(Key::Enter));
-        assert_eq!(state.media_request, Some(MediaRequest::Delete(vec![1])));
-    }
-
-    #[test]
-    fn a_drag_in_the_strip_is_let_go_when_the_bin_changes_under_it() {
-        let show = show_with_three_media();
-        let sweep = Sweep { list: Picking::Media, from: Some(2), start: pos2(0.0, 0.0), keeps: false, carried: true };
-        for change in [0, 1] {
-            let ctx = egui::Context::default();
-            let mut state = HomeState { sweep: Some(sweep), ..HomeState::default() };
-            frame_with(&ctx, &show, &mut state, None);
-            // The third tile is being carried to a slide, by its place.
-            egui::DragAndDrop::set_payload(&ctx, MediaDrag(2));
-            match change {
-                0 => state.media_moved(&crate::media::moved_order(3, &[2], 0)),
-                _ => state.media_removed(0),
-            }
-            assert!(state.sweep.is_none(), "the drag is let go");
-            frame_with(&ctx, &show, &mut state, None);
-            assert!(!egui::DragAndDrop::has_payload_of_type::<MediaDrag>(&ctx), "nothing is carried any more");
-            assert!(state.media_request.is_none() && !state.media_playlists_changed, "and nothing was moved by it");
-        }
-        // A drag in another list is left alone.
-        let mut state = HomeState { sweep: Some(Sweep { list: Picking::Songs, ..sweep }), ..HomeState::default() };
-        state.media_removed(0);
-        assert!(state.sweep.is_some());
-    }
-
-    #[test]
-    fn a_tiles_menu_goes_with_its_picture_and_closes_when_the_picture_leaves_the_bin() {
-        // The same three pictures (the same items), in whatever order asked for.
-        let items: Vec<sp_model::MediaItem> = ["a.png", "b.png", "c.png"]
-            .iter()
-            .map(|name| sp_model::MediaItem::new((*name).into(), (*name).into()))
-            .collect();
-        let bin = |places: &[usize]| {
-            let mut show = show(3);
-            for place in places {
-                show.add_media(items[*place].clone());
-            }
-            show
-        };
-        let show = bin(&[0, 1, 2]);
-        let ctx = egui::Context::default();
-        let mut state = HomeState::default();
-        let mut clock = 0.0;
-        let mut run = |show: &Show, state: &mut HomeState, events: Vec<Event>| {
-            clock += 0.05;
-            let raw = RawInput { focused: true, time: Some(clock), events, ..input(None) };
-            ctx.run_ui(raw, |ui| {
-                home_ui(ui, show, state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
-            })
-        };
-        let menu_open = |output: &egui::FullOutput| crate::studio::tests::place_of(output, "Move Left").is_some();
-        run(&show, &mut state, Vec::new()).drop_without_applying_deltas();
-        // A right-click on the first picture opens its menu.
-        let at = state.media_tiles[0].center();
-        let press = |pressed| Event::PointerButton {
-            pos: at,
-            button: egui::PointerButton::Secondary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        for events in [vec![Event::PointerMoved(at)], vec![press(true)], vec![press(false)]] {
-            run(&show, &mut state, events).drop_without_applying_deltas();
-        }
-        let output = run(&show, &mut state, Vec::new());
-        assert!(menu_open(&output), "the menu is open");
-        output.drop_without_applying_deltas();
-        // The bin put in another order from elsewhere: the menu is still its picture's.
-        let moved = bin(&[2, 1, 0]);
-        let output = run(&moved, &mut state, Vec::new());
-        assert!(menu_open(&output), "it stays with the picture, now the last");
-        output.drop_without_applying_deltas();
-        // The picture taken out of the bin from elsewhere: its menu goes with it, rather than
-        // becoming the menu of the picture that took its place.
-        let without = bin(&[1, 2]);
-        for _ in 0..2 {
-            run(&without, &mut state, Vec::new()).drop_without_applying_deltas();
-        }
-        let output = run(&without, &mut state, Vec::new());
-        assert!(!menu_open(&output), "no menu is left open on another picture");
-        output.drop_without_applying_deltas();
-    }
-
-    #[test]
-    fn move_left_and_move_right_go_one_place_and_are_greyed_at_either_end() {
-        use crate::studio::{media_moves, move_media_one};
-        let show = show_with_three_media();
-        let mut state = HomeState::default();
-        // All Media: the first has no left, the last no right.
-        assert_eq!(media_moves(&show, &state, 0), (None, Some(2)));
-        assert_eq!(media_moves(&show, &state, 1), (Some(0), Some(3)));
-        assert_eq!(media_moves(&show, &state, 2), (Some(1), None));
-        assert!(!move_media_one(&mut state, &show, 0, false) && state.media_request.is_none());
-        assert!(move_media_one(&mut state, &show, 0, true));
-        let asked = state.media_request.take();
-        assert_eq!(asked, Some(MediaRequest::Move(vec![0], 2)));
-        assert_eq!(crate::media::moved_order(3, &[0], 2), [1, 0, 2], "one place right");
-        assert!(move_media_one(&mut state, &show, 2, false));
-        assert_eq!(state.media_request.take(), Some(MediaRequest::Move(vec![2], 1)));
-        assert_eq!(crate::media::moved_order(3, &[2], 1), [0, 2, 1], "one place left");
-        // A media playlist: its own order, and its own ends.
-        let mut playlist = crate::media::Playlist::new("Loop".to_owned());
-        playlist.files = vec!["c.png".into(), "a.png".into()];
-        state.media_playlist_shown = Some(playlist.id);
-        state.media_playlists = vec![playlist];
-        assert_eq!(media_moves(&show, &state, 2), (None, Some(2)));
-        assert_eq!(media_moves(&show, &state, 0), (Some(0), None));
-        assert_eq!(media_moves(&show, &state, 1), (None, None), "not in this playlist");
-        assert!(move_media_one(&mut state, &show, 2, true));
-        assert_eq!(state.media_playlists[0].files, [std::path::PathBuf::from("a.png"), "c.png".into()]);
-        assert!(state.media_playlists_changed && state.media_request.is_none());
-        // One put together by hand has no reason to give; All Media has none either.
-        assert_eq!(crate::studio::media_order_fixed(&state), None);
-        assert_eq!(crate::studio::media_order_fixed(&HomeState::default()), None);
-        // One that follows a folder: both greyed, saying why.
-        state.media_playlists[0].folder = Some("/a".into());
-        assert_eq!(media_moves(&show, &state, 0), (None, None));
-        assert_eq!(media_moves(&show, &state, 2), (None, None));
-        assert_eq!(
-            crate::studio::media_order_fixed(&state),
-            Some("This playlist follows a folder; its order is the folder\u{2019}s.")
-        );
-    }
-
     #[test]
     fn escape_keeps_the_media_picked_out() {
         let (ctx, show) = (egui::Context::default(), show_with_media());
@@ -13466,19 +11827,12 @@ mod tests {
         let output = drawn(&mut state);
         assert!(crate::studio::tests::place_of(&output, "Clear All").is_some());
         output.drop_without_applying_deltas();
-        // A song's slides, nothing picked: the slide's heading.
+        // A song's slides: the inspector's tabs.
         let editing = EditDraft::of(&show, SlideRef { presentation: 0, slide: 0 });
         let mut state = HomeState { editing, ..HomeState::default() };
         let output = drawn(&mut state);
         assert_eq!(state.edit_kind(), Some(EditKind::Slides));
-        at_the_top(&output, t("inspector.heading.slide", "SLIDE"));
-        output.drop_without_applying_deltas();
-        // A box picked: the inspector's tabs, the box's own first.
-        if let Some(draft) = state.editing.as_mut() {
-            draft.selected = draft.slide.objects.first().map(|object| object.id);
-        }
-        let output = drawn(&mut state);
-        at_the_top(&output, t("inspector.tab.animation", "Animation"));
+        at_the_top(&output, "Build");
         output.drop_without_applying_deltas();
         // A theme, nothing picked: its own heading.
         let theme = Theme::builtin();
@@ -13488,13 +11842,13 @@ mod tests {
         assert_eq!(state.edit_kind(), Some(EditKind::Themes));
         at_the_top(&output, t("inspector.heading.theme_slide", "THEME SLIDE"));
         output.drop_without_applying_deltas();
-        // A prop, nothing picked: PROP.
+        // A prop.
         let mut state = HomeState::default();
         state.props.push(crate::props::Prop::new("Logo".to_owned()));
         state.edit_kind_request = Some(EditKind::Props);
         let output = drawn(&mut state);
         assert_eq!(state.edit_kind(), Some(EditKind::Props));
-        at_the_top(&output, t("inspector.heading.prop", "PROP"));
+        at_the_top(&output, "Build");
         output.drop_without_applying_deltas();
         // A stage layout, nothing picked: LAYOUT.
         let mut state = HomeState { edit_kind_request: Some(EditKind::Stage), ..HomeState::default() };
@@ -13666,25 +12020,17 @@ mod tests {
         assert!(state.props_changed);
     }
 
-    /// The five keys over a list stand in order inside the left column, whichever form this
-    /// computer's letters give them; where they have their names, Duplicate is spelt out.
     #[test]
-    fn the_keys_over_a_list_fit_the_left_column_in_order() {
+    fn the_keys_over_a_list_fit_the_left_column_with_duplicate_spelt_out() {
         let ctx = crate::studio::tests::styled();
         let mut state = props_open(&["Logo"], 0);
         let (output, _) = prop_column(&ctx, &mut state, vec![]);
-        let named = crate::studio::tests::place_of(&output, "Duplicate").is_some();
-        let place = |words: &str| {
-            let drawn = crate::studio::tests::place_of(&output, words);
-            assert_eq!(drawn.is_some(), named, "{words}: all names or none");
-            drawn.or_else(|| crate::studio::tests::list_key_place(&ctx, words)).expect(words)
-        };
-        let (add, duplicate, delete) = (place("Add"), place("Duplicate"), place("Delete"));
-        let down = crate::studio::tests::list_key_place(&ctx, "\u{2193}").expect("the last key");
+        let place = |words: &str| crate::studio::tests::place_of(&output, words).expect(words);
+        let (add, duplicate, delete, down) = (place("Add"), place("Duplicate"), place("Delete"), place("\u{2193}"));
         output.drop_without_applying_deltas();
         assert!(add.x < duplicate.x && duplicate.x < delete.x && delete.x < down.x);
         // The column's room is LEFT_WIDTH less 10 either side; the keys stand 8 in from it, the
-        // last no more than 28 wide.
+        // last 26 wide.
         let right = 10.0 + crate::studio::LEFT_WIDTH - 10.0 - 8.0;
         assert!(down.x + 13.0 <= right + 0.5, "the last key ends at {} of {right}", down.x + 13.0);
     }
@@ -13744,19 +12090,9 @@ mod tests {
         assert!(matches!(state.removed.as_slice(), [crate::removed::Removed::StageLayout { at: 0, .. }]));
     }
 
-    /// Where the home window, drawn once more at `time`, puts `words`; or, for one of the Add
-    /// toolbar's keys over the canvas ("Add Text", "Web Page", "NDI Source", "AirPlay"), the
-    /// middle of that key, whether the toolbar shows its names or, where they don't fit, its
-    /// pictures.
+    /// Where the home window, drawn once more at `time`, puts `words` (an object tool over the
+    /// canvas, say).
     fn home_place(ctx: &egui::Context, show: &Show, state: &mut HomeState, words: &str, time: f64) -> egui::Pos2 {
-        use crate::add_bar::Kind;
-        let tool = match words {
-            "Add Text" => Some(Kind::Text),
-            "Web Page" => Some(Kind::Web),
-            "NDI Source" => Some(Kind::Ndi),
-            "AirPlay" => Some(Kind::Mirror),
-            _ => None,
-        };
         let raw = RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
             time: Some(time),
@@ -13765,14 +12101,7 @@ mod tests {
         let output = ctx.run_ui(raw, |ui| {
             home_ui(ui, show, state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
         });
-        let at = match tool {
-            Some(kind) => {
-                let drawn = ctx.data(|data| data.get_temp::<crate::add_bar::Drawn>(crate::add_bar::well_id()));
-                let keys = drawn.map(|drawn| drawn.keys).unwrap_or_default();
-                keys.iter().find(|(have, _)| *have == kind).map(|(_, key)| key.center()).expect(words)
-            }
-            None => crate::studio::tests::place_of(&output, words).expect(words),
-        };
+        let at = crate::studio::tests::place_of(&output, words).expect(words);
         output.drop_without_applying_deltas();
         at
     }
@@ -14072,8 +12401,7 @@ mod tests {
         button: egui::PointerButton,
     ) -> Option<PropListAsk> {
         let (output, _) = prop_column(ctx, state, vec![]);
-        let drawn = crate::studio::tests::place_on_top(&output, words);
-        let at = drawn.or_else(|| crate::studio::tests::list_key_place(ctx, words)).expect(words);
+        let at = crate::studio::tests::place_on_top(&output, words).expect(words);
         output.drop_without_applying_deltas();
         let mut asked = None;
         for events in crate::studio::tests::click_frames(at, button) {
@@ -14283,8 +12611,7 @@ mod tests {
     /// Where the slides' column draws `words`.
     fn slide_column_place(ctx: &egui::Context, show: &Show, state: &mut HomeState, words: &str) -> egui::Pos2 {
         let (output, _) = slide_column(ctx, show, state, vec![]);
-        let drawn = crate::studio::tests::place_of(&output, words);
-        let at = drawn.or_else(|| crate::studio::tests::list_key_place(ctx, words)).expect(words);
+        let at = crate::studio::tests::place_of(&output, words).expect(words);
         output.drop_without_applying_deltas();
         at
     }
@@ -14564,13 +12891,8 @@ mod tests {
         let ctx = crate::studio::tests::styled();
         let (show, mut state) = song_open(&[("Verse 1", 1)], 0);
         let said = hover_words(&ctx, &show, &mut state, Rect::from_min_size(pos2(10.0, 0.0), vec2(300.0, 400.0)));
-        // Each reason is said: alone under a key with its name on it, or after the key's name
-        // where this computer's letters make the keys pictures.
         for why in [one_slide(), crate::studio::at_top(), crate::studio::at_bottom()] {
-            assert!(
-                said.iter().any(|words| words == why || words.ends_with(&format!(": {why}"))),
-                "{why:?} in {said:?}"
-            );
+            assert!(said.contains(why), "{why:?} not said: {said:?}");
         }
         // The Delete key (the slide list's) says why with a cue, as it can't be greyed.
         let mut notices = crate::notices::Notices::default();
@@ -14816,23 +13138,17 @@ mod tests {
         show
     }
 
-    /// What the app does after drawing a frame: carries out its commands, puts a passage just
-    /// looked up into its place (and on screen, if a playlist's passage was clicked), then
-    /// presses Enter if the window asked for it (a verse double-clicked, Show Selected), in the
-    /// order `window_event` in `main.rs` does.
+    /// What the app does after drawing a frame: carries out its commands, and puts a passage
+    /// just looked up into its place (and on screen, if a verse was double-clicked).
     fn as_the_app_does(show: &mut Show, state: &mut HomeState, commands: Vec<Command>) {
         for command in commands {
             show.apply(command);
         }
         if let Some((slot, passage)) = state.bible.pending.take() {
-            let asked = state.bible.asked_slides(slot);
-            crate::place_passage(show, slot, passage, asked);
+            show.replace_presentation(slot, Arc::new(passage));
             if let Some(slide) = state.bible.go_live.take() {
                 show.apply(Command::GoTo(SlideRef { presentation: slot, slide }));
             }
-        }
-        if std::mem::take(&mut state.enter_after) {
-            press_enter(show, state);
         }
         // A song of the song catalog to look at goes into its place; songs put to use are filed
         // (as `catalog_cli` does, under the key the window gave them).
@@ -14897,9 +13213,8 @@ mod tests {
         } else {
             crate::running::Listed::Library
         };
-        let picked_command = state.pick_command(show);
         if let Some(crate::running::Do::Show(command)) = crate::running::enter(&[], listed, state.pick(show)) {
-            show.apply(picked_command.unwrap_or(command));
+            show.apply(command);
         }
     }
 
@@ -14908,8 +13223,9 @@ mod tests {
     fn press_step(show: &mut Show, state: &HomeState, forward: bool) -> Option<String> {
         let picked = state.picked_word(show);
         let showing = show.live().is_some();
+        let command = if forward { Command::Next } else { Command::Previous };
         let decided = if state.bible_open {
-            state.bible_step(show, forward)
+            crate::running::held_for_enter(picked, showing).unwrap_or(crate::running::Do::Show(command))
         } else {
             let here =
                 if show.cursor().is_some() { crate::running::Here::Elsewhere } else { crate::running::Here::Nothing };
@@ -15893,115 +14209,6 @@ mod tests {
         assert_eq!(state.pick(&show), Some(SlideRef { presentation: now, slide: 0 }));
     }
 
-    /// John 3:16-18 looked up in the Bible view, a slide a verse among its chapter's, set to put
-    /// a slide on screen with a double-click (Settings › Keys), Alpha on screen; in `view`.
-    fn looked_up_for_a_double_click(ctx: &egui::Context, view: BibleView) -> (Show, HomeState) {
-        let enter = Event::Key {
-            key: Key::Enter,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        };
-        let mut show = service_with_bible_places();
-        let mut state = HomeState { library_search: Some(("jn 3:16-18".to_owned(), 0)), ..HomeState::default() };
-        state.bible.slots = Some([2, 3]);
-        state.bible.view = view;
-        state.choose_slide_click(crate::key_table::SlideClick::Double);
-        frame_then_app(ctx, &mut show, &mut state, vec![], 0.0);
-        frame_then_app(ctx, &mut show, &mut state, vec![enter], 0.1);
-        for at in 0..12 {
-            frame_then_app(ctx, &mut show, &mut state, vec![], 0.2 + f64::from(at) * 0.005);
-        }
-        (show, state)
-    }
-
-    #[test]
-    fn set_to_a_double_click_a_verse_on_the_page_is_picked_by_a_click_and_put_on_by_a_double_click() {
-        let ctx = egui::Context::default();
-        let (mut show, mut state) = looked_up_for_a_double_click(&ctx, BibleView::Page);
-        let slot = state.bible.slots.map(|slots| slots[state.bible.showing]).unwrap();
-        let alpha = Some(SlideRef { presentation: 0, slide: 0 });
-        // One click on John 3:17, not on screen: picked for Enter, nothing goes on.
-        let commands = click_id(&ctx, &mut show, &mut state, page_verse(17), 0.5);
-        assert!(!goes_on_screen(&commands), "{commands:?}");
-        assert_eq!(show.live(), alpha, "Alpha stays on screen");
-        let seventeen = SlideRef { presentation: slot, slide: 16 };
-        assert_eq!(state.pick(&show), Some(seventeen));
-        assert_eq!(state.pick_scroll, 0, "it is in view: the page stays");
-        // Enter would put it on screen, as for any verse picked.
-        assert_eq!(
-            crate::running::enter(&[], crate::running::Listed::Bible, state.pick(&show)),
-            Some(crate::running::Do::Show(Command::GoTo(seventeen)))
-        );
-        // The second click of a double-click on it: on screen.
-        let commands = click_id(&ctx, &mut show, &mut state, page_verse(17), 0.7);
-        assert_eq!(commands, vec![Command::GoTo(seventeen)]);
-        assert_eq!(show.live(), Some(seventeen));
-        // The passage is on screen now: one click on another of its verses shows it (the page
-        // has followed verse 17 into sight: 16 and 17 are the verses in view).
-        let sixteen = SlideRef { presentation: slot, slide: 15 };
-        let commands = click_id(&ctx, &mut show, &mut state, page_verse(16), 2.0);
-        assert_eq!(commands, vec![Command::GoTo(sixteen)]);
-        assert_eq!(show.live(), Some(sixteen));
-        // Set to one click, a verse goes on with one click again.
-        state.choose_slide_click(crate::key_table::SlideClick::One);
-        let commands = click_id(&ctx, &mut show, &mut state, page_verse(17), 4.0);
-        assert_eq!(commands, vec![Command::GoTo(seventeen)]);
-    }
-
-    #[test]
-    fn set_to_a_double_click_a_slide_of_the_bible_views_passage_is_picked_by_a_click_and_put_on_by_a_double_click() {
-        let ctx = egui::Context::default();
-        let (mut show, mut state) = looked_up_for_a_double_click(&ctx, BibleView::Slides);
-        let slot = state.bible.slots.map(|slots| slots[state.bible.showing]).unwrap();
-        let alpha = Some(SlideRef { presentation: 0, slide: 0 });
-        let second = SlideRef { presentation: slot, slide: state.bible.passage_slides().start + 1 };
-        let at =
-            state.slide_rects.iter().find(|(here, _)| *here == second).map(|(_, rect)| rect.center()).expect("drawn");
-        let button = |pressed| Event::PointerButton {
-            pos: at,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        let mut click = |time: f64| {
-            let mut commands = frame_then_app(&ctx, &mut show, &mut state, vec![Event::PointerMoved(at)], time);
-            commands.extend(frame_then_app(&ctx, &mut show, &mut state, vec![button(true)], time + 0.03));
-            commands.extend(frame_then_app(&ctx, &mut show, &mut state, vec![button(false)], time + 0.06));
-            (commands, show.live(), state.pick(&show))
-        };
-        // One click: picked, nothing on screen.
-        let (commands, live, picked) = click(0.5);
-        assert!(!goes_on_screen(&commands), "{commands:?}");
-        assert_eq!((live, picked), (alpha, Some(second)));
-        // The second click of a double-click on the same slide: on screen.
-        let (commands, live, _) = click(0.6);
-        assert_eq!(commands, vec![Command::GoTo(second)]);
-        assert_eq!(live, Some(second));
-        // A double-click on the slide on screen: its first click is a click in the passage on
-        // screen, as ever; its second asks for nothing.
-        let (commands, _, _) = click(2.0);
-        assert_eq!(commands, vec![Command::GoTo(second)]);
-        let (commands, live, _) = click(2.1);
-        assert!(commands.is_empty(), "{commands:?}");
-        assert_eq!(live, Some(second));
-        // In the passage on screen one click puts another slide on screen.
-        let first = SlideRef { slide: second.slide - 1, ..second };
-        let at =
-            state.slide_rects.iter().find(|(here, _)| *here == first).map(|(_, rect)| rect.center()).expect("drawn");
-        let button = |pressed| Event::PointerButton {
-            pos: at,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        let mut commands = frame_then_app(&ctx, &mut show, &mut state, vec![Event::PointerMoved(at)], 3.0);
-        commands.extend(frame_then_app(&ctx, &mut show, &mut state, vec![button(true)], 3.03));
-        commands.extend(frame_then_app(&ctx, &mut show, &mut state, vec![button(false)], 3.06));
-        assert_eq!(commands, vec![Command::GoTo(first)]);
-    }
-
     #[test]
     fn the_page_draws_only_the_verses_in_view_of_a_long_chapter() {
         let ctx = egui::Context::default();
@@ -16186,7 +14393,7 @@ mod tests {
 
     #[test]
     fn every_books_key_is_short_and_its_own_in_each_language() {
-        for language in ["en", "ru", "uk", "de"] {
+        for language in ["en", "ru", "uk"] {
             let keys: Vec<String> = (0..66).map(|book| crate::bible_page::book_key(book, language)).collect();
             for (book, key) in keys.iter().enumerate() {
                 let places = key.chars().count();
@@ -16202,11 +14409,6 @@ mod tests {
             ["Быт", "3Цар", "Нав", "Пс", "Мф", "Ин"]
         );
         assert_eq!([key(0, "uk"), key(5, "uk"), key(joh, "uk"), key(65, "uk")], ["Бут", "Нав", "Ів", "Об"]);
-
-        assert_eq!(
-            [key(0, "de"), key(6, "de"), key(18, "de"), key(44, "de"), key(51, "de"), key(joh, "de"), key(65, "de")],
-            ["1Mo", "Ri", "Ps", "Röm", "1Th", "Joh", "Offb"]
-        );
     }
 
     #[test]
@@ -16334,9 +14536,7 @@ mod tests {
         let mut fresh = HomeState::default();
         fresh.apply_prefs(&prefs);
         assert_eq!(fresh.bible.read_in.as_deref(), Some("ru"));
-        for (saved, read) in
-            [("auto", None), ("", None), ("fr", None), ("uk", Some("uk")), ("en", Some("en")), ("de", Some("de"))]
-        {
+        for (saved, read) in [("auto", None), ("", None), ("de", None), ("uk", Some("uk")), ("en", Some("en"))] {
             fresh.apply_prefs(&crate::service::Prefs { bible_language: saved.to_owned(), ..Default::default() });
             assert_eq!(fresh.bible.read_in.as_deref(), read, "{saved:?}");
         }
@@ -16390,64 +14590,6 @@ mod tests {
         // A preferences file from before the table: SoftPresenter's style, nothing changed.
         fresh.apply_prefs(&crate::service::Prefs::default());
         assert_eq!(fresh.keys, KeyTable::default());
-    }
-
-    #[test]
-    fn a_second_click_counts_only_on_the_slide_clicked_a_moment_before() {
-        let mut state = HomeState::default();
-        let (one, two) = (egui::Id::unique("one"), egui::Id::unique("two"));
-        assert!(!state.second_click_on(one, 1.0, 0.3), "nothing clicked before");
-        assert!(state.second_click_on(one, 1.2, 0.3), "the same slide a moment before");
-        assert!(!state.second_click_on(two, 1.3, 0.3), "another slide");
-        assert!(!state.second_click_on(one, 1.4, 0.3), "the click before was on another slide");
-        // Clicked long ago: a first click on something else (a gap, a bar) came between.
-        assert!(!state.second_click_on(one, 5.0, 0.3));
-    }
-
-    #[test]
-    fn what_puts_a_slide_on_screen_follows_the_key_layout_until_chosen_and_is_kept_between_starts() {
-        use crate::key_table::{KeyAction, KeyStyle, ShowKey, SlideClick};
-        let mut state = HomeState::default();
-        assert_eq!(state.slide_click(), SlideClick::One, "Standard: one click");
-        state.keys.set_style(KeyStyle::SoftProjector);
-        assert_eq!(state.slide_click(), SlideClick::Double, "Like SoftProjector: a double-click");
-        // Not chosen: nothing is saved, so it goes on following the layout.
-        let saved = state.prefs();
-        assert_eq!(saved.slide_click, "");
-        assert!(!serde_json::to_string(&saved).unwrap().contains("slide_click"));
-        // Chosen: it stays, whatever the layout, and is kept between starts.
-        state.choose_slide_click(SlideClick::One);
-        state.keys.set_style(KeyStyle::SoftPresenter);
-        state.keys.set_style(KeyStyle::SoftProjector);
-        assert_eq!(state.slide_click(), SlideClick::One);
-        let file = serde_json::to_string(&state.prefs()).unwrap();
-        let read: crate::service::Prefs = serde_json::from_str(&file).unwrap();
-        let mut again = HomeState::default();
-        again.apply_prefs(&read);
-        assert_eq!((again.keys.style, again.slide_click()), (KeyStyle::SoftProjector, SlideClick::One));
-        assert_eq!(again.prefs().slide_click, "one");
-        // A file from before the choice, or with a newer copy's word: it follows the layout.
-        let old: crate::service::Prefs = serde_json::from_str(r#"{"keys": {"style": "softprojector"}}"#).unwrap();
-        let mut from_old = HomeState::default();
-        from_old.apply_prefs(&old);
-        assert_eq!(from_old.slide_click(), SlideClick::Double);
-        let newer: crate::service::Prefs = serde_json::from_str(r#"{"columns": 3, "slide_click": "triple"}"#).unwrap();
-        from_old.apply_prefs(&newer);
-        assert_eq!((from_old.columns, from_old.slide_click()), (3, SlideClick::One));
-        // Coming from SoftProjector, as the first-time setup asks: the layout, and a double-click
-        // as its default.
-        let mut setup = HomeState::default();
-        setup.choose_slide_click(SlideClick::One);
-        setup.set_coming_from_softprojector(true);
-        assert_eq!((setup.keys.style, setup.slide_click()), (KeyStyle::SoftProjector, SlideClick::Double));
-        assert_eq!(setup.prefs().slide_click, "", "the layout\u{2019}s default, not a choice");
-        // Asked again: the layout is not set again, so a row changed in it stays.
-        setup.keys.set(ShowKey::Space, KeyAction::Previous);
-        setup.set_coming_from_softprojector(true);
-        assert_eq!(setup.keys.action(ShowKey::Space), KeyAction::Previous);
-        // Not coming from it: Standard, and one click.
-        setup.set_coming_from_softprojector(false);
-        assert_eq!((setup.keys.style, setup.slide_click()), (KeyStyle::SoftPresenter, SlideClick::One));
     }
 
     #[test]
@@ -16685,247 +14827,6 @@ mod tests {
             *time += 0.1;
             frame_events(ctx, show, state, events, *time);
         }
-    }
-
-    #[test]
-    fn the_slide_panels_group_row_says_the_group_and_change_asks_for_another_as_one_undo_step() {
-        // The second slide of Verse 1, nothing picked: the right side is the slide's panel.
-        let (show, mut state) = song_open(&[("Verse 1", 2), ("Chorus", 1)], 1);
-        let (ctx, mut time) = (egui::Context::default(), 0.0);
-        let frame = |state: &mut HomeState, time: f64| {
-            let raw = RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
-                time: Some(time),
-                ..RawInput::default()
-            };
-            let output = ctx.run_ui(raw, |ui| {
-                home_ui(ui, &show, state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
-            });
-            let places = ["Change\u{2026}", "This slide\u{2019}s group", "Bridge", "Verse 1"]
-                .map(|words| crate::studio::tests::place_on_top(&output, words));
-            output.drop_without_applying_deltas();
-            places
-        };
-        let [change, title, ..] = frame(&mut state, time);
-        assert_eq!(state.edited_slide_group.as_ref().map(|(name, _)| name.as_str()), Some("Verse 1"));
-        assert!(title.is_none(), "the groups to choose from are closed until Change\u{2026} is clicked");
-        click_at(&ctx, &show, &mut state, change.expect("Change\u{2026} is on the Group row"), &mut time);
-        time += 0.1;
-        let [_, title, bridge, _] = frame(&mut state, time);
-        assert!(title.is_some(), "the menu says whose group it changes");
-        assert!(state.slide_request.is_none(), "nothing is asked until a group is chosen");
-        click_at(&ctx, &show, &mut state, bridge.expect("Bridge is offered"), &mut time);
-        // Asked of the app as the slide's own Group menu asks it: this slide starts the group.
-        let at = SlideRef { presentation: 0, slide: 1 };
-        assert_eq!(state.slide_request.take(), Some((at, SlideRequest::Group(vec![1], "Bridge".to_owned()))));
-        // What the app does with it: the song as changed, kept for Undo, the step noted in the
-        // Edit view's order (`App::handle_slide_request`, `App::note_song_step`).
-        let song = &show.presentations()[0];
-        let changed = song.with_group_over(&[1], "Bridge").expect("the slide is there");
-        let names: Vec<&str> = changed.groups.iter().map(|group| group.name.as_str()).collect();
-        assert_eq!(names, ["Verse 1", "Bridge", "Chorus"]);
-        assert_eq!(changed.slide(1).map(|(_, slide)| slide.id), song.slide(1).map(|(_, slide)| slide.id));
-        state.edit_steps.push(EditStep::Song);
-        // Undo in the editor takes that step back before any earlier change to the slide.
-        time += 0.1;
-        frame_events(&ctx, &show, &mut state, pressed(Key::Z, Modifiers::COMMAND), time);
-        assert_eq!(state.song_undo, Some(false), "Undo asks the app to put the song's groups back");
-        assert_eq!(state.edit_redo, [EditStep::Song], "and Redo can change the group again");
-    }
-
-    /// The controls that took a click in the frame `ctx` drew last, on the line of `caption`
-    /// (the middle of a row's caption) and right of it, left to right.
-    fn keys_beside(ctx: &egui::Context, caption: egui::Pos2) -> Vec<Rect> {
-        let mut keys = Vec::new();
-        ctx.viewport(|viewport| {
-            for (_, rects) in viewport.prev_pass.widgets.layers() {
-                keys.extend(rects.iter().filter(|widget| widget.sense.senses_click()).map(|widget| widget.rect));
-            }
-        });
-        keys.retain(|key| key.min.x > caption.x + 20.0 && key.y_range().contains(caption.y) && key.height() < 40.0);
-        keys.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
-        keys.dedup();
-        keys
-    }
-
-    #[test]
-    fn a_colour_behind_a_text_box_is_the_drafts_change_and_undo_takes_it_back() {
-        crate::i18n::with_language(crate::i18n::Language::English, || {
-            let (show, mut state) = song_open(&[("Verse 1", 1)], 0);
-            if let Some(draft) = state.editing.as_mut() {
-                let first = draft.slide.objects.first().map(|object| object.id);
-                draft.select_only(first);
-            }
-            let fill = |state: &HomeState| {
-                state.editing.as_ref().and_then(|draft| draft.selected_object()).and_then(|object| object.fill)
-            };
-            let (ctx, mut time) = (egui::Context::default(), 0.0);
-            frame_events(&ctx, &show, &mut state, Vec::new(), time);
-            let caption = home_place(&ctx, &show, &mut state, "BEHIND", time);
-            // None, then white, on the Text tab's Behind row.
-            let keys = keys_beside(&ctx, caption);
-            assert!(keys.len() >= 11, "{keys:?}");
-            assert_eq!(fill(&state), None);
-            click_at(&ctx, &show, &mut state, keys[1].center(), &mut time);
-            assert_eq!(fill(&state), Some(Rgba { r: 255, g: 255, b: 255, a: 160 }), "the box's own fill");
-            assert!(state.editing.as_ref().is_some_and(EditDraft::can_undo), "kept as a step to undo");
-            time += 0.1;
-            frame_events(&ctx, &show, &mut state, pressed(Key::Z, Modifiers::COMMAND), time);
-            assert_eq!(fill(&state), None, "Undo takes the colour away again");
-        });
-    }
-
-    #[test]
-    fn the_text_tab_fits_a_window_of_1100_by_700_without_scrolling_in_every_language() {
-        fn walk(shape: &egui::Shape, words: &str, found: &mut Option<Rect>) {
-            match shape {
-                egui::Shape::Text(text) if text.galley.text() == words => {
-                    *found = Some(Rect::from_min_size(text.pos, text.galley.size()));
-                }
-                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, words, found)),
-                _ => {}
-            }
-        }
-        use crate::i18n::Language;
-        for language in Language::ALL {
-            crate::i18n::with_language(language, || {
-                for select in [false, true] {
-                    let (show, mut state) = song_open(&[("Verse 1", 1)], 0);
-                    if let Some(draft) = state.editing.as_mut() {
-                        let first = draft.slide.objects.first().map(|object| object.id);
-                        draft.select_only(first);
-                        if select {
-                            draft.typing = first;
-                            draft.typing_range = Some((0, 5));
-                        }
-                    }
-                    let ctx = egui::Context::default();
-                    // The key at the tab's foot is drawn whole, inside what the column shows.
-                    let foot = t("inspector.text.copy_style", "Copy style");
-                    let mut seen = None;
-                    for frame in 0..3 {
-                        let raw = RawInput {
-                            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 700.0))),
-                            time: Some(f64::from(frame) * 0.1),
-                            ..RawInput::default()
-                        };
-                        let output = ctx.run_ui(raw, |ui| {
-                            home_ui(ui, &show, &mut state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
-                        });
-                        seen = None;
-                        for clipped in &output.shapes {
-                            let mut found = None;
-                            walk(&clipped.shape, foot, &mut found);
-                            if let Some(words) = found {
-                                seen = Some((words, clipped.clip_rect));
-                            }
-                        }
-                        output.drop_without_applying_deltas();
-                    }
-                    let (words, shown) = seen.unwrap_or_else(|| panic!("{language:?}: {foot} is drawn"));
-                    assert!(
-                        words.max.y <= shown.max.y && words.max.y <= 700.0,
-                        "{language:?}, words selected {select}: the tab's foot at {words:?} is past {shown:?}"
-                    );
-                }
-            });
-        }
-    }
-
-    #[test]
-    fn the_editors_backdrop_is_checkered_until_another_is_chosen_and_is_kept() {
-        use sp_render::EditorBackdrop as Drawn;
-        // Checkered as it comes, and for a preferences file from before there was a choice.
-        assert_eq!(HomeState::default().edit_backdrop, EditBackdrop::Checkered);
-        assert_eq!(EditBackdrop::from_code(""), EditBackdrop::Checkered);
-        for backdrop in EditBackdrop::ALL {
-            assert_eq!(EditBackdrop::from_code(backdrop.code()), backdrop);
-        }
-        crate::i18n::with_language(crate::i18n::Language::English, || {
-            let names = EditBackdrop::ALL.map(EditBackdrop::name);
-            assert_eq!(names, ["Checkered", "As on Screen", "Light", "The Media on Screen"]);
-        });
-        // What is drawn behind the slide: two dark greys in squares; black as on a screen;
-        // the light grey; and for The Media on Screen the media itself over black, or the
-        // checker while no media is on screen.
-        let checker = Drawn::Checker { square: EditBackdrop::SQUARE, colours: EditBackdrop::CHECKER };
-        for media in [false, true] {
-            assert_eq!(EditBackdrop::Checkered.drawn(media), Some(checker));
-            assert_eq!(EditBackdrop::AsOnScreen.drawn(media), None);
-            assert_eq!(
-                EditBackdrop::Light.drawn(media),
-                Some(Drawn::Colour(Rgba { r: 0xb9, g: 0xb9, b: 0xb9, a: 255 }))
-            );
-        }
-        assert_eq!(EditBackdrop::Media.drawn(false), Some(checker));
-        assert_eq!(EditBackdrop::Media.drawn(true), None);
-        // The choice is one of the small things kept between runs.
-        let mut state = HomeState { edit_backdrop: EditBackdrop::Light, ..HomeState::default() };
-        let prefs = state.prefs();
-        assert_eq!(prefs.edit_backdrop, "light");
-        state.edit_backdrop = EditBackdrop::Checkered;
-        state.apply_prefs(&prefs);
-        assert_eq!(state.edit_backdrop, EditBackdrop::Light);
-    }
-
-    #[test]
-    fn the_backdrop_key_beside_grid_opens_four_choices_and_media_is_greyed_with_none_on_screen() {
-        crate::i18n::with_language(crate::i18n::Language::English, || {
-            let (show, mut state) = song_open(&[("Verse 1", 1)], 0);
-            let untouched = state.editing.as_ref().map(|draft| draft.slide.clone());
-            let (ctx, mut time) = (egui::Context::default(), 0.0);
-            frame_events(&ctx, &show, &mut state, Vec::new(), time);
-            let grid = home_place(&ctx, &show, &mut state, "Grid", time);
-            // The key is the 34-wide one on Grid's line, next to it.
-            let mut keys = Vec::new();
-            ctx.viewport(|viewport| {
-                for (_, rects) in viewport.prev_pass.widgets.layers() {
-                    keys.extend(rects.iter().filter(|widget| widget.sense.senses_click()).map(|widget| widget.rect));
-                }
-            });
-            let beside = |key: &Rect| {
-                (key.width() - BACKDROP_KEY).abs() < 0.01
-                    && key.y_range().contains(grid.y)
-                    && (key.center().x - grid.x).abs() < 80.0
-            };
-            let key = keys.into_iter().find(beside);
-            let key = key.expect("the backdrop's key beside Grid");
-            click_at(&ctx, &show, &mut state, key.center(), &mut time);
-            // Its four choices, top to bottom, and why the last can't be chosen.
-            let names = ["Checkered", "As on Screen", "Light", "The Media on Screen", "No media is on screen"];
-            let places = names.map(|words| home_place(&ctx, &show, &mut state, words, time));
-            for pair in places.windows(2) {
-                assert!(pair[0].y < pair[1].y, "{places:?}");
-            }
-            // The Media on Screen takes no click while no media is on screen.
-            click_at(&ctx, &show, &mut state, places[3], &mut time);
-            assert_eq!(state.edit_backdrop, EditBackdrop::Checkered);
-            // Light does. (A click anywhere in the menu closes it, so it is opened again.)
-            let raw = RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
-                time: Some(time),
-                ..RawInput::default()
-            };
-            let output = ctx.run_ui(raw, |ui| {
-                home_ui(ui, &show, &mut state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
-            });
-            let open = crate::studio::tests::place_of(&output, "Light").is_some();
-            output.drop_without_applying_deltas();
-            if !open {
-                click_at(&ctx, &show, &mut state, key.center(), &mut time);
-            }
-            let light = home_place(&ctx, &show, &mut state, "Light", time);
-            click_at(&ctx, &show, &mut state, light, &mut time);
-            assert_eq!(state.edit_backdrop, EditBackdrop::Light);
-            // With media on screen, the last choice can be taken.
-            state.media_on_screen = true;
-            click_at(&ctx, &show, &mut state, key.center(), &mut time);
-            let media = home_place(&ctx, &show, &mut state, "The Media on Screen", time);
-            click_at(&ctx, &show, &mut state, media, &mut time);
-            assert_eq!(state.edit_backdrop, EditBackdrop::Media);
-            // The slide being edited is as it was: the backdrop is the editor's view only.
-            assert_eq!(state.editing.map(|draft| draft.slide), untouched);
-        });
     }
 
     #[test]
@@ -18695,202 +16596,6 @@ mod tests {
         assert_eq!(output_label(&screens[2].output, &[]), "Gone   (disconnected)");
     }
 
-    /// Each piece of words a frame drew: its text, where, and how many lines it took.
-    fn words_with_lines(output: &egui::FullOutput) -> Vec<(String, Rect, usize)> {
-        fn walk(shape: &egui::Shape, into: &mut Vec<(String, Rect, usize)>) {
-            match shape {
-                egui::Shape::Text(text) => into.push((
-                    text.galley.text().to_owned(),
-                    text.galley.rect.translate(text.pos.to_vec2()),
-                    text.galley.rows.len(),
-                )),
-                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, into)),
-                _ => {}
-            }
-        }
-        let mut into = Vec::new();
-        output.shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut into));
-        into
-    }
-
-    /// Draws the Screens window `width` points wide, two frames (the second with every size
-    /// known), the frames after it with each of `steps`' events, and gives what the last drew.
-    fn screens_window(
-        ctx: &egui::Context,
-        state: &mut HomeState,
-        width: f32,
-        steps: Vec<Vec<Event>>,
-    ) -> Vec<(String, Rect, usize)> {
-        let mut words = Vec::new();
-        for events in [Vec::new(), Vec::new()].into_iter().chain(steps) {
-            let raw = RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 1400.0))),
-                events,
-                ..RawInput::default()
-            };
-            let output = ctx.run_ui(raw, |ui| {
-                screens_ui(ui, state, true);
-            });
-            words = words_with_lines(&output);
-            output.drop_without_applying_deltas();
-        }
-        words
-    }
-
-    /// A stream screen and the room's, and VoxLive connected with one screen (a fake: its
-    /// address is never opened).
-    fn with_voxlive() -> HomeState {
-        let mut state = HomeState {
-            settings_open: true,
-            screens: vec![
-                Screen::new("Room".to_owned(), Output::Window),
-                Screen::new("Stream".to_owned(), Output::Ndi("Church".to_owned())),
-                Screen::stage("Stage".to_owned(), Output::Window),
-            ],
-            ..HomeState::default()
-        };
-        state.voxlive.screens = vec![crate::voxlive::Screen {
-            id: "abc2345".to_owned(),
-            name: "Spanish".to_owned(),
-            url: "https://voxlive.app/listen/grace/screen/abc2345".to_owned(),
-            ..Default::default()
-        }];
-        state
-    }
-
-    #[test]
-    fn a_screens_voxlive_captions_switch_shows_only_with_voxlive_screens_and_never_on_a_stage_screen() {
-        crate::i18n::with_language(crate::i18n::Language::English, || {
-            let ctx = crate::studio::tests::styled();
-            let shown = |words: &[(String, Rect, usize)]| words.iter().any(|(text, ..)| text == "VoxLive captions");
-            let mut state = with_voxlive();
-            state.screen_selected = 1;
-            let words = screens_window(&ctx, &mut state, 1100.0, Vec::new());
-            assert!(shown(&words), "an audience screen, with VoxLive's screens");
-            let on = "On: this screen shows the captions while VoxLive is live.";
-            assert!(words.iter().any(|(text, ..)| text == on), "what it does now");
-            state.screen_selected = 2;
-            assert!(!shown(&screens_window(&ctx, &mut state, 1100.0, Vec::new())), "a stage screen");
-            state.screen_selected = 1;
-            state.voxlive.screens.clear();
-            assert!(!shown(&screens_window(&ctx, &mut state, 1100.0, Vec::new())), "VoxLive not connected");
-            assert!(!state.screens_changed, "looking changes nothing");
-        });
-    }
-
-    #[test]
-    fn a_click_on_a_screens_voxlive_captions_key_switches_them_off_and_on() {
-        crate::i18n::with_language(crate::i18n::Language::English, || {
-            let ctx = crate::studio::tests::styled();
-            let mut state = with_voxlive();
-            state.screen_selected = 1;
-            let key_of = |words: &[(String, Rect, usize)], word: &str| {
-                let label = words.iter().find(|(text, ..)| text == "VoxLive captions").expect("the switch").1;
-                words
-                    .iter()
-                    .filter(|(text, rect, _)| text == word && rect.left() > label.right())
-                    .min_by(|a, b| {
-                        (a.1.center().y - label.center().y).abs().total_cmp(&(b.1.center().y - label.center().y).abs())
-                    })
-                    .map(|(_, rect, _)| rect.center())
-                    .expect("its key")
-            };
-            let click = |at: egui::Pos2| {
-                let press = |pressed| Event::PointerButton {
-                    pos: at,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: Modifiers::NONE,
-                };
-                vec![vec![Event::PointerMoved(at)], vec![press(true)], vec![press(false)], Vec::new()]
-            };
-            let words = screens_window(&ctx, &mut state, 1100.0, Vec::new());
-            let words = screens_window(&ctx, &mut state, 1100.0, click(key_of(&words, "On")));
-            assert!(!state.screens[1].look.voxlive && state.screens_changed, "switched off, and saved");
-            assert!(state.screens[0].look.voxlive && state.screens[2].look.voxlive, "that screen alone");
-            let off = "Off: while captions are live elsewhere, this screen shows nothing in place of the slide.";
-            assert!(words.iter().any(|(text, ..)| text == off), "it says what it does now");
-            state.screens_changed = false;
-            let words = screens_window(&ctx, &mut state, 1100.0, click(key_of(&words, "Off")));
-            assert!(state.screens[1].look.voxlive && state.screens_changed, "and on again");
-            assert!(words.iter().any(|(text, ..)| text.starts_with("On: ")));
-        });
-    }
-
-    #[test]
-    fn switching_a_screens_voxlive_captions_moves_nothing_and_says_it_in_one_line_at_1100_in_every_language() {
-        use crate::i18n::Language;
-        for language in Language::ALL {
-            crate::i18n::with_language(language, || {
-                let colour = t("screens.look.colour", "Colour");
-                let sentences = [voxlive_words(true), voxlive_words(false)];
-                for (width, scale) in [(1100.0, 1.0), (1100.0, 2.0), (780.0, 1.0), (640.0, 1.0)] {
-                    let said = format!("{language:?} at {width} wide, {scale}x");
-                    let ctx = crate::studio::tests::styled();
-                    ctx.set_pixels_per_point(scale);
-                    let mut below = Vec::new();
-                    for on in [true, false] {
-                        let mut state = with_voxlive();
-                        state.screen_selected = 1;
-                        state.screens[1].look.voxlive = on;
-                        let words = screens_window(&ctx, &mut state, width, Vec::new());
-                        let (_, sentence, lines) = words
-                            .iter()
-                            .find(|(text, ..)| text == sentences[usize::from(!on)])
-                            .unwrap_or_else(|| panic!("{said}: the sentence isn't drawn"))
-                            .clone();
-                        let (_, place, _) = words
-                            .iter()
-                            .find(|(text, ..)| text == colour)
-                            .unwrap_or_else(|| panic!("{said}: Colour isn't drawn"));
-                        assert!(place.top() >= sentence.bottom(), "{said}: Colour is below the sentence");
-                        below.push(place.top());
-                        if width >= 1100.0 {
-                            assert_eq!(lines, 1, "{said}: {:?} takes {lines} lines", sentences[usize::from(!on)]);
-                        }
-                    }
-                    assert_eq!(below[0], below[1], "{said}: switching moves what is below it");
-                }
-            });
-        }
-    }
-
-    #[test]
-    fn a_screen_sent_over_ndi_without_ndi_has_the_key_that_opens_the_install_window() {
-        crate::i18n::with_language(crate::i18n::Language::English, || {
-            let ctx = egui::Context::default();
-            let data = std::env::temp_dir().join(format!("softpresenter-screens-ndi-{}", std::process::id()));
-            let mut state = HomeState {
-                settings_open: true,
-                screens: vec![Screen::new("Stream".to_owned(), Output::Ndi("Main".to_owned()))],
-                ndi_available: false,
-                ndi_download: crate::ndi_download::NdiDownload::in_folder(data),
-                ..HomeState::default()
-            };
-            let mut draw = |ui: &mut egui::Ui| {
-                screens_ui(ui, &mut state, true);
-            };
-            let words = crate::ndi_download::testing::drawn(&ctx, Vec::new(), &mut draw);
-            assert!(
-                words.iter().any(|(text, _)| text.contains("so this screen can\u{2019}t be sent yet.")),
-                "{words:?}"
-            );
-            assert!(crate::ndi_download::testing::click(&ctx, "Install NDI\u{2026}", &mut draw), "the key is drawn");
-            // The same window, over the Screens window, at its first step.
-            let words = crate::ndi_download::testing::drawn(&ctx, Vec::new(), &mut draw);
-            assert!(words.iter().any(|(text, _)| text.contains("NDI sends video over your network")), "{words:?}");
-            assert_eq!(state.ndi_download.shown_in(), Some(crate::ndi_download::Place::Screens));
-            // With NDI here, the line and its key are gone.
-            state.ndi_download.cancel();
-            state.ndi_available = true;
-            let mut draw = |ui: &mut egui::Ui| {
-                screens_ui(ui, &mut state, true);
-            };
-            let words = crate::ndi_download::testing::drawn(&ctx, Vec::new(), &mut draw);
-            assert!(!words.iter().any(|(text, _)| text.contains("Install NDI")), "{words:?}");
-        });
-    }
-
     #[test]
     fn every_question_about_what_undo_cant_bring_back_says_so() {
         assert_eq!(cant_undo(""), "This can\u{2019}t be undone.");
@@ -19110,9 +16815,9 @@ mod tests {
         assert!(crate::studio::tests::place_of(&drawn, &line).is_some(), "About says the version");
         assert!(crate::studio::tests::place_of(&drawn, "Not checked yet").is_some(), "and that updates weren't");
         drawn.drop_without_applying_deltas();
-        // Its Check Now does what the Mac's Check for Updates… does: on Windows and Linux,
+        // Its Check for updates does what the Mac's Check for Updates… does: on Windows and Linux,
         // which have no menu bar, it is the way to check.
-        assert!(click_word(&ctx, &mut about, "Check Now", &settings));
+        assert!(click_word(&ctx, &mut about, "Check for updates", &settings));
         assert_eq!(about.menu_asked.take(), Some(Action::CheckForUpdates));
         // Settings > Screens: Identify, and the test patterns one at a time, and Off.
         let mut state = HomeState { preferences_open: true, preferences_pane: Pane::Screens, ..HomeState::default() };
@@ -19284,49 +16989,6 @@ mod tests {
         assert_eq!(drawn.iter().any(|words| words == "F5"), crate::keys::f_keys());
         assert!(!drawn.iter().any(|words| words.contains(crate::keys::BUTTON_ONLY)), "the list of keys says that");
         assert!(drawn.iter().any(|words| words.contains("what Undo brings back goes at once")));
-    }
-
-    #[test]
-    fn a_panel_left_open_in_the_editor_does_not_take_escape_in_the_service_view() {
-        use crate::studio::tests::key;
-        let ctx = egui::Context::default();
-        // The editor with Lines open over the Text tab's rows.
-        let (show, mut state) = song_open(&[("Verse 1", 1)], 0);
-        if let Some(draft) = state.editing.as_mut() {
-            let first = draft.slide.objects.first().map(|object| object.id);
-            draft.select_only(first);
-            state.inspector.panel_for = (crate::inspector::InspectorTab::Own, draft.selection());
-        }
-        state.inspector.panel = Some(crate::inspector::Panel::Lines);
-        frame_events(&ctx, &show, &mut state, vec![], 0.0);
-        assert_eq!(state.inspector.panel, Some(crate::inspector::Panel::Lines), "open while the editor is");
-        assert!(state.escape_taken_above(&ctx), "there, Escape is the panel's");
-        // The editor is left without the inspector being drawn again (as Show in the toolbar,
-        // Go to the Slide on Screen, a command or an import ending leave it), and the playlist
-        // chooser is opened: Escape puts the chooser away.
-        state.editing = None;
-        assert!(!state.escape_taken_above(&ctx), "a panel with no editor takes no Escape");
-        state.playlist_open = true;
-        state.chooser_open = true;
-        frame_events(&ctx, &show, &mut state, vec![], 0.1);
-        assert_eq!(state.inspector.panel, None, "the panel went with the editor");
-        frame_events(&ctx, &show, &mut state, vec![key(Key::Escape)], 0.2);
-        assert!(!state.chooser_open, "Escape puts the chooser away");
-    }
-
-    #[test]
-    fn a_group_changed_in_the_editor_with_live_edit_off_leaves_the_screens_alone() {
-        let group = SlideRequest::Group(vec![1], "Bridge".to_owned());
-        // In the editor with Live Edit off: the screens keep what they show, so the words
-        // changed in the editor and not yet shown stay back.
-        assert!(!slide_request_redraws_screens(&group, true, false));
-        // With Live Edit on, and from a slide's menu in the Service view, as before.
-        assert!(slide_request_redraws_screens(&group, true, true));
-        assert!(slide_request_redraws_screens(&group, false, false));
-        // Every other change to a song's slides draws them again, as before.
-        for other in [SlideRequest::DeleteMany(vec![1]), SlideRequest::Edit(Vec::new())] {
-            assert!(slide_request_redraws_screens(&other, true, false), "{other:?}");
-        }
     }
 
     #[test]
@@ -19845,95 +17507,5 @@ mod tests {
         let (_, asked) = frame(&ctx, &show, None);
         assert!(asked > 0, "visible thumbnails should be requested");
         assert!(asked < 80, "asked for {asked} thumbnails of 400");
-    }
-
-    #[test]
-    fn the_group_menu_names_the_parts_in_the_language_set_and_each_has_its_key_and_colour() {
-        use crate::i18n::{Language, with_language};
-        // Every language the app speaks (German too, once it has its words): each name the menu
-        // offers is the part its English is, with the same key and colour.
-        for language in Language::ALL {
-            let names: Vec<&str> = with_language(language, || group_names().collect());
-            assert_eq!(names.len(), GROUP_NAMES.len());
-            for ((_, english), name) in GROUP_NAMES.iter().zip(&names) {
-                assert!(sp_model::same_part(name, english), "{language:?}: {name} is the part {english} is");
-                // The same kind for Chorus after each verse: a verse, a chorus, a pre-chorus or other.
-                assert_eq!(sp_model::part_of(name), sp_model::part_of(english), "{language:?}: {name}");
-                assert_eq!(sp_model::key_for_group(name), sp_model::key_for_group(english), "{language:?}: {name}");
-                assert_eq!(sp_model::group_color(name), sp_model::group_color(english), "{language:?}: {name}");
-            }
-            let mut distinct = names.clone();
-            distinct.sort_unstable();
-            distinct.dedup();
-            assert_eq!(distinct.len(), names.len(), "{language:?} names two parts the same: {names:?}");
-            // A new song with no words starts with the first verse, in the same language.
-            assert_eq!(with_language(language, first_group_name), names[0]);
-        }
-        let in_language = |language| with_language(language, || group_names().collect::<Vec<_>>());
-        assert_eq!(in_language(Language::English), GROUP_NAMES.map(|(_, english)| english), "English is as it was");
-        assert_eq!(
-            in_language(Language::Russian),
-            [
-                "Куплет 1",
-                "Куплет 2",
-                "Куплет 3",
-                "Куплет 4",
-                "Куплет 5",
-                "Куплет 6",
-                "Припев",
-                "Припев 2",
-                "Припев 3",
-                "Припев 4",
-                "Мост",
-                "Мост 2",
-                "Мост 3",
-                "Предприпев",
-                "Тег",
-                "Вступление",
-                "Окончание",
-                "Кода",
-                "Проигрыш",
-            ]
-        );
-        let ukrainian = in_language(Language::Ukrainian);
-        assert_eq!(
-            [ukrainian[0], ukrainian[6], ukrainian[10], ukrainian[13], ukrainian[18]],
-            ["Куплет 1", "Приспів", "Міст", "Передприспів", "Програш"]
-        );
-        let spanish = in_language(Language::Spanish);
-        assert_eq!(
-            [spanish[0], spanish[6], spanish[10], spanish[13], spanish[16], spanish[17], spanish[18]],
-            ["Estrofa 1", "Coro", "Puente", "Precoro", "Final", "Coda", "Interludio"]
-        );
-        // The Group menu's key on «Куплет 2»: S, as for "Verse 2".
-        assert_eq!(sp_model::key_for_group(ukrainian[1]), Some('S'));
-        // The New Song sheet's example names its parts as the menu does, in each language.
-        let example = "[Verse 1]\nThe first slide's lines\n\nThe next slide\n\n[Chorus]\n\u{2026}";
-        let examples = crate::i18n::every_wording(("dialogs.new_song.words.example", example));
-        for (language, shown) in Language::ALL.into_iter().zip(examples) {
-            let song = parse_song_text("Example", shown);
-            let parts: Vec<&str> = song.groups.iter().map(|group| group.name.as_str()).collect();
-            let menu = with_language(language, || group_names().collect::<Vec<_>>());
-            assert_eq!(parts, [menu[0], menu[6]], "{language:?}");
-        }
-    }
-
-    #[test]
-    fn a_group_named_in_another_language_keeps_its_name() {
-        use crate::i18n::{Language, with_language};
-        // A song you already have, named in English and in Russian: shown in Ukrainian, nothing
-        // in it is renamed, and the Group menu ticks the part each slide is in.
-        let song = parse_song_text("Song", "[Verse 1]\nOne\n\n[Припев]\nTwo\n\n[Pre-chorus]\nThree\n");
-        let names = with_language(Language::Ukrainian, || group_names().collect::<Vec<_>>());
-        let ticked =
-            |group: &str| names.iter().filter(|name| sp_model::same_part(group, name)).copied().collect::<Vec<_>>();
-        assert_eq!(ticked("Verse 1"), ["Куплет 1"]);
-        assert_eq!(ticked("Припев"), ["Приспів"]);
-        assert_eq!(ticked("Pre-chorus"), ["Передприспів"]);
-        assert_eq!(ticked("Sermon"), Vec::<&str>::new(), "a group of its own name ticks nothing");
-        assert_eq!(
-            song.groups.iter().map(|group| group.name.as_str()).collect::<Vec<_>>(),
-            ["Verse 1", "Припев", "Pre-chorus"]
-        );
     }
 }

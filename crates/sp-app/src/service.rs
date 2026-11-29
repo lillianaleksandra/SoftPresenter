@@ -884,11 +884,6 @@ pub struct Prefs {
     /// True once the setup a fresh install starts with has been seen.
     #[serde(default)]
     pub setup_done: bool,
-    /// The languages the church shows, as the setup's Languages step was answered (`ru`, `en`),
-    /// the one on top first. Empty until it is answered: the songbooks and Bibles recommended
-    /// then follow the app's and the computer's languages, as before there was such a step.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub church_languages: Vec<String>,
     /// True when the Bible page's book, chapter and verse lists were put away.
     #[serde(default)]
     pub bible_lists_hidden: bool,
@@ -916,26 +911,13 @@ pub struct Prefs {
     /// True when each button's key is written beside it (Help › Show Keys on Buttons).
     #[serde(default)]
     pub keys_on_buttons: bool,
-    /// True when Quick Help is on: each control says what it does under the pointer (the top
-    /// bar's ? key). Off on a new install.
-    #[serde(default)]
-    pub quick_help: bool,
     /// What each key that runs the show does (Settings › Keys): the style, and the keys changed
     /// from it. A file from before the table: SoftPresenter's style, nothing changed.
     #[serde(default)]
     pub keys: crate::key_table::KeyTable,
-    /// What puts a slide on screen with the pointer (Settings › Keys' Show a slide with): `one`
-    /// or `double`; empty (the default, and a file from before the choice) until the person
-    /// chooses, when it follows the key layout (`KeyStyle::slide_click`). Saved only once chosen.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub slide_click: String,
     /// True when Settings › Screens adds a technical line to every screen's card (Details).
     #[serde(default)]
     pub screens_details: bool,
-    /// What the Edit view draws behind the slide being edited: `checkered` (the default),
-    /// `screen`, `light` or `media`.
-    #[serde(default)]
-    pub edit_backdrop: String,
     /// The language of the app's own words: `auto` (the computer's, the default), or `en`, `es`,
     /// `ru` or `uk`.
     #[serde(default)]
@@ -944,7 +926,7 @@ pub struct Prefs {
     #[serde(default)]
     pub import_as: std::collections::BTreeMap<String, String>,
     /// How large the operator's windows draw everything: `auto` (larger in a big window, the
-    /// default), or a percentage: `80`, `90`, `100`, `125`, `150` or `175`.
+    /// default), or a percentage: `100`, `125`, `150` or `175`.
     #[serde(default)]
     pub interface_size: String,
 }
@@ -1001,7 +983,6 @@ impl Default for Prefs {
             end_mark: false,
             start_with: StartWith::Nothing,
             setup_done: false,
-            church_languages: Vec::new(),
             bible_lists_hidden: false,
             bible_rows_open: false,
             bible_view: String::new(),
@@ -1010,11 +991,8 @@ impl Default for Prefs {
             playlist_in_front: false,
             song_order: "listed".to_owned(),
             keys_on_buttons: false,
-            quick_help: false,
             keys: crate::key_table::KeyTable::default(),
-            slide_click: String::new(),
             screens_details: false,
-            edit_backdrop: String::new(),
             language: String::new(),
             import_as: std::collections::BTreeMap::new(),
             interface_size: String::new(),

@@ -3,9 +3,8 @@
 //!
 //! Nothing here puts anything on screen but a click on a verse on the page that has a slide (any
 //! verse of the chapter, with a slide a verse; the passage, made into one slide), as a click on
-//! the slide does, and a verse double-clicked in the left column, which goes on screen as Enter
-//! puts a verse picked on. A book, chapter or verse clicked once in the left column, or a verse on
-//! the page with no slide, is looked up and its first verse picked, for Enter.
+//! the slide does. A book, chapter or verse clicked in the left column, or a verse on the page
+//! with no slide, is looked up and its first verse picked, for Enter.
 
 use std::sync::Arc;
 
@@ -18,7 +17,6 @@ use crate::bible::list_row_id;
 use crate::home::{BiblePage, BibleSide, BookPicker, HomeState};
 use crate::i18n::{t, tf, tk, tn};
 use crate::icons::Icon;
-use crate::quick_help::Hint;
 use crate::studio::{
     BUTTON, BUTTON_HOVER, CARD, Column, Flat, HOVER, LEFT_WIDTH, ROW_HOVER, SELECTED, TALLY, TEXT, TEXT_DIM,
     TEXT_FAINT, cap, column_frame, column_outer, column_panel, even_switch, fixed, fixed_semibold, flat_button,
@@ -33,33 +31,23 @@ pub enum Choice {
     /// A chapter of the book open.
     Chapter(u16),
     /// A verse of the chapter open: that verse alone, or with Shift the passage from the verse
-    /// clicked before; a double-click puts the verse on screen (see [`choose`]).
+    /// clicked before; a double-click takes the whole chapter with the verse picked.
     Verse { verse: u16, shift: bool, double: bool },
 }
 
 /// Looks up what was chosen, numbered as the page is read (the keypad, the lists and the page
-/// number chapters and verses as the page's Bible does; see `BiblePage::page_bible`). When a
-/// passage was made, returns the slide to pick for Enter (the passage's first verse) and whether
-/// it is to go on screen now, as Enter would put it on: only for a verse double-clicked.
-///
-/// A book or chapter is the whole chapter; a verse is that verse alone (its slides its chapter's,
-/// with a slide a verse, so Space goes on to the next verse; see `bible::page_deck`). A verse
-/// double-clicked is looked up exactly as one click looks it up, then shown as Enter shows the
-/// verse picked: one click and Enter, whatever the numberings or the Options, named as one click
-/// names it (the title, History and Add), and with one click's message when there is no such
-/// verse. A double-click counts only as the second click on the same verse (the one a Shift-click
-/// would run from): the keys may have moved under the pointer between the two clicks (the column
-/// still scrolling), so a double-click whose first click picked another verse, or none, only
-/// picks this one. Nothing goes on screen here: the caller picks the slide, and asks the app for
-/// Enter (`HomeState::enter_after`) when it is to go on.
-pub fn choose(page: &mut BiblePage, choice: Choice, live: Option<usize>) -> Option<(usize, bool)> {
+/// number chapters and verses as the page's Bible does; see `BiblePage::page_bible`), and
+/// returns the slide to pick for Enter when a passage was made: the passage's first verse, or the
+/// verse double-clicked. A book or chapter is the whole chapter; a verse is that verse alone (its
+/// slides its chapter's, with a slide a verse). Nothing goes on screen.
+pub fn choose(page: &mut BiblePage, choice: Choice, live: Option<usize>) -> Option<usize> {
     let lead = page.lead().and_then(|lead| page.shelf.get(lead).ok())?;
     let book = match choice {
         Choice::Book(book) => book,
         _ => page.list_book,
     };
     let bible = page.page_bible_for(book).unwrap_or_else(|| lead.clone());
-    let mut show_it = false;
+    let mut double_clicked = None;
     let reference = match choice {
         Choice::Book(book) => {
             page.list_book = book;
@@ -75,23 +63,27 @@ pub fn choose(page: &mut BiblePage, choice: Choice, live: Option<usize>) -> Opti
         Choice::Verse { verse, shift, double } => {
             let (book, chapter) = (page.list_book, page.list_chapter);
             let place = |verse| VerseRef { book, chapter, verse };
-            show_it = double && page.list_from == Some(verse);
-            let shift = shift && !double;
-            let from = page.list_from.filter(|_| shift);
-            if !shift {
-                page.list_from = Some(verse);
-            }
-            match from {
-                Some(from) => bible.label(place(from.min(verse)), place(from.max(verse))),
-                None => bible.label(place(verse), place(verse)),
+            if double {
+                double_clicked = Some(sp_bible::convert(place(verse), bible.info.numbering, lead.info.numbering));
+                crate::bible::in_its_chapter(&bible, place(verse)).0
+            } else {
+                let from = page.list_from.filter(|_| shift);
+                if !shift {
+                    page.list_from = Some(verse);
+                }
+                match from {
+                    Some(from) => bible.label(place(from.min(verse)), place(from.max(verse))),
+                    None => bible.label(place(verse), place(verse)),
+                }
             }
         }
     };
     // A search's verses listed give way to the passage.
     page.found.clear();
     page.open_read(reference, bible.info.numbering, live);
-    page.pending.as_ref()?;
-    Some((page.passage_slides().start, show_it))
+    page.pending
+        .is_some()
+        .then(|| double_clicked.and_then(|verse| page.slide_of(verse)).unwrap_or(page.passage_slides().start))
 }
 
 /// The passage now shown, as the first translation reads it.
@@ -152,30 +144,28 @@ pub fn left_column(ui: &mut egui::Ui, show: &Show, state: &mut HomeState) {
         }
         let hide = Rect::from_min_size(pos2(bar.max.x - hide_width, bar.center().y - 12.0), vec2(hide_width, 24.0));
         if flat_button(ui, hide, list_row_id("hide"), hide_words, hide_font, Flat::Plain, true)
-            .hint(t("biblepage.hide.hint", "Put the books away; Books, beside the reference, brings them back"))
+            .on_hover_text(t(
+                "biblepage.hide.hint",
+                "Put the books away; Books, beside the reference, brings them back",
+            ))
             .clicked()
         {
             state.bible.lists_open = false;
         }
         let picked = match state.bible.side {
             BibleSide::Books => books(ui, &mut state.bible, live),
-            BibleSide::History => history(ui, &mut state.bible, live).map(|slide| (slide, false)),
+            BibleSide::History => history(ui, &mut state.bible, live),
         };
-        // A verse double-clicked is picked and goes on screen as Enter puts a verse picked on: the
-        // app presses Enter for it once the passage is in the show.
-        if let Some((slide, show_it)) = picked
-            && state.pick_made_verse(show, slide)
-            && show_it
-        {
-            state.enter_after = true;
+        if let Some(slide) = picked {
+            state.pick_made_verse(show, slide);
         }
     });
     round_corners(ui, column_panel(shown.response.rect, Column::Left));
 }
 
 /// The Books side: the heading, then the book, chapter and verse lists. Returns the slide to
-/// pick when something was looked up, and whether to put it on screen (see [`choose`]).
-fn books(ui: &mut egui::Ui, page: &mut BiblePage, live: Option<usize>) -> Option<(usize, bool)> {
+/// pick when something was looked up.
+fn books(ui: &mut egui::Ui, page: &mut BiblePage, live: Option<usize>) -> Option<usize> {
     let width = ui.available_width();
     let (head, _) = ui.allocate_exact_size(vec2(width, 35.0), Sense::hover());
     cap(ui, pos2(head.min.x + 8.0, head.min.y + 16.4), Align2::LEFT_CENTER, t("biblepage.book", "Book"), TEXT_DIM);
@@ -351,11 +341,7 @@ fn lists(ui: &mut egui::Ui, page: &mut BiblePage, numbers: &Numbers) -> Option<C
             }
             let name = sp_bible::book_name(book, &names);
             let row = Row { text: name, chosen, has: numbers.lead.chapter_count(book) > 0, number: false };
-            // Its whole name where the row cuts it short (heavier when chosen, so measured so).
-            let wide = ui.fonts_mut(|fonts| fonts.layout_no_wrap(name.to_owned(), semibold(13.0), TEXT)).size().x;
-            let cut = (wide > rect.width() - 16.0).then_some(name);
-            let book_hint = t("quickhelp.bible.book", "Open this book\u{2019}s chapters.");
-            if list_row(ui, list_row_id(("book", book)), rect, row).full_name_and_hint(book_hint, cut).clicked() {
+            if list_row(ui, list_row_id(("book", book)), rect, row).on_hover_text(name).clicked() {
                 clicked = Some(Choice::Book(book));
             }
         }
@@ -374,14 +360,13 @@ fn lists(ui: &mut egui::Ui, page: &mut BiblePage, numbers: &Numbers) -> Option<C
                 continue;
             }
             let row = Row { text: &chapter.to_string(), chosen, has: true, number: true };
-            let chapter_hint = t("quickhelp.bible.chapter", "Open this chapter.");
-            if list_row(ui, list_row_id(("chapter", chapter)), rect, row).hint(chapter_hint).clicked() {
+            if list_row(ui, list_row_id(("chapter", chapter)), rect, row).clicked() {
                 clicked = Some(Choice::Chapter(chapter));
             }
         }
     });
     // Verses of the chapter open: Shift-click takes the passage from the verse clicked before,
-    // a double-click puts the verse on screen.
+    // a double-click the whole chapter with the verse picked.
     let verses =
         if open_chapter == 0 || open_chapter > chapters { 0 } else { bible.last_verse(open_book, open_chapter) };
     numbers_column(ui, "bible verse list", verse_column, t("biblepage.lists.verse", "Verse"), |ui, width| {
@@ -400,10 +385,8 @@ fn lists(ui: &mut egui::Ui, page: &mut BiblePage, numbers: &Numbers) -> Option<C
                 continue;
             }
             let row = Row { text: &verse.to_string(), chosen, has: true, number: true };
-            let response = list_row(ui, list_row_id(("verse", verse)), rect, row).hint(t(
-                "biblepage.lists.verse.hint",
-                "Click to pick. Double-click to put it on screen. Shift-click another for a passage.",
-            ));
+            let response = list_row(ui, list_row_id(("verse", verse)), rect, row)
+                .on_hover_text(t("biblepage.lists.verse.hint", "Shift-click another to take the passage between them"));
             if response.double_clicked() {
                 clicked = Some(Choice::Verse { verse, shift: false, double: true });
             } else if response.clicked() {
@@ -416,16 +399,15 @@ fn lists(ui: &mut egui::Ui, page: &mut BiblePage, numbers: &Numbers) -> Option<C
 }
 
 /// A book's key on the keypad, in the operator's language: in English its code with the first
-/// letter capital (`Gen`, `1sa`, `Joh`); in Russian, Ukrainian or German the first short form
-/// the reference reader knows that has two letters or more, fits four places and begins like a
-/// word of the book's name (`Быт`, `1Цар`, `Мф`, `Нав`, `1Mo`, `Offb`), else the first that fits,
-/// else the first short form cut to four places, else the name's start.
+/// letter capital (`Gen`, `1sa`, `Joh`); in Russian or Ukrainian the first short form the
+/// reference reader knows that has two letters or more, fits four places and begins like a
+/// word of the book's name (`Быт`, `1Цар`, `Мф`, `Нав`), else the first that fits, else the
+/// first short form cut to four places, else the name's start.
 pub fn book_key(book: usize, language: &str) -> String {
     let entry = &sp_bible::BOOKS[book.min(sp_bible::BOOKS.len() - 1)];
     let (name, shorts) = match language {
         "ru" => (entry.russian, entry.russian_short),
         "uk" => (entry.ukrainian, entry.ukrainian_short),
-        "de" => (entry.german, entry.german_short),
         _ => {
             let mut code = entry.code.chars();
             return code.next().into_iter().chain(code.flat_map(char::to_lowercase)).collect();
@@ -553,9 +535,7 @@ fn keypad(ui: &mut egui::Ui, page: &mut BiblePage, numbers: &Numbers) -> Option<
                         numbers.lead.chapter_count(book) > 0,
                         book == open_book,
                     );
-                    // A key shows the book's short name: its whole name always shows.
-                    let book_hint = t("quickhelp.bible.book", "Open this book\u{2019}s chapters.");
-                    if response.full_name_and_hint(book_hint, Some(name)).clicked() {
+                    if response.on_hover_text(name).clicked() {
                         clicked = Some(Choice::Book(book));
                     }
                 });
@@ -569,15 +549,12 @@ fn keypad(ui: &mut egui::Ui, page: &mut BiblePage, numbers: &Numbers) -> Option<
             key_grid(ui, usize::from(chapters), bring, |ui, at, rect| {
                 let chapter = at as u16 + 1;
                 let chosen = chapter == open_chapter;
-                if key(ui, list_row_id(("chapter", chapter)), rect, &chapter.to_string(), true, chosen)
-                    .hint(t("quickhelp.bible.chapter", "Open this chapter."))
-                    .clicked()
-                {
+                if key(ui, list_row_id(("chapter", chapter)), rect, &chapter.to_string(), true, chosen).clicked() {
                     clicked = Some(Choice::Chapter(chapter));
                 }
             });
             // The verses of the chapter open: Shift takes the passage from the verse clicked
-            // before; a double-click puts the verse on screen.
+            // before; a double-click the whole chapter with the verse picked.
             let verses = if open_chapter == 0 || open_chapter > chapters {
                 0
             } else {
@@ -596,7 +573,10 @@ fn keypad(ui: &mut egui::Ui, page: &mut BiblePage, numbers: &Numbers) -> Option<
                         && here <= (range.end.book, range.end.chapter, range.end.verse)
                 });
                 let response = key(ui, list_row_id(("verse", verse)), rect, &verse.to_string(), true, chosen)
-                    .hint(t("biblepage.keypad.verse.hint", "Click to pick. Double-click to put it on screen."));
+                    .on_hover_text(t(
+                        "biblepage.keypad.verse.hint",
+                        "Click a verse; Shift-click another to take the passage between them",
+                    ));
                 if response.double_clicked() {
                     clicked = Some(Choice::Verse { verse, shift: false, double: true });
                 } else if response.clicked() {
@@ -630,15 +610,13 @@ fn section_heading(ui: &mut egui::Ui, text: &str, note: Option<(&'static str, &'
 
 /// Every book's key in a language, worked out once for each language.
 fn book_keys(language: &str) -> &'static [String] {
-    static KEYS: std::sync::OnceLock<[Vec<String>; 4]> = std::sync::OnceLock::new();
+    static KEYS: std::sync::OnceLock<[Vec<String>; 3]> = std::sync::OnceLock::new();
     let all = KEYS.get_or_init(|| {
-        ["en", "ru", "uk", "de"]
-            .map(|language| (0..sp_bible::BOOKS.len()).map(|book| book_key(book, language)).collect())
+        ["en", "ru", "uk"].map(|language| (0..sp_bible::BOOKS.len()).map(|book| book_key(book, language)).collect())
     });
     match language {
         "ru" => &all[1],
         "uk" => &all[2],
-        "de" => &all[3],
         _ => &all[0],
     }
 }
@@ -995,27 +973,13 @@ fn page_text(ui: &egui::Ui, text: &str, under: bool, width: f32, note: Option<&s
     ui.fonts_mut(|fonts| fonts.layout_job(job))
 }
 
-/// The words at the foot of the page when every verse of the chapter has a slide; set to a
-/// double-click (`double`, Settings › Keys), what a double-click does.
-fn page_note(double: bool) -> &'static str {
-    if double {
-        return t(
-            "biblepage.note.page.double",
-            "Double-click a verse to put it on screen; then one click shows another. Space and the arrows go on through the chapter.",
-        );
-    }
+/// The words at the foot of the page when every verse of the chapter has a slide.
+fn page_note() -> &'static str {
     t("biblepage.note.page", "Click a verse to put it on screen. Space and the arrows go on through the chapter.")
 }
 
-/// The words at the foot of the page when not every verse of the chapter has a slide; set to a
-/// double-click (`double`), what a double-click does.
-fn passage_note(double: bool) -> &'static str {
-    if double {
-        return t(
-            "biblepage.note.passage.double",
-            "Double-click the passage to put it on screen; a verse outside it is looked up instead.",
-        );
-    }
+/// The words at the foot of the page when not every verse of the chapter has a slide.
+fn passage_note() -> &'static str {
     t("biblepage.note.passage", "Click the passage to put it on screen; a verse outside it is looked up instead.")
 }
 
@@ -1042,7 +1006,7 @@ pub fn page_view(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands
     let picked = state.pick(show).filter(|at| Some(at.presentation) == held).map(|at| at.slide);
     let on_screen = live_range(show, &mut state.bible);
     let chapter = state.bible.page.chapter;
-    let mut clicked: Option<(VerseRef, Option<usize>, bool, egui::Id)> = None;
+    let mut clicked: Option<(VerseRef, Option<usize>)> = None;
     let shift = ui.input(|input| input.modifiers.shift);
     let follow_pick = state.pick_scroll > 0;
     let mut followed = false;
@@ -1050,7 +1014,6 @@ pub fn page_view(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands
     let follow_live = live_seen != state.bible.page_live_seen;
     state.bible.page_live_seen = live_seen;
     let note_height = 72.0;
-    let double_mode = state.slide_click() == crate::key_table::SlideClick::Double;
     egui::ScrollArea::vertical().id_salt("bible page").auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
         let cache = &state.bible.page;
         ui.set_height(cache.height + note_height);
@@ -1103,7 +1066,7 @@ pub fn page_view(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands
                 painter.galley(pos2(text_left, y), page_text(ui, under, true, text_width, note), under_ink);
             }
             if response.clicked() {
-                clicked = Some((line.verse, line.slide, response.double_clicked(), response.id));
+                clicked = Some((line.verse, line.slide));
             }
         }
         // The verse picked (after a lookup, ↑ or ↓) or the verse on screen kept in sight.
@@ -1123,7 +1086,7 @@ pub fn page_view(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands
         }
         if !cache.lines.is_empty() {
             let note = Rect::from_min_size(origin + vec2(PAD_X, cache.height + 18.0), vec2(width - 2.0 * PAD_X, 40.0));
-            let words = if cache.every_verse { page_note(double_mode) } else { passage_note(double_mode) };
+            let words = if cache.every_verse { page_note() } else { passage_note() };
             let galley = ui.fonts_mut(|fonts| {
                 fonts.layout(words.to_owned(), FontId::proportional(13.0), TEXT_FAINT, note.width())
             });
@@ -1136,41 +1099,21 @@ pub fn page_view(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands
         state.pick_scroll -= 1;
         ui.ctx().request_repaint();
     }
-    let Some((verse, slide, double, id)) = clicked else { return };
-    // A double-click counts only when its first click was on this same verse (see
-    // `key_table::slide_click_does`).
-    let within = ui.ctx().options(|options| options.input_options.max_double_click_delay);
-    let same = state.second_click_on(id, ui.input(|input| input.time), within);
+    let Some((verse, slide)) = clicked else { return };
     match (slide, held) {
         // A verse with a slide: its slide on screen, as a click on the slide does. The passage
-        // stays as it is. Set to a double-click (Settings › Keys), a click on a verse of a
-        // passage not on screen picks its slide for Enter, and a double-click puts it on.
+        // stays as it is.
         (Some(slide), Some(slot)) => {
             state.picked = None;
-            let here = SlideRef { presentation: slot, slide };
-            let live_item = show.live().is_some_and(|at| at.presentation == slot);
-            let here_live = show.live() == Some(here);
-            match crate::key_table::slide_click_does(state.slide_click(), live_item, double, same, here_live) {
-                crate::key_table::ClickDoes::Show => commands.push(Command::GoTo(here)),
-                crate::key_table::ClickDoes::Pick => {
-                    state.set_pick(show, here, true);
-                    // It is in view: the page stays where it is.
-                    state.pick_scroll = 0;
-                }
-                crate::key_table::ClickDoes::Nothing => {}
-            }
+            commands.push(Command::GoTo(SlideRef { presentation: slot, slide }));
         }
         // A verse with none: looked up, and picked for Enter.
         _ => {
             if let Some((book, number)) = chapter {
-                // Another chapter: the verse a Shift-click runs from was of the one before.
-                if (book, number) != (state.bible.list_book, state.bible.list_chapter) {
-                    state.bible.list_from = None;
-                }
                 (state.bible.list_book, state.bible.list_chapter) = (book, number);
             }
             let choice = Choice::Verse { verse: verse.verse, shift, double: false };
-            if let Some((slide, _)) = choose(&mut state.bible, choice, live) {
+            if let Some(slide) = choose(&mut state.bible, choice, live) {
                 state.pick_made_verse(show, slide);
             }
         }
@@ -1273,7 +1216,7 @@ pub fn found_list(ui: &mut egui::Ui, show: &Show, state: &mut HomeState) {
             Flat::Plain,
             true,
         )
-        .hint(t("biblepage.found.close.hint", "Back to the passage"))
+        .on_hover_text(t("biblepage.found.close.hint", "Back to the passage"))
         .clicked()
         {
             picked = Some(None);
@@ -1310,10 +1253,13 @@ pub fn found_list(ui: &mut egui::Ui, show: &Show, state: &mut HomeState) {
                 Flat::Plain,
                 true,
             )
-            .hint(t("biblepage.found.chapter.hint", "Open its chapter, with this verse picked"));
+            .on_hover_text(t("biblepage.found.chapter.hint", "Open its chapter, with this verse picked"));
             if chapter.clicked() {
                 picked = Some(Some((at, true)));
-            } else if response.hint(t("biblepage.found.verse.hint", "Open this verse, picked for Enter")).clicked() {
+            } else if response
+                .on_hover_text(t("biblepage.found.verse.hint", "Open this verse, picked for Enter"))
+                .clicked()
+            {
                 picked = Some(Some((at, false)));
             }
         }
@@ -1349,81 +1295,6 @@ pub fn found_list(ui: &mut egui::Ui, show: &Show, state: &mut HomeState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_double_click_puts_a_verse_on_only_when_its_first_click_picked_that_verse() {
-        let mut page = BiblePage { slots: Some([2, 3]), ..BiblePage::default() };
-        page.list_book = sp_bible::BOOKS.iter().position(|book| book.code == "JOH").unwrap();
-        page.list_chapter = 3;
-        let double = |verse| Choice::Verse { verse, shift: false, double: true };
-        // The first click on verse 5, the second on verse 17 (the keys moved under the pointer
-        // between them): verse 17 is picked alone, as one click picks it, and nothing goes on.
-        page.list_from = Some(5);
-        assert_eq!(choose(&mut page, double(17), None), Some((16, false)));
-        assert_eq!(page.shown, "От Иоанна 3:17");
-        assert_eq!(page.list_from, Some(17), "it is where a Shift-click runs from now");
-        // Both clicks on verse 5: looked up as one click looks it up (the verse alone, its slides
-        // its chapter's), and to go on screen.
-        page.list_from = Some(5);
-        assert_eq!(choose(&mut page, double(5), None), Some((4, true)));
-        assert_eq!(page.shown, "От Иоанна 3:5");
-        // No verse clicked first (both clicks seen in one slow frame, or a Shift-click before
-        // it): picked, and nothing goes on.
-        page.list_from = None;
-        assert_eq!(choose(&mut page, double(5), None), Some((4, false)));
-        assert_eq!(page.shown, "От Иоанна 3:5");
-        // One slide for the whole passage: the same rule, the verse alone either way.
-        page.options.break_on_new_verse = false;
-        page.list_from = Some(5);
-        assert_eq!(choose(&mut page, double(9), None), Some((0, false)));
-        assert_eq!(choose(&mut page, double(9), None), Some((0, true)));
-        assert_eq!(page.shown, "От Иоанна 3:9");
-    }
-
-    #[test]
-    fn a_double_click_looks_a_verse_up_as_one_click_does_whatever_the_numberings() {
-        // An English computer: the keypad and the lists count as the King James Version does, and
-        // the Synodal, first, numbers the slides. Each verse, clicked once and double-clicked (its
-        // first click on the same verse), makes the same passage, picks the same slide and says
-        // the same; the double-click asks for Enter only when one click made something.
-        let made = |code: &str, chapter: u16, verse: u16, double: bool| {
-            let mut page = BiblePage { slots: Some([2, 3]), ..BiblePage::default() };
-            page.list_book = sp_bible::BOOKS.iter().position(|book| book.code == code).unwrap();
-            page.list_chapter = chapter;
-            page.list_from = Some(verse);
-            let chosen = choose(&mut page, Choice::Verse { verse, shift: false, double }, None);
-            let title = page.pending.as_ref().map(|(_, passage)| (passage.title.clone(), passage.slide_count()));
-            (chosen, page.shown.clone(), page.message.clone(), title)
-        };
-        for (code, chapter, verse) in [("JOH", 3, 5), ("PSA", 51, 5), ("ROM", 16, 25), ("2CO", 13, 14), ("ACT", 19, 41)]
-        {
-            let (once, twice) = (made(code, chapter, verse, false), made(code, chapter, verse, true));
-            assert_eq!(
-                (twice.0.map(|(slide, _)| slide), &twice.1, &twice.2, &twice.3),
-                (once.0.map(|(slide, _)| slide), &once.1, &once.2, &once.3),
-                "{code} {chapter}:{verse}"
-            );
-            assert_eq!(once.0.map(|(_, show)| show), once.0.map(|_| false), "one click puts nothing on");
-            assert_eq!(twice.0.map(|(_, show)| show), once.0.map(|_| true), "{code} {chapter}:{verse}");
-        }
-        // Romans 16:25, at the end of chapter 14 in the Synodal: that verse alone, never its
-        // chapter 16 with verse 1 picked (as opening the chapter did).
-        let (chosen, shown, _, _) = made("ROM", 16, 25, true);
-        assert!(chosen.is_some() && !shown.contains("16:1-"), "{shown}");
-        // After its first click the lists stay on chapter 16 with the verse clicked, so the
-        // second click of a double-click there counts.
-        let mut page = BiblePage { slots: Some([2, 3]), ..BiblePage::default() };
-        page.list_book = sp_bible::BOOKS.iter().position(|book| book.code == "ROM").unwrap();
-        page.list_chapter = 16;
-        choose(&mut page, Choice::Verse { verse: 25, shift: false, double: false }, None);
-        assert_eq!((page.list_chapter, page.list_from), (16, Some(25)), "shown {}", page.shown);
-        // 2 Corinthians 13:14 and Acts 19:41 have no Synodal verse here (a gap in the numberings'
-        // table): one click's message, and nothing to put on screen.
-        for (code, chapter, verse) in [("2CO", 13, 14), ("ACT", 19, 41)] {
-            let (chosen, _, message, _) = made(code, chapter, verse, true);
-            assert!(chosen.is_none() && message.is_some(), "{code} {chapter}:{verse}: {message:?}");
-        }
-    }
 
     #[test]
     fn a_bible_slides_name_gives_its_verses_with_or_without_the_bibles_name() {

@@ -16,7 +16,6 @@ use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId, Galley, Key, Modifiers, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 
 use crate::i18n::{t, tf, tn};
-use crate::quick_help::Hint;
 use crate::studio::{CARD, LINE, PANEL, TALLY, TEXT, TEXT_DIM, TEXT_FAINT, fixed, fixed_semibold, semibold};
 
 /// The changelog, as it was when this program was built.
@@ -397,6 +396,8 @@ const SIDE: f32 = 18.0;
 const PARTS_APART: f32 = 10.0;
 /// Between the versions before it.
 const VERSIONS_APART: f32 = 20.0;
+/// The window's own grey, a step under the parts' well grey.
+const SHEET: Color32 = Color32::from_rgb(0x1f, 0x1f, 0x1f);
 /// The words on the bright Done key.
 const DONE_INK: Color32 = PANEL;
 
@@ -450,8 +451,12 @@ fn draw(ctx: &egui::Context, view: &mut View, all: &[Version], running: &str) {
         if outside.clicked() && !outside.interact_pointer_pos().is_some_and(|at| sheet.contains(at)) {
             close = true;
         }
+        // Shared with keys.rs's sheet: move into studio before a third copy.
         let painter = ui.painter().clone();
-        crate::studio::paint_sheet(&painter, screen, sheet);
+        painter.rect_filled(screen, 0.0, Color32::from_black_alpha(153));
+        painter.rect_filled(sheet.translate(vec2(0.0, 30.0)).expand(30.0), 48.0, Color32::from_black_alpha(40));
+        painter.rect_filled(sheet, 18.0, SHEET);
+        painter.rect_stroke(sheet, 18.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
         let room = sheet.width() - 2.0 * SIDE - 42.0;
         let heading = painter.layout(title, semibold(15.0), TEXT, room);
         painter.galley(pos2(sheet.min.x + SIDE, sheet.min.y + 29.0 - heading.size().y / 2.0), heading, TEXT);
@@ -466,7 +471,7 @@ fn draw(ctx: &egui::Context, view: &mut View, all: &[Version], running: &str) {
             Rect::from_center_size(cross.center(), vec2(14.0, 14.0)),
             TEXT_DIM,
         );
-        if cross_response.hint(t("settings.whats_new.close", "Close (Esc)")).clicked() {
+        if cross_response.on_hover_text(t("settings.whats_new.close", "Close (Esc)")).clicked() {
             close = true;
         }
         // The body, which scrolls; its end in view takes the foot's line away.

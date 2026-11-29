@@ -83,13 +83,6 @@ pub struct Fonts {
     /// size, laying the text out each time, and a slide behind a playing video is drawn again
     /// for every picture of it.
     fitted: Vec<Fitted>,
-    /// While set, sizes fitted are not remembered: the trials of a search (the room made for
-    /// the end of a song's mark) would push out the sizes the slides are really drawn at.
-    pub(crate) trying: bool,
-    /// How the words of the last slides drawn lately make room for the end of a song's mark,
-    /// newest last, so a slide drawn again and again (behind a playing video) is worked out
-    /// once.
-    mark_rooms: Vec<MarkRoom>,
     /// Whether this has the computer's fonts: one made on the screens' thread before they were
     /// found has none, until they are.
     found: bool,
@@ -107,69 +100,6 @@ struct Fitted {
     box_size: (f32, f32),
     size: f32,
 }
-
-/// One box of a slide's song words, as far as where its words lie depends on it.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct WordsBox<'a> {
-    /// The place of its object on the slide.
-    pub at: usize,
-    /// Whether it holds the main language's words (and not the translation's): a mark goes
-    /// under each language's words, so two slides alike but for that may have their marks in
-    /// other places.
-    pub main: bool,
-    pub text: &'a str,
-    pub spans: &'a [sp_model::TextSpan],
-    pub style: sp_model::BoxStyle,
-    pub rect: sp_model::SlideRect,
-    pub paragraphs: Option<usize>,
-}
-
-/// A [`WordsBox`] kept.
-struct KeptBox {
-    at: usize,
-    main: bool,
-    text: String,
-    spans: Vec<sp_model::TextSpan>,
-    style: sp_model::BoxStyle,
-    rect: sp_model::SlideRect,
-    paragraphs: Option<usize>,
-}
-
-impl KeptBox {
-    fn is(&self, other: &WordsBox) -> bool {
-        self.at == other.at
-            && self.main == other.main
-            && self.rect == other.rect
-            && self.paragraphs == other.paragraphs
-            && self.text == other.text
-            && self.spans == other.spans
-            && self.style == other.style
-    }
-}
-
-/// How the end of a song's mark goes on a slide: for these boxes of words, a mark of this look
-/// that may reach this far down, its plan (`crate::scene::MarkPlan`: one mark or one under
-/// each language's words, the boxes taken shorter and by how much, and how far down each mark
-/// may reach). Everything the plan comes to follows from these: where one language's words are
-/// drawn, which the floor of the mark over them is worked out from, is found from their box, its
-/// look and place, and their own mark's look and floor. The same always comes to the same, on a
-/// screen of any size (words are laid out in the slide's own units), until the fonts change.
-struct MarkRoom {
-    boxes: Vec<KeptBox>,
-    floor: f32,
-    /// The mark's look as far as where it goes depends on it: all of it but its colour.
-    look: sp_model::EndLook,
-    plan: crate::scene::MarkPlan,
-}
-
-/// A mark's look as far as where it goes depends on it: its colour moves nothing.
-fn placing(look: &sp_model::EndLook) -> sp_model::EndLook {
-    sp_model::EndLook { colour: None, ..*look }
-}
-
-/// How many slides' rooms for the mark are remembered: the last slides of the songs lately on
-/// screen, in each theme a screen draws them with.
-const MOST_MARK_ROOMS: usize = 16;
 
 /// How many fitted sizes are remembered (a few screens' worth of boxes, several slides each).
 const MOST_FITTED: usize = 64;
@@ -464,8 +394,6 @@ impl Fonts {
             font_cx: FontContext { collection, source_cache },
             layout_cx: LayoutContext::new(),
             fitted: Vec::new(),
-            trying: false,
-            mark_rooms: Vec::new(),
             found,
             seen: READ_SO_FAR.load(Ordering::Acquire),
             refused: REFUSED.get(),
@@ -481,7 +409,6 @@ impl Fonts {
                 self.font_cx.collection = collection.clone();
                 self.found = true;
                 self.fitted.clear();
-                self.mark_rooms.clear();
             } else if let Some(loaded) = elsewhere()
                 && !ASKED_TO_FIND.replace(true)
                 && !send(Job::Find(loaded))
@@ -496,7 +423,6 @@ impl Fonts {
             if refused != self.refused {
                 self.refused = refused;
                 self.fitted.clear();
-                self.mark_rooms.clear();
                 // Forgets only the files remembered as failed, so they are asked for again.
                 self.font_cx.source_cache.prune(u64::MAX, true);
             }
@@ -538,9 +464,6 @@ impl Fonts {
         box_size: (f32, f32),
         size: f32,
     ) {
-        if self.trying {
-            return;
-        }
         if self.fitted.len() >= MOST_FITTED {
             self.fitted.remove(0);
         }
@@ -549,61 +472,6 @@ impl Fonts {
 }
 
 impl Fonts {
-    /// How the marks were found to go with these boxes of words before ([`MarkRoom`]): `None`
-    /// when they never were.
-    pub(crate) fn mark_room(
-        &mut self,
-        boxes: &[WordsBox],
-        floor: f32,
-        look: &sp_model::EndLook,
-    ) -> Option<crate::scene::MarkPlan> {
-        self.catch_up();
-        let look = placing(look);
-        let at = self.mark_rooms.iter().rposition(|room| {
-            room.floor == floor
-                && room.look == look
-                && room.boxes.len() == boxes.len()
-                && room.boxes.iter().zip(boxes).all(|(kept, now)| kept.is(now))
-        })?;
-        // Used again: moved to the end, so the ones not used for longest are let go first.
-        let found = self.mark_rooms.remove(at);
-        let plan = found.plan.clone();
-        self.mark_rooms.push(found);
-        Some(plan)
-    }
-
-    /// How many slides' rooms for the mark are remembered now.
-    #[cfg(test)]
-    pub(crate) fn mark_rooms_kept(&self) -> usize {
-        self.mark_rooms.len()
-    }
-
-    /// Remembers how the marks go with these boxes of words.
-    pub(crate) fn remember_mark_room(
-        &mut self,
-        boxes: &[WordsBox],
-        floor: f32,
-        look: &sp_model::EndLook,
-        plan: crate::scene::MarkPlan,
-    ) {
-        if self.mark_rooms.len() >= MOST_MARK_ROOMS {
-            self.mark_rooms.remove(0);
-        }
-        let boxes = boxes
-            .iter()
-            .map(|b| KeptBox {
-                at: b.at,
-                main: b.main,
-                text: b.text.to_owned(),
-                spans: b.spans.to_vec(),
-                style: b.style.clone(),
-                rect: b.rect,
-                paragraphs: b.paragraphs,
-            })
-            .collect();
-        self.mark_rooms.push(MarkRoom { boxes, floor, look: placing(look), plan });
-    }
-
     /// The names of the font families installed on this computer, sorted, with the default
     /// typeface first.
     pub fn family_names(&mut self) -> Vec<String> {

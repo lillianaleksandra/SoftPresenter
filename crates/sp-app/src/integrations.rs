@@ -4,17 +4,14 @@
 //! page in place, every page the same way, in the cards and rows of the rest of Settings: the way
 //! back, its logo and how it stands, what it brings, then what the service shows first, then the
 //! presentation or the connection, then the account; every hint is a line on the page. Worship Leader App's free songbooks (where the song catalog is
-//! offered, `songbooks`), VoxLive, Canva Sync, TimelyChurch (where it is offered,
-//! `timelychurch`) and NDI (installing it, its updates and removing it, `ndi_download`); a
-//! service not offered yet is greyed as coming soon. The last card asks which other app or
-//! device a church uses, and opens the Request an Integration window (`integration_request`).
+//! offered, `songbooks`), VoxLive, Canva Sync, and TimelyChurch (where it is offered,
+//! `timelychurch`); a service not offered yet is greyed as coming soon.
 
 use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, pos2, vec2};
 
 use crate::home::settings::parts;
 use crate::i18n::{t, tf, tn};
 use crate::logos::{self, Logo, Mark};
-use crate::quick_help::Hint;
 use crate::studio::{CARD, CARE, LINE, PANEL, TEXT, TEXT_DIM, TEXT_FAINT, semibold};
 use crate::voxlive::{Status, View};
 
@@ -41,31 +38,17 @@ pub enum Request {
     CloseLook,
 }
 
-/// NDI's card: installing it, as far as that has got; whether NDI is on this computer; and
-/// whether its page is open.
-pub struct Ndi<'a> {
-    pub download: &'a mut crate::ndi_download::NdiDownload,
-    pub found: bool,
-    pub open: &'a mut bool,
-}
-
 /// The pane: the list of services, or the page of the one open, or a screen's look.
 /// `songbooks` is given only where the song catalog is offered; TimelyChurch's card is greyed
-/// as coming soon unless it is offered (`timelychurch.offered`). The list's last card opens the
-/// window of `ask`. True when NDI's page asked for Settings › Screens.
+/// as coming soon unless it is offered (`timelychurch.offered`).
 pub fn pane(
     ui: &mut egui::Ui,
     view: &mut View,
     canva: &mut crate::canva::View,
     mut songbooks: Option<&mut crate::songbooks::View>,
     timelychurch: &mut crate::timelychurch::View,
-    ndi: Ndi<'_>,
-    ask: &mut crate::integration_request::IntegrationRequest,
-) -> bool {
+) {
     let songbooks_open = songbooks.as_ref().is_some_and(|songbooks| songbooks.open);
-    if *ndi.open {
-        return ndi_page(ui, ndi);
-    }
     if view.look.is_some() {
         look_page(ui, view);
     } else if view.open {
@@ -80,51 +63,8 @@ pub fn pane(
     } else if let (true, Some(songbooks)) = (songbooks_open, songbooks.as_deref_mut()) {
         songbooks_page(ui, songbooks);
     } else {
-        list(ui, view, canva, songbooks, timelychurch, ndi, ask);
+        list(ui, view, canva, songbooks, timelychurch);
     }
-    false
-}
-
-/// How NDI stands, for its card and the head of its page: not installed, installed (with the
-/// version where it is known), or that an update may be out, in amber.
-fn ndi_state(ndi: &mut Ndi<'_>) -> (Color32, String) {
-    let row = crate::ndi_download::row::row(ndi.download, ndi.found);
-    let installed = ndi.found || row.act != Some(crate::ndi_download::row::Act::Open);
-    if row.amber {
-        (CARE, t("integrations.ndi.state.update", "Update may be out").to_owned())
-    } else if !installed {
-        (TEXT_FAINT, t("integrations.ndi.state.none", "Not installed").to_owned())
-    } else {
-        match ndi.download.version() {
-            Some(version) => {
-                (GOOD, tf("integrations.ndi.state.installed", "Installed \u{b7} {version}", &[("version", &version)]))
-            }
-            None => (GOOD, t("integrations.ndi.state.installed.unversioned", "Installed").to_owned()),
-        }
-    }
-}
-
-/// Settings › Integrations › NDI: how NDI stands, with the key that installs it, checks for a
-/// newer one or brings an update in; where it is used; removing it; and NDI's trademark line.
-/// True when Screens was asked for.
-fn ndi_page(ui: &mut egui::Ui, mut ndi: Ndi<'_>) -> bool {
-    let state = ndi_state(&mut ndi);
-    let what = t("integrations.ndi.what", "Send a screen over the network, and bring a camera into a slide");
-    if page_head(ui, Mark::Logo(Logo::Ndi), "NDI", state, what) {
-        *ndi.open = false;
-    }
-    let mut to_screens = false;
-    parts::card(
-        ui,
-        "NDI",
-        t("integrations.ndi.card.about", "Video over the network: screens out, cameras in"),
-        None,
-        |ui| to_screens = crate::ndi_download::row::rows(ui, ndi.download, ndi.found),
-    );
-    // NDI's site, linked wherever NDI is offered, as NDI's SDK asks.
-    ui.hyperlink_to(egui::RichText::new("ndi.video").size(12.5), sp_ndi::DOWNLOAD_URL)
-        .hint(t("quickhelp.ndi.page", "Open NDI\u{2019}s download page in your browser."));
-    to_screens
 }
 
 /// Testing aid: `SOFTPRESENTER_CAPTURE_PREFERENCES=voxlive-end` (`canva-end`,
@@ -164,16 +104,13 @@ struct Service<'a> {
 }
 
 /// The list: a line saying what it is, then a card for each service, the same for all of them,
-/// and a last card that asks for another. A card opens that service's page; the last opens the
-/// Request an Integration window.
+/// and a card saying more will come. A card opens that service's page.
 fn list(
     ui: &mut egui::Ui,
     view: &mut View,
     canva: &mut crate::canva::View,
     songbooks: Option<&mut crate::songbooks::View>,
     timelychurch: &mut crate::timelychurch::View,
-    mut ndi: Ndi<'_>,
-    ask: &mut crate::integration_request::IntegrationRequest,
 ) {
     let about = t("integrations.list.about", "Other services SoftPresenter works with. Every one opens the same way.");
     let width = ui.available_width();
@@ -232,14 +169,6 @@ fn list(
             },
             soon: !timelychurch.offered,
         },
-        Service {
-            mark: Mark::Logo(Logo::Ndi),
-            name: "NDI",
-            about: t("integrations.ndi.what", "Send a screen over the network, and bring a camera into a slide"),
-            state: ndi_state(&mut ndi),
-            key: open,
-            soon: false,
-        },
     ];
     // Worship Leader App's card only where the song catalog is offered, as before (releases
     // don't offer it until Worship Leader App answers).
@@ -249,10 +178,7 @@ fn list(
     const BETWEEN: f32 = 12.0;
     let across = (((width + BETWEEN) / (240.0 + BETWEEN)).floor() as usize).clamp(1, 2);
     let each = (width - BETWEEN * (across - 1) as f32) / across as f32;
-    let tallest = shown
-        .iter()
-        .map(|(_, service)| card_height(ui, service, each))
-        .fold(request_card_height(ui, each).max(176.0), f32::max);
+    let tallest = shown.iter().map(|(_, service)| card_height(ui, service, each)).fold(176.0, f32::max);
     let count = shown.len() + 1;
     let rows = count.div_ceil(across);
     let (grid, _) = ui.allocate_exact_size(vec2(width, rows as f32 * (tallest + BETWEEN) - BETWEEN), Sense::hover());
@@ -267,9 +193,7 @@ fn list(
     let index = shown.len();
     let corner =
         grid.min + vec2((index % across) as f32 * (each + BETWEEN), (index / across) as f32 * (tallest + BETWEEN));
-    if request_card(ui, Rect::from_min_size(corner, vec2(each, tallest))) {
-        ask.open();
-    }
+    more_to_come(ui, Rect::from_min_size(corner, vec2(each, tallest)));
     match opened {
         Some(0) => {
             if let Some(songbooks) = songbooks {
@@ -279,7 +203,6 @@ fn list(
         Some(1) => view.open = true,
         Some(2) => canva.open = true,
         Some(3) => timelychurch.open = true,
-        Some(4) => *ndi.open = true,
         _ => {}
     }
 }
@@ -341,72 +264,34 @@ fn service_card(ui: &mut egui::Ui, rect: Rect, service: &Service, index: usize) 
         0 => t("integrations.songbooks.hint", "Download songbooks, or remove them"),
         1 => t("integrations.voxlive.row.hint", "Connect VoxLive, or see its screens"),
         2 => t("integrations.canva.row.hint", "Connect Canva Sync, choose the presentation, or sync now"),
-        3 => t("integrations.timelychurch.row.hint", "Connect TimelyChurch, or see its services"),
-        _ => t("integrations.ndi.row.hint", "Install NDI, check for a newer one, or remove it"),
+        _ => t("integrations.timelychurch.row.hint", "Connect TimelyChurch, or see its services"),
     };
-    response.hint_or_greyed(hint, service.soon.then(|| t("integrations.state.soon", "Coming soon"))).clicked()
+    let hint = if service.soon { t("integrations.state.soon", "Coming soon") } else { hint };
+    response.on_hover_text(hint).clicked()
 }
 
-/// The last card's question and its line, each line of them centred, laid out for a card
-/// `width` wide (drawn from the card's middle).
-fn request_card_parts(ui: &egui::Ui, width: f32) -> [std::sync::Arc<egui::Galley>; 2] {
-    let room = width - 48.0;
-    let centred = |text: &str, font: FontId, ink: Color32| {
-        let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, ink, room);
-        job.halign = egui::Align::Center;
-        ui.painter().layout_job(job)
-    };
-    [
-        centred(t("integrations.ask.card", "Don\u{2019}t see what your church uses?"), semibold(13.0), TEXT_DIM),
-        centred(
-            t("integrations.ask.card.about", "Tell us which app or device, and what it should do."),
-            FontId::proportional(13.0),
-            TEXT_FAINT,
-        ),
-    ]
-}
-
-/// The last card's key.
-fn request_key() -> &'static str {
-    t("integrations.ask.key", "Request an Integration\u{2026}")
-}
-
-/// How tall the last card must be for its words and key to fit, at `width`.
-fn request_card_height(ui: &egui::Ui, width: f32) -> f32 {
-    let [title, line] = request_card_parts(ui, width);
-    16.0 + title.size().y + 8.0 + line.size().y + 16.0 + 30.0 + 16.0
-}
-
-/// The card after the services, in `rect`: a dashed outline with the cards' corners, brighter
-/// under the pointer, and in its middle "Don't see what your church uses?", a line, and the key
-/// Request an Integration…. The whole card is the key. True when clicked.
-fn request_card(ui: &mut egui::Ui, rect: Rect) -> bool {
-    let response = ui.interact(rect, ui.scope_id().with("request an integration card"), Sense::click()).hint(t(
-        "quickhelp.integrations.request",
-        "Tell the SoftPresenter project which app or device you\u{2019}d like it to work with.",
-    ));
-    let hovered = response.hovered();
+/// The card after the services: a dashed outline, with the cards' corners, saying a new service
+/// is a new card here.
+fn more_to_come(ui: &egui::Ui, rect: Rect) {
     let painter = ui.painter();
     let mut outline = parts::rounded_outline(rect.shrink(0.5), crate::studio::RADIUS_CARD);
     outline.extend(outline.first().copied());
-    let edge = if hovered { TEXT_FAINT } else { crate::studio::BUTTON_HOVER };
-    painter.extend(egui::Shape::dashed_line(&outline, Stroke::new(1.0, edge), 4.0, 3.0));
-    let [title, line] = request_card_parts(ui, rect.width());
-    let key_words = request_key();
-    let key_width = crate::studio::widest(ui, &[key_words], &FontId::proportional(12.5)) + 26.0;
-    let height = title.size().y + 8.0 + line.size().y + 16.0 + 30.0;
-    let top = rect.center().y - height / 2.0;
-    let (title_height, line_height) = (title.size().y, line.size().y);
-    painter.galley(pos2(rect.center().x, top), title, TEXT_DIM);
-    painter.galley(pos2(rect.center().x, top + title_height + 8.0), line, TEXT_FAINT);
-    let key = Rect::from_min_size(
-        pos2(rect.center().x - key_width / 2.0, top + title_height + 8.0 + line_height + 16.0),
-        vec2(key_width, 30.0),
+    painter.extend(egui::Shape::dashed_line(&outline, Stroke::new(1.0, crate::studio::BUTTON_HOVER), 4.0, 3.0));
+    let title =
+        parts::words(ui, t("integrations.more", "More to come"), semibold(13.0), TEXT_DIM, 0.0, rect.width() - 32.0);
+    let line = parts::words(
+        ui,
+        t("integrations.more.about", "A new service is a new card here"),
+        FontId::proportional(13.0),
+        TEXT_FAINT,
+        0.0,
+        rect.width() - 32.0,
     );
-    // The key is part of the card, which takes the click.
-    crate::studio::paint_flat(painter, key, 9.0, crate::studio::Flat::Plain, hovered);
-    painter.text(key.center(), Align2::CENTER_CENTER, key_words, FontId::proportional(12.5), TEXT);
-    response.clicked()
+    let height = title.size().y + 4.0 + line.size().y;
+    let top = rect.center().y - height / 2.0;
+    let title_height = title.size().y;
+    painter.galley(pos2(rect.center().x - title.size().x / 2.0, top), title, TEXT_DIM);
+    painter.galley(pos2(rect.center().x - line.size().x / 2.0, top + title_height + 4.0), line, TEXT_FAINT);
 }
 
 /// The head of a service's page, the same for every service: the way back to the list, then its
@@ -418,7 +303,6 @@ fn page_head(ui: &mut egui::Ui, mark: Mark, name: &str, (colour, words): (Color3
     let font = FontId::proportional(13.0);
     let wide = crate::studio::widest(ui, &[back_words], &font) + 8.0 + 12.0 + 6.0 + 12.0;
     let (back, response) = ui.allocate_exact_size(vec2(wide, 32.0), Sense::click());
-    let response = response.hint(t("quickhelp.integrations.back", "Back to the list of integrations."));
     let ink = if response.hovered() { TEXT } else { TEXT_DIM };
     ui.painter().rect_filled(back, 16.0, CARD);
     paint(
@@ -505,7 +389,7 @@ fn voxlive_page(ui: &mut egui::Ui, view: &mut View) {
         ui,
         t(
             "integrations.voxlive.about",
-            "VoxLive translates the sermon as it is preached, and shows it as captions on its screens. Connected, SoftPresenter shows your church's VoxLive screens as the slides of a VoxLive item (under LIBRARY, and in playlists) and in the VoxLive tab beside the screens: put one on screen and its captions take the place of a verse; put the verse on again to bring it back.",
+            "VoxLive translates the sermon as it is preached, and shows it as captions on its screens. Connected, SoftPresenter shows your church's VoxLive screens as the slides of a VoxLive item (under LIBRARY, and in playlists) and in the VoxLive tab beside the screens: one click puts the captions on screen in place of a verse, and a click on the verse brings it back.",
         ),
     );
     match (view.status.clone(), view.key_hint.clone()) {
@@ -915,24 +799,16 @@ fn timelychurch_connect(
         if view.asks_address {
             let address = t("integrations.timelychurch.address", "Address");
             let hint = (false, "yourchurch.timelychurch.com");
-            parts::field_row(ui, "timelychurch address", address, "", &mut view.typed_address, hint, 240.0, None)
-                .0
-                .hint(t("quickhelp.timelychurch.address", "Your church\u{2019}s TimelyChurch address."));
+            parts::field_row(ui, "timelychurch address", address, "", &mut view.typed_address, hint, 240.0, None);
         }
         let code = t("integrations.timelychurch.code", "Pairing code");
         let (field, _) =
             parts::field_row(ui, "timelychurch code", code, "", &mut view.typed_code, (false, ""), 240.0, None);
-        let field = field.hint(t(
-            "quickhelp.timelychurch.code",
-            "The pairing code an administrator made in TimelyChurch, under Setlists \u{203a} Song Sync.",
-        ));
         let mut connect = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
         let filled =
             !view.typed_code.trim().is_empty() && (!view.asks_address || !view.typed_address.trim().is_empty());
         let lead = if pairing { t("integrations.state.connecting", "Connecting…") } else { "" };
-        let key = parts::Key::main(t("integrations.timelychurch.connect", "Connect"))
-            .enabled(filled && !pairing)
-            .hint(t("quickhelp.timelychurch.connect", "Connect to your church\u{2019}s TimelyChurch with this code."));
+        let key = parts::Key::main(t("integrations.timelychurch.connect", "Connect")).enabled(filled && !pairing);
         connect |= parts::keys_line(ui, "timelychurch connect", lead, &[key]).is_some();
         if connect && filled && !pairing {
             *request = Some(crate::timelychurch::Request::Connect {
@@ -1103,25 +979,14 @@ fn canva_connect(ui: &mut egui::Ui, view: &mut crate::canva::View, request: &mut
             },
         );
         let redirect = t("integrations.canva.redirect", "Redirect URL");
-        let copy = [parts::Key::plain(t("integrations.copy", "Copy")).hint(t(
-            "quickhelp.canva.copy_redirect",
-            "Copy the redirect URL, to paste in Canva\u{2019}s developer portal.",
-        ))];
+        let copy = [parts::Key::plain(t("integrations.copy", "Copy"))];
         if parts::keys_row(ui, "canva redirect", redirect, "", Some(view.redirect.as_str()), &copy).is_some() {
             ui.ctx().copy_text(view.redirect.clone());
         }
         let id = t("integrations.canva.client_id", "Client ID");
-        parts::field_row(ui, "canva client id", id, "", &mut view.typed_id, (false, ""), 190.0, None).0.hint(t(
-            "quickhelp.canva.client_id",
-            "Your Canva integration\u{2019}s client ID, from Canva\u{2019}s developer portal.",
-        ));
+        parts::field_row(ui, "canva client id", id, "", &mut view.typed_id, (false, ""), 190.0, None);
         let secret = t("integrations.canva.client_secret", "Client secret");
-        parts::field_row(ui, "canva client secret", secret, "", &mut view.typed_secret, (true, ""), 190.0, None)
-            .0
-            .hint(t(
-                "quickhelp.canva.client_secret",
-                "The secret made for your Canva integration. It is kept in this computer\u{2019}s keyring.",
-            ));
+        parts::field_row(ui, "canva client secret", secret, "", &mut view.typed_secret, (true, ""), 190.0, None);
         if view.phase == Phase::SigningIn {
             let stop = [parts::Key::plain(t("integrations.canva.stop", "Stop"))];
             if parts::keys_line(ui, "canva sign in", &view.phase.words(), &stop).is_some() {
@@ -1148,8 +1013,7 @@ fn canva_connect(ui: &mut egui::Ui, view: &mut crate::canva::View, request: &mut
                 ),
             );
             let key = parts::Key::plain(t("integrations.canva.old.use", "Use the Sign-in from the Old Sync Script"))
-                .enabled(!view.phase.busy())
-                .hint(t("quickhelp.canva.old_use", "Take over the old sync script\u{2019}s sign-in."));
+                .enabled(!view.phase.busy());
             if parts::keys_line(ui, "canva old use", "", &[key]).is_some() {
                 *request = Some(R::Import);
             }
@@ -1178,12 +1042,8 @@ fn old_script_warning(ui: &mut egui::Ui, view: &crate::canva::View, request: &mu
         parts::code(ui, &view.old_steps.join("\n"));
         ui.add_space(12.0);
         let keys = [
-            parts::Key::plain(t("integrations.canva.old.copy", "Copy the Steps")).hint(t(
-                "quickhelp.canva.old_copy",
-                "Copy the steps that switch the old script off, to paste in Terminal.",
-            )),
-            parts::Key::plain(t("integrations.canva.old.off", "It's Switched Off"))
-                .hint(t("quickhelp.canva.old_off", "Say the old script is switched off, so syncing can go on.")),
+            parts::Key::plain(t("integrations.canva.old.copy", "Copy the Steps")),
+            parts::Key::plain(t("integrations.canva.old.off", "It's Switched Off")),
         ];
         match parts::keys_line(ui, "canva old script", "", &keys) {
             Some(0) => ui.ctx().copy_text(view.old_steps.join("\n")),
@@ -1280,7 +1140,6 @@ fn pages_strip(ui: &mut egui::Ui, view: &mut crate::canva::View) -> Option<Strin
         // Its name for a screen reader, which the pointer's tip used to say.
         let named = tf("integrations.canva.page.hint", "Make page {number} the divider", &[("number", &number)]);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &named));
-        let response = response.hint(named.as_str());
         let divider = settings.divider.as_deref() == Some(id.as_str());
         let above = settings.divider_number.is_some_and(|divider| page.number < divider);
         let below = settings.divider_number.is_some_and(|divider| page.number > divider);
@@ -1400,11 +1259,7 @@ fn look_page(ui: &mut egui::Ui, view: &mut View) {
     let schema = view.schema.clone();
     let Some(look) = view.look.as_mut() else { return };
     let mut request = None;
-    if ui
-        .add(egui::Button::new(egui::RichText::new("‹ VoxLive").color(TEXT_DIM)).frame(false))
-        .hint(t("quickhelp.integrations.back_voxlive", "Back to VoxLive\u{2019}s page."))
-        .clicked()
-    {
+    if ui.add(egui::Button::new(egui::RichText::new("‹ VoxLive").color(TEXT_DIM)).frame(false)).clicked() {
         request = Some(Request::CloseLook);
     }
     ui.add_space(4.0);
@@ -1461,7 +1316,7 @@ fn look_page(ui: &mut egui::Ui, view: &mut View) {
             }
             let label = ui.label(egui::RichText::new(setting_name(key)).color(TEXT_DIM));
             if let Some(about) = field.get("description").and_then(serde_json::Value::as_str) {
-                label.hint(about);
+                label.on_hover_text(about);
             }
             let current = look.style.get(key).cloned().or_else(|| field.get("default").cloned()).unwrap_or_default();
             if let Some(changed) = setting_control(ui, key, field, &current)
@@ -1482,17 +1337,13 @@ fn look_page(ui: &mut egui::Ui, view: &mut View) {
         });
         if ui
             .add_enabled(changes > 0 && !look.saving, save)
-            .hint(t("integrations.look.save.hint", "The screen changes at once, wherever it is showing"))
+            .on_hover_text(t("integrations.look.save.hint", "The screen changes at once, wherever it is showing"))
             .clicked()
         {
             request = Some(Request::SaveLook { anyway: false });
         }
         if ui
             .add_enabled(changes > 0 && !look.saving, egui::Button::new(t("integrations.look.revert", "Revert")))
-            .hint(t(
-                "quickhelp.integrations.revert",
-                "Put back the settings as VoxLive has them, dropping your changes.",
-            ))
             .clicked()
         {
             look.style = look.base.clone();
@@ -1519,7 +1370,7 @@ fn look_page(ui: &mut egui::Ui, view: &mut View) {
         ui.horizontal(|ui| {
             if ui
                 .button(t("integrations.look.use_theirs", "Use VoxLive's"))
-                .hint(t(
+                .on_hover_text(t(
                     "integrations.look.use_theirs.hint",
                     "Let your changes go and start from the look VoxLive has now",
                 ))
@@ -1531,7 +1382,7 @@ fn look_page(ui: &mut egui::Ui, view: &mut View) {
             }
             if ui
                 .button(t("integrations.look.save_mine", "Save Mine Anyway"))
-                .hint(t("integrations.look.save_mine.hint", "Your changed settings go over VoxLive's"))
+                .on_hover_text(t("integrations.look.save_mine.hint", "Your changed settings go over VoxLive's"))
                 .clicked()
             {
                 request = Some(Request::SaveLook { anyway: true });
@@ -1605,29 +1456,25 @@ fn setting_control(
                 labels.get(&raw).and_then(serde_json::Value::as_str).map_or(raw, str::to_owned)
             };
             let mut chosen = current.clone();
-            egui::ComboBox::from_id_salt(("voxlive look", key))
-                .selected_text(words(current))
-                .width(180.0)
-                .show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt(("voxlive look", key)).selected_text(words(current)).width(180.0).show_ui(
+                ui,
+                |ui| {
                     for value in &values {
                         ui.selectable_value(&mut chosen, value.clone(), words(value));
                     }
-                })
-                .response
-                .hint(t("quickhelp.integrations.look_setting", "This setting of how VoxLive\u{2019}s captions look."));
+                },
+            );
             Some(chosen)
         }
         "color" => {
             let hex = current.as_str().unwrap_or("#000000");
             let mut colour = colour_of(hex);
-            ui.color_edit_button_srgba(&mut colour)
-                .hint(t("quickhelp.integrations.look_setting", "This setting of how VoxLive\u{2019}s captions look."));
+            ui.color_edit_button_srgba(&mut colour);
             Some(serde_json::Value::String(hex_of(colour, hex.len() > 7)))
         }
         "boolean" => {
             let mut on = current.as_bool().unwrap_or(false);
-            ui.checkbox(&mut on, "")
-                .hint(t("quickhelp.integrations.look_setting", "This setting of how VoxLive\u{2019}s captions look."));
+            ui.checkbox(&mut on, "");
             Some(serde_json::Value::Bool(on))
         }
         "number" => {
@@ -1637,8 +1484,7 @@ fn setting_control(
             let unit = field.get("unit").and_then(serde_json::Value::as_str).unwrap_or("");
             let mut number = current.as_f64().unwrap_or(min).clamp(min, max);
             let suffix = if unit.is_empty() { String::new() } else { format!(" {unit}") };
-            ui.add(egui::Slider::new(&mut number, min..=max).step_by(step).suffix(suffix))
-                .hint(t("quickhelp.integrations.look_setting", "This setting of how VoxLive\u{2019}s captions look."));
+            ui.add(egui::Slider::new(&mut number, min..=max).step_by(step).suffix(suffix));
             // A whole number stays whole, as VoxLive gave it.
             if number.fract() == 0.0 && current.is_i64() {
                 return Some(serde_json::Value::from(number as i64));
@@ -1746,11 +1592,7 @@ mod tests {
         let mut not_offered = crate::timelychurch::View::default();
         let mut drawn = ctx.run_ui(egui::RawInput::default(), |ui| {
             let timelychurch = timelychurch.as_deref_mut().unwrap_or(&mut not_offered);
-            let mut download =
-                crate::ndi_download::NdiDownload::in_folder(std::env::temp_dir().join("softpresenter-no-ndi"));
-            let ndi = Ndi { download: &mut download, found: false, open: &mut false };
-            let mut ask = crate::integration_request::IntegrationRequest::default();
-            pane(ui, &mut voxlive, &mut canva, songbooks.as_deref_mut(), timelychurch, ndi, &mut ask);
+            pane(ui, &mut voxlive, &mut canva, songbooks.as_deref_mut(), timelychurch);
         });
         drawn.textures_delta.clear();
         let mut words = Vec::new();
@@ -1837,11 +1679,7 @@ mod tests {
             let output = ctx.run_ui(raw, |ui| {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
                     let Services { voxlive, canva, timelychurch } = services;
-                    let mut download =
-                        crate::ndi_download::NdiDownload::in_folder(std::env::temp_dir().join("softpresenter-no-ndi"));
-                    let ndi = Ndi { download: &mut download, found: false, open: &mut false };
-                    let mut ask = crate::integration_request::IntegrationRequest::default();
-                    pane(ui, voxlive, canva, None, timelychurch, ndi, &mut ask);
+                    pane(ui, voxlive, canva, None, timelychurch);
                 });
             });
             words.clear();
@@ -2316,7 +2154,7 @@ mod tests {
     #[test]
     fn every_page_fits_the_narrowest_settings_page_with_nothing_drawn_over_anything() {
         use crate::i18n::Language;
-        for language in Language::ALL {
+        for language in [Language::English, Language::Spanish, Language::Russian, Language::Ukrainian] {
             crate::i18n::with_language(language, || {
                 for (name, mut services) in every_page() {
                     // The least Settings window leaves its page 490 wide; the usual, 740.

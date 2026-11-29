@@ -645,14 +645,15 @@ impl crate::App {
                 let key = state.song_keys.get(at).cloned().ok_or("That song can't be gone to.")?;
                 Ok(ShowAction::Song { key })
             }
-            // A media item by its id, its number or its name, as the media commands take it.
             ("media", _) => {
-                let at = crate::control::find_media(self.show.media(), &rest(1))?;
+                let names: Vec<String> = self.show.media().iter().map(|m| m.name.clone()).collect();
+                let at = named("media item", names, rest(1))?;
                 Ok(ShowAction::Media { id: self.show.media()[at].id })
             }
             // `announce media ITEM`, `announce media-playlist NAME`, `announce SONG`.
             ("announce", "media") if words.len() > 2 => {
-                let at = crate::control::find_media(self.show.media(), &rest(2))?;
+                let names: Vec<String> = self.show.media().iter().map(|m| m.name.clone()).collect();
+                let at = named("media item", names, rest(2))?;
                 Ok(ShowAction::Announce { what: sp_model::Announced::Media { id: self.show.media()[at].id } })
             }
             ("announce", "media-playlist") => {
@@ -936,7 +937,7 @@ impl crate::App {
         let names: Vec<String> = self.show.media().iter().map(|m| m.name.clone()).collect();
         let mut picked = Vec::new();
         for typed in items {
-            let index = crate::control::find_media(self.show.media(), typed)?;
+            let index = find("media item", &names, typed)?;
             picked.push((self.show.media()[index].path.clone(), names[index].clone()));
         }
         let state = &mut self.running.as_mut().ok_or("The app isn't ready.")?.home_state;

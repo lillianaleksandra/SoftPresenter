@@ -134,15 +134,6 @@ pub struct View {
     pub look: Option<LookEdit>,
 }
 
-impl View {
-    /// True while VoxLive is connected and has screens to show (the VoxLive item has slides):
-    /// each audience screen's switch for VoxLive's captions is offered then. A moment out of
-    /// reach keeps the screens last found, so the switch doesn't come and go with the Wi-Fi.
-    pub fn captions_offered(&self) -> bool {
-        self.screens.iter().any(|screen| !screen.url.is_empty())
-    }
-}
-
 /// A VoxLive screen's look, open to change: what VoxLive has, what is being made of it, and a
 /// preview of it drawn by VoxLive's own display page in its preview mode (no connection, free).
 pub struct LookEdit {
@@ -260,12 +251,6 @@ pub fn item(screens: &[Screen]) -> sp_model::Presentation {
         transition: None,
         catalog: None,
     }
-}
-
-/// The VoxLive screen one of the item's slides shows, by the slide's group (its id is made from
-/// the screen's), among `screens`.
-pub fn screen_of<'a>(screens: &'a [Screen], group: &sp_model::Group) -> Option<&'a Screen> {
-    screens.iter().find(|screen| stable_id("group", &screen.id) == group.id)
 }
 
 /// A key's first characters, to show which key it is.

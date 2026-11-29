@@ -19,10 +19,34 @@ pub struct Values<'a> {
     pub copyright: Option<&'a str>,
 }
 
+/// The words of a slide's main language or of its translation, each box's on its own lines.
+/// Linked boxes are left out, with one exception: a box linked to Main or Translation that has
+/// words of its own is those words (the slide's own main box, linked to Main, still shows its
+/// lyrics), while one that only says "[Main]" takes them from the others and never reads itself.
+fn words_of(slide: &Slide, which: sp_model::StageWords) -> String {
+    slide
+        .objects
+        .iter()
+        .filter(|object| match object.link {
+            None => true,
+            Some(link @ (TextLink::Main | TextLink::Translation)) => {
+                object.as_text().is_some_and(|text| text.trim() != placeholder(link, None))
+            }
+            Some(_) => false,
+        })
+        .filter(|object| which.includes(object.role.as_ref()))
+        .filter_map(|object| object.as_text())
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// What a link shows now, on a slide.
 pub fn value(link: TextLink, slide: &Slide, values: &Values) -> String {
     let owned = |text: Option<&str>| text.unwrap_or("").to_owned();
     match link {
+        TextLink::Main => words_of(slide, sp_model::StageWords::Main),
+        TextLink::Translation => words_of(slide, sp_model::StageWords::Translation),
         TextLink::Clock => chrono::Local::now().format("%-I:%M").to_string(),
         TextLink::Date => chrono::Local::now().format("%A, %-d %B %Y").to_string(),
         TextLink::Timer { id } => values
@@ -79,6 +103,34 @@ pub fn placeholder(link: TextLink, timer_name: Option<&str>) -> String {
 mod tests {
     use super::*;
     use sp_model::{Object, Role};
+
+    #[test]
+    fn linked_main_and_translation_show_only_those_words_and_never_themselves() {
+        let song = sp_model::parse_song_text("S", "One\n--\nОдин\n");
+        let mut slide = song.slide(0).unwrap().1.clone();
+        let mut main = Object::text(Role("copy-a".to_owned()), "[Main]");
+        main.link = Some(TextLink::Main);
+        let mut translation = Object::text(Role("copy-b".to_owned()), "[Translation]");
+        translation.link = Some(TextLink::Translation);
+        slide.objects.push(main);
+        slide.objects.push(translation);
+        let filled = fill(&slide, &Values::default());
+        let words: Vec<&str> = filled.objects.iter().filter_map(|object| object.as_text()).collect();
+        assert_eq!(words, ["One", "Один", "One", "Один"]);
+
+        // A slide's own main and translation boxes, linked to Main and Translation, keep
+        // their lyrics: the screen must not go blank.
+        let mut own = song.slide(0).unwrap().1.clone();
+        for object in &mut own.objects {
+            object.link = match object.role.as_ref() {
+                Some(role) if *role == Role::translation() => Some(TextLink::Translation),
+                _ => Some(TextLink::Main),
+            };
+        }
+        let filled = fill(&own, &Values::default());
+        let words: Vec<&str> = filled.objects.iter().filter_map(|object| object.as_text()).collect();
+        assert_eq!(words, ["One", "Один"]);
+    }
 
     #[test]
     fn linked_boxes_show_their_values_and_others_keep_their_words() {

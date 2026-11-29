@@ -4,7 +4,6 @@
 // print: `main` joins the console they were typed in (see `sp_winapi::attach_parent_console`).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-mod add_bar;
 mod announcements;
 mod applog;
 mod audio;
@@ -43,7 +42,6 @@ mod i18n;
 mod icons;
 mod images;
 mod inspector;
-mod integration_request;
 mod integrations;
 mod interface_size;
 mod keep_awake;
@@ -66,7 +64,6 @@ mod messages;
 mod mirror;
 mod ndi_download;
 mod ndi_in;
-mod no_graphics;
 mod notices;
 mod one_copy;
 mod output;
@@ -75,7 +72,6 @@ mod pack;
 mod pptx;
 mod private_folder;
 mod props;
-mod quick_help;
 mod remote;
 mod removed;
 mod renamed;
@@ -318,17 +314,16 @@ fn open_panel_window(
     let grown = |points: f64, room: Option<f64>| (points * zoom).min(room.unwrap_or(f64::MAX)).max(points);
     let size = (grown(size.0, display.map(|d| d.0)), grown(size.1, display.map(|d| d.1)));
     // Testing aid: SOFTPRESENTER_SETTINGS_SIZE=1100x700 opens the Settings window at that size
-    // (points), to see its pages at the sizes the design was drawn at; SOFTPRESENTER_SCREENS_SIZE
-    // does the same for the Screens window.
-    let asked_size = |switch: &str| {
-        std::env::var(switch).ok().and_then(|asked| {
-            let (w, h) = asked.split_once('x')?;
-            Some((w.trim().parse::<f64>().ok()?, h.trim().parse::<f64>().ok()?))
-        })
-    };
+    // (points), to see its pages at the sizes the design was drawn at.
     let size = match kind {
-        Panel::Settings => asked_size("SOFTPRESENTER_SETTINGS_SIZE").unwrap_or(size),
-        Panel::Screens => asked_size("SOFTPRESENTER_SCREENS_SIZE").unwrap_or(size),
+        Panel::Settings => std::env::var("SOFTPRESENTER_SETTINGS_SIZE")
+            .ok()
+            .and_then(|asked| {
+                let (w, h) = asked.split_once('x')?;
+                Some((w.trim().parse::<f64>().ok()?, h.trim().parse::<f64>().ok()?))
+            })
+            .unwrap_or(size),
+        Panel::Screens => size,
     };
     let attrs = app_window(Window::default_attributes())
         .with_title(kind.title())
@@ -427,14 +422,6 @@ const MAX_ACTION_CHAIN: u8 = 3;
 /// preview draw it without them then (`Frame::words_hidden`, `output::drawn_slide`).
 fn frame_slide(show: &Show) -> Option<Arc<Slide>> {
     show.live_slide().map(|(_, slide)| Arc::new(slide.clone()))
-}
-
-/// How the screens go on to the slide on screen: its own transition, if it has one; then its
-/// song's; otherwise the one chosen for all (`usual`), which is also how a cleared slide layer
-/// goes (nothing is on screen then). VoxLive's captions have none of their own, so a screen
-/// that leaves them out goes from the slide before to nothing as a clear would.
-fn slide_transition(show: &Show, usual: sp_model::Transition) -> sp_model::Transition {
-    show.live_slide().and_then(|(song, slide)| slide.transition.or(song.transition)).unwrap_or(usual)
 }
 
 /// The theme the screens draw the slide on screen with: its presentation's (`theme_of`, by the
@@ -828,8 +815,6 @@ enum AppEvent {
     Saved,
     /// Check for Updates has its answer (see `updates`).
     UpdateChecked,
-    /// An updater got further with a newer version: the Updates row shows something else.
-    UpdateStepped,
     /// A fetch of the videos' FFmpeg began or ended (see `ffmpeg_fetch`).
     FfmpegFetch,
     /// The system says the displays changed (macOS: a display plugged in or out, the main one
@@ -869,7 +854,6 @@ impl AppEvent {
             AppEvent::FindSongs => "FindSongs",
             AppEvent::Saved => "Saved",
             AppEvent::UpdateChecked => "UpdateChecked",
-            AppEvent::UpdateStepped => "UpdateStepped",
             AppEvent::FfmpegFetch => "FfmpegFetch",
             AppEvent::DisplaysChanged => "DisplaysChanged",
             AppEvent::Dialog(_) => "Dialog",
@@ -967,135 +951,6 @@ fn web_costs(url: &str) -> bool {
     let voxlive = ((host == "voxlive.app" || host.ends_with(".voxlive.app")) && path.starts_with("/listen/"))
         || lower.starts_with(&voxlive::display_prefix(&voxlive::api_base()));
     voxlive && !lower.contains("demo=1") && !lower.contains("preview=1")
-}
-
-/// The places in the window that name slides by where they are (picked out, and the one
-/// selected), taken out while a presentation changes under them and given back after.
-#[derive(Default)]
-struct WindowPlaces {
-    picked: Vec<sp_engine::SlideRef>,
-    selected: Option<sp_engine::SlideRef>,
-}
-
-impl WindowPlaces {
-    fn take(state: &mut home::HomeState) -> WindowPlaces {
-        WindowPlaces { picked: std::mem::take(&mut state.picked_slides), selected: state.selected_slide.take() }
-    }
-
-    fn give_back(self, state: &mut home::HomeState) {
-        state.picked_slides = self.picked;
-        state.selected_slide = self.selected;
-    }
-}
-
-/// Puts the VoxLive item made from VoxLive's list as it is now (`item`) in its place (`slot`),
-/// keeping what is on screen, the slide Next would show and the slides picked or selected in the
-/// window (`places`) on the same VoxLive screens wherever the list now has them: each slide's id
-/// is made from its screen's, so a screen made, renamed, deleted or moved in VoxLive leaves the
-/// others where they are. The captions on screen stay on, the same page with nothing reloaded,
-/// unless VoxLive deleted that screen: then they are taken off, and its name is given back (for
-/// the notice). A place on a deleted screen is let go.
-fn follow_voxlive_item(
-    show: &mut Show,
-    slot: usize,
-    item: Arc<sp_model::Presentation>,
-    places: &mut WindowPlaces,
-) -> Option<String> {
-    let old = show.presentations().get(slot).cloned()?;
-    let new_of_old: Vec<Option<usize>> =
-        old.slides().map(|(_, slide)| item.slides().position(|(_, now)| now.id == slide.id)).collect();
-    let follows = |place: sp_engine::SlideRef| {
-        if place.presentation != slot {
-            return Some(place);
-        }
-        let slide = new_of_old.get(place.slide).copied().flatten()?;
-        Some(sp_engine::SlideRef { presentation: slot, slide })
-    };
-    let gone = show
-        .live()
-        .filter(|at| at.presentation == slot && follows(*at).is_none())
-        .and_then(|at| old.slide(at.slide))
-        .map(|(group, _)| group.name.clone());
-    show.replace_presentation_following(slot, item);
-    places.picked = places.picked.iter().filter_map(|place| follows(*place)).collect();
-    places.selected = places.selected.and_then(follows);
-    gone
-}
-
-/// True when these objects (a slide's, or those of the layout behind it) have a web page box,
-/// shown, whose page is a VoxLive screen's live display: VoxLive's captions, live.
-fn shows_voxlive_display(objects: &[sp_model::Object]) -> bool {
-    objects
-        .iter()
-        .any(|object| !object.hidden && matches!(&object.kind, sp_model::ObjectKind::Web { url } if web_costs(url)))
-}
-
-/// The objects of the layout drawn behind a slide (`sp_render::layout_objects`) in its theme,
-/// in the theme version that is on, when the theme has that version for the slide.
-fn layout_behind(slide: &Slide, theme: &Theme, version: Option<Uuid>) -> Option<Slide> {
-    let shown = version.and_then(|version| theme.slide_in_version(slide, version));
-    sp_render::layout_objects(shown.as_ref().unwrap_or(slide), theme)
-}
-
-/// True while the slide on screen shows VoxLive's live captions: one of the VoxLive item's
-/// slides (its place among the presentations is `voxlive_slot`), or any slide with a web page
-/// box showing a VoxLive screen's live display (the page that joins the captions), its own or in
-/// the layout behind it (`behind`, as `layout_behind` gives it, in the theme version that is
-/// on). An audience screen whose look leaves VoxLive's captions out shows nothing on the slide
-/// layer meanwhile (`output::slide_shown`), and the live display is opened for the screens only
-/// while a screen going out shows them.
-fn voxlive_captions(show: &Show, voxlive_slot: usize, behind: Option<&Slide>) -> bool {
-    show.live().is_some_and(|at| at.presentation == voxlive_slot)
-        || show.live_slide().is_some_and(|(_, slide)| shows_voxlive_display(&slide.objects))
-        || behind.is_some_and(|behind| shows_voxlive_display(&behind.objects))
-}
-
-/// A web page box's page wanted: what its pictures are shown under (`sp_render::web_key`), its
-/// address, its size, and whether it is on the screens (they take its pictures) or loaded ahead.
-type WantedWeb = (String, String, u32, u32, bool);
-
-/// The pages the web page boxes want, before those kept warm (`App::sync_web_pages`): the boxes
-/// of the slide on screen and the layout behind it (`live`), on the screens when `live_shown`
-/// (while it isn't, the slide on screen is VoxLive's captions and no screen going out shows
-/// them, so its boxes are only loaded ahead, as the rest are); those of the stage screens'
-/// layouts, on the screens; then those of the song open and the slide being edited (`ahead`),
-/// loaded ahead. Each page once, on the screens if any box wants it there. A page that costs to
-/// open (a VoxLive screen's live display) is wanted on the screens only; loaded ahead, its free
-/// stand-in is wanted instead, for the operator's window.
-fn web_boxes_wanted(
-    live: &[&[sp_model::Object]],
-    live_shown: bool,
-    stage: &[sp_model::Object],
-    ahead: &[&[sp_model::Object]],
-) -> Vec<WantedWeb> {
-    fn boxes_in(objects: &[sp_model::Object], live: bool, into: &mut Vec<WantedWeb>) {
-        for object in objects.iter().filter(|object| !object.hidden) {
-            let sp_model::ObjectKind::Web { url } = &object.kind else { continue };
-            if !sp_video::web::allowed(url) {
-                continue;
-            }
-            // A page that costs to open is opened only on screen; ahead of that, its free
-            // stand-in is, for the operator's window.
-            let stand_in = (!live).then(|| web_stand_in(url)).flatten();
-            let url = stand_in.as_ref().unwrap_or(url);
-            let place = object.frame.unwrap_or(sp_model::WHOLE_SLIDE);
-            let key = sp_render::web_key(url, place.w, place.h);
-            match into.iter_mut().find(|(have, ..)| *have == key) {
-                Some(found) => found.4 |= live,
-                None => into.push((key, url.clone(), place.w.round() as u32, place.h.round() as u32, live)),
-            }
-        }
-    }
-    let mut wanted = Vec::new();
-    for objects in live {
-        boxes_in(objects, live_shown, &mut wanted);
-    }
-    // The stage screens' layouts are on screen too.
-    boxes_in(stage, true, &mut wanted);
-    for objects in ahead {
-        boxes_in(objects, false, &mut wanted);
-    }
-    wanted
 }
 
 /// Media bin items a pack brings in, as they come: the id each had where the pack was made, and
@@ -1642,67 +1497,18 @@ fn home_key_command(
     Some(press)
 }
 
-/// Puts a Bible passage just made into its place among the show's presentations (one of the Bible
-/// view's two, never the one on screen), `asked` the slides of the passage asked for among those
-/// made (`BiblePage::asked_slides`). The slide last on screen there, kept so Next goes on from it
-/// after a clear (the show's cursor), may be a verse of what the place held before:
-/// - the same passage made again, or made longer (the same chapter's slides, the same title and
-///   as many, with the verse cleared among the verses now asked for: a verse longer at either
-///   end, other options or translations, the same passage opened again) keeps it where it was, by
-///   its place, so Next goes on from the verse cleared and its grey outline stays;
-/// - another passage, another verse of the same chapter included, lets go of it: its slides are
-///   all made anew, so `replace_presentation_following`, which keeps the cursor only on the same
-///   slide, drops it. Otherwise it would stay at the same place in the new passage, and Space or a
-///   clicker would go on from there rather than show the verse looked up.
-///
-/// Either way a cursor in another presentation (a song on its second chorus) keeps its place.
-fn place_passage(show: &mut Show, slot: usize, passage: sp_model::Presentation, asked: Option<std::ops::Range<usize>>) {
-    let same_chapter = show
-        .presentations()
-        .get(slot)
-        .is_some_and(|was| was.title == passage.title && was.slide_count() == passage.slide_count());
-    let cleared_asked = show
-        .cursor()
-        .filter(|cursor| cursor.presentation == slot)
-        .is_some_and(|cursor| asked.as_ref().is_some_and(|asked| asked.contains(&cursor.slide)));
-    if same_chapter && cleared_asked {
-        show.replace_presentation(slot, Arc::new(passage));
-    } else {
-        show.replace_presentation_following(slot, Arc::new(passage));
-    }
-}
-
 /// What a key does to a slide picked (`running::pick_key`) while it is set to `action`, as the
 /// prototype has it: only Next and Previous touch the pick. → doing Next moves it on; any other
 /// key doing Next takes it, as Space and Enter do, since Next starts what is lined up when
 /// nothing is on screen (so Page Down, a clicker's forward, puts the picked slide up); any key
 /// doing Previous moves it back (Page Up, a clicker's back, too). A key set to anything else does
 /// that, so Space set to Clear All clears, never putting the pick on screen.
-///
-/// In the Bible view with nothing on screen (`bible`: `HomeState::bible_arrows_pick`), → and ←
-/// themselves, set to Next or Previous, only move the pick, forward for Next and back for
-/// Previous, whether a verse is picked or not, and never put anything on (the owner's rule,
-/// 2026-11-28); Enter puts the verse picked on. Space, Page Down and Page Up, which clickers send,
-/// and any other key doing Next or Previous, are left to Next and Previous
-/// (`HomeState::bible_step`): on from the verse cleared, or, with none, the passage's first verse
-/// for Next and nothing for Previous.
-fn pick_key_for(
-    key: &Pressed,
-    action: KeyAction,
-    picked: bool,
-    bible: bool,
-    showing: bool,
-    editing: bool,
-) -> running::PickKey {
+fn pick_key_for(key: &Pressed, action: KeyAction, picked: bool, showing: bool, editing: bool) -> running::PickKey {
     let (next, previous) = (action == KeyAction::Next, action == KeyAction::Previous);
     if !next && !previous {
         return running::PickKey::Pass;
     }
-    // → and ← by what the window says they are: the number pad's 6 and 4 with Num Lock off too.
-    let arrow = matches!(key.logical, Key::Named(NamedKey::ArrowRight | NamedKey::ArrowLeft));
-    if bible && !showing && !editing && arrow {
-        return running::PickKey::Move(next);
-    }
+    // → by what the window says it is: the number pad's 6 with Num Lock off is → too.
     let right = next && matches!(key.logical, Key::Named(NamedKey::ArrowRight));
     running::pick_key(next && !right, right, previous, picked, showing, editing)
 }
@@ -1713,24 +1519,13 @@ fn pick_key_for(
 /// Enter takes it (`App::enter_key`).
 fn pick_key_press(show: &Show, state: &mut home::HomeState, key: &Pressed, action: KeyAction) -> running::PickKey {
     let picked = state.pick(show);
-    let editing = state.edit_kind().is_some();
-    let bible = state.bible_arrows_pick(show);
-    let decided = pick_key_for(key, action, picked.is_some(), bible, show.live().is_some(), editing);
-    match (decided, picked) {
-        (running::PickKey::Move(forward), Some(at)) => {
-            let bible = state.picked.as_ref().is_some_and(|picked| picked.passage.is_some());
-            let order = show.presentations().get(at.presentation).map(|song| song.order()).unwrap_or_default();
-            if let Some(slide) = running::pick_beside(&order, at.slide, forward) {
-                state.set_pick(show, sp_engine::SlideRef { presentation: at.presentation, slide }, bible);
-            }
+    let decided = pick_key_for(key, action, picked.is_some(), show.live().is_some(), state.edit_kind().is_some());
+    if let (running::PickKey::Move(forward), Some(at)) = (decided, picked) {
+        let bible = state.picked.as_ref().is_some_and(|picked| picked.passage.is_some());
+        let order = show.presentations().get(at.presentation).map(|song| song.order()).unwrap_or_default();
+        if let Some(slide) = running::pick_beside(&order, at.slide, forward) {
+            state.set_pick(show, sp_engine::SlideRef { presentation: at.presentation, slide }, bible);
         }
-        // Nothing picked in the Bible view: from the verse cleared, else the passage's first.
-        (running::PickKey::Move(forward), None) => {
-            if let Some(at) = state.bible_arrow_pick(show, forward) {
-                state.set_pick(show, at, true);
-            }
-        }
-        _ => {}
     }
     decided
 }
@@ -2603,8 +2398,6 @@ struct Running {
     /// The Edit view's picture of the slide being edited, and the words it was drawn from.
     canvas: Option<egui::TextureId>,
     canvas_for: Option<(sp_engine::SlideRef, Slide)>,
-    /// The backdrop that picture was drawn over, and the media picture, when it was that.
-    canvas_look: Option<(home::EditBackdrop, Option<sp_render::Picture>)>,
     /// What the line under the preview saying what Next will put on screen was last worked out
     /// from (see `refresh_next_line`).
     next_line_from: Option<NextLineFrom>,
@@ -2982,11 +2775,6 @@ struct App {
     menu: Option<menubar::MenuBar>,
     running: Option<Running>,
     failed: bool,
-    /// The start failed because nothing here can draw: no graphics device could be made, or
-    /// the graphics refused the painter's shaders. Only that failure is shown in a message
-    /// window (`no_graphics::Failure::show_window`); any other is said on the standard error,
-    /// as before.
-    no_graphics: Option<no_graphics::Failure>,
     /// Set when a test capture has been saved and the program should end.
     capture_done: bool,
     /// How often and how long the operator window is drawn, for the log.
@@ -3138,24 +2926,8 @@ impl App {
             .instance
             .create_surface(home_window.clone())
             .map_err(|e| format!("Could not draw to the home window: {e}"))?;
-        let making = Instant::now();
-        let Some(device_id) = pollster::block_on(context.device(Some(&home_surface))) else {
-            // Why, for the log: the graphics that were tried, and what each said (its
-            // compiler refusing a shader the graphics library builds for itself, say).
-            let why = if context.refused.is_empty() {
-                "this computer listed none that can draw to a window".to_owned()
-            } else {
-                context.refused.join("; ")
-            };
-            applog::problem(
-                "gpu",
-                &format!("No graphics device could be used, after {:.1} s: {why}", making.elapsed().as_secs_f32()),
-            );
-            let failure = no_graphics::Failure::NoDevice;
-            let words = failure.words(no_graphics::System::here());
-            self.no_graphics = Some(failure);
-            return Err(words);
-        };
+        let device_id = pollster::block_on(context.device(Some(&home_surface)))
+            .ok_or("No graphics device was found that SoftPresenter can use.")?;
         let handle = &context.devices[device_id];
         // Which graphics the app drew with, for the log of a computer that draws slowly: and
         // whether the painters take the early stages of every picture off them
@@ -3246,21 +3018,7 @@ impl App {
         );
         let mut egui_renderer =
             egui_wgpu::Renderer::new(&gpu.device, home_format, egui_wgpu::RendererOptions::default());
-        // A GPU whose compiler won't take the painter's shaders: said now, by the pipeline's
-        // name, where it would otherwise only show as pictures never drawn.
-        let mut thumbs = match Thumbs::new(&gpu.device, &gpu.queue) {
-            Ok(thumbs) => thumbs,
-            Err(why) => {
-                applog::problem(
-                    "gpu",
-                    &format!("The graphics ({}) can't run the painter's shaders: {why}", chosen.name),
-                );
-                let failure = no_graphics::Failure::refused(&why, &chosen.name);
-                let words = failure.words(no_graphics::System::here());
-                self.no_graphics = Some(failure);
-                return Err(words);
-            }
-        };
+        let mut thumbs = Thumbs::new(&gpu.device, &gpu.queue)?;
         let (preview, _) = thumbs.preview(&gpu, &mut egui_renderer, &Layers::default(), &self.theme);
         // The live preview: two small textures the output thread draws the audience picture
         // into, turn about, for the Program preview to show what the screens show.
@@ -3383,7 +3141,6 @@ impl App {
             next_repaint: None,
             canvas: None,
             canvas_for: None,
-            canvas_look: None,
             next_line_from: None,
             frames: 0,
             context,
@@ -3648,8 +3405,7 @@ impl App {
         }
     }
 
-    /// Moves a playing media playlist on: a picture after the playlist's own seconds (8 unless set
-    /// in its menu), a video when it ends (or
+    /// Moves a playing media playlist on: a picture after 8 seconds, a video when it ends (or
     /// when it never starts or can't play: `media::video_done`). It stops if the operator puts
     /// other media on, or clears it. Says when to look again.
     fn tick_media_cycle(&mut self) -> Option<Instant> {
@@ -4024,7 +3780,8 @@ impl App {
         let (at, (_, slide)) = (self.show.live()?, self.show.live_slide()?);
         let theme = self.theme_of(at.presentation);
         let version = self.running.as_ref().and_then(|running| running.home_state.version_switch.version());
-        layout_behind(slide, theme, version)
+        let shown = version.and_then(|version| theme.slide_in_version(slide, version));
+        sp_render::layout_objects(shown.as_ref().unwrap_or(slide), theme)
     }
 
     fn sync_slide_video(&mut self) {
@@ -4090,49 +3847,54 @@ impl App {
         }
     }
 
-    /// True while the slide on screen shows VoxLive's live captions (see `voxlive_captions`).
-    fn voxlive_on_screen(&self) -> bool {
-        voxlive_captions(&self.show, self.voxlive_slot, self.live_layout_objects().as_ref())
-    }
-
     /// Opens the pages web page boxes want, and closes the rest. The boxes on the slide on screen
     /// (and in the layout behind it) are on screen; the boxes of the song open in the window and
     /// of the slide being edited are loaded ahead, so a page has loaded and drawn by the time its
     /// slide is shown, rather than flashing in as it loads. A page is kept while it is wanted,
     /// and never loaded again only because its slide is shown again. A VoxLive screen's live
-    /// address (it starts a paid translation) is never loaded ahead, nor opened for the screens
-    /// while no screen going out shows VoxLive's captions (`screens::voxlive_wanted`): then the
-    /// boxes of the captions on screen are only loaded ahead, as their free test pattern. True
-    /// when the pages on screen changed (the screens are then told of them by
-    /// `refresh_output`).
-    fn sync_web_pages(&mut self) -> bool {
-        let behind = self.live_layout_objects();
-        let voxlive = voxlive_captions(&self.show, self.voxlive_slot, behind.as_ref());
-        let mut wanted = {
-            let mut live: Vec<&[sp_model::Object]> = Vec::new();
-            if let Some((_, slide)) = self.show.live_slide() {
-                live.push(&slide.objects);
-                live.extend(behind.as_ref().map(|behind| behind.objects.as_slice()));
+    /// address (it starts a paid translation) is never loaded ahead.
+    fn sync_web_pages(&mut self) {
+        fn boxes_in(objects: &[sp_model::Object], live: bool, into: &mut Vec<(String, String, u32, u32, bool)>) {
+            for object in objects.iter().filter(|object| !object.hidden) {
+                let sp_model::ObjectKind::Web { url } = &object.kind else { continue };
+                if !sp_video::web::allowed(url) {
+                    continue;
+                }
+                // A page that costs to open is opened only on screen; ahead of that, its free
+                // stand-in is, for the operator's window.
+                let stand_in = (!live).then(|| web_stand_in(url)).flatten();
+                let url = stand_in.as_ref().unwrap_or(url);
+                let place = object.frame.unwrap_or(sp_model::WHOLE_SLIDE);
+                let key = sp_render::web_key(url, place.w, place.h);
+                match into.iter_mut().find(|(have, ..)| *have == key) {
+                    Some(found) => found.4 |= live,
+                    None => into.push((key, url.clone(), place.w.round() as u32, place.h.round() as u32, live)),
+                }
             }
-            let state = self.running.as_ref().map(|running| &running.home_state);
-            let stage = state.map(stage::shown_objects).unwrap_or_default();
-            // Worked out only while the captions are up.
-            let captions_wanted =
-                !voxlive || state.is_none_or(|state| screens::voxlive_wanted(&state.screens, &stage::pictured(state)));
-            let mut ahead: Vec<&[sp_model::Object]> = self
-                .show
-                .presentations()
-                .get(self.show.selected())
-                .map(|song| song.slides().map(|(_, slide)| slide.objects.as_slice()).collect())
-                .unwrap_or_default();
-            ahead.extend(state.and_then(|state| state.editing.as_ref()).map(|draft| draft.slide.objects.as_slice()));
-            web_boxes_wanted(&live, captions_wanted, &stage, &ahead)
-        };
+        }
+        let mut wanted = Vec::new();
+        if let Some((_, slide)) = self.show.live_slide() {
+            boxes_in(&slide.objects, true, &mut wanted);
+            if let Some(behind) = self.live_layout_objects() {
+                boxes_in(&behind.objects, true, &mut wanted);
+            }
+        }
+        // The stage screens' layouts are on screen too.
+        if let Some(running) = self.running.as_ref() {
+            boxes_in(&stage::shown_objects(&running.home_state), true, &mut wanted);
+        }
+        if let Some(song) = self.show.presentations().get(self.show.selected()) {
+            for (_, slide) in song.slides() {
+                boxes_in(&slide.objects, false, &mut wanted);
+            }
+        }
+        if let Some(draft) = self.running.as_ref().and_then(|running| running.home_state.editing.as_ref()) {
+            boxes_in(&draft.slide.objects, false, &mut wanted);
+        }
         // A page that costs, once shown, is kept running a while after it leaves the screens,
         // so going back to it (a verse, then the captions again) is at once: it is running for
         // the service anyway.
         let now = Instant::now();
-        let listed = &self.voxlive.screens;
         for web in &mut self.web_pages {
             // One that costs and has just left the screens starts its while.
             if web.live
@@ -4140,11 +3902,6 @@ impl App {
                 && !wanted.iter().any(|(key, .., live)| *live && *key == web.key)
             {
                 web.warm_until = Some(now + WEB_WARM_FOR);
-            }
-            // Each is its own VoxLive screen's (by its address): one VoxLive no longer lists
-            // (deleted there, or VoxLive disconnected here) isn't kept for it.
-            if web.warm_until.is_some() && !listed.iter().any(|screen| screen.url == web.page.address()) {
-                web.warm_until = None;
             }
             if web.warm_until.is_some_and(|until| until > now) && !wanted.iter().any(|(key, ..)| *key == web.key) {
                 let (width, height) = web.page.size();
@@ -4157,10 +3914,8 @@ impl App {
         let unchanged = wanted.len() == self.web_pages.len()
             && wanted.iter().zip(&self.web_pages).all(|((key, .., live), web)| *key == web.key && *live == web.live);
         if unchanged {
-            return false;
+            return;
         }
-        let live_before: Vec<String> =
-            self.web_pages.iter().filter(|web| web.live).map(|web| web.key.clone()).collect();
         let mut kept = std::mem::take(&mut self.web_pages);
         for (key, url, width, height, live) in wanted {
             if let Some(at) = kept.iter().position(|web| web.key == key) {
@@ -4200,19 +3955,13 @@ impl App {
             applog::event("web", &format!("closed a web page box ({})", web_host(gone.page.address())));
             sp_render::forget_picture(&gone.key);
         }
-        let live_now: Vec<String> = self.web_pages.iter().filter(|web| web.live).map(|web| web.key.clone()).collect();
-        live_now != live_before
     }
 
     /// Keeps the pages of web page boxes drawing: one on screen asks for a new picture as often
     /// as the screens can show one, one loaded ahead twice a second (its picture goes to the
     /// operator's window: the editor and thumbnails). Says when to look again.
     fn tick_web(&mut self) -> Option<Instant> {
-        // The pages on screen can change without the slide changing (a screen's VoxLive switch
-        // turned on while the captions are up): the screens are told at once.
-        if self.sync_web_pages() {
-            self.refresh_output();
-        }
+        self.sync_web_pages();
         let (ndi_first, ndi_fresh, ndi_at) = self.tick_ndi();
         let (mirror_first, mirror_fresh) = self.mirror_pictures();
         if self.web_pages.is_empty() && ndi_first.is_empty() && ndi_fresh.is_empty() && !mirror_first && !mirror_fresh {
@@ -4551,28 +4300,9 @@ impl App {
         if !up_to_date {
             let item = Arc::new(voxlive::item(&self.voxlive.screens));
             if in_place.is_some_and(|have| **have != *item) {
-                // What is on screen, the slide Next would show and the slides picked in the
-                // window stay on the same VoxLive screens wherever the list now has them; the
-                // captions on screen go only if VoxLive deleted that screen.
-                let mut places = WindowPlaces::default();
+                self.show.replace_presentation(self.voxlive_slot, item);
                 if let Some(running) = self.running.as_mut() {
-                    places = WindowPlaces::take(&mut running.home_state);
-                }
-                let gone = follow_voxlive_item(&mut self.show, self.voxlive_slot, item, &mut places);
-                if let Some(running) = self.running.as_mut() {
-                    places.give_back(&mut running.home_state);
                     running.thumbs.forget(voxlive::ITEM_ID, &mut running.egui_renderer);
-                    if let Some(name) = gone {
-                        applog::event(
-                            "voxlive",
-                            "the screen on screen was deleted in VoxLive; its captions were taken off",
-                        );
-                        running.home_state.notices.trouble(i18n::tf(
-                            "notices.voxlive.screen_deleted",
-                            "The VoxLive screen {name} was deleted in VoxLive, so its captions were taken off the screens.",
-                            &[("name", &i18n::quoted(&name))],
-                        ));
-                    }
                 }
                 self.refresh_output();
             }
@@ -5266,12 +4996,12 @@ impl App {
         let state = &running.home_state;
         let picked = if aim.is_some() { None } else { state.picked_word(&self.show) };
         let showing = self.show.live().is_some();
-        // In the editors the show steps as it always has; on the Bible page as
-        // `HomeState::bible_step` says. An aimed step is the playlist's.
+        // In the editors the show steps as it always has; on the Bible page too, unless a verse
+        // picked waits for Enter with nothing on screen. An aimed step is the playlist's.
         Some(if aim.is_none() && state.edit_kind().is_some() {
             running::Do::Show(command)
         } else if aim.is_none() && state.bible_open {
-            state.bible_step(&self.show, forward)
+            running::held_for_enter(picked, showing).unwrap_or(running::Do::Show(command))
         } else {
             let open = aim.or(if state.playlist_open { state.services.chosen } else { None });
             let continuous = state.continuous;
@@ -5310,13 +5040,11 @@ impl App {
             running::Do::Start { .. } => self.playlist_stops(),
             _ => (Vec::new(), Vec::new()),
         };
-        running::next_up(&decided, &stops, &titles, |aimed| {
-            // The slide Next goes to: the one it was aimed at (a Bible passage's verse looked up),
-            // else the one the show would step to.
-            let Some(at) = aimed.or_else(|| self.show.next_on_screen()) else { return running::NextUp::Nothing };
+        running::next_up(&decided, &stops, &titles, || {
+            let Some(at) = self.show.next_on_screen() else { return running::NextUp::Nothing };
             let Some(song) = self.show.presentations().get(at.presentation) else { return running::NextUp::Nothing };
             // Nothing shown yet: the song chosen starts.
-            if aimed.is_none() && self.show.cursor().is_none_or(|cursor| cursor.presentation != at.presentation) {
+            if self.show.cursor().is_none_or(|cursor| cursor.presentation != at.presentation) {
                 return running::NextUp::Item { title: song.title.clone(), slides: true };
             }
             // Named as the readout over it names the slide on screen: by its group.
@@ -5363,14 +5091,12 @@ impl App {
         }
     }
 
-    /// Enter: the slide picked goes on screen (at the place in the order sung it was clicked at:
-    /// `HomeState::pick_command`); otherwise the open item of the playlist from its first slide,
-    /// with a library listed the song chosen, and in the Bible view nothing (see
+    /// Enter: the slide picked goes on screen; otherwise the open item of the playlist from its
+    /// first slide, with a library listed the song chosen, and in the Bible view nothing (see
     /// `running::enter`).
     fn enter_key(&mut self) {
         let Some(state) = self.running.as_ref().map(|r| &r.home_state) else { return };
         let picked = state.pick(&self.show);
-        let picked_command = state.pick_command(&self.show);
         let listed = if state.bible_open {
             running::Listed::Bible
         } else if state.playlist_open {
@@ -5383,7 +5109,7 @@ impl App {
             _ => Vec::new(),
         };
         match running::enter(&stops, listed, picked) {
-            Some(running::Do::Show(command)) => self.apply(vec![picked_command.unwrap_or(command)]),
+            Some(running::Do::Show(command)) => self.apply(vec![command]),
             Some(running::Do::Start { item, last }) => self.start_item(item, last),
             Some(running::Do::Say(_) | running::Do::Stay(_)) | None => {}
         }
@@ -5569,8 +5295,7 @@ impl App {
         if count == 0 {
             return None;
         }
-        let asked = state.bible.asked_slides(slot);
-        place_passage(&mut self.show, slot, passage, asked);
+        self.show.replace_presentation(slot, Arc::new(passage));
         Some(sp_engine::SlideRef { presentation: slot, slide: if last { count - 1 } else { 0 } })
     }
 
@@ -5643,7 +5368,6 @@ impl App {
         let theme = frame_theme(&self.show, &self.theme, |at| self.theme_of(at)).clone();
         let about = self.stage_about();
         let end_mark = self.end_mark_now();
-        let voxlive = self.voxlive_on_screen();
         let Some(running) = self.running.as_mut() else {
             return;
         };
@@ -5688,14 +5412,19 @@ impl App {
                 theme: theme.clone(),
                 version: running.home_state.version_switch.version(),
                 enabled: self.show.output_enabled(),
-                transition: slide_transition(&self.show, running.home_state.transition),
+                // A slide's own transition, if it has one; then its song's; otherwise the one
+                // chosen for all.
+                transition: self
+                    .show
+                    .live_slide()
+                    .and_then(|(song, slide)| slide.transition.or(song.transition))
+                    .unwrap_or(running.home_state.transition),
                 media_transition: running.home_state.media_transition,
                 next,
                 about,
                 build_step: self.show.build_step(),
                 words_hidden: self.show.words_hidden(),
                 end_mark,
-                voxlive,
             };
             if !output.send(OutputMsg::Show(frame)) {
                 running.home_state.output_has_stopped();
@@ -6421,53 +6150,17 @@ impl App {
         }
         if let Some(running) = self.running.as_mut() {
             let state = &mut running.home_state;
-            state.media_removed(index);
+            state.picked_media =
+                state.picked_media.iter().filter_map(|at| media::place_after_removal(*at, index)).collect();
+            state.media_anchor = state.media_anchor.and_then(|at| media::place_after_removal(at, index));
             state.media_lengths.remove(&id);
             running.thumbs.forget(id, &mut running.egui_renderer);
         }
-        self.remote_bin_changed();
         changed
-    }
-
-    /// Puts items of the media bin at another place in All Media's order, and keeps it (the
-    /// order is the bin's own, which `sp media` and the phone list too). Only places change:
-    /// what is on screen, a video playing and a media playlist playing go on as they are, and
-    /// nothing is told to the screens.
-    fn move_bin_items(&mut self, moving: &[usize], slot: usize) {
-        let order = media::moved_order(self.show.media().len(), moving, slot);
-        if !self.show.reorder_media(&order) {
-            return;
-        }
-        applog::event("media", &format!("moved {} in the bin to place {}", moving.len(), slot + 1));
-        if let Some(cycle) = self.media_cycle.as_mut()
-            && let Some(at) = media::place_after_move(cycle.shown, &order)
-        {
-            cycle.shown = at;
-        }
-        if let Some(running) = self.running.as_mut() {
-            running.home_state.media_moved(&order);
-            running.home_window.request_redraw();
-        }
-        self.remote_bin_changed();
-        self.save_media_list();
     }
 
     /// Remembers what is in the media bin, how each item is shown, and the media playlists.
     fn save_media_list(&mut self) {
-        match self.media_list_save() {
-            Ok(save) => {
-                self.writer.write(save);
-            }
-            Err(problem) => {
-                if let Some(running) = self.running.as_mut() {
-                    running.home_state.notices.trouble(problem);
-                }
-            }
-        }
-    }
-
-    /// The media bin's file and what goes in it now, for the library's writer.
-    fn media_list_save(&self) -> Result<writer::Save, String> {
         let entries = self
             .show
             .media()
@@ -6482,7 +6175,16 @@ impl App {
             })
             .collect();
         let playlists = self.running.as_ref().map(|r| r.home_state.media_playlists.clone()).unwrap_or_default();
-        media::list_to_save(&media::List { entries, playlists })
+        match media::list_to_save(&media::List { entries, playlists }) {
+            Ok(save) => {
+                self.writer.write(save);
+            }
+            Err(problem) => {
+                if let Some(running) = self.running.as_mut() {
+                    running.home_state.notices.trouble(problem);
+                }
+            }
+        }
     }
 
     /// Keeps a song as it is now, so the change about to be made to it can be undone.
@@ -6946,7 +6648,6 @@ impl App {
                     running.home_window.request_redraw();
                 }
             }
-            MediaRequest::Move(moving, slot) => self.move_bin_items(&moving, slot),
             MediaRequest::Delete(mut items) => {
                 // From the last to the first, so each place still names the same item.
                 items.sort_unstable();
@@ -7093,13 +6794,9 @@ impl App {
         })
     }
 
-    /// What a song or theme is called in a notice, by its file; any other file (settings, the
-    /// playlists…) by its name.
+    /// What a song or theme is called in a notice, by its file.
     fn saved_name(&self, path: &std::path::Path) -> Option<String> {
-        let Some(saved) = self.whose_file(path) else {
-            return Some(crate::i18n::quoted(&file_name(path)));
-        };
-        match saved {
+        match self.whose_file(path)? {
             Saved::Song(index) => self.show.presentations().get(index).map(|song| crate::i18n::quoted(&song.title)),
             Saved::Theme(index) => self.themes.get(index).map(|theme| {
                 crate::i18n::tf(
@@ -7111,30 +6808,11 @@ impl App {
         }
     }
 
-    /// Hands the library's writer a save again, after one failed, made from what the app has now:
-    /// a song's or theme's, keeping the file as it was in the folder the failed save was to keep
-    /// it in first (the library tidy's backup: a save that can't make it is left undone); a
-    /// settings file's (paced, as every settings save is), the playlists', the libraries', the
-    /// media bin's or the note of the theme in use. A song or theme deleted since, or whose file
-    /// changed outside meanwhile (held for Reload or Keep mine), is no longer tried.
-    fn save_again(&mut self, due: writer::Due) {
-        let writer::Due { path, kind, keep_old_in } = due;
-        let path = path.as_path();
-        if !matches!(kind, writer::Kind::Song | writer::Kind::Theme) {
-            match self.current_save(kind) {
-                Some(Ok(save)) if save.path == path => {
-                    if matches!(kind, writer::Kind::Settings(_)) {
-                        self.paced.save(&self.writer, save, Instant::now());
-                    } else {
-                        self.writer.write(save);
-                    }
-                }
-                _ => {
-                    self.retries.done(path);
-                }
-            }
-            return;
-        }
+    /// Hands the library's writer a song's or theme's save again, after one failed, from what the
+    /// app has now, keeping the file as it was in `keep_old_in` first as the failed save was to
+    /// (the library tidy's backup: a save that can't make it is left undone). One deleted since,
+    /// or whose file changed outside meanwhile (held for Reload or Keep mine), is no longer tried.
+    fn save_again(&mut self, path: &std::path::Path, keep_old_in: Option<PathBuf>) {
         match self.whose_file(path) {
             Some(Saved::Song(index)) => {
                 self.save_song_file(index, keep_old_in);
@@ -7155,60 +6833,26 @@ impl App {
         }
     }
 
-    /// The save of a settings file, the playlists, the libraries, the media bin or the note of
-    /// the theme in use, made from what the app has now (`None` for a song or theme, or with no
-    /// window yet): for one tried again after a failed save, or kept in "Not saved" at quit.
-    fn current_save(&self, kind: writer::Kind) -> Option<Result<writer::Save, String>> {
-        use whole_file::What;
-        use writer::Kind;
-        let state = &self.running.as_ref()?.home_state;
-        Some(match kind {
-            Kind::Song | Kind::Theme => return None,
-            Kind::Playlists | Kind::Settings(What::Playlists) => service::to_save(&state.services),
-            Kind::Libraries | Kind::Settings(What::Libraries) => libraries::to_save(&state.libraries),
-            Kind::MediaList | Kind::Settings(What::MediaList) => self.media_list_save(),
-            Kind::ThemesInUse => Ok(theme_store::in_use_to_save(&self.theme, &self.themes)?),
-            Kind::Settings(What::Screens) => screens::to_save(&state.screens),
-            Kind::Settings(What::Settings) => service::prefs_to_save(&state.prefs()),
-            Kind::Settings(What::Audio) => audio::to_save(&state.audio),
-            Kind::Settings(What::Macros) => macros::to_save(&state.macros),
-            Kind::Settings(What::Timers) => timers::to_save(&state.timers),
-            Kind::Settings(What::Messages) => messages::to_save(&state.messages),
-            Kind::Settings(What::Props) => props::to_save(&state.props),
-            Kind::Settings(What::StageLayouts) => stage::layouts_to_save(&state.stage_layouts),
-            Kind::Settings(What::BiblePage) => {
-                service::bible_page_to_save(&service::SavedPassage { lookup: String::new(), ..state.bible.settings() })
-            }
-            Kind::Settings(What::BibleHistory) => service::bible_history_to_save(&state.bible.history),
-        })
-    }
-
-    /// While quitting, a file whose save failed is written into the library's "Not saved" folder
-    /// instead, once, so the change is kept: a song or theme named by its title and the time, any
-    /// other (a settings file, the playlists…) by its own name and the time, as the app has it
-    /// now. The log says where, or why it couldn't be.
-    fn keep_failed_aside(&mut self, path: &std::path::Path, kind: writer::Kind) {
+    /// While quitting, a song or theme whose save failed is written into the library's "Not
+    /// saved" folder instead (named by its title and the time), once, so the change is kept; the
+    /// log says where, or why it couldn't be.
+    fn keep_failed_aside(&mut self, path: &std::path::Path) {
         let (title, ending, bytes) = match self.whose_file(path) {
             Some(Saved::Song(index)) => {
                 let Some(song) = self.show.presentations().get(index) else { return };
-                (song.title.clone(), load::SONG_EXTENSION.to_owned(), sp_model::to_json(song).into_bytes())
+                (song.title.clone(), load::SONG_EXTENSION, sp_model::to_json(song))
             }
             Some(Saved::Theme(index)) => {
                 let Some(theme) = self.themes.get(index) else { return };
-                (theme.name.clone(), "sptheme".to_owned(), theme.to_json().into_bytes())
+                (theme.name.clone(), "sptheme", theme.to_json())
             }
-            None => {
-                let Some(Ok(save)) = self.current_save(kind) else { return };
-                let stem = path.file_stem().map_or_else(|| file_name(path), |stem| stem.to_string_lossy().into_owned());
-                let ending = path.extension().map_or_else(|| "json".to_owned(), |e| e.to_string_lossy().into_owned());
-                (stem, ending, (save.content)())
-            }
+            None => return,
         };
         if self.kept_failed.iter().any(|kept| kept == path) {
             return;
         }
         self.kept_failed.push(path.to_path_buf());
-        match keep_in_not_saved(&title, &ending, &bytes) {
+        match keep_in_not_saved(&title, ending, bytes.as_bytes()) {
             Ok(kept) => applog::problem(
                 "saving",
                 &format!(
@@ -7316,16 +6960,17 @@ impl App {
                 }
                 writer::Done::Failed { path, seq, kind, error, keep_old_in } => {
                     self.stamps.written(&path, seq, None);
-                    if self.quitting.is_some() {
+                    let retried = matches!(kind, writer::Kind::Song | writer::Kind::Theme);
+                    if retried && self.quitting.is_some() {
                         // Quitting: never tried again (the quit would wait for ever), but kept
                         // in the library's "Not saved" folder, so the change isn't lost.
                         self.retries.done(&path);
-                        self.keep_failed_aside(&path, kind);
+                        self.keep_failed_aside(&path);
                         kind.problem(&path, &error)
-                    } else {
+                    } else if retried {
                         // Tried again after a wait (another program may have held the file for
                         // a moment); said the first time, logged each time.
-                        if !self.retries.failed(&path, Instant::now(), kind, keep_old_in) {
+                        if !self.retries.failed(&path, Instant::now(), keep_old_in) {
                             continue;
                         }
                         format!(
@@ -7336,6 +6981,8 @@ impl App {
                                 "SoftPresenter tries again in a moment; if it still can't when it quits, it keeps the change in the library's Not saved folder."
                             )
                         )
+                    } else {
+                        kind.problem(&path, &error)
                     }
                 }
                 // A settings file the start could neither read nor keep aside: said the first
@@ -8676,19 +8323,17 @@ impl App {
         let id = Uuid::new_v4();
         // The words given, made into slides as an imported song's are (a lyric file pasted in
         // gives its sections and details, and a song with a verse and a chorus sings the chorus
-        // after each verse); with none, one empty slide in a first verse, named in the language
-        // set ("Verse 1", «Куплет 1»).
+        // after each verse); with none, one empty slide in a first verse.
         let mut parsed = sp_model::import_song_text(&title, &asked.words);
         parsed.name_chorus_after(&home::chorus_after_name());
         let copyright = parsed.copyright.clone();
         let (groups, arrangements, arrangement) = if parsed.slide_count() > 0 {
             (parsed.groups, parsed.arrangements, parsed.arrangement)
         } else {
-            let first = home::first_group_name();
             let empty = sp_model::Group {
                 id: Uuid::new_v4(),
-                name: first.to_owned(),
-                color: sp_model::group_color(first),
+                name: "Verse 1".to_owned(),
+                color: sp_model::group_color("Verse 1"),
                 slides: vec![Slide::new(vec![sp_model::Object::text(sp_model::Role::primary(), "")])],
             };
             (vec![empty], Vec::new(), None)
@@ -9336,14 +8981,24 @@ impl App {
         });
     }
 
-    /// Carries out what the setup asked: choosing song files to import, which needs more than
-    /// the window. (The songs found on this computer come in as Settings' Find songs brings
-    /// them: `handle_find_songs`.)
+    /// Carries out what the setup asked: importing songs, which needs more than the window.
     fn handle_setup(&mut self) {
         let Some(request) = self.running.as_mut().and_then(|r| r.home_state.setup_request.take()) else { return };
+        let mark = self.running.as_ref().map_or(0, |r| r.home_state.notices.mark());
         match request {
+            setup::SetupRequest::ImportLibrary(folder) => {
+                self.import_songs(&[folder]);
+            }
             // The answer comes later: its page says how it went then (`import_songs_chosen`).
-            setup::SetupRequest::ChooseSongFiles => self.choose_songs_to_import(true),
+            setup::SetupRequest::ChooseSongFiles => return self.choose_songs_to_import(true),
+        }
+        if let Some(running) = self.running.as_mut() {
+            // The setup's own page says how bringing songs in went, as the notices do.
+            let said = running.home_state.notices.said_since(mark).map(str::to_owned);
+            if let Some(setup) = running.home_state.setup.as_mut() {
+                setup.songs_said = said;
+            }
+            running.home_window.request_redraw();
         }
     }
 
@@ -10118,8 +9773,6 @@ impl App {
         };
         // NDI downloaded or removed in the app (Linux): looked for again at once, and the
         // screens that found no NDI are started again (below).
-        // (On Windows NDI's installer waits while anything is on screen: it is told each frame.)
-        running.home_state.ndi_download.set_on_screen(self.show.anything_live());
         running.home_state.ndi_download.poll();
         if running.home_state.ndi_download.take_changed() {
             running.ndi_checked = None;
@@ -10131,12 +9784,6 @@ impl App {
             if running.ndi_checked.is_none() || found != running.home_state.ndi_available {
                 applog::event("ndi", if found { "the NDI runtime was found" } else { "the NDI runtime was not found" });
             }
-            // A runtime in the app's own folder that was passed over is said in the log, once.
-            for why in sp_ndi::take_skipped() {
-                applog::problem("ndi", &why);
-            }
-            // (A made-up state shown for a picture says for itself whether NDI is here.)
-            let found = running.home_state.ndi_download.demo_found().unwrap_or(found);
             running.home_state.ndi_available = found;
             running.ndi_checked = Some(Instant::now());
         }
@@ -10782,26 +10429,11 @@ impl App {
         // The theme of the song being edited, worked out before the window's state is borrowed.
         let editing_song = self.running.as_ref().and_then(|r| r.home_state.editing.as_ref()).map(|d| d.at.presentation);
         let song_theme = editing_song.map(|song| self.theme_of(song).clone());
-        let on_screens = self.media_on_screens.0.clone().map(|picture| (picture, self.media_on_screens.1));
         let Some(running) = self.running.as_mut() else {
             return;
         };
         let editing = running.home_state.editing.as_ref().map(|draft| (draft.at, draft.slide.clone()));
-        // What shows behind the slide: the editor's backdrop, and for The Media on Screen the
-        // picture on the media layer now (a video's still, when it has one).
-        running.home_state.media_on_screen = on_screens.is_some();
-        let backdrop = running.home_state.edit_backdrop;
-        let media = on_screens.filter(|_| backdrop == home::EditBackdrop::Media);
-        let look = (backdrop, media.as_ref().map(|(picture, _)| picture.clone()));
-        let same_look = running.canvas_look.as_ref().is_some_and(|(was, picture)| {
-            *was == look.0
-                && match (picture, &look.1) {
-                    (None, None) => true,
-                    (Some(a), Some(b)) => a.same_as(b),
-                    _ => false,
-                }
-        });
-        if editing == running.canvas_for && same_look {
+        if editing == running.canvas_for {
             return;
         }
         if let Some((at, slide)) = &editing {
@@ -10815,10 +10447,8 @@ impl App {
                 (None, Some(stage)) => stage,
                 (None, None) => song_theme.as_deref().unwrap_or(&self.theme),
             };
-            let behind = (backdrop.drawn(media.is_some()), media.as_ref().map(|(picture, fit)| (picture, *fit)));
-            running.canvas = running.thumbs.canvas(&running.gpu, &mut running.egui_renderer, slide, theme, behind);
+            running.canvas = running.thumbs.canvas(&running.gpu, &mut running.egui_renderer, slide, theme);
         }
-        running.canvas_look = Some(look);
         running.canvas_for = editing;
         running.home_window.request_redraw();
     }
@@ -11266,14 +10896,6 @@ impl App {
                 let media = std::env::var("SOFTPRESENTER_CAPTURE_MEDIA").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
                 commands.push(Command::ShowMedia(media));
             }
-            // Testing aid: SOFTPRESENTER_NDI_DEMO=<state> shows the Install NDI window in the home
-            // window in a made-up state (see `ndi_download::NdiDownload::demo`).
-            if running.frames == GO_LIVE_AT + 2
-                && let Ok(demo) = std::env::var("SOFTPRESENTER_NDI_DEMO")
-            {
-                let state = &mut running.home_state;
-                state.ndi_available = state.ndi_download.demo(&demo, ndi_download::Place::Home);
-            }
             // Testing aid: open the Settings window.
             if running.frames == GO_LIVE_AT + 2
                 && let Ok(pane) = std::env::var("SOFTPRESENTER_CAPTURE_PREFERENCES")
@@ -11302,23 +10924,6 @@ impl App {
                             "mcp-apps" => Part::OtherApps,
                             _ => Part::WhatIsCopied,
                         });
-                    }
-                    // NDI's page; with a state after it (ndi-newer, ndi-install, ndi-licence…),
-                    // as `ndi_download::NdiDownload::demo` draws it, with made-up numbers.
-                    name if name == "ndi" || name.starts_with("ndi-") => {
-                        state.preferences_pane = home::Pane::Integrations;
-                        state.ndi_card_open = true;
-                        if let Some(demo) = name.strip_prefix("ndi-") {
-                            state.ndi_available = state.ndi_download.demo(demo, ndi_download::Place::Settings);
-                        }
-                    }
-                    // Integrations with the Request an Integration window open over it, empty
-                    // (integration-request) or with made-up words in a state: -filled,
-                    // -sending, -sent, -failed or -refused (`IntegrationRequest::demo`).
-                    name if name == "integration-request" || name.starts_with("integration-request-") => {
-                        state.preferences_pane = home::Pane::Integrations;
-                        let demo = name.strip_prefix("integration-request").unwrap_or("").trim_start_matches('-');
-                        state.integration_request.demo(demo);
                     }
                     // The songbooks' page, where the song catalog is offered.
                     "songbooks" => {
@@ -11628,7 +11233,7 @@ impl App {
                 && let Ok(what) = std::env::var("SOFTPRESENTER_CAPTURE_THEMES")
             {
                 running.home_state.theme_request = Some(home::ThemeRequest::Edit(0));
-                running.home_state.inspector.tab = inspector::InspectorTab::Own;
+                running.home_state.inspector.tab = inspector::InspectorTab::Text;
                 self.capture_selects_box = what == "box";
             }
             if running.frames == GO_LIVE_AT + 4
@@ -11636,16 +11241,6 @@ impl App {
                 && let Some(draft) = running.home_state.editing.as_mut()
             {
                 draft.selected = draft.slide.objects.first().map(|object| object.id);
-            }
-            // Testing aid: SOFTPRESENTER_EDIT_ZOOM also zooms a template (SOFTPRESENTER_CAPTURE_THEMES)
-            // or a stage layout (SOFTPRESENTER_CAPTURE_STAGE_LAYOUTS) once it is open, to see the
-            // Add toolbar stay at the top left over them too.
-            if running.frames == GO_LIVE_AT + 4
-                && (std::env::var_os("SOFTPRESENTER_CAPTURE_THEMES").is_some()
-                    || std::env::var_os("SOFTPRESENTER_CAPTURE_STAGE_LAYOUTS").is_some())
-                && let Some(zoom) = std::env::var("SOFTPRESENTER_EDIT_ZOOM").ok().and_then(|z| z.parse().ok())
-            {
-                running.home_state.edit_zoom = zoom;
             }
             // Testing aid: SOFTPRESENTER_CAPTURE_THEMES=version shows the theme's first version's
             // templates; =add-version opens the sheet that adds a version to it.
@@ -11712,11 +11307,6 @@ impl App {
                 if let Some(draft) = running.home_state.editing.as_mut() {
                     draft.selected = if picked { draft.slide.objects.last() } else { draft.slide.objects.first() }
                         .map(|object| object.id);
-                    // Testing aid: `nothing` leaves nothing picked, for a picture of the slide's own
-                    // panel in the inspector.
-                    if editor_capture == "nothing" {
-                        draft.select_only(None);
-                    }
                     // Testing aid: as if the box had been double-clicked.
                     if editor_capture == "typing" || editor_capture == "selected-typing" {
                         draft.typing = draft.selected;
@@ -11739,19 +11329,7 @@ impl App {
                         Err(problem) => eprintln!("{problem}"),
                     }
                 }
-                // Testing aid: SOFTPRESENTER_CAPTURE_VIDEO=<file> puts a video box for that file
-                // (which needn't be there) on the slide, picked, for a picture of its own tab.
-                if let Ok(file) = std::env::var("SOFTPRESENTER_CAPTURE_VIDEO")
-                    && let Some(draft) = running.home_state.editing.as_mut()
-                {
-                    let mut object = sp_model::Object::shape(sp_model::Shape::Rectangle);
-                    object.name = "Video".to_owned();
-                    object.kind = sp_model::ObjectKind::Image { file, fit: sp_model::ImageFit::Fit };
-                    let id = object.id;
-                    draft.add(object);
-                    draft.select_only(Some(id));
-                }
-                // Testing aid: give the selected object builds, to see the Animation tab filled in.
+                // Testing aid: give the selected object builds, to see the Build tab filled in.
                 if std::env::var_os("SOFTPRESENTER_CAPTURE_BUILD").is_some()
                     && let Some(object) = running.home_state.editing.as_mut().and_then(|d| d.selected_object_mut())
                 {
@@ -11761,7 +11339,7 @@ impl App {
                 }
                 // Testing aid: SOFTPRESENTER_CAPTURE_NDI=1 puts an NDI source box on the slide,
                 // selected, as NDI Source in the tools does, for a picture of the inspector's NDI
-                // Source section (its own tab, which opens).
+                // Source section (with SOFTPRESENTER_INSPECTOR_TAB=shape).
                 if std::env::var_os("SOFTPRESENTER_CAPTURE_NDI").is_some()
                     && let Some(draft) = running.home_state.editing.as_mut()
                 {
@@ -11781,25 +11359,9 @@ impl App {
                 }
                 // Testing aid: which tab of the inspector to show.
                 running.home_state.inspector.tab = match std::env::var("SOFTPRESENTER_INSPECTOR_TAB").as_deref() {
-                    Ok("box") => inspector::InspectorTab::Box,
-                    Ok("animation") => inspector::InspectorTab::Animation,
-                    _ => inspector::InspectorTab::Own,
-                };
-                // Testing aid: SOFTPRESENTER_INSPECTOR_PANEL=<name> opens one of the inspector's
-                // small panels over its rows (text-gradient, text-outline, text-shadow, spacing,
-                // lines, behind-gradient, box-outline, box-shadow), for a picture of it.
-                let picked = running.home_state.editing.as_ref().map(|draft| draft.selection()).unwrap_or_default();
-                running.home_state.inspector.panel_for = (running.home_state.inspector.tab, picked);
-                running.home_state.inspector.panel = match std::env::var("SOFTPRESENTER_INSPECTOR_PANEL").as_deref() {
-                    Ok("text-gradient") => Some(inspector::Panel::TextGradient),
-                    Ok("text-outline") => Some(inspector::Panel::TextOutline),
-                    Ok("text-shadow") => Some(inspector::Panel::TextShadow),
-                    Ok("spacing") => Some(inspector::Panel::Spacing),
-                    Ok("lines") => Some(inspector::Panel::Lines),
-                    Ok("behind-gradient") => Some(inspector::Panel::BehindGradient),
-                    Ok("box-outline") => Some(inspector::Panel::BoxOutline),
-                    Ok("box-shadow") => Some(inspector::Panel::BoxShadow),
-                    _ => None,
+                    Ok("shape") => inspector::InspectorTab::Shape,
+                    Ok("build") => inspector::InspectorTab::Build,
+                    _ => inspector::InspectorTab::Text,
                 };
             }
             // Testing aid: SOFTPRESENTER_RENAME=WHAT starts retyping a name where it is shown, as
@@ -12125,12 +11687,7 @@ impl App {
             self.unsaved.push(at.presentation);
         }
         self.save_unsaved();
-        // Not for a group changed in the editor with Live Edit off: see the function.
-        let (editing, live_edit) = self
-            .running
-            .as_ref()
-            .map_or((false, false), |running| (running.home_state.editing.is_some(), running.home_state.live_edit));
-        if changes.slides && home::slide_request_redraws_screens(&request, editing, live_edit) {
+        if changes.slides {
             self.refresh_output();
         }
         if let Some(running) = self.running.as_mut() {
@@ -12963,8 +12520,8 @@ impl App {
     /// does.
     fn hand_over_all(&mut self) {
         self.save_unsaved();
-        for due in self.retries.due(Instant::now(), true) {
-            self.save_again(due);
+        for (path, keep_old_in) in self.retries.due(Instant::now(), true) {
+            self.save_again(&path, keep_old_in);
         }
         self.hand_over_choices(true);
         self.hand_over_lists(true);
@@ -13238,8 +12795,7 @@ impl ApplicationHandler<AppEvent> for App {
                 running.home_state.apply_prefs(&prefs);
                 // The setup opens once on every Mac that hasn't seen it yet, a fresh install or
                 // one set up before there was a setup. Testing aid: SOFTPRESENTER_SETUP=1 shows
-                // it in a quiet run too, and SOFTPRESENTER_SETUP=<step> (languages, songs,
-                // bibles, screens, ready; ready-asks and ready-reports with that fold open)
+                // it in a quiet run too, and SOFTPRESENTER_SETUP=<step> (free-songs, bibles…)
                 // opens it at that step.
                 if let Ok(step) = std::env::var("SOFTPRESENTER_SETUP") {
                     running.home_state.setup = Some(setup::Setup::opened_at(&step));
@@ -13436,13 +12992,7 @@ impl ApplicationHandler<AppEvent> for App {
                 el.exit();
             }
             Err(message) => {
-                eprintln!("{}", i18n::english_of(&message));
-                // Graphics that can't draw: someone who opened the app from the Dock or the Start
-                // menu sees no console, and without this the app would only be gone. Any other
-                // failed start (a display asked for that isn't there, say) is said above only.
-                if let Some(failure) = self.no_graphics.take().filter(|_| !self.quiet()) {
-                    failure.show_window(no_graphics::System::here());
-                }
+                eprintln!("{message}");
                 self.failed = true;
                 self.left = true;
                 el.exit();
@@ -13523,10 +13073,6 @@ impl ApplicationHandler<AppEvent> for App {
             }
             AppEvent::UpdateChecked => {
                 self.finish_update_check();
-                return;
-            }
-            AppEvent::UpdateStepped => {
-                self.update_stepped();
                 return;
             }
             AppEvent::FfmpegFetch => {
@@ -14071,10 +13617,8 @@ impl ApplicationHandler<AppEvent> for App {
                 // A Bible passage just looked up goes into its slot. It is never the slot on
                 // screen, so the output is untouched.
                 if let Some((slot, passage)) = self.running.as_mut().and_then(|r| r.home_state.bible.pending.take()) {
-                    let asked = self.running.as_ref().and_then(|r| r.home_state.bible.asked_slides(slot));
-                    place_passage(&mut self.show, slot, passage, asked);
-                    // A slide of a playlist's passage clicked goes on screen once the passage is in
-                    // its place. (A verse double-clicked in the Bible view goes on by Enter, below.)
+                    self.show.replace_presentation(slot, Arc::new(passage));
+                    // A verse double-clicked in the Bible lists goes on screen, in its chapter.
                     let go_live = self.running.as_mut().and_then(|r| r.home_state.bible.go_live.take());
                     if let Some(slide) = go_live {
                         self.apply(vec![Command::GoTo(sp_engine::SlideRef { presentation: slot, slide })]);
@@ -14093,13 +13637,10 @@ impl ApplicationHandler<AppEvent> for App {
                 self.handle_setup();
                 self.handle_songbooks();
                 self.handle_free_songbooks();
-                // The setup's Songs step may have asked for a search, or for what it found.
-                self.handle_find_songs();
                 self.handle_catalog_songs();
-                // Show Selected pressed in the find box or Scripture Lookup, or a verse
-                // double-clicked in the Bible view's keypad or lists: once what it opened is in
-                // the show (the song chosen, the passage in its place, a catalog song in its
-                // own), Enter puts it on screen.
+                // Show Selected pressed in the find box or Scripture Lookup: once what it opened
+                // is in the show (the song chosen, the passage in its place, a catalog song in
+                // its own), Enter puts it on screen.
                 if self.running.as_mut().is_some_and(|running| std::mem::take(&mut running.home_state.enter_after)) {
                     self.enter_key();
                 }
@@ -14306,8 +13847,8 @@ impl ApplicationHandler<AppEvent> for App {
         // Settings files whose saves wait for their time (`writer::Paced`) are handed over.
         let settings_at = self.paced.tick(&self.writer, Instant::now());
         // Songs and themes whose save failed, tried again once their wait is up.
-        for due in self.retries.due(Instant::now(), false) {
-            self.save_again(due);
+        for (path, keep_old_in) in self.retries.due(Instant::now(), false) {
+            self.save_again(&path, keep_old_in);
         }
         let retry_at = self.retries.next();
         // `status --wait`s held: answered now if anything changed, or their time is up.
@@ -14671,18 +14212,13 @@ fn main() -> ExitCode {
     for done in &settled {
         applog::event("song ids", done);
     }
-    // NDI downloaded in the app is kept in its own folder, looked in for NDI's runtime. Before
-    // it is looked for: a new one unpacked while the old was in use takes its place, and a
-    // download a quit left part of the way through is deleted.
-    // (Not on Windows, where NDI's own installer puts NDI in its own place: nothing of the
-    // app's is ever in that folder there, so nothing is looked for in it.)
-    if !ndi_download::way().installer()
+    // On Linux, NDI downloaded in the app is kept in its own folder, looked in for NDI's
+    // runtime; a download a quit left part of the way through is deleted.
+    if ndi_download::offered()
         && let Some(folder) = ndi_download::folder()
     {
-        ndi_download::settle(&folder);
+        ndi_download::tidy(&folder);
         sp_ndi::set_own_folder(folder);
-        // What is in that folder is checked each time before it is used (`trust`).
-        sp_ndi::set_own_check(Box::new(ndi_download::trust::check));
     }
     // Picture objects on slides are read from the app's Images folder.
     sp_render::set_picture_loader(images::load);
@@ -15027,7 +14563,6 @@ fn main() -> ExitCode {
         menu: None,
         running: None,
         failed: false,
-        no_graphics: None,
         capture_done: false,
         home_timing: applog::Timing::new("operator window drawings"),
         quitting: None,
@@ -15051,7 +14586,6 @@ fn main() -> ExitCode {
     start_steps::mark("app made");
     // The log says when the window's thread is held up, and with what.
     stall::watch();
-    app.wake_for_updates();
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("The window system stopped: {e}");
         return ExitCode::FAILURE;
@@ -15061,216 +14595,6 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    /// The VoxLive item made from a fake VoxLive screen (its address is never opened here).
-    fn fake_voxlive_item() -> sp_model::Presentation {
-        super::voxlive::item(&[super::voxlive::Screen {
-            id: "abc2345".to_owned(),
-            name: "Spanish".to_owned(),
-            language: "es".to_owned(),
-            mode: "captions".to_owned(),
-            url: "https://voxlive.app/listen/grace/screen/abc2345".to_owned(),
-            ..Default::default()
-        }])
-    }
-
-    /// A VoxLive screen as VoxLive lists it (made up: its address is never opened here).
-    fn listed(id: &str, name: &str) -> super::voxlive::Screen {
-        super::voxlive::Screen {
-            id: id.to_owned(),
-            name: name.to_owned(),
-            language: "es".to_owned(),
-            mode: "captions".to_owned(),
-            url: format!("https://voxlive.app/listen/grace/screen/{id}"),
-            ..Default::default()
-        }
-    }
-
-    /// A song, then the VoxLive item made from `screens` (the item's place is 1), with that
-    /// screen's captions on screen.
-    fn captions_of(screens: &[super::voxlive::Screen], on: usize) -> sp_engine::Show {
-        let song = sp_model::parse_song_text("Psalm", "The first verse\n\nThe second verse\n");
-        let item = super::voxlive::item(screens);
-        let mut show = sp_engine::Show::new(vec![std::sync::Arc::new(song), std::sync::Arc::new(item)]);
-        show.apply(sp_engine::Command::GoTo(sp_engine::SlideRef { presentation: 1, slide: on }));
-        show
-    }
-
-    /// VoxLive's list changed to `screens`: what the app does with it (`App::tick_voxlive`).
-    fn list_now(
-        show: &mut sp_engine::Show,
-        screens: &[super::voxlive::Screen],
-        places: &mut super::WindowPlaces,
-    ) -> Option<String> {
-        super::follow_voxlive_item(show, 1, std::sync::Arc::new(super::voxlive::item(screens)), places)
-    }
-
-    /// The VoxLive screen whose captions are on screen, by its address.
-    fn on_screen(show: &sp_engine::Show) -> Option<String> {
-        let (_, slide) = show.live_slide()?;
-        slide.objects.iter().find_map(|object| match &object.kind {
-            sp_model::ObjectKind::Web { url } => url.rsplit('/').next().map(str::to_owned),
-            _ => None,
-        })
-    }
-
-    #[test]
-    fn captions_on_screen_stay_on_when_voxlive_deletes_a_screen_before_them() {
-        let (one, two) = (listed("one0001", "English"), listed("two0002", "Spanish"));
-        let mut show = captions_of(&[one.clone(), two.clone()], 1);
-        let before = show.live_slide().map(|(_, slide)| slide.clone());
-        let mut places = super::WindowPlaces::default();
-        assert_eq!(list_now(&mut show, std::slice::from_ref(&two), &mut places), None, "nothing taken off");
-        assert_eq!(show.live(), Some(sp_engine::SlideRef { presentation: 1, slide: 0 }), "it moved up the list");
-        assert_eq!(on_screen(&show).as_deref(), Some("two0002"), "the same screen's captions");
-        // The very slide: the screens see no new slide, so nothing fades and nothing reloads.
-        assert_eq!(show.live_slide().map(|(_, slide)| slide.clone()), before);
-    }
-
-    #[test]
-    fn captions_on_screen_are_taken_off_when_voxlive_deletes_their_screen_and_its_name_is_said() {
-        let (one, two) = (listed("one0001", "English"), listed("two0002", "Spanish"));
-        let mut show = captions_of(&[one.clone(), two.clone()], 0);
-        let mut places = super::WindowPlaces::default();
-        let gone = list_now(&mut show, std::slice::from_ref(&two), &mut places);
-        assert_eq!(gone.as_deref(), Some("English \u{b7} ES"), "named for the notice");
-        assert_eq!(show.live(), None, "taken off, never put on another screen's captions");
-        // As a clear goes: by the transition chosen for all.
-        let usual = sp_model::Transition::of(sp_model::TransitionKind::Dissolve);
-        assert_eq!(super::slide_transition(&show, usual), usual);
-    }
-
-    #[test]
-    fn captions_on_screen_follow_their_screen_renamed_added_before_or_moved() {
-        let (one, two, three) =
-            (listed("one0001", "English"), listed("two0002", "Spanish"), listed("new0003", "French"));
-        let mut places = super::WindowPlaces::default();
-        // Renamed: the same place, the same page.
-        let mut show = captions_of(&[one.clone(), two.clone()], 1);
-        let renamed = super::voxlive::Screen { name: "Spanish (main)".to_owned(), ..two.clone() };
-        assert_eq!(list_now(&mut show, &[one.clone(), renamed], &mut places), None);
-        assert_eq!(show.live(), Some(sp_engine::SlideRef { presentation: 1, slide: 1 }));
-        assert_eq!(on_screen(&show).as_deref(), Some("two0002"));
-        // A screen made in front of it: it moves down the list, still on.
-        let mut show = captions_of(&[one.clone(), two.clone()], 1);
-        assert_eq!(list_now(&mut show, &[three.clone(), one.clone(), two.clone()], &mut places), None);
-        assert_eq!(show.live(), Some(sp_engine::SlideRef { presentation: 1, slide: 2 }));
-        assert_eq!(on_screen(&show).as_deref(), Some("two0002"));
-        // The list in another order.
-        let mut show = captions_of(&[one.clone(), two.clone()], 0);
-        assert_eq!(list_now(&mut show, &[two.clone(), one.clone()], &mut places), None);
-        assert_eq!(show.live(), Some(sp_engine::SlideRef { presentation: 1, slide: 1 }));
-        assert_eq!(on_screen(&show).as_deref(), Some("one0001"));
-    }
-
-    #[test]
-    fn the_slides_picked_selected_and_lined_up_in_the_voxlive_item_follow_their_screens() {
-        let (one, two, three) =
-            (listed("one0001", "English"), listed("two0002", "Spanish"), listed("thr0003", "French"));
-        let at = |slide| sp_engine::SlideRef { presentation: 1, slide };
-        let song = sp_engine::SlideRef { presentation: 0, slide: 1 };
-        // The second screen's captions on screen, and lined up for Next (the cursor).
-        let mut show = captions_of(&[one.clone(), two.clone(), three.clone()], 1);
-        let mut places = super::WindowPlaces { picked: vec![at(1), at(2), song], selected: Some(at(2)) };
-        list_now(&mut show, &[three.clone(), two.clone()], &mut places);
-        assert_eq!(places.picked, [at(1), at(0), song], "each with its screen; the deleted one's let go");
-        assert_eq!(places.selected, Some(at(0)));
-        assert_eq!((show.live(), show.cursor()), (Some(at(1)), Some(at(1))), "on screen and lined up, followed");
-        let mut places = super::WindowPlaces { picked: Vec::new(), selected: Some(at(1)) };
-        list_now(&mut show, std::slice::from_ref(&three), &mut places);
-        assert_eq!(places.selected, None, "its screen deleted");
-        // The VoxLive tab's cards find their screen by its own id, whatever its name.
-        let item = super::voxlive::item(&[three.clone(), two.clone()]);
-        let screens = [two.clone(), three.clone()];
-        let names: Vec<&str> = item
-            .groups
-            .iter()
-            .filter_map(|group| super::voxlive::screen_of(&screens, group))
-            .map(|screen| screen.name.as_str())
-            .collect();
-        assert_eq!(names, ["French", "Spanish"]);
-    }
-
-    #[test]
-    fn voxlives_live_display_is_opened_for_the_screens_only_while_a_screen_shows_the_captions() {
-        let item = fake_voxlive_item();
-        let (_, captions) = item.slide(0).expect("a slide for the screen");
-        let live_url = "https://voxlive.app/listen/grace/screen/abc2345";
-        let costs = |wanted: &[super::WantedWeb]| wanted.iter().filter(|(_, url, ..)| url == live_url).count();
-        // The captions on screen, and a screen going out shows them: the live display is
-        // opened for the screens, once, as it was before the switch.
-        let wanted = super::web_boxes_wanted(&[&captions.objects], true, &[], &[]);
-        assert_eq!(wanted.len(), 1, "{wanted:?}");
-        assert_eq!((wanted[0].1.as_str(), wanted[0].4), (live_url, true), "on the screens");
-        // No screen going out shows them: the live display (it can start a paid translation)
-        // isn't opened at all; only its free test pattern, loaded ahead for the window.
-        let wanted = super::web_boxes_wanted(&[&captions.objects], false, &[], &[]);
-        assert_eq!(costs(&wanted), 0, "the live display isn't opened: {wanted:?}");
-        assert!(wanted.iter().all(|(_, url, .., live)| !live && url.ends_with("demo=1")), "{wanted:?}");
-        // The item open in the window as well changes neither.
-        let open: Vec<&[sp_model::Object]> = item.slides().map(|(_, slide)| slide.objects.as_slice()).collect();
-        let both = super::web_boxes_wanted(&[&captions.objects], true, &[], &open);
-        assert_eq!(costs(&both), 1);
-        assert!(both.iter().any(|(_, url, .., live)| url == live_url && *live), "{both:?}");
-        assert_eq!(costs(&super::web_boxes_wanted(&[&captions.objects], false, &[], &open)), 0);
-        // Another page on a slide is on the screens as ever.
-        let page = sp_model::Slide::new(vec![sp_model::Object::web("https://example.com/clock".to_owned())]);
-        let wanted = super::web_boxes_wanted(&[&page.objects], true, &[], &[]);
-        assert_eq!(wanted.len(), 1);
-        assert!(wanted[0].4 && wanted[0].1 == "https://example.com/clock");
-    }
-
-    #[test]
-    fn a_voxlive_box_in_the_layout_behind_the_slide_counts_as_captions_in_the_version_that_is_on() {
-        let live_url = "https://voxlive.app/listen/grace/screen/abc2345";
-        let song = sp_model::parse_song_text("Psalm", "The first verse\n");
-        let mut show = sp_engine::Show::new(vec![std::sync::Arc::new(song)]);
-        show.apply(sp_engine::Command::GoTo(sp_engine::SlideRef { presentation: 0, slide: 0 }));
-        let slide = show.live_slide().map(|(_, slide)| slide.clone()).expect("a slide on screen");
-        // No VoxLive box anywhere: a song, not captions (the VoxLive item's place is elsewhere).
-        let mut theme = sp_model::Theme::builtin();
-        let behind = super::layout_behind(&slide, &theme, None);
-        assert!(!super::voxlive_captions(&show, 9, behind.as_ref()));
-        // A VoxLive box in the layout the slide is drawn with: captions.
-        let used = theme.template_for(&slide).expect("a layout for the slide").id;
-        let layout = theme.templates.iter_mut().find(|template| template.id == used).expect("the layout");
-        let mut usual = layout.clone();
-        layout.objects.push(sp_model::Object::web(live_url.to_owned()));
-        let behind = super::layout_behind(&slide, &theme, None);
-        assert!(super::voxlive_captions(&show, 9, behind.as_ref()), "the layout's box");
-        // A theme version with one: captions only while that version is on.
-        let mut plain = sp_model::Theme::builtin();
-        usual.id = sp_model::Uuid::new_v4();
-        usual.songs = true;
-        usual.objects.push(sp_model::Object::web(live_url.to_owned()));
-        let version = sp_model::Uuid::new_v4();
-        plain.versions.push(sp_model::ThemeVersion { id: version, name: "Stream".to_owned(), templates: vec![usual] });
-        let behind = super::layout_behind(&slide, &plain, None);
-        assert!(!super::voxlive_captions(&show, 9, behind.as_ref()), "the usual look has none");
-        let behind = super::layout_behind(&slide, &plain, Some(version));
-        assert!(super::voxlive_captions(&show, 9, behind.as_ref()), "the version's layout has one");
-    }
-
-    #[test]
-    fn voxlives_captions_are_its_items_slides_and_any_box_showing_a_live_display() {
-        let item = fake_voxlive_item();
-        let (_, captions) = item.slide(0).expect("a slide");
-        assert!(super::shows_voxlive_display(&captions.objects));
-        let page = |url: &str| sp_model::Slide::new(vec![sp_model::Object::web(url.to_owned())]);
-        assert!(super::shows_voxlive_display(&page("https://voxlive.app/listen/grace/screen/abc2345").objects));
-        assert!(!super::shows_voxlive_display(&page("https://voxlive.app/listen/grace/screen/abc2345?demo=1").objects));
-        assert!(!super::shows_voxlive_display(&page("https://example.com/clock").objects));
-        let mut hidden = page("https://voxlive.app/listen/grace/screen/abc2345");
-        hidden.objects[0].hidden = true;
-        assert!(!super::shows_voxlive_display(&hidden.objects), "a hidden box shows nothing");
-        // The captions have no transition of their own: they go on as a clear goes off.
-        let mut show = sp_engine::Show::new(vec![std::sync::Arc::new(item)]);
-        show.apply(sp_engine::Command::GoTo(sp_engine::SlideRef { presentation: 0, slide: 0 }));
-        let usual = sp_model::Transition::of(sp_model::TransitionKind::Push);
-        assert_eq!(super::slide_transition(&show, usual), usual);
-        show.apply(sp_engine::Command::Clear(sp_engine::Layer::Slides));
-        assert_eq!(super::slide_transition(&show, usual), usual, "a clear");
-    }
-
     #[test]
     fn a_voxlive_screens_live_address_counts_as_costing_and_its_test_pattern_doesnt() {
         assert!(super::web_costs("https://voxlive.app/listen/grace/screen/abc2345"));
@@ -16192,7 +15516,7 @@ mod tests {
             (Key::Named(NamedKey::Space), Key::Named(NamedKey::ArrowRight), Key::Named(NamedKey::ArrowLeft));
         // A slide picked and nothing on screen: as before the table, Space takes it and the arrows
         // move it.
-        let picked = |key: &Key, action| pick_key_for(&us(key), action, true, false, false, false);
+        let picked = |key: &Key, action| pick_key_for(&us(key), action, true, false, false);
         assert_eq!(picked(&space, KeyAction::Next), PickKey::TakeIt);
         assert_eq!(picked(&right, KeyAction::Next), PickKey::Move(true));
         assert_eq!(picked(&left, KeyAction::Previous), PickKey::Move(false));
@@ -16203,7 +15527,7 @@ mod tests {
         assert_eq!(picked(&Key::Named(NamedKey::PageUp), KeyAction::Previous), PickKey::Move(false));
         // → with Num Lock off on the number pad is → too.
         let pad_right = Pressed::at(Key::Named(NamedKey::ArrowRight), winit::keyboard::KeyCode::Numpad6);
-        assert_eq!(pick_key_for(&pad_right, KeyAction::Next, true, false, false, false), PickKey::Move(true));
+        assert_eq!(pick_key_for(&pad_right, KeyAction::Next, true, false, false), PickKey::Move(true));
         // A key set to anything else does that, never touching the pick: Space set to Clear All
         // clears, putting nothing on screen.
         assert_eq!(picked(&space, KeyAction::ClearAll), PickKey::Pass);
@@ -16214,27 +15538,9 @@ mod tests {
         assert_eq!(picked(&right, KeyAction::Previous), PickKey::Move(false));
         assert_eq!(picked(&Key::Named(NamedKey::End), KeyAction::Next), PickKey::TakeIt);
         // With something on screen, or in the Edit view, the keys run the show as ever.
-        assert_eq!(pick_key_for(&us(&space), KeyAction::Next, true, false, true, false), PickKey::Pass);
-        assert_eq!(pick_key_for(&us(&space), KeyAction::Next, true, false, false, true), PickKey::Pass);
-        assert_eq!(pick_key_for(&us(&space), KeyAction::Next, false, false, false, false), PickKey::Pass);
-        // In the Bible view with nothing on screen, nothing picked: → and ← doing Next and
-        // Previous only move a pick, by their action; Space, Page Down, Page Up and any other key
-        // still go on, as Next and Previous do. On screen, or editing, as ever. With a verse
-        // picked, ← set to Next moves it on too, rather than taking it as elsewhere.
-        let cleared = |key: &Key, action| pick_key_for(&us(key), action, false, true, false, false);
-        assert_eq!(cleared(&right, KeyAction::Next), PickKey::Move(true));
-        assert_eq!(cleared(&left, KeyAction::Previous), PickKey::Move(false));
-        assert_eq!(pick_key_for(&pad_right, KeyAction::Next, false, true, false, false), PickKey::Move(true));
-        assert_eq!(cleared(&space, KeyAction::Next), PickKey::Pass);
-        assert_eq!(cleared(&Key::Named(NamedKey::PageDown), KeyAction::Next), PickKey::Pass);
-        assert_eq!(cleared(&Key::Named(NamedKey::PageUp), KeyAction::Previous), PickKey::Pass);
-        assert_eq!(cleared(&left, KeyAction::Next), PickKey::Move(true), "← set to Next picks on");
-        assert_eq!(cleared(&right, KeyAction::Previous), PickKey::Move(false), "→ set to Previous picks back");
-        assert_eq!(pick_key_for(&us(&left), KeyAction::Next, true, true, false, false), PickKey::Move(true));
-        assert_eq!(pick_key_for(&us(&space), KeyAction::Next, true, true, false, false), PickKey::TakeIt);
-        assert_eq!(cleared(&right, KeyAction::ClearAll), PickKey::Pass);
-        assert_eq!(pick_key_for(&us(&right), KeyAction::Next, false, true, true, false), PickKey::Pass);
-        assert_eq!(pick_key_for(&us(&right), KeyAction::Next, false, true, false, true), PickKey::Pass);
+        assert_eq!(pick_key_for(&us(&space), KeyAction::Next, true, true, false), PickKey::Pass);
+        assert_eq!(pick_key_for(&us(&space), KeyAction::Next, true, false, true), PickKey::Pass);
+        assert_eq!(pick_key_for(&us(&space), KeyAction::Next, false, false, false), PickKey::Pass);
     }
 
     /// A bundle's songs, taken in as an import takes them: one the library has already (or
@@ -16387,8 +15693,7 @@ mod tests {
             }
             // A passage just looked up goes into its place.
             if let Some((slot, passage)) = self.state.bible.pending.take() {
-                let asked = self.state.bible.asked_slides(slot);
-                place_passage(&mut self.show, slot, passage, asked);
+                self.show.replace_presentation(slot, Arc::new(passage));
             }
             // Show Selected typed in the find box or Scripture Lookup: Enter, once what it opened
             // is in the show, as `window_event` does after the frame.
@@ -16408,9 +15713,8 @@ mod tests {
                 running::Listed::Library
             };
             self.entered.push(self.state.services.chosen);
-            let picked_command = self.state.pick_command(&self.show);
             if let Some(running::Do::Show(command)) = running::enter(&[], listed, picked) {
-                self.show.apply(picked_command.unwrap_or(command));
+                self.show.apply(command);
             }
         }
 
@@ -16418,13 +15722,6 @@ mod tests {
         /// actions go to it, Show Selected is Enter, and the window's own are
         /// `window_key_action`'s.
         fn act(&mut self, action: KeyAction) {
-            // Next and Previous in the Bible view, as `App::decide_step` decides them.
-            if self.state.bible_open && matches!(action, KeyAction::Next | KeyAction::Previous) {
-                if let running::Do::Show(command) = self.state.bible_step(&self.show, action == KeyAction::Next) {
-                    self.show.apply(command);
-                }
-                return;
-            }
             if let Some(command) = action_command(action) {
                 self.show.apply(command);
             } else if action == KeyAction::ShowSelected {
@@ -16534,92 +15831,6 @@ mod tests {
                 self.draw();
             }
         }
-
-        /// A double-click at `at`: over it and down, up, down, up, a frame each, the two clicks
-        /// a fifth of a second apart (under the toolkit's 0.3 s).
-        fn double_click(&mut self, at: egui::Pos2) {
-            let button = |pressed| egui::Event::PointerButton {
-                pos: at,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
-            self.waiting.extend([egui::Event::PointerMoved(at), button(true)]);
-            self.draw();
-            for pressed in [false, true, false] {
-                self.waiting.push(button(pressed));
-                self.draw();
-            }
-        }
-
-        /// A moment with nothing done, so the next click is a click of its own.
-        fn pause(&mut self) {
-            self.time += 1.0;
-            self.draw();
-        }
-
-        /// Where to click a slide's picture, as the window last drew it.
-        fn slide_at(&self, presentation: usize, slide: usize) -> egui::Pos2 {
-            let here = sp_engine::SlideRef { presentation, slide };
-            let rect = self.state.slide_rects.iter().find(|(at, _)| *at == here).map(|(_, rect)| *rect).expect("drawn");
-            egui::pos2(rect.center().x, rect.min.y + rect.height() * 0.3)
-        }
-    }
-
-    /// Alpha and Beta in the playlist in front, listed (`alpha_and_beta_listed`), Alpha's item
-    /// open and its first slide on screen; `set` changes the state first.
-    fn listed_keyboard(set: impl FnOnce(&mut home::HomeState)) -> Keyboard {
-        let mut state = alpha_and_beta_listed();
-        state.services.chosen = Some(0);
-        set(&mut state);
-        let mut keyboard = Keyboard::new(state);
-        keyboard.draw();
-        keyboard
-    }
-
-    #[test]
-    fn set_to_a_double_click_a_click_in_another_item_picks_and_enter_or_a_double_click_shows() {
-        let mut keyboard = listed_keyboard(|state| state.choose_slide_click(key_table::SlideClick::Double));
-        // One click on Beta's chorus: picked for Enter, its item opened; Alpha stays on screen.
-        keyboard.click(keyboard.slide_at(1, 2));
-        assert_eq!(keyboard.live(), Some((0, 0)), "Alpha stays on screen");
-        assert_eq!(keyboard.state.pick(&keyboard.show), Some(sp_engine::SlideRef { presentation: 1, slide: 2 }));
-        assert_eq!(keyboard.state.services.chosen, Some(1), "its item is the open one");
-        // Enter puts it on screen.
-        keyboard.press(Key::Named(NamedKey::Enter));
-        assert_eq!(keyboard.live(), Some((1, 2)), "the slide picked");
-        // In Beta, on screen now, one click puts a slide on screen.
-        keyboard.pause();
-        keyboard.click(keyboard.slide_at(1, 0));
-        assert_eq!(keyboard.live(), Some((1, 0)), "one click within the item on screen");
-        // A double-click on Alpha's second slide puts it on screen, its item opened.
-        keyboard.pause();
-        keyboard.double_click(keyboard.slide_at(0, 1));
-        assert_eq!(keyboard.live(), Some((0, 1)), "a double-click");
-        assert_eq!(keyboard.state.services.chosen, Some(0));
-        assert!(keyboard.state.pick(&keyboard.show).is_none(), "the pick went on screen");
-        // Space goes on from it, as from any slide on screen.
-        keyboard.pause();
-        keyboard.press(Key::Named(NamedKey::Space));
-        assert_eq!(keyboard.live(), Some((0, 2)));
-    }
-
-    #[test]
-    fn one_click_puts_any_slide_on_screen_as_before_and_like_softprojector_starts_at_a_double_click() {
-        // One click, as before: a click on Beta's slide puts it on screen.
-        let mut keyboard = listed_keyboard(|_| {});
-        assert_eq!(keyboard.state.slide_click(), key_table::SlideClick::One, "Standard\u{2019}s default");
-        keyboard.click(keyboard.slide_at(1, 1));
-        assert_eq!(keyboard.live(), Some((1, 1)));
-        // Like SoftProjector, not chosen otherwise: a click on another item's slide only picks.
-        let mut keyboard = listed_keyboard(|state| state.keys.set_style(key_table::KeyStyle::SoftProjector));
-        keyboard.click(keyboard.slide_at(1, 1));
-        assert_eq!(keyboard.live(), Some((0, 0)), "picked, not shown");
-        assert_eq!(keyboard.state.pick(&keyboard.show), Some(sp_engine::SlideRef { presentation: 1, slide: 1 }));
-        // F5, SoftProjector's Show, puts it up, as Enter does.
-        keyboard.f_keys = true;
-        keyboard.press(Key::Named(NamedKey::F5));
-        assert_eq!(keyboard.live(), Some((1, 1)));
     }
 
     /// The find box open with these words typed, and drawn with the keyboard.
@@ -17267,7 +16478,7 @@ mod tests {
     fn f3_takes_nothing_when_the_open_item_has_moved_on_from_the_one_picked() {
         // Alpha's item clicked, so open and picked; then Beta's item becomes the open one while
         // the pick stays on Alpha, unlit. F3 takes nothing out: Alpha is neither open nor lit.
-        for how in ["a double-click on Beta's slide", "Next carrying on into Beta"] {
+        for how in ["a click on Beta's slide", "Next carrying on into Beta"] {
             let mut keyboard = in_softprojector_style(alpha_and_beta_listed());
             open_and_pick(&mut keyboard.state, 0);
             keyboard.draw();
@@ -17279,8 +16490,7 @@ mod tests {
             } else {
                 let beta = sp_engine::SlideRef { presentation: 1, slide: 1 };
                 let at = keyboard.state.slide_rects.iter().find(|(at, _)| *at == beta).map(|(_, rect)| rect.center());
-                // In SoftProjector's layout a double-click puts a slide of another item on screen.
-                keyboard.double_click(at.expect("Beta's second slide drawn"));
+                keyboard.click(at.expect("Beta's second slide drawn"));
                 assert_eq!(keyboard.live(), Some((1, 1)), "{how}: Beta's second slide on screen");
             }
             let (open, picked) = (keyboard.state.services.chosen, keyboard.state.item_picks.places.clone());
@@ -17929,400 +17139,6 @@ mod tests {
         assert_eq!((keyboard.live(), pick(&keyboard)), (None, Some((0, 0))), "← moved it back");
         keyboard.press(Key::Named(NamedKey::Space));
         assert_eq!(keyboard.live(), Some((0, 0)), "Space put it up");
-    }
-
-    /// The Bible view in this key layout with John 3:16 looked up (Return in Scripture Lookup),
-    /// put on screen by Enter, then the slides cleared: nothing on screen, John 3:16 outlined grey
-    /// as the slide last on screen, and nothing picked.
-    fn verse_shown_then_cleared(style: key_table::KeyStyle) -> Keyboard {
-        let mut keys = KeyTable::default();
-        keys.set_style(style);
-        verse_shown_then_cleared_with(keys)
-    }
-
-    /// The same with these keys (Settings › Keys).
-    fn verse_shown_then_cleared_with(keys: KeyTable) -> Keyboard {
-        let style = keys.style;
-        let mut state = home::HomeState { bible_open: true, keys, ..home::HomeState::default() };
-        state.bible.lookup = "John 3:16".to_owned();
-        state.bible.focus_lookup = true;
-        let mut keyboard = Keyboard::new(state);
-        keyboard.draw();
-        keyboard.press(Key::Named(NamedKey::Enter));
-        keyboard.draw();
-        let slot = bible_place(&keyboard).expect("a place for passages");
-        keyboard.press(Key::Named(NamedKey::Enter));
-        keyboard.draw();
-        assert_eq!(keyboard.live(), Some((slot, 15)), "{style:?}: John 3:16 on screen");
-        keyboard.act(KeyAction::ClearSlide);
-        keyboard.draw();
-        assert_eq!(keyboard.live(), None, "cleared");
-        assert_eq!(keyboard.show.cursor(), Some(sp_engine::SlideRef { presentation: slot, slide: 15 }));
-        assert_eq!(keyboard.state.pick(&keyboard.show), None, "nothing picked");
-        keyboard
-    }
-
-    /// The slide picked, as (presentation, slide).
-    fn picked_at(keyboard: &Keyboard) -> Option<(usize, usize)> {
-        keyboard.state.pick(&keyboard.show).map(|at| (at.presentation, at.slide))
-    }
-
-    #[test]
-    fn after_a_clear_in_the_bible_view_the_arrows_move_the_pick_and_enter_puts_it_on() {
-        for style in [key_table::KeyStyle::SoftPresenter, key_table::KeyStyle::SoftProjector] {
-            let mut keyboard = verse_shown_then_cleared(style);
-            let slot = bible_place(&keyboard).unwrap();
-            // → picks the verse after the one cleared, ← the one before; nothing goes on.
-            keyboard.press(Key::Named(NamedKey::ArrowRight));
-            assert_eq!((keyboard.live(), picked_at(&keyboard)), (None, Some((slot, 16))), "{style:?}");
-            keyboard.press(Key::Named(NamedKey::ArrowRight));
-            assert_eq!((keyboard.live(), picked_at(&keyboard)), (None, Some((slot, 17))), "{style:?}");
-            keyboard.press(Key::Named(NamedKey::ArrowLeft));
-            assert_eq!((keyboard.live(), picked_at(&keyboard)), (None, Some((slot, 16))), "{style:?}");
-            // Enter puts the verse picked on.
-            keyboard.press(Key::Named(NamedKey::Enter));
-            keyboard.draw();
-            assert_eq!(keyboard.live(), Some((slot, 16)), "{style:?}: Enter put it on");
-            // With a verse on screen, → and ← go on and back with it, as ever.
-            keyboard.press(Key::Named(NamedKey::ArrowRight));
-            keyboard.draw();
-            assert_eq!(keyboard.live(), Some((slot, 17)), "{style:?}: → went on");
-            keyboard.press(Key::Named(NamedKey::ArrowLeft));
-            keyboard.draw();
-            assert_eq!(keyboard.live(), Some((slot, 16)), "{style:?}: ← went back");
-            // Cleared again: ← picks the verse before the one cleared.
-            keyboard.act(KeyAction::ClearSlide);
-            keyboard.draw();
-            keyboard.press(Key::Named(NamedKey::ArrowLeft));
-            assert_eq!((keyboard.live(), picked_at(&keyboard)), (None, Some((slot, 15))), "{style:?}");
-        }
-    }
-
-    #[test]
-    fn in_the_bible_view_with_nothing_on_screen_the_arrows_never_put_anything_on() {
-        // → set to Previous picks back after a clear, and ← set to Next picks on: by their action,
-        // never putting anything on.
-        let mut keys = KeyTable::default();
-        keys.set(ShowKey::Right, KeyAction::Previous);
-        keys.set(ShowKey::Left, KeyAction::Next);
-        let mut keyboard = verse_shown_then_cleared_with(keys);
-        let slot = bible_place(&keyboard).unwrap();
-        keyboard.press(Key::Named(NamedKey::ArrowRight));
-        keyboard.draw();
-        assert_eq!((keyboard.live(), picked_at(&keyboard)), (None, Some((slot, 14))), "→ set to Previous");
-        keyboard.press(Key::Named(NamedKey::ArrowLeft));
-        keyboard.press(Key::Named(NamedKey::ArrowLeft));
-        keyboard.draw();
-        assert_eq!((keyboard.live(), picked_at(&keyboard)), (None, Some((slot, 16))), "← set to Next, twice");
-
-        // A song's slide cleared in the Service view, then a passage looked up in the Bible view
-        // and its pick lost (to the Service view and back): no verse was cleared from it, and →
-        // picks the passage's first verse rather than putting the song's next slide on.
-        let mut keyboard = Keyboard::new(home::HomeState::default());
-        keyboard.act(KeyAction::ClearSlide);
-        keyboard.draw();
-        keyboard.state.view_request = Some(2);
-        keyboard.state.bible.lookup = "John 3:16".to_owned();
-        keyboard.state.bible.focus_lookup = true;
-        keyboard.draw();
-        keyboard.draw();
-        keyboard.press(Key::Named(NamedKey::Enter));
-        keyboard.draw();
-        let slot = bible_place(&keyboard).unwrap();
-        assert_eq!(picked_at(&keyboard), Some((slot, 15)), "Return picked John 3:16");
-        keyboard.state.view_request = Some(0);
-        keyboard.draw();
-        keyboard.state.view_request = Some(2);
-        keyboard.draw();
-        assert!(keyboard.state.bible_open);
-        assert_eq!((keyboard.live(), picked_at(&keyboard)), (None, None), "the pick went with the view");
-        assert_eq!(keyboard.show.cursor(), Some(sp_engine::SlideRef { presentation: 0, slide: 0 }), "Alpha's, cleared");
-        keyboard.press(Key::Named(NamedKey::ArrowRight));
-        keyboard.draw();
-        assert_eq!((keyboard.live(), picked_at(&keyboard)), (None, Some((slot, 15))), "→ picked the first verse");
-        keyboard.press(Key::Named(NamedKey::ArrowRight));
-        keyboard.draw();
-        assert_eq!((keyboard.live(), picked_at(&keyboard)), (None, Some((slot, 16))), "→ again: the next");
-        keyboard.press(Key::Named(NamedKey::Enter));
-        keyboard.draw();
-        assert_eq!(keyboard.live(), Some((slot, 16)), "Enter put it on");
-    }
-
-    /// After John 3:16 was shown and cleared, Romans 8:28 looked up in the same place (nothing
-    /// being on screen): typed with Return, and its pick lost to the Service view and back when
-    /// `lose_pick`; or typed and left to show itself after the typing pause, with nothing picked.
-    fn another_passage_looked_up_after_a_clear(how: &str) -> Keyboard {
-        let mut keyboard = verse_shown_then_cleared(key_table::KeyStyle::SoftPresenter);
-        let slot = bible_place(&keyboard).unwrap();
-        keyboard.state.bible.lookup = "Romans 8:28".to_owned();
-        if how == "pause" {
-            // Typed, then the keyboard gone from the field (a click elsewhere): it shows itself
-            // after the pause, with nothing picked.
-            let at = keyboard.time;
-            keyboard.state.bible.typed_at = Some(at);
-            for _ in 0..5 {
-                keyboard.draw();
-            }
-            assert_eq!(picked_at(&keyboard), None, "nothing picked after the pause");
-        } else {
-            keyboard.state.bible.focus_lookup = true;
-            keyboard.draw();
-            keyboard.press(Key::Named(NamedKey::Enter));
-            keyboard.draw();
-            assert_eq!(picked_at(&keyboard), Some((slot, 27)), "Return picked Romans 8:28");
-            if how == "lose pick" {
-                keyboard.state.view_request = Some(0);
-                keyboard.draw();
-                keyboard.state.view_request = Some(2);
-                keyboard.draw();
-                assert_eq!(picked_at(&keyboard), None, "the pick went with the view");
-            }
-        }
-        assert_eq!(bible_place(&keyboard), Some(slot), "the same place, nothing being on screen");
-        assert_eq!(keyboard.state.bible.shown, "К Римлянам 8:28");
-        assert_eq!(keyboard.live(), None);
-        assert_eq!(keyboard.show.cursor(), None, "John 3:16's place in the place is let go of");
-        assert_eq!(keyboard.state.cleared_verse(&keyboard.show), None);
-        keyboard
-    }
-
-    #[test]
-    fn after_another_passage_is_looked_up_the_step_keys_show_it_not_a_verse_never_shown() {
-        // Space and Page Down (a clicker's forward) put Romans 8:28 on, the verse asked for; before,
-        // the cleared John 3:16's place was kept, and Romans 8:17 (the slide after it) went on. Page
-        // Up (its back) does nothing: going back puts no new words on screen.
-        for how in ["return", "lose pick", "pause"] {
-            for key in [NamedKey::Space, NamedKey::PageDown] {
-                let mut keyboard = another_passage_looked_up_after_a_clear(how);
-                let slot = bible_place(&keyboard).unwrap();
-                keyboard.press(Key::Named(key));
-                keyboard.draw();
-                assert_eq!(keyboard.live(), Some((slot, 27)), "{how} {key:?}: Romans 8:28 on screen");
-                assert_eq!(
-                    live_name(&keyboard).as_deref(),
-                    Some("К Римлянам 8:28"),
-                    "{how} {key:?}: the verse looked up"
-                );
-            }
-            // Page Up puts nothing on: with Romans 8:28 picked it moves the pick back, as ever;
-            // with nothing picked it does nothing at all.
-            let mut keyboard = another_passage_looked_up_after_a_clear(how);
-            let slot = bible_place(&keyboard).unwrap();
-            keyboard.press(Key::Named(NamedKey::PageUp));
-            keyboard.draw();
-            assert_eq!(keyboard.live(), None, "{how}: Page Up put nothing on");
-            let back = if how == "return" { Some((slot, 26)) } else { None };
-            assert_eq!(picked_at(&keyboard), back, "{how}");
-        }
-        // → picks Romans 8:28, the passage's first verse, and puts nothing on; so do ↓ and ↑.
-        for how in ["lose pick", "pause"] {
-            for key in [NamedKey::ArrowRight, NamedKey::ArrowDown, NamedKey::ArrowUp] {
-                let mut keyboard = another_passage_looked_up_after_a_clear(how);
-                let slot = bible_place(&keyboard).unwrap();
-                keyboard.press(Key::Named(key));
-                keyboard.draw();
-                assert_eq!((keyboard.live(), picked_at(&keyboard)), (None, Some((slot, 27))), "{how} {key:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_same_chapter_made_again_after_a_clear_keeps_the_verse_cleared() {
-        // John 3:16 shown and cleared, then the same chapter made again: a verse longer (›), or
-        // the same passage opened again. The verse cleared stays (outlined grey), and Space goes
-        // on to John 3:17 rather than putting John 3:16 on again.
-        for how in ["longer", "again"] {
-            let mut keyboard = verse_shown_then_cleared(key_table::KeyStyle::SoftPresenter);
-            let slot = bible_place(&keyboard).unwrap();
-            if how == "longer" {
-                keyboard.state.bible.step(true, None);
-            } else {
-                keyboard.state.bible.open_kept("John 3:16".to_owned(), None, None);
-            }
-            keyboard.draw();
-            assert_eq!(bible_place(&keyboard), Some(slot), "{how}: the same place");
-            assert_eq!(keyboard.show.cursor(), Some(sp_engine::SlideRef { presentation: slot, slide: 15 }), "{how}");
-            assert_eq!(
-                keyboard.state.cleared_verse(&keyboard.show),
-                Some(sp_engine::SlideRef { presentation: slot, slide: 15 }),
-                "{how}: still the verse cleared"
-            );
-            keyboard.press(Key::Named(NamedKey::Space));
-            keyboard.draw();
-            assert_eq!(live_name(&keyboard).as_deref(), Some("От Иоанна 3:17"), "{how}: Space went on");
-        }
-    }
-
-    #[test]
-    fn another_verse_of_the_same_chapter_after_a_clear_is_what_space_shows() {
-        // John 3:16 shown and cleared, then John 3:20 looked up: typed and shown after the typing
-        // pause, or typed with Return and its pick lost to another view. The same chapter's slides,
-        // but not the passage cleared made longer: Space puts John 3:20 on, never John 3:17.
-        for how in ["pause", "lose pick"] {
-            let mut keyboard = verse_shown_then_cleared(key_table::KeyStyle::SoftPresenter);
-            keyboard.state.bible.lookup = "John 3:20".to_owned();
-            if how == "pause" {
-                let at = keyboard.time;
-                keyboard.state.bible.typed_at = Some(at);
-                for _ in 0..5 {
-                    keyboard.draw();
-                }
-            } else {
-                keyboard.state.bible.focus_lookup = true;
-                keyboard.draw();
-                keyboard.press(Key::Named(NamedKey::Enter));
-                keyboard.draw();
-                keyboard.state.view_request = Some(0);
-                keyboard.draw();
-                keyboard.state.view_request = Some(2);
-                keyboard.draw();
-            }
-            assert_eq!((keyboard.live(), picked_at(&keyboard)), (None, None), "{how}");
-            assert_eq!(keyboard.state.bible.shown, "От Иоанна 3:20", "{how}");
-            assert_eq!(keyboard.show.cursor(), None, "{how}: John 3:16's place is let go of");
-            keyboard.press(Key::Named(NamedKey::Space));
-            keyboard.draw();
-            assert_eq!(live_name(&keyboard).as_deref(), Some("От Иоанна 3:20"), "{how}: the verse looked up");
-        }
-        // John 3:16 and then 3:17 shown, 3:17 cleared, then the passage a verse longer (›): the
-        // verse cleared is among the verses asked for, so Space goes on to John 3:18.
-        let mut keyboard = verse_shown_then_cleared(key_table::KeyStyle::SoftPresenter);
-        let slot = bible_place(&keyboard).unwrap();
-        keyboard.press(Key::Named(NamedKey::Space));
-        keyboard.draw();
-        assert_eq!(live_name(&keyboard).as_deref(), Some("От Иоанна 3:17"));
-        keyboard.act(KeyAction::ClearSlide);
-        keyboard.draw();
-        keyboard.state.bible.step(true, None);
-        keyboard.draw();
-        assert_eq!(keyboard.state.bible.shown, "От Иоанна 3:16-17");
-        assert_eq!(keyboard.show.cursor(), Some(sp_engine::SlideRef { presentation: slot, slide: 16 }), "kept");
-        keyboard.press(Key::Named(NamedKey::Space));
-        keyboard.draw();
-        assert_eq!(live_name(&keyboard).as_deref(), Some("От Иоанна 3:18"));
-    }
-
-    #[test]
-    fn next_waits_while_a_passage_made_waits_for_its_place() {
-        // John 3:16 shown and cleared, then another passage made but not yet in its place (as
-        // `sp playlist go` leaves it until the window draws): Next and Previous put nothing on,
-        // rather than going on from the cursor the place held before.
-        let mut keyboard = verse_shown_then_cleared(key_table::KeyStyle::SoftPresenter);
-        keyboard.state.bible.open_kept("Romans 8:28".to_owned(), None, None);
-        assert!(keyboard.state.bible.pending.is_some(), "waiting for its place");
-        for forward in [true, false] {
-            assert_eq!(
-                keyboard.state.bible_step(&keyboard.show, forward),
-                running::Do::Stay(running::End::Slide { last: forward })
-            );
-        }
-        keyboard.draw();
-        assert!(keyboard.state.bible.pending.is_none(), "in its place once drawn");
-        let slot = bible_place(&keyboard).unwrap();
-        assert_eq!(
-            keyboard.state.bible_step(&keyboard.show, true),
-            running::Do::Show(Command::GoTo(sp_engine::SlideRef { presentation: slot, slide: 27 })),
-            "then Next shows the verse looked up"
-        );
-    }
-
-    #[test]
-    fn a_passage_looked_up_keeps_a_songs_place_on_its_second_chorus() {
-        // Verse 1, Chorus, Verse 2, Chorus, Verse 3 on its second chorus, and a passage made
-        // meanwhile (it goes into its place through `place_passage`): typed with Return in the
-        // Bible view with the song on screen, or with the song cleared; or quietly, for a pick, as a
-        // click set to a double-click does on a playlist's passage in the Service view with the
-        // song on screen. Next goes on to Verse 3, never back to Verse 2.
-        for how in ["typed", "typed, cleared", "quiet"] {
-            let bible_open = how != "quiet";
-            let mut keyboard = Keyboard::new(home::HomeState { bible_open, ..home::HomeState::default() });
-            let mut song = parse_song_text("Hymn", "[Verse 1]\nA\n\n[Chorus]\nC\n\n[Verse 2]\nD\n\n[Verse 3]\nE\n");
-            let ids: Vec<Uuid> = song.groups.iter().map(|group| group.id).collect();
-            let mut arrangement = song.new_arrangement(|n| format!("Arrangement {n}"));
-            arrangement.groups = vec![ids[0], ids[1], ids[2], ids[1], ids[3]];
-            song.arrangement = Some(arrangement.id);
-            song.arrangements.push(arrangement);
-            let mut all = keyboard.show.presentations().to_vec();
-            all[0] = Arc::new(song);
-            keyboard.show = Show::new(all);
-            keyboard.show.apply(Command::GoToStep { presentation: 0, step: 3 });
-            if how == "typed, cleared" {
-                keyboard.act(KeyAction::ClearSlide);
-            }
-            keyboard.draw();
-            assert_eq!(keyboard.show.position(), Some((3, 5)), "the second chorus");
-            if how == "quiet" {
-                // As `SlideDeck::pick_passage_slide` does: looked up into the place neither on
-                // screen nor holding the cursor, and its verse picked; the app puts it in its
-                // place after the frame.
-                let saved = crate::service::SavedPassage {
-                    lookup: "John 3:16-18".to_owned(),
-                    ..keyboard.state.bible.settings()
-                };
-                let kept = keyboard.show.live().or(keyboard.show.cursor()).map(|at| at.presentation);
-                keyboard.state.bible.open_saved(&saved, kept, home::SlidesOf::Passage);
-                let slot = keyboard.state.bible.pending.as_ref().map(|(slot, _)| *slot).expect("looked up");
-                let verse = sp_engine::SlideRef { presentation: slot, slide: 1 };
-                keyboard.state.set_pick(&keyboard.show, verse, false);
-                keyboard.draw();
-            } else {
-                keyboard.state.bible.lookup = "John 3:16".to_owned();
-                keyboard.state.bible.focus_lookup = true;
-                keyboard.draw();
-                keyboard.press(Key::Named(NamedKey::Enter));
-                keyboard.draw();
-            }
-            let slot = bible_place(&keyboard).unwrap();
-            // The passage's own slides (John 3:16-18), or its chapter's (John 3:16 typed).
-            let count = if how == "quiet" { 3 } else { 36 };
-            assert_eq!(keyboard.show.presentations()[slot].slide_count(), count, "{how}: it went into its place");
-            assert_eq!(keyboard.show.position(), Some((3, 5)), "{how}: still the second chorus");
-            assert_eq!(keyboard.show.upcoming(), Some(sp_engine::SlideRef { presentation: 0, slide: 3 }), "{how}");
-            if how == "typed, cleared" {
-                // In the Service view, Space goes on with the song.
-                keyboard.state.view_request = Some(0);
-                keyboard.draw();
-            }
-            keyboard.press(Key::Named(NamedKey::Space));
-            keyboard.draw();
-            assert_eq!(keyboard.live(), Some((0, 3)), "{how}: Verse 3");
-        }
-    }
-
-    /// The name of the slide on screen (a Bible slide is named by its verses).
-    fn live_name(keyboard: &Keyboard) -> Option<String> {
-        let live = keyboard.show.live()?;
-        keyboard.show.presentations()[live.presentation].slide(live.slide).map(|(group, _)| group.name.clone())
-    }
-
-    #[test]
-    fn after_a_clear_in_the_bible_view_space_and_the_clickers_keys_still_go_on() {
-        // Space and Page Down (a clicker's forward) put the verse after the one cleared on, Page
-        // Up (its back) the one before, as Next and Previous do.
-        for style in [key_table::KeyStyle::SoftPresenter, key_table::KeyStyle::SoftProjector] {
-            for (key, then) in [(NamedKey::Space, 16), (NamedKey::PageDown, 16), (NamedKey::PageUp, 14)] {
-                let mut keyboard = verse_shown_then_cleared(style);
-                let slot = bible_place(&keyboard).unwrap();
-                keyboard.press(Key::Named(key));
-                assert_eq!(keyboard.live(), Some((slot, then)), "{style:?} {key:?}");
-            }
-        }
-        // ↓ and ↑, on the page, pick the verse below and above the one cleared.
-        let mut keyboard = verse_shown_then_cleared(key_table::KeyStyle::SoftPresenter);
-        let slot = bible_place(&keyboard).unwrap();
-        keyboard.press(Key::Named(NamedKey::ArrowDown));
-        keyboard.draw();
-        assert_eq!((keyboard.live(), picked_at(&keyboard)), (None, Some((slot, 16))), "↓ picked the verse below");
-        for _ in 0..2 {
-            keyboard.press(Key::Named(NamedKey::ArrowUp));
-            keyboard.draw();
-        }
-        assert_eq!((keyboard.live(), picked_at(&keyboard)), (None, Some((slot, 14))), "↑ twice: the verse above");
-        // A song's slide cleared in the Service view: → goes on with the song, as ever.
-        let mut service = Keyboard::new(home::HomeState::default());
-        service.act(KeyAction::ClearSlide);
-        service.press(Key::Named(NamedKey::ArrowRight));
-        assert_eq!(service.live(), Some((0, 1)), "Alpha's next slide");
     }
 
     #[test]

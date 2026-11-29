@@ -74,10 +74,6 @@ pub struct Frame {
     /// frame, so it goes on and off with the slide's own transition; only the audience screens
     /// draw it ([`drawn_slide`]).
     pub end_mark: Option<f32>,
-    /// The slide on screen shows VoxLive's live captions (one of the VoxLive item's slides): an
-    /// audience screen whose look leaves them out shows nothing on the slide layer meanwhile
-    /// ([`slide_shown`]).
-    pub voxlive: bool,
 }
 
 impl Frame {
@@ -170,6 +166,33 @@ pub(crate) fn drawn_slide(
     Arc::new(drawn)
 }
 
+/// The slide without the words a screen leaves out. A song loses its translation when the
+/// screen's `translation` is off. A Bible slide loses its first Bible (the Main box and its
+/// reference) or its second (the Translation box and its reference) when `bible_first` or
+/// `bible_second` is off; any other box of it stays. Shapes, pictures and the rest stay.
+pub(crate) fn without_hidden_words(slide: &Slide, look: &crate::screens::Look) -> Slide {
+    use sp_model::Role;
+    let bible = slide.template == Some(sp_model::BIBLE_TEMPLATE);
+    let second = |role: Option<&Role>| {
+        role.is_some_and(|role| *role == Role::translation() || *role == Role::translation_reference())
+    };
+    let first =
+        |role: Option<&Role>| role.is_none_or(|role| *role == Role::primary() || *role == Role::reference());
+    let mut kept = slide.clone();
+    kept.objects.retain(|object| {
+        if object.as_text().is_none() {
+            return true;
+        }
+        let role = object.role.as_ref();
+        if bible {
+            !(second(role) && !look.bible_second) && !(first(role) && !look.bible_first)
+        } else {
+            look.translation || !second(role)
+        }
+    });
+    kept
+}
+
 /// Whether every build on a slide has been set going: each click it waits for has come, and
 /// the slide is fully on, which is when the builds that start with it do. (Whether one is still
 /// under way is `Slide::built`'s to say.)
@@ -179,15 +202,6 @@ fn builds_played(slide: &Slide, clock: sp_model::BuildClock) -> bool {
     let timed = |object: &sp_model::Object| object.build_in.is_some_and(|build| !build.on_click);
     (!slide.objects.iter().any(clicked) || clock.step >= slide.click_steps().len())
         && (clock.since_on.is_some() || !slide.objects.iter().any(timed))
-}
-
-/// Whether an audience screen with this look shows the slide of `frame`: when it shows the
-/// slides, unless the slide is VoxLive's captions and the screen leaves those out
-/// ([`crate::screens::Look::voxlive`]), as if the slide layer were cleared on it alone. Its other
-/// layers, and where the Announcements layer goes (which follows `look.slides` alone), are not
-/// this.
-pub(crate) fn slide_shown(look: &crate::screens::Look, frame: &Frame) -> bool {
-    look.slides && (look.voxlive || !frame.voxlive)
 }
 
 /// The copyright line over the slide on an audience screen (and the Program preview's picture
@@ -1579,9 +1593,6 @@ struct Output {
     identify: Vec<(Uuid, Arc<Slide>, sp_model::Rgba)>,
     identify_since: Instant,
     identify_theme: Arc<Theme>,
-    /// The slide whose end of a song's mark the log has said was left out for want of room, so
-    /// it says so once while that slide is up.
-    end_mark_left_out: Option<Uuid>,
     /// The screens switched off that go on sending: drawn black (see `OutputMsg::Dark`).
     dark: Vec<Uuid>,
     /// The audience screens with a look of their own.
@@ -1676,27 +1687,21 @@ fn run(
 ) {
     let mut painter = match Painter::new(&device) {
         Ok(painter) => painter,
-        // The operator's window makes a painter of its own as the app starts, which fails the
-        // same way and ends the start with a message; this is for the log.
-        Err(e) => {
-            return crate::applog::problem("output", &format!("The screens cannot draw on this computer: {e}"));
-        }
+        Err(e) => return eprintln!("The output cannot draw on this computer: {e}"),
     };
     // Videos the system plays reach the GPU through a small compute pass, and the planes FFmpeg
     // gives are turned into colours by another: compiled now, not when the first video's first
     // picture comes. So is all else a video's first picture would be the first to need, up to
     // the size FFmpeg gives the screens' videos (1080p).
     #[cfg(target_os = "macos")]
-    if let Err(e) = painter.prepare_texture_copy(&device) {
-        crate::applog::problem("output", &format!("Videos the system plays can't be drawn on this computer: {e}"));
-    }
+    painter.prepare_texture_copy(&device);
     let preparing = Instant::now();
     match painter.prepare_video(&device, &queue, 1920, 1080) {
         Ok(()) => crate::applog::event(
             "output",
             &format!("The screens' painter was readied for a 1920 x 1080 video in {:?}", preparing.elapsed()),
         ),
-        Err(e) => crate::applog::problem("output", &format!("The screens' painter couldn't be readied for video: {e}")),
+        Err(e) => crate::applog::event("output", &format!("The screens' painter couldn't be readied for video: {e}")),
     }
     // Testing aid: SOFTPRESENTER_OUTPUT_ROOM (see `output_room`).
     if let Some(room) = std::env::var("SOFTPRESENTER_OUTPUT_ROOM").ok().as_deref().and_then(output_room) {
@@ -1722,7 +1727,6 @@ fn run(
             build_step: 0,
             words_hidden: false,
             end_mark: None,
-            voxlive: false,
         },
         targets: Vec::new(),
         fading: None,
@@ -1752,7 +1756,6 @@ fn run(
         identify: Vec::new(),
         identify_since: Instant::now(),
         identify_theme: Arc::new(Theme::builtin()),
-        end_mark_left_out: None,
         dark: Vec::new(),
         stage: Vec::new(),
         stage_on: true,
@@ -2018,8 +2021,6 @@ fn run(
                     }
                     let going = going_on(&output.frame, &frame);
                     if going.new_slide {
-                        // Another slide: a mark left out is said again should it come back.
-                        output.end_mark_left_out = None;
                         // Builds that start with the slide wait for its transition to end.
                         output.slide_on = now + Duration::from_secs_f32(frame.transition.duration());
                         output.step_at = now;
@@ -2228,16 +2229,6 @@ fn run(
             }
         } else {
             output.draw(new_picture);
-        }
-        // A last slide drawn without the end of a song's mark (or one of its two), in whichever
-        // drawing above found it (the windows', the Program preview's alone, the NDI pictures'
-        // alone): said once, of that slide, with why. The renderer's note names the slide, and
-        // is withdrawn if the slide is then drawn with every mark.
-        if let Some((slide, why)) = sp_render::take_end_mark_left_out()
-            && output.end_mark_left_out != Some(slide)
-        {
-            crate::applog::event("screens", end_mark_left_out_words(why));
-            output.end_mark_left_out = Some(slide);
         }
         // A window whose X is to look different, and wasn't drawn just now, is shown again;
         // so is one that was passed over, now that its next picture has come.
@@ -2635,18 +2626,25 @@ impl Output {
         } else {
             Vec::new()
         };
-        // The slide, unless the look leaves it out (its layer, or VoxLive's captions); the
-        // copyright line goes with its words.
-        let slide_shown = slide_shown(&look, frame);
-        under.extend(copyright_shown(self.overlay.copyright.as_deref(), slide_shown, frame.words_hidden));
+        // The copyright line goes with the slide's words.
+        under.extend(copyright_shown(self.overlay.copyright.as_deref(), look.slides, frame.words_hidden));
         let over = crate::props::overlay(&under, message.as_ref()).map(Arc::new);
         // The slide as far as its builds have got, with its linked text filled in; in the
         // version that is on, when this screen's theme has it for the slide's kind; without its
         // words while they are hidden; with the end of a song's mark when it is due. (A stage
         // screen never gets here: no mark, as no copyright line.)
-        let slide = frame.slide.as_ref().filter(|_| slide_shown).map(|slide| {
+        let slide = frame.slide.as_ref().filter(|_| look.slides).map(|slide| {
             let clock = self.build_clock();
-            drawn_slide(slide, &theme, frame.version, clock, &values, frame.words_hidden, frame.end_mark)
+            // A screen that leaves the translation, or one of the Bibles, out draws the slide
+            // without those words.
+            let trimmed;
+            let shown: &Slide = if look.translation && look.bible_first && look.bible_second {
+                &**slide
+            } else {
+                trimmed = without_hidden_words(slide, &look);
+                &trimmed
+            };
+            drawn_slide(shown, &theme, frame.version, clock, &values, frame.words_hidden, frame.end_mark)
         });
         let media = self.video_picture.clone().or_else(|| frame.media.clone());
         let announcement =
@@ -2683,11 +2681,7 @@ impl Output {
         let look = self.look_of(id);
         let playing = Playing {
             behind: self.frame.video.is_some() || self.video_picture.is_some(),
-            // The boxes are on the slide (or its layout): a screen that doesn't show it now (its
-            // layer left out, or VoxLive's captions while it leaves them out) doesn't change
-            // with them, so a live display's pictures aren't drawn again for it.
-            in_boxes: (!self.frame.slide_video.is_empty() || !self.frame.ndi.is_empty())
-                && slide_shown(&look, &self.frame),
+            in_boxes: !self.frame.slide_video.is_empty() || !self.frame.ndi.is_empty(),
             announced: self
                 .announcement
                 .as_ref()
@@ -4851,18 +4845,6 @@ fn own_end_look_changed(was: &[(Uuid, Arc<Theme>)], now: &[(Uuid, Arc<Theme>)]) 
     now.iter().any(|(screen, now)| was.iter().any(|(have, was)| have == screen && only_end_look_differs(was, now)))
 }
 
-/// What the log says of a last slide drawn without the end of a song's mark (or one of its two).
-fn end_mark_left_out_words(why: sp_render::MarkLeftOut) -> &'static str {
-    match why {
-        sp_render::MarkLeftOut::NoRoom => {
-            "the end of a song's mark was left out: no room under the words of the last slide, even at its smallest"
-        }
-        sp_render::MarkLeftOut::OverTheOtherLanguage => {
-            "the end of a song's mark was left out under one language's words of the last slide, on purpose: it would lie over the other language's words beside them"
-        }
-    }
-}
-
 /// The theme a screen's slides are drawn with: its own, if it has one, or the one the slide
 /// came with (the main theme, or a song's own).
 fn screen_theme(themes: &[(Uuid, Arc<Theme>)], screen: Uuid, slide_theme: &Arc<Theme>) -> Arc<Theme> {
@@ -4902,8 +4884,42 @@ mod tests {
             build_step: show.build_step(),
             words_hidden: show.words_hidden(),
             end_mark: None,
-            voxlive: false,
         }
+    }
+
+    #[test]
+    fn a_screen_leaves_out_a_songs_translation_or_a_bible_by_its_own_choices() {
+        use crate::screens::Look;
+        use sp_model::{Object, Role};
+        let words = |slide: &Slide| -> Vec<String> {
+            slide.objects.iter().filter_map(|object| object.as_text().map(str::to_owned)).collect()
+        };
+        let song = sp_model::parse_song_text("S", "One\n--\nОдин\n");
+        let song = song.slide(0).unwrap().1;
+        let no_translation = Look { translation: false, ..Look::default() };
+        assert_eq!(words(&without_hidden_words(song, &no_translation)), ["One"]);
+        let only_bibles_off = Look { bible_first: false, bible_second: false, ..Look::default() };
+        let kept = without_hidden_words(song, &only_bibles_off);
+        assert_eq!(words(&kept), ["One", "Один"], "songs ignore the Bible ticks");
+
+        // A Bible slide of two Bibles, each with its reference.
+        let text = |role: Role, words: &str| Object::text(role, words);
+        let bible = Slide {
+            template: Some(sp_model::BIBLE_TEMPLATE),
+            ..Slide::new(vec![
+                text(Role::primary(), "verse one"),
+                text(Role::reference(), "ref one"),
+                text(Role::translation(), "verse two"),
+                text(Role::translation_reference(), "ref two"),
+            ])
+        };
+        let kept = without_hidden_words(&bible, &no_translation);
+        assert_eq!(words(&kept), words(&bible), "Bibles ignore the song tick");
+        let first_only = Look { bible_second: false, ..Look::default() };
+        assert_eq!(words(&without_hidden_words(&bible, &first_only)), ["verse one", "ref one"]);
+        let second_only = Look { bible_first: false, ..Look::default() };
+        assert_eq!(words(&without_hidden_words(&bible, &second_only)), ["verse two", "ref two"]);
+        assert!(Look::default().translation && Look::default().bible_first && Look::default().bible_second);
     }
 
     fn no_values() -> crate::links::Values<'static> {
@@ -4935,86 +4951,6 @@ mod tests {
         let next = going_on(&hidden, &frame_of(&show, push));
         assert!(next.new_slide, "{next:?}");
         assert_eq!(next.look, push);
-    }
-
-    /// A show of a song and the VoxLive item made from a fake VoxLive screen (its address is
-    /// never opened here), and the frame the app sends for it as it stands: with VoxLive's
-    /// flag as `App::voxlive_on_screen` sets it, and the transition `refresh_output` gives.
-    fn voxlive_show() -> (sp_engine::Show, impl Fn(&sp_engine::Show) -> Frame) {
-        let fake = crate::voxlive::Screen {
-            id: "abc2345".to_owned(),
-            name: "Spanish".to_owned(),
-            language: "es".to_owned(),
-            mode: "captions".to_owned(),
-            url: "https://voxlive.app/listen/grace/screen/abc2345".to_owned(),
-            ..Default::default()
-        };
-        let song = sp_model::parse_song_text("Psalm", "The first verse\n\nThe second verse\n");
-        let show = sp_engine::Show::new(vec![Arc::new(song), Arc::new(crate::voxlive::item(&[fake]))]);
-        let usual = sp_model::Transition::of(sp_model::TransitionKind::Dissolve);
-        let frame = move |show: &sp_engine::Show| Frame {
-            voxlive: crate::voxlive_captions(show, 1, None),
-            ..frame_of(show, crate::slide_transition(show, usual))
-        };
-        (show, frame)
-    }
-
-    #[test]
-    fn a_screen_without_voxlives_captions_shows_no_slide_while_they_are_up_and_the_verse_again_after() {
-        use crate::screens::Look;
-        use sp_engine::{Command, Layer, SlideRef};
-        let (mut show, frame) = voxlive_show();
-        let room = Look::default();
-        let stream = Look { voxlive: false, ..Look::default() };
-        // A verse: both show it.
-        show.apply(Command::GoTo(SlideRef { presentation: 0, slide: 0 }));
-        let verse = frame(&show);
-        assert!(!verse.voxlive);
-        assert!(slide_shown(&room, &verse) && slide_shown(&stream, &verse), "both show the verse");
-        // The captions: the room shows them, the stream nothing on the slide layer.
-        show.apply(Command::GoTo(SlideRef { presentation: 1, slide: 0 }));
-        let captions = frame(&show);
-        assert!(captions.voxlive && captions.slide.is_some());
-        assert!(slide_shown(&room, &captions), "the room shows the captions");
-        assert!(!slide_shown(&stream, &captions), "the stream shows nothing in place of them");
-        // ...nor the copyright line that goes with a slide's words.
-        let line = Some("\u{201c}Psalm\u{201d}  \u{b7}  A. Writer");
-        assert!(copyright_shown(line, slide_shown(&stream, &captions), false).is_none());
-        // It goes from the verse to nothing as a clear would: the same transition, a new slide.
-        let (mut cleared_show, _) = voxlive_show();
-        cleared_show.apply(Command::GoTo(SlideRef { presentation: 0, slide: 0 }));
-        cleared_show.apply(Command::Clear(Layer::Slides));
-        let cleared = frame(&cleared_show);
-        assert!(cleared.slide.is_none());
-        let to_captions = going_on(&verse, &captions);
-        assert!(to_captions.new_slide, "{to_captions:?}");
-        assert_eq!(to_captions.look, going_on(&verse, &cleared).look, "as a clear goes");
-        // Back to a verse: both show it, by the verse's own way on.
-        show.apply(Command::GoTo(SlideRef { presentation: 0, slide: 1 }));
-        let back = frame(&show);
-        assert!(!back.voxlive);
-        assert!(slide_shown(&room, &back) && slide_shown(&stream, &back), "both show the verse again");
-        assert!(going_on(&captions, &back).new_slide);
-        // A screen that leaves the slide layer out shows neither, whatever its switch.
-        let lobby = Look { slides: false, ..Look::default() };
-        assert!(!slide_shown(&lobby, &verse) && !slide_shown(&lobby, &captions));
-    }
-
-    #[test]
-    fn switching_a_screens_voxlive_captions_while_they_are_up_takes_effect_at_once() {
-        use sp_engine::{Command, SlideRef};
-        let (mut show, frame) = voxlive_show();
-        show.apply(Command::GoTo(SlideRef { presentation: 1, slide: 0 }));
-        let captions = frame(&show);
-        // The same frame: only the look changes, as Settings or `sp` switch it. The screens read
-        // the look at every drawing, and a new look draws every screen at once
-        // (`OutputMsg::Looks` with `Redraw`), so it needs nothing more than the look itself.
-        let mut look = crate::screens::Look::default();
-        assert!(slide_shown(&look, &captions));
-        look.voxlive = false;
-        assert!(!slide_shown(&look, &captions), "switched off: gone");
-        look.voxlive = true;
-        assert!(slide_shown(&look, &captions), "switched on: back");
     }
 
     #[test]
@@ -5093,17 +5029,6 @@ mod tests {
             "{texts:?}"
         );
         assert!(texts.iter().any(|(_, words)| words == "One"), "and the words: {texts:?}");
-    }
-
-    #[test]
-    fn the_log_says_why_the_end_mark_was_left_out() {
-        let (no_room, on_purpose) = (
-            end_mark_left_out_words(sp_render::MarkLeftOut::NoRoom),
-            end_mark_left_out_words(sp_render::MarkLeftOut::OverTheOtherLanguage),
-        );
-        assert!(no_room.contains("no room") && no_room.contains("even at its smallest"), "{no_room}");
-        assert!(on_purpose.contains("on purpose") && on_purpose.contains("other language"), "{on_purpose}");
-        assert!(!on_purpose.contains("no room"), "{on_purpose}");
     }
 
     #[test]

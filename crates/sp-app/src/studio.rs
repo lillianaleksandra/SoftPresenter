@@ -18,7 +18,6 @@ use crate::editor::EditDraft;
 use crate::home::{HomeState, SlideView, ThumbOf, matches_filter};
 use crate::i18n::{t, tf, tk, tn, ts};
 use crate::icons::{self, Icon};
-use crate::quick_help::Hint;
 
 // A dark, quiet window built like a piece of equipment: greys in steps, each thing that sits on
 // another a step lighter than it, and one colour, orange, kept for what is on screen.
@@ -310,7 +309,7 @@ pub fn pill_switch(
         let ink = if on || response.hovered() { TEXT } else { look.idle };
         paint_spaced(ui, cell.center(), Align2::CENTER_CENTER, label, look.font.clone(), ink, look.spacing);
         if let Some(hint) = hints.get(index) {
-            response = response.hint(*hint);
+            response = response.on_hover_text(*hint);
         }
         if response.clicked() {
             clicked = Some(index);
@@ -369,7 +368,7 @@ pub fn icon_switch(
         let ink = if on || response.hovered() { TEXT } else { TEXT_DIM };
         icons::paint(ui.painter(), *icon, Rect::from_center_size(cell.center(), egui::Vec2::splat(12.0)), ink);
         if let Some(hint) = hints.get(index) {
-            response = response.hint(*hint);
+            response = response.on_hover_text(*hint);
         }
         if response.clicked() {
             clicked = Some(index);
@@ -483,7 +482,7 @@ pub fn tab_switch(
                 crate::keys::tag(ui.painter(), words.max.x + tag_wide, cell.center().y, tag);
             }
             if let Some(hint) = hints.get(index) {
-                response = response.hint(*hint);
+                response = response.on_hover_text(*hint);
             }
             if response.clicked() {
                 clicked = Some(index);
@@ -557,30 +556,13 @@ pub const CARD_RUNNING: Color32 = Color32::from_rgb(0x25, 0x3a, 0x2c);
 pub const CARD_SHOWN: Color32 = Color32::from_rgb(0x46, 0x29, 0x22);
 
 /// How a flat button is drawn: plain (the button grey), on (the lighter grey of a choice that
-/// is on, with a faint inner edge), the one main action of its place (the ink, with dark
-/// words), or amber, which marks what is new (the key that brings an update in): amber mixed
-/// 26% into the button grey, with an inner edge of amber at 55%, and the usual words.
+/// is on, with a faint inner edge), or the one main action of its place (the ink, with dark
+/// words).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Flat {
     Plain,
     On,
     Main,
-    Amber,
-}
-
-/// `over` mixed into `under`, `part` of the way.
-fn mixed(over: Color32, under: Color32, part: f32) -> Color32 {
-    let mix = |over: u8, under: u8| (f32::from(over) * part + f32::from(under) * (1.0 - part)).round() as u8;
-    Color32::from_rgb(mix(over.r(), under.r()), mix(over.g(), under.g()), mix(over.b(), under.b()))
-}
-
-/// The dimmed window, the soft shadow and the panel of a sheet shown over a window (the list
-/// of keys, What's new, Install NDI): `sheet` is where the panel stands in the window `screen`.
-pub fn paint_sheet(painter: &egui::Painter, screen: Rect, sheet: Rect) {
-    painter.rect_filled(screen, 0.0, Color32::from_black_alpha(153));
-    painter.rect_filled(sheet.translate(vec2(0.0, 30.0)).expand(30.0), 48.0, Color32::from_black_alpha(40));
-    painter.rect_filled(sheet, 18.0, Color32::from_rgb(0x1f, 0x1f, 0x1f));
-    painter.rect_stroke(sheet, 18.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
 }
 
 /// Paints a flat button's block in `rect` with corners of `corner`, lighter under the pointer.
@@ -595,10 +577,6 @@ pub fn paint_flat(painter: &egui::Painter, rect: Rect, corner: f32, look: Flat, 
         }
         Flat::Main => {
             painter.rect_filled(rect, corner, if hovered { Color32::WHITE } else { TEXT });
-        }
-        Flat::Amber => {
-            painter.rect_filled(rect, corner, mixed(CARE, BUTTON, if hovered { 0.34 } else { 0.26 }));
-            painter.rect_stroke(rect, corner, Stroke::new(1.0, CARE.gamma_multiply(0.55)), StrokeKind::Inside);
         }
     }
 }
@@ -1188,38 +1166,21 @@ pub fn toolbar(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands: 
         }
         icons::paint(ui.painter(), Icon::Gear, Rect::from_center_size(gear.center(), vec2(16.0, 16.0)), TEXT_DIM);
         let hint = crate::keys::hint(t("topbar.settings", "Settings"), ",", false);
-        if response.hint(hint).clicked() {
+        if response.on_hover_text(hint).clicked() {
             state.preferences_open = !state.preferences_open;
         }
 
-        // Quick Help: on, each control says what it does under the pointer; the key is lit (white,
-        // its mark dark) while it is. The list of every key is the keyboard's ? (and the Help menu
-        // on a Mac), no longer this key.
+        // The keys: the list of every key, as `?` opens it.
         let keys = pos2(gear.min.x - 10.0 - 14.0, middle);
         let response = ui.interact(
             Rect::from_center_size(keys, egui::Vec2::splat(28.0)),
             ui.scope_id().with("keys"),
             Sense::click(),
         );
-        let (fill, ink) = match (state.quick_help, response.hovered()) {
-            (true, hovered) => (if hovered { Color32::WHITE } else { TEXT }, PANEL),
-            (false, hovered) => (if hovered { HOVER } else { CARD }, TEXT_DIM),
-        };
-        ui.painter().circle_filled(keys, 14.0, fill);
-        ui.painter().text(keys, Align2::CENTER_CENTER, "?", fixed_semibold(13.0), ink);
-        let hint = if state.quick_help {
-            t(
-                "topbar.quick_help.on",
-                "Quick Help is on: point at anything to see what it does. This switches it off. For every key, press ?",
-            )
-        } else {
-            t(
-                "topbar.quick_help",
-                "Quick Help: switch it on, then point at anything to see what it does. For every key, press ?",
-            )
-        };
-        if response.always(hint).clicked() {
-            state.quick_help = !state.quick_help;
+        ui.painter().circle_filled(keys, 14.0, if response.hovered() { HOVER } else { CARD });
+        ui.painter().text(keys, Align2::CENTER_CENTER, "?", fixed_semibold(13.0), TEXT_DIM);
+        if response.on_hover_text(t("topbar.keys", "Every key (press ?)")).clicked() {
+            state.key_sheet = true;
         }
 
         let stage_on = state.stage_on;
@@ -1229,7 +1190,7 @@ pub fn toolbar(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands: 
             crate::keys::corner_tag(ui.painter(), response.rect, &crate::keys::stage_key());
         }
         if response
-            .hint(crate::keys::hint(t("topbar.screens.stage.hint", "Stage screens on or off"), "2", true))
+            .on_hover_text(crate::keys::hint(t("topbar.screens.stage.hint", "Stage screens on or off"), "2", true))
             .clicked()
         {
             state.stage_on = !stage_on;
@@ -1241,7 +1202,11 @@ pub fn toolbar(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands: 
             crate::keys::corner_tag(ui.painter(), response.rect, &crate::keys::audience_key());
         }
         if response
-            .hint(crate::keys::hint(t("topbar.screens.audience.hint", "Audience screens on or off"), "1", true))
+            .on_hover_text(crate::keys::hint(
+                t("topbar.screens.audience.hint", "Audience screens on or off"),
+                "1",
+                true,
+            ))
             .clicked()
         {
             commands.push(Command::SetOutputEnabled(!on));
@@ -1304,21 +1269,14 @@ pub fn toolbar(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands: 
             if wide >= 48.0 {
                 let room = Rect::from_min_max(pos2(right - wide, bar.min.y), pos2(right, bar.max.y));
                 let galley = spaced(ui, &words.to_uppercase(), fixed(12.0), READY, 0.6);
-                // Too long for its room, its end (the time) is cut off: its whole always shows.
-                let cut = galley.size().x > wide;
                 let at = pos2((right - galley.size().x).max(room.min.x), middle - galley.size().y / 2.0);
                 let shown = ui.interact(room, ui.scope_id().with("running timer"), Sense::hover());
                 ui.painter().with_clip_rect(room).galley(at, galley, READY);
-                let said = tf(
+                shown.on_hover_text(tf(
                     "topbar.timer.hint",
                     "{timer} (the Timers tab: {key})",
                     &[("timer", &words), ("key", &crate::keys::with_modifier("1"))],
-                );
-                if cut {
-                    shown.full_name(said);
-                } else {
-                    shown.status(said);
-                }
+                ));
             }
         } else if let Some(words) = state.canva.quiet.clone() {
             // Otherwise, in the same room, what Canva Sync is doing (an export, a download); how
@@ -1329,16 +1287,18 @@ pub fn toolbar(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands: 
                 let room = Rect::from_min_max(pos2(right - wide, bar.min.y), pos2(right, bar.max.y));
                 let colour = TEXT_DIM;
                 let galley = spaced(ui, &words.to_uppercase(), fixed(11.0), colour, 0.5);
-                // Cut off by its room, the whole of it always shows.
-                let cut = galley.size().x > wide;
                 let at = pos2((right - galley.size().x).max(room.min.x), middle - galley.size().y / 2.0);
                 let shown = ui.interact(room, ui.scope_id().with("canva sync line"), Sense::click());
                 ui.painter().with_clip_rect(room).galley(at, galley, colour);
                 let detail = state.canva.said.as_ref().map_or_else(|| words.clone(), |(said, _)| said.clone());
-                let said =
-                    tf("topbar.canva.hint", "{detail} (Settings › Integrations › Canva Sync)", &[("detail", &detail)]);
-                let shown = if cut { shown.full_name(said) } else { shown.hint(said) };
-                if shown.clicked() {
+                if shown
+                    .on_hover_text(tf(
+                        "topbar.canva.hint",
+                        "{detail} (Settings › Integrations › Canva Sync)",
+                        &[("detail", &detail)],
+                    ))
+                    .clicked()
+                {
                     state.preferences_open = true;
                     state.preferences_pane = crate::home::Pane::Integrations;
                     state.canva.open = true;
@@ -1388,7 +1348,7 @@ pub fn toolbar(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands: 
                         )
                     },
                 );
-                if shown.hint(hint).clicked() {
+                if shown.on_hover_text(hint).clicked() {
                     state.preferences_open = true;
                     state.preferences_pane = crate::home::Pane::PhoneRemote;
                 }
@@ -1534,7 +1494,7 @@ pub fn list_heading_with_add(ui: &mut egui::Ui, text: &str, hint: &str) -> egui:
     let middle = top + 14.0 + 15.5 / 2.0;
     let right = ui.max_rect().max.x - 8.0;
     let plus = Rect::from_center_size(pos2(right - ICON_BUTTON / 2.0, middle), egui::Vec2::splat(ICON_BUTTON));
-    icon_button(ui, plus, ui.scope_id().with(("list heading add", text)), Icon::Plus, 0.6, false).hint(hint)
+    icon_button(ui, plus, ui.scope_id().with(("list heading add", text)), Icon::Plus, 0.6, false).on_hover_text(hint)
 }
 
 /// How tall a [`plain_row`] is.
@@ -1630,26 +1590,6 @@ impl ListKey {
             ListKey::Down => "\u{2193}",
         }
     }
-
-    /// What it is called: its words, and for the arrows what they do.
-    fn name(self) -> &'static str {
-        match self {
-            ListKey::Up => t("edit.slide.up", "Move Up"),
-            ListKey::Down => t("edit.slide.down", "Move Down"),
-            other => other.words(),
-        }
-    }
-
-    /// Its picture, where the keys are pictures only.
-    fn picture(self) -> Icon {
-        match self {
-            ListKey::Add => Icon::Plus,
-            ListKey::Copy => Icon::Stack,
-            ListKey::Delete => Icon::Trash,
-            ListKey::Up => Icon::ChevronUp,
-            ListKey::Down => Icon::ChevronDown,
-        }
-    }
 }
 
 /// How much room the row of [`list_keys`] leaves under its keys. The list of pictures under it
@@ -1658,92 +1598,48 @@ impl ListKey {
 const LIST_KEYS_UNDER: f32 = 10.0;
 pub const LIST_TOP: f32 = 2.0;
 
-/// The face of the words on the [`list_keys`]: the app's key size, never smaller.
-pub fn list_key_font() -> FontId {
-    FontId::proportional(12.5)
-}
-
-/// How big a list key that is only its picture is.
-pub const LIST_PICTURE_KEY: f32 = 28.0;
-
-/// Where the five [`list_keys`] go in a row starting at `min`, `across` wide, and whether they
-/// have their names: Add, Duplicate and Delete with their words where all three fit at the
-/// app's key size with their least padding (3 either side), each as wide as its words with 3 to
-/// 6 either side and any more shared 1 : 1 : 1.2, then ↑ and ↓, 26 wide; and where they don't
-/// fit (longer words in another language), all five as 28-point squares, each its picture
-/// alone. Never some of each, and the words are never set smaller to fit: which it is follows
-/// the width and the language only.
-pub fn list_key_places(ui: &egui::Ui, min: egui::Pos2, across: f32) -> ([Rect; 5], bool) {
+/// The row of keys under a list's heading: Add, Duplicate and Delete, then ↑ and ↓ to move the
+/// one open, 30 high and 8 in from each side, 4 apart. The arrows are 26 wide; the three with
+/// words share what is left, each as wide as its words with 3 to 6 either side, and any more
+/// shared 1 : 1 : 1.2 (the left column is just wide enough for Duplicate). `can` says which of
+/// the five can be pressed (in that order), `hints` what each does, and `why` why each can't
+/// be: a key that can't be pressed is greyed, with the reason as its hover (a control is greyed
+/// rather than made to refuse). Returns the one pressed.
+pub fn list_keys(ui: &mut egui::Ui, salt: &str, can: [bool; 5], hints: [&str; 5], why: [&str; 5]) -> Option<ListKey> {
     const TALL: f32 = 30.0;
     const ARROW: f32 = 26.0;
     const BETWEEN: f32 = 4.0;
-    let room = across - 16.0 - 2.0 * ARROW - 4.0 * BETWEEN;
-    let words = [ListKey::Add, ListKey::Copy, ListKey::Delete]
-        .map(|key| ui.painter().layout_no_wrap(key.words().to_owned(), list_key_font(), TEXT).size().x);
-    let all_words: f32 = words.iter().sum();
-    let named = all_words + 6.0 * 3.0 <= room;
-    let widths = if named {
-        let pad = ((room - all_words) / 6.0).clamp(3.0, 6.0);
-        let spare = (room - all_words - 6.0 * pad).max(0.0) / 3.2;
-        [words[0] + 2.0 * pad + spare, words[1] + 2.0 * pad + spare, words[2] + 2.0 * pad + 1.2 * spare, ARROW, ARROW]
-    } else {
-        [LIST_PICTURE_KEY; 5]
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), TALL + LIST_KEYS_UNDER), Sense::hover());
+    let room = row.width() - 16.0 - 2.0 * ARROW - 4.0 * BETWEEN;
+    let measure = |font: &FontId| {
+        [ListKey::Add, ListKey::Copy, ListKey::Delete]
+            .map(|key| ui.painter().layout_no_wrap(key.words().to_owned(), font.clone(), TEXT).size().x)
     };
-    let (tall, top) = if named { (TALL, min.y) } else { (LIST_PICTURE_KEY, min.y + (TALL - LIST_PICTURE_KEY) / 2.0) };
-    let mut left = min.x + 8.0;
-    let places = widths.map(|wide| {
-        let rect = Rect::from_min_size(pos2(left, top), vec2(wide, tall));
-        left = rect.max.x + BETWEEN;
-        rect
-    });
-    (places, named)
-}
-
-/// For the tests that measure a drawn frame: where the frame's list keys went and whether they
-/// had their names are kept under this.
-#[cfg(test)]
-pub fn list_keys_drawn_id() -> egui::Id {
-    egui::Id::unique("list keys drawn")
-}
-
-/// The row of keys under a list's heading: Add, Duplicate and Delete, then ↑ and ↓ to move the
-/// one open, laid out by [`list_key_places`]: with their words, or all five as pictures whose
-/// names are their tooltips and what a screen reader says. `can` says which of the five can be
-/// pressed (in that order), `hints` what each does, and `why` why each can't be: a key that
-/// can't be pressed is greyed, with the reason as its hover (a control is greyed rather than
-/// made to refuse). Returns the one pressed.
-pub fn list_keys(ui: &mut egui::Ui, salt: &str, can: [bool; 5], hints: [&str; 5], why: [&str; 5]) -> Option<ListKey> {
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0 + LIST_KEYS_UNDER), Sense::hover());
-    let (places, named) = list_key_places(ui, row.min, row.width());
-    #[cfg(test)]
-    ui.data_mut(|data| data.insert_temp(list_keys_drawn_id(), (places, named, row.width())));
+    let mut font = FontId::proportional(12.5);
+    let mut words = measure(&font);
+    // Where the system's face is wider than the one the column was sized for, the words are set
+    // a little smaller, so that the keys fit with their least padding on every system.
+    let least = 6.0 * 3.0 + 1.0;
+    if words.iter().sum::<f32>() + least > room {
+        font.size *= ((room - least) / words.iter().sum::<f32>()).max(0.5);
+        words = measure(&font);
+    }
+    let all_words: f32 = words.iter().sum();
+    let pad = ((room - all_words) / 6.0).clamp(3.0, 6.0);
+    let spare = (room - all_words - 6.0 * pad).max(0.0) / 3.2;
+    let widths =
+        [words[0] + 2.0 * pad + spare, words[1] + 2.0 * pad + spare, words[2] + 2.0 * pad + 1.2 * spare, ARROW, ARROW];
+    let mut left = row.min.x + 8.0;
     let mut pressed = None;
     for (at, key) in ListKey::ALL.into_iter().enumerate() {
-        let (rect, id) = (places[at], ui.scope_id().with((salt, at)));
-        let response = if named {
-            flat_button(ui, rect, id, key.words(), list_key_font(), Flat::Plain, can[at])
-        } else {
-            icon_key(ui, rect, id, key.picture(), 14.0, can[at])
-        };
-        let name = key.name();
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can[at], name));
-        // A greyed key still senses the pointer, so it takes a hover: the reason. A key that
-        // is only its picture says its name.
-        // One that is greyed as a picture says both: its name, and why it can't be pressed.
-        // Quick Help: the reason always shows on a greyed key; a key that is only its picture
-        // always says its name (its words cut short to a picture), and what it does with Quick
-        // Help on.
-        let response = match (can[at], named) {
-            (false, true) => response.greyed(why[at]),
-            (false, false) => {
-                response.greyed(tf("edit.list.greyed", "{name}: {why}", &[("name", name), ("why", why[at])]))
-            }
-            (true, true) => response.hint(hints[at]),
-            (true, false) => response.name_or_hint(name, hints[at]),
-        };
-        if response.clicked() {
+        let rect = Rect::from_min_size(pos2(left, row.min.y), vec2(widths[at], TALL));
+        let id = ui.scope_id().with((salt, at));
+        let response = flat_button(ui, rect, id, key.words(), font.clone(), Flat::Plain, can[at]);
+        // A greyed key still senses the pointer, so it takes a hover: the reason.
+        if response.on_hover_text(if can[at] { hints[at] } else { why[at] }).clicked() {
             pressed = Some(key);
         }
+        left = rect.max.x + BETWEEN;
     }
     pressed
 }
@@ -1765,8 +1661,6 @@ pub struct ListPicture<'a> {
     /// Its name is being retyped: the caller puts a field where the name was (see
     /// [`ListPlaces`]), so the name isn't drawn.
     pub renaming: bool,
-    /// What a click on it does, for Quick Help.
-    pub hint: &'a str,
 }
 
 /// Where a picture of the list was drawn: the picture's room, for the caller to paint it in
@@ -1853,7 +1747,6 @@ pub fn list_picture(
     let right = picture.max.x - 3.0;
     // Only a strip in sight is measured (a name too long is measured once for each letter cut).
     // A line fits when its letters do, up to where their ink ends.
-    let mut whole = None;
     if !look.renaming && ui.is_rect_visible(tile) {
         let lettering = list_name_look(ink);
         let (caption, cut) =
@@ -1862,10 +1755,10 @@ pub fn list_picture(
         let room = Rect::from_min_max(pos2(start, picture.max.y), pos2(right, tile.max.y));
         ui.painter().with_clip_rect(room).galley(pos2(start, middle - words.size().y / 2.0), words, ink);
         if cut {
-            whole = Some(look.kind.map_or_else(|| look.name.to_owned(), |kind| format!("{} \u{b7} {kind}", look.name)));
+            let whole = look.kind.map_or_else(|| look.name.to_owned(), |kind| format!("{} \u{b7} {kind}", look.name));
+            response = response.on_hover_text(whole);
         }
     }
-    response = response.full_name_and_hint(look.hint, whole.as_deref());
     // The open one is brought into sight when it changes (added, copied, moved, opened).
     let shown = list.with("open");
     if look.open && ui.data(|data| data.get_temp::<usize>(shown)) != Some(index) {
@@ -1984,7 +1877,7 @@ fn find_box(ui: &mut egui::Ui, state: &mut HomeState, find: Rect) {
         "Find a song by its title or a line of its words, or a Bible passage or verse (press /, or {key})",
         &[("key", &crate::keys::hint_key("F"))],
     );
-    response.hint(hint);
+    response.on_hover_text(hint);
     state.find_rect = Some(find);
 }
 
@@ -2055,7 +1948,7 @@ pub fn icon_button(ui: &egui::Ui, rect: Rect, id: egui::Id, icon: Icon, strength
 /// strength and full when the pointer is `near` (over its row). It opens what a right-click
 /// on the row opens.
 pub fn more_button(ui: &egui::Ui, rect: Rect, id: egui::Id, near: bool) -> egui::Response {
-    icon_button(ui, rect, id, Icon::More, if near { 1.0 } else { 0.5 }, false).hint(t("left.more", "More"))
+    icon_button(ui, rect, id, Icon::More, if near { 1.0 } else { 0.5 }, false).on_hover_text(t("left.more", "More"))
 }
 
 /// The dot that says a thing is on the screens: orange, with a faint ring round it.
@@ -2124,7 +2017,7 @@ pub fn even_switch(
         let ink = if on || response.hovered() { TEXT } else { TEXT_DIM };
         ui.painter().text(cell.center(), Align2::CENTER_CENTER, *label, font.clone(), ink);
         if let Some(hint) = hints.get(index) {
-            response = response.hint(*hint);
+            response = response.on_hover_text(*hint);
         }
         if response.clicked() {
             clicked = Some(index);
@@ -2174,8 +2067,6 @@ struct ListRow<'a> {
     version: Option<(&'a str, bool)>,
     /// Just dropped into: how its flash looks now, over the row and under its words.
     flash: Option<Flash>,
-    /// What a click on it does, for Quick Help (under its whole title when that is cut short).
-    hint: &'a str,
 }
 
 /// How far apart a title's lines are, and the room above and below them in a row.
@@ -2336,7 +2227,9 @@ fn list_row(ui: &mut egui::Ui, look: &ListRow) -> (egui::Response, Rect) {
     if !ui.is_rect_visible(row) {
         return (response, more);
     }
-    response = response.full_name_and_hint(look.hint, shape.hover.as_deref());
+    if let Some(hover) = &shape.hover {
+        response = response.on_hover_text(hover);
+    }
     let painter = ui.painter();
     if look.chosen || look.lit {
         painter.rect_filled(row, RADIUS, CARD);
@@ -2767,8 +2660,7 @@ pub fn drop_slot_across(tiles: &[Rect], at: egui::Pos2) -> (usize, f32) {
 
 /// As [`paint_rows_moving`], for tiles laid out in rows (the media strip's): the ink line stands
 /// upright, midway between two tiles of the row the pointer is in (`slot` and that row's height,
-/// from [`drop_slot_across`]), [`TILE_INK_LINE`] wide and as tall as the tiles, and the tiles
-/// being moved show at 35%.
+/// from [`drop_slot_across`]).
 pub fn paint_tiles_moving(
     painter: &egui::Painter,
     tiles: &[Rect],
@@ -2778,7 +2670,7 @@ pub fn paint_tiles_moving(
 ) {
     for (at, tile) in tiles.iter().enumerate() {
         if moving(at) {
-            painter.rect_filled(tile.expand(3.0), RADIUS, ground.gamma_multiply(1.0 - TILE_MOVING_SHOWS));
+            painter.rect_filled(*tile, RADIUS, ground.gamma_multiply(0.6));
         }
     }
     let in_row = |tile: &Rect| (tile.center().y - row_y).abs() < 1.0;
@@ -2792,14 +2684,8 @@ pub fn paint_tiles_moving(
         (tiles[slot - 1].max.x + tiles[slot].min.x) / 2.0
     };
     let row = tiles[first];
-    let line = Rect::from_min_max(pos2(x - TILE_INK_LINE / 2.0, row.min.y), pos2(x + TILE_INK_LINE / 2.0, row.max.y));
-    painter.rect_filled(line, 2.0, TEXT);
+    painter.line_segment([pos2(x, row.min.y + 4.0), pos2(x, row.max.y - 4.0)], Stroke::new(2.0, TEXT));
 }
-
-/// How wide the ink line between the media strip's tiles is, and how much of a tile being
-/// moved still shows.
-pub const TILE_INK_LINE: f32 = 3.0;
-const TILE_MOVING_SHOWS: f32 = 0.35;
 
 /// The things being moved go faint, and the ink line goes between the two either side of `slot`:
 /// across a list, or (`across`) upright between tiles side by side.
@@ -2813,8 +2699,7 @@ fn paint_moving(
 ) {
     for (at, row) in rows.iter().enumerate() {
         if moving(at) {
-            let covered = if across { 1.0 - TILE_MOVING_SHOWS } else { 0.6 };
-            painter.rect_filled(row.expand(if across { 3.0 } else { 0.0 }), RADIUS, ground.gamma_multiply(covered));
+            painter.rect_filled(*row, RADIUS, ground.gamma_multiply(0.6));
         }
     }
     let start = |row: &Rect| if across { row.min.x } else { row.min.y };
@@ -2828,11 +2713,7 @@ fn paint_moving(
     let stroke = Stroke::new(2.0, TEXT);
     let Some(first) = rows.first() else { return };
     if across {
-        let line = Rect::from_min_max(
-            pos2(at - TILE_INK_LINE / 2.0, first.min.y),
-            pos2(at + TILE_INK_LINE / 2.0, first.max.y),
-        );
-        painter.rect_filled(line, 2.0, TEXT);
+        painter.line_segment([pos2(at, first.min.y + 4.0), pos2(at, first.max.y - 4.0)], stroke);
     } else {
         painter.line_segment([pos2(first.min.x + 4.0, at), pos2(first.max.x - 4.0, at)], stroke);
     }
@@ -2858,7 +2739,7 @@ pub fn library(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands: 
         let place =
             Rect::from_min_size(pos2(head.max.x - 8.0 - ICON_BUTTON, head.min.y), egui::Vec2::splat(ICON_BUTTON));
         let import = icon_button(ui, place, ui.scope_id().with("import"), Icon::Import, 1.0, false)
-            .hint(t("left.import", "Import songs or slides"));
+            .on_hover_text(t("left.import", "Import songs or slides"));
         // File › Import… of the menu bar opens this menu.
         if std::mem::take(&mut state.import_menu_request) {
             egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&import));
@@ -2888,7 +2769,7 @@ pub fn library(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands: 
                     Action::ImportWords => t("left.import.words", "Words from Text\u{2026}"),
                     _ => t("left.import.documents", "Song Files\u{2026}"),
                 };
-                if ui.button(words).hint(hint).clicked() {
+                if ui.button(words).on_hover_text(hint).clicked() {
                     state.menu_asked = Some(action);
                     ui.close();
                 }
@@ -2896,7 +2777,7 @@ pub fn library(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands: 
             // Songbooks shared by churches, downloaded when one is chosen (`free_songbooks`).
             if ui
                 .button(t("freesongbooks.menu", "Free Songbooks\u{2026}"))
-                .hint(t("freesongbooks.menu.hint", "Free songbooks shared by churches, to download"))
+                .on_hover_text(t("freesongbooks.menu.hint", "Free songbooks shared by churches, to download"))
                 .clicked()
             {
                 state.free_songbooks.open = true;
@@ -2905,7 +2786,7 @@ pub fn library(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands: 
             ui.separator();
             if ui
                 .button(t("left.import.slides", "Slides\u{2026}"))
-                .hint(t(
+                .on_hover_text(t(
                     "left.import.slides.hint",
                     "Pictures as slides, or a presentation (.pptx, .ppsx, .key, .odp, .ppt, .pps or a PDF)",
                 ))
@@ -2949,7 +2830,8 @@ pub fn library(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands: 
             crate::keys::corner_tag(ui.painter(), tag_at, &crate::keys::with_modifier("P"));
         }
         let hint = crate::keys::hint(t("left.choose", "Choose a playlist or a library"), "P", false);
-        if name.full_name_and_hint(hint, cut.then_some(title.as_str())).clicked() {
+        let hint = if cut { format!("{title}\n{hint}") } else { hint };
+        if name.on_hover_text(hint).clicked() {
             state.chooser_open = !state.chooser_open;
         }
         // Escape puts it away, unless it ends retyping a name in it, or is for a menu or
@@ -3062,7 +2944,7 @@ fn left_foot(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands: &m
                 Some(Icon::Plus),
                 false,
             );
-            if button.hint(crate::keys::hint(t("left.new_song", "New song"), "N", false)).clicked() {
+            if button.on_hover_text(crate::keys::hint(t("left.new_song", "New song"), "N", false)).clicked() {
                 state.new_song = true;
             }
         } else {
@@ -3074,10 +2956,6 @@ fn left_foot(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands: &m
                 Some(Icon::Plus),
                 false,
             );
-            let button = button.hint(t(
-                "quickhelp.left.add_to_playlist",
-                "Add a song, a Bible passage, a header, a placeholder or media to this playlist.",
-            ));
             egui::Popup::menu(&button).show(|ui| add_to_playlist_menu(ui, show, state, commands));
         }
         // The filter: a round field, a step lighter than the panel.
@@ -3097,8 +2975,7 @@ fn left_foot(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands: &m
                         .desired_width(inner.width()),
                 )
             })
-            .inner
-            .hint(t("quickhelp.left.filter", "Type to show only the items whose names have these letters."));
+            .inner;
         if typed.has_focus() {
             ui.painter().rect_stroke(field, 16.0, Stroke::new(1.5, TEXT_FAINT), StrokeKind::Inside);
         }
@@ -3121,7 +2998,10 @@ fn add_to_playlist_menu(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, c
     });
     if ui
         .button(t("left.add.bible", "A Bible Passage\u{2026}"))
-        .hint(t("left.add.bible.hint", "Opens the Bible page: look the passage up there, then Add to the playlist"))
+        .on_hover_text(t(
+            "left.add.bible.hint",
+            "Opens the Bible page: look the passage up there, then Add to the playlist",
+        ))
         .clicked()
     {
         state.bible_open = true;
@@ -3130,7 +3010,7 @@ fn add_to_playlist_menu(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, c
     }
     if ui
         .button(t("left.add.header", "A Header"))
-        .hint(t("left.add.header.hint", "A heading over the items under it"))
+        .on_hover_text(t("left.add.header.hint", "A heading over the items under it"))
         .clicked()
     {
         made = Some((Item::Header { name: t("left.add.header.name", "Header").to_owned() }, true));
@@ -3138,7 +3018,7 @@ fn add_to_playlist_menu(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, c
     }
     if ui
         .button(t("left.add.placeholder", "A Placeholder"))
-        .hint(t("left.add.placeholder.hint", "A place kept for something to come, such as the sermon slides"))
+        .on_hover_text(t("left.add.placeholder.hint", "A place kept for something to come, such as the sermon slides"))
         .clicked()
     {
         made = Some((Item::Placeholder { name: t("left.add.placeholder.name", "Placeholder").to_owned() }, true));
@@ -3178,7 +3058,7 @@ fn add_to_playlist_menu(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, c
     if screens > 0
         && ui
             .button("VoxLive")
-            .hint(t(
+            .on_hover_text(t(
                 "left.add.voxlive.hint",
                 "Your VoxLive screens, a slide each: a click on one puts its captions on the screens",
             ))
@@ -3249,7 +3129,7 @@ fn chooser_row(
     painter.with_clip_rect(clip).text(start, Align2::LEFT_CENTER, name, font, TEXT);
     let more = menu
         .then(|| Rect::from_center_size(pos2(row.max.x - ICON_BUTTON / 2.0, middle), egui::Vec2::splat(ICON_BUTTON)));
-    (response.status(counted(count as u64)), more, start, right)
+    (response.on_hover_text(counted(count as u64)), more, start, right)
 }
 
 /// A heading of the chooser with a + at its right; `second` sets it apart from the rows above
@@ -3265,7 +3145,9 @@ fn chooser_head(ui: &mut egui::Ui, text: &str, add_hint: &str, second: bool) -> 
     };
     let place = Rect::from_min_size(pos2(head.max.x - 8.0 - ICON_BUTTON, top), egui::Vec2::splat(ICON_BUTTON));
     cap(ui, pos2(head.min.x + 8.0, place.center().y), Align2::LEFT_CENTER, text, TEXT_DIM);
-    icon_button(ui, place, ui.scope_id().with(("chooser add", second)), Icon::Plus, 1.0, false).hint(add_hint).clicked()
+    icon_button(ui, place, ui.scope_id().with(("chooser add", second)), Icon::Plus, 1.0, false)
+        .on_hover_text(add_hint)
+        .clicked()
 }
 
 /// The chooser: only things to open. The playlists first, then the song libraries under a
@@ -3360,7 +3242,7 @@ fn chooser(ui: &mut egui::Ui, show: &Show, state: &mut HomeState) {
             }
             if ui
                 .button(t("left.export", "Export\u{2026}"))
-                .hint(t("left.export.hint", "Save the playlist and its songs as a song pack"))
+                .on_hover_text(t("left.export.hint", "Save the playlist and its songs as a song pack"))
                 .clicked()
             {
                 state.export_request = Some(crate::home::ExportRequest::Playlist(index));
@@ -3369,7 +3251,8 @@ fn chooser(ui: &mut egui::Ui, show: &Show, state: &mut HomeState) {
             ui.separator();
             let delete_playlist =
                 ui.add_enabled(several, egui::Button::new(t("left.playlist.delete", "Delete Playlist")));
-            if delete_playlist.reason(t("left.playlist.last", "There is always one playlist")).clicked() {
+            if delete_playlist.on_disabled_hover_text(t("left.playlist.last", "There is always one playlist")).clicked()
+            {
                 delete = Some(index);
                 ui.close();
             }
@@ -3499,7 +3382,7 @@ fn chooser(ui: &mut egui::Ui, show: &Show, state: &mut HomeState) {
             ui.separator();
             if ui
                 .button(t("left.library.delete", "Delete Library"))
-                .hint(t("left.library.delete.hint", "The songs stay in All Songs"))
+                .on_hover_text(t("left.library.delete.hint", "The songs stay in All Songs"))
                 .clicked()
             {
                 delete = Some(id);
@@ -3808,10 +3691,6 @@ fn library_songs(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands
                 chosen,
                 live: live_in == Some(index),
                 count: Some(song.slide_count()),
-                hint: t(
-                    "quickhelp.left.song",
-                    "Open this song. Its slides show in the middle; nothing changes on screen.",
-                ),
                 ..ListRow::default()
             };
             let (response, more) = list_row(ui, &look);
@@ -4297,7 +4176,7 @@ pub fn song_menu(
     if others.is_empty() {
         if ui
             .button(t("left.song.add_to_new", "Add to New Playlist\u{2026}"))
-            .hint(t("left.song.add_to_new.hint", "A new playlist with this song in it"))
+            .on_hover_text(t("left.song.add_to_new.hint", "A new playlist with this song in it"))
             .clicked()
         {
             asks.add_to = Some((adds, None));
@@ -4363,7 +4242,7 @@ pub fn song_menu(
     }
     if ui
         .button(t("left.export", "Export\u{2026}"))
-        .hint(t("left.song.export.hint", "Save as a song pack, to open on another computer"))
+        .on_hover_text(t("left.song.export.hint", "Save as a song pack, to open on another computer"))
         .clicked()
     {
         state.export_request = Some(crate::home::ExportRequest::Songs(songs_menu_acts_on(state, index, in_playlist)));
@@ -4373,7 +4252,10 @@ pub fn song_menu(
     let loops = show.presentations().get(index).is_some_and(|song| song.loops);
     if ui
         .add(egui::Button::selectable(loops, t("left.song.loop", "Loop to First Slide")))
-        .hint(t("left.song.loop.hint", "Next on the last slide goes back to the first, for a loop of announcements"))
+        .on_hover_text(t(
+            "left.song.loop.hint",
+            "Next on the last slide goes back to the first, for a loop of announcements",
+        ))
         .clicked()
     {
         state.song_loop_request = Some(index);
@@ -4397,7 +4279,7 @@ pub fn song_menu(
     ui.menu_button(t("left.song.transition", "Transition"), |ui| {
         if ui
             .add(egui::Button::selectable(own_transition.is_none(), usual_transition(state.transition)))
-            .hint(t("left.song.transition.usual.hint", "The transition chosen under the slides"))
+            .on_hover_text(t("left.song.transition.usual.hint", "The transition chosen under the slides"))
             .clicked()
         {
             state.song_transition_request = Some((index, None));
@@ -4418,7 +4300,7 @@ pub fn song_menu(
     ui.menu_button(t("left.song.theme", "Theme"), |ui| {
         if ui
             .add(egui::Button::selectable(own.is_none(), t("left.song.theme.main", "Main Theme")))
-            .hint(t("left.song.theme.main.hint", "The theme songs use unless they set their own"))
+            .on_hover_text(t("left.song.theme.main.hint", "The theme songs use unless they set their own"))
             .clicked()
         {
             state.song_theme_request = Some((index, None));
@@ -4454,7 +4336,7 @@ pub fn song_menu(
 /// Playlist, which only takes the item out.
 fn delete_song_from_library(ui: &mut egui::Ui, state: &mut HomeState, song: usize) {
     let hint = t("left.song.delete_from_library.hint", "Deletes the song itself, not just this item, after asking");
-    if ui.button(t("left.song.delete_from_library", "Delete Song from Library\u{2026}")).hint(hint).clicked() {
+    if ui.button(t("left.song.delete_from_library", "Delete Song from Library\u{2026}")).on_hover_text(hint).clicked() {
         state.confirm_delete_songs = songs_menu_acts_on(state, song, true);
         ui.close();
     }
@@ -4574,7 +4456,7 @@ pub fn item_menu(
     if let Some(song) = song {
         if ui
             .button(t("slides.add_slide", "Add Slide"))
-            .hint(t("slides.add_slide.hint", "Add a slide laid out like the last one"))
+            .on_hover_text(t("slides.add_slide.hint", "Add a slide laid out like the last one"))
             .clicked()
         {
             state.add_slide = Some(song);
@@ -4600,6 +4482,9 @@ pub fn item_menu(
         };
         let hint = t("left.item.announce.hint", "It goes round by itself over the slides until it is cleared");
         announce_button(ui, state, what, hint, empty.then_some(nothing_to_play()));
+        if let crate::announcements::Announce::MediaPlaylist(id) = what {
+            picture_seconds_row(ui, state, id);
+        }
         ui.separator();
     }
     version_section(ui, state, index);
@@ -4655,7 +4540,7 @@ pub fn show_with_menu(ui: &mut egui::Ui, state: &mut HomeState, index: usize, he
             now.is_some(),
             egui::Button::selectable(keep, t("left.item.version.keep", "Keep It After This Item")),
         )
-        .hint(t(
+        .on_hover_text(t(
             "left.item.version.keep.hint",
             "The version stays on when the next item goes on screen, until it is switched back",
         ));
@@ -4698,11 +4583,32 @@ pub fn announce_button(
         (t("media.announce.play", "Play on Announcements Layer"), hint)
     };
     let can = announcing || nothing.is_none();
-    let button = ui.add_enabled(can, egui::Button::new(label)).hint(hint);
-    if button.reason(nothing.unwrap_or_default()).clicked() {
+    let button = ui.add_enabled(can, egui::Button::new(label)).on_hover_text(hint);
+    if button.on_disabled_hover_text(nothing.unwrap_or_default()).clicked() {
         state.announcement_request = Some((!announcing).then_some(what));
         ui.close();
     }
+}
+
+/// "Seconds per picture" for a media playlist: how long each of its pictures stays up when it
+/// plays, on the media layer or the Announcements layer (a video plays to its end).
+pub fn picture_seconds_row(ui: &mut egui::Ui, state: &mut HomeState, id: sp_model::Uuid) {
+    let Some(at) = state.media_playlists.iter().position(|playlist| playlist.id == id) else { return };
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(t("media.picture_seconds", "Seconds per picture")).color(TEXT_DIM));
+        let seconds = ui
+            .add(
+                egui::DragValue::new(&mut state.media_playlists[at].picture_seconds)
+                    .range(1..=3600)
+                    .speed(0.2)
+                    .suffix(" s"),
+            )
+            .on_hover_text(t(
+                "media.picture_seconds.hint",
+                "How long each picture stays up when this playlist plays, here or on the Announcements layer. A video plays to its end.",
+            ));
+        state.media_playlists_changed |= seconds.changed();
+    });
 }
 
 /// Why a media playlist's Play is greyed, in the words the app refuses with.
@@ -4732,7 +4638,7 @@ fn item_moves(ui: &mut egui::Ui, show: &Show, state: &HomeState, index: usize, a
     if matches!(item, Some(Item::Passage(_))) {
         if ui
             .button(t("left.item.open_bible", "Open on the Bible Page"))
-            .hint(t("left.item.open_bible.hint", "With the translations and options it was kept with"))
+            .on_hover_text(t("left.item.open_bible.hint", "With the translations and options it was kept with"))
             .clicked()
         {
             *ask = Some(ItemAsk::Bible(index));
@@ -4763,12 +4669,12 @@ fn item_moves(ui: &mut egui::Ui, show: &Show, state: &HomeState, index: usize, a
         }
     };
     let up = ui.add_enabled(first > 0, egui::Button::new(up));
-    if up.reason(t("left.at_top", "Already at the top")).clicked() {
+    if up.on_disabled_hover_text(t("left.at_top", "Already at the top")).clicked() {
         *ask = Some(ItemAsk::Earlier(index));
         ui.close();
     }
     let down = ui.add_enabled(last + 1 < items.len(), egui::Button::new(down));
-    if down.reason(t("left.at_bottom", "Already at the bottom")).clicked() {
+    if down.on_disabled_hover_text(t("left.at_bottom", "Already at the bottom")).clicked() {
         *ask = Some(ItemAsk::Later(index));
         ui.close();
     }
@@ -4779,7 +4685,7 @@ fn item_moves(ui: &mut egui::Ui, show: &Show, state: &HomeState, index: usize, a
     } else {
         t("left.item.remove", "Remove from Playlist").to_owned()
     };
-    if ui.button(label).hint(t("left.item.remove.hint", "Takes it out of this playlist only")).clicked() {
+    if ui.button(label).on_hover_text(t("left.item.remove.hint", "Takes it out of this playlist only")).clicked() {
         *ask = Some(ItemAsk::Remove(index));
         ui.close();
     }
@@ -5208,15 +5114,6 @@ fn playlist_items(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, command
                 icon,
                 version,
                 flash: flash_at.filter(|(at, _)| *at == index).map(|(_, flash)| flash),
-                // A placeholder says what it is for below.
-                hint: if matches!(item, Item::Placeholder { .. }) {
-                    ""
-                } else {
-                    t(
-                        "quickhelp.left.item",
-                        "Open this item. Its slides show in the middle; nothing changes on screen.",
-                    )
-                },
                 ..ListRow::default()
             };
             let (mut response, more) = list_row(ui, &look);
@@ -5251,14 +5148,17 @@ fn playlist_items(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, command
             }
             // The library a song is in is said when the pointer rests on its row.
             if let Some(library) = looked_up.get(index).and_then(|(_, library)| library.as_deref()) {
-                response =
-                    response.status(tf("left.item.in_library", "In the library {library}", &[("library", library)]));
+                response = response.on_hover_text(tf(
+                    "left.item.in_library",
+                    "In the library {library}",
+                    &[("library", library)],
+                ));
             }
             if missing && !gone.is_empty() {
-                response = response.greyed(gone);
+                response = response.on_hover_text(gone);
             }
             if matches!(item, Item::Placeholder { .. }) {
-                response = response.hint(t(
+                response = response.on_hover_text(t(
                     "left.item.placeholder.hint",
                     "A place kept for something to come: fill it with a song from its menu, or drag a \
                      picture or video onto it",
@@ -5579,7 +5479,7 @@ pub fn right_column(
             let name = within(ui, name_key, name_english, fixed_semibold(11.0), 0.6, face.max.x - 8.0 - at.x, true);
             paint_spaced(ui, at, Align2::LEFT_CENTER, &name, fixed_semibold(11.0), ink, 0.6);
             if response
-                .hint_or_greyed(hint.as_str(), (!lit).then_some(t("right.layer.idle", "Nothing showing")))
+                .on_hover_text(if lit { hint.as_str() } else { t("right.layer.idle", "Nothing showing") })
                 .clicked()
             {
                 commands.push(Command::Clear(layer));
@@ -5595,7 +5495,10 @@ pub fn right_column(
         let (response, face) = raised_key(ui, rect, ui.scope_id().with("clear all"), fill, edge);
         ui.painter().text(face.center(), Align2::CENTER_CENTER, t("right.clear_all", "Clear All"), semibold(15.0), ink);
         if response
-            .hint(hint(t("right.clear_all.hint", "Clear All: take everything off the screens"), KeyAction::ClearAll))
+            .on_hover_text(hint(
+                t("right.clear_all.hint", "Clear All: take everything off the screens"),
+                KeyAction::ClearAll,
+            ))
             .clicked()
         {
             commands.push(Command::ClearAll);
@@ -5646,7 +5549,7 @@ fn next_line(ui: &egui::Ui, state: &mut HomeState, rect: Rect) {
     ui.painter().galley(pos2(rect.min.x, rect.center().y - line.size().y / 2.0), line, TEXT_FAINT);
     let response = ui.interact(rect, ui.scope_id().with("next line"), Sense::hover());
     if cut {
-        response.full_name(words);
+        response.on_hover_text(words);
     }
 }
 
@@ -5711,7 +5614,7 @@ fn preview_block(
         }
         let ink = if lit || response.hovered() { TEXT } else { SCREEN_DIM };
         icons::paint(ui.painter(), Icon::ChevronDown, Rect::from_center_size(arrow.center(), vec2(12.0, 12.0)), ink);
-        let response = response.hint(t("right.preview.look_at", "Look at one screen, as it draws the show"));
+        let response = response.on_hover_text(t("right.preview.look_at", "Look at one screen, as it draws the show"));
         egui::Popup::menu(&response).show(|ui| look_at_menu(ui, state));
     }
     // Set from the right, so the longer wording takes its room to the left and nothing moves.
@@ -5864,12 +5767,13 @@ fn preview_block(
     let id = ui.scope_id().with("readout go");
     if at.is_some() {
         let go_live = t("right.preview.go_live", "Go to the slide on screen");
+        let hint = whole.map_or_else(|| go_live.to_owned(), |whole| format!("{whole}\n{go_live}"));
         let go = ui.interact(readout, id, Sense::click());
-        if go.full_name_and_hint(go_live, whole.as_deref()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        if go.on_hover_text(hint).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             state.menu_asked = Some(crate::menubar::Action::ShowLiveSong);
         }
     } else if let Some(whole) = whole {
-        ui.interact(readout, id, Sense::hover()).full_name(whole);
+        ui.interact(readout, id, Sense::hover()).on_hover_text(whole);
     }
     if let Some(second) = second {
         let line = spaced(ui, &second, label, SCREEN_DIM, 0.7);
@@ -5998,7 +5902,7 @@ fn playing_line(ui: &egui::Ui, row: Rect, what: &str, name: &str, key: &str, hin
     let painter = ui.painter().with_clip_rect(words);
     let said = painter.text(words.left_center(), Align2::LEFT_CENTER, what, font, SCREEN_DIM);
     painter.text(pos2(said.max.x + 5.0, words.center().y), Align2::LEFT_CENTER, name, semibold(12.0), TEXT);
-    response.hint(hint).clicked()
+    response.on_hover_text(hint).clicked()
 }
 
 /// How far Forward goes in the video on screen, in seconds.
@@ -6050,20 +5954,20 @@ fn video_row(ui: &mut egui::Ui, video: &crate::home::VideoLive, row: Rect) -> Op
     let nudge = if video.playing { 0.0 } else { 1.0 };
     let glyph = Rect::from_center_size(play_at + vec2(nudge, 0.0), egui::Vec2::splat(12.0));
     icons::paint(ui.painter(), play, glyph, Color32::from_gray(17));
-    if big.hint(words).clicked() {
+    if big.on_hover_text(words).clicked() {
         asked = Some(VideoRequest::TogglePause);
     }
     // Start Over, and Forward ten seconds.
     let start_at = pos2(row.min.x + 45.0, y);
     let start = round_key(ui, start_at, 26.0, "video start", dark, false);
     icons::paint(ui.painter(), Icon::ToStart, Rect::from_center_size(start_at, egui::Vec2::splat(12.0)), TEXT);
-    if start.hint(t("right.video.restart", "Start over, from the beginning")).clicked() {
+    if start.on_hover_text(t("right.video.restart", "Start over, from the beginning")).clicked() {
         asked = Some(VideoRequest::Restart);
     }
     let forward_at = pos2(row.min.x + 75.0, y);
     let forward = round_key(ui, forward_at, 26.0, "video forward", dark, false);
     icons::paint(ui.painter(), Icon::Forward, Rect::from_center_size(forward_at, egui::Vec2::splat(15.0)), TEXT);
-    if forward.hint(t("right.video.forward", "Forward 10 seconds")).clicked()
+    if forward.on_hover_text(t("right.video.forward", "Forward 10 seconds")).clicked()
         && let Some(length) = length
     {
         asked = Some(VideoRequest::Seek((video.position + VIDEO_STEP).min(length)));
@@ -6078,7 +5982,7 @@ fn video_row(ui: &mut egui::Ui, video: &crate::home::VideoLive, row: Rect) -> Op
     let response = round_key(ui, sound_at, 26.0, "video sound", dark, !video.muted);
     let ink = if video.muted { TEXT_FAINT } else { TEXT };
     icons::paint(ui.painter(), sound, Rect::from_center_size(sound_at, egui::Vec2::splat(14.0)), ink);
-    if response.hint(sound_hint).clicked() {
+    if response.on_hover_text(sound_hint).clicked() {
         asked = Some(VideoRequest::Muted(!video.muted));
     }
     let loop_at = pos2(row.max.x - 43.0, y);
@@ -6090,7 +5994,7 @@ fn video_row(ui: &mut egui::Ui, video: &crate::home::VideoLive, row: Rect) -> Op
     let response = round_key(ui, loop_at, 26.0, "video loop", dark, video.looping);
     let ink = if video.looping { TEXT } else { TEXT_FAINT };
     icons::paint(ui.painter(), Icon::Loop, Rect::from_center_size(loop_at, egui::Vec2::splat(14.0)), ink);
-    if response.hint(loop_hint).clicked() {
+    if response.on_hover_text(loop_hint).clicked() {
         asked = Some(VideoRequest::Looping(!video.looping));
     }
     // The bar between them, and the time left at its right.
@@ -6241,7 +6145,7 @@ pub fn dock_bar(ui: &mut egui::Ui, state: &mut HomeState) {
             } else {
                 ui.painter().text(cell.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.0), ink);
             }
-            let response = response.hint(hint);
+            let response = response.on_hover_text(hint);
             match index {
                 0 if response.clicked() => state.transition = sp_model::Transition::of(K::Cut),
                 1 if response.clicked() && kind != K::Dissolve => {
@@ -6269,7 +6173,10 @@ pub fn dock_bar(ui: &mut egui::Ui, state: &mut HomeState) {
                 None,
                 state.continuous,
             );
-            if button.hint(t("dock.continuous.hint", "Next at the end of a song goes on to the next song")).clicked() {
+            if button
+                .on_hover_text(t("dock.continuous.hint", "Next at the end of a song goes on to the next song"))
+                .clicked()
+            {
                 state.continuous = !state.continuous;
             }
             x += continuous_button;
@@ -6295,7 +6202,7 @@ pub fn dock_bar(ui: &mut egui::Ui, state: &mut HomeState) {
                 let place = Rect::from_min_size(pos2(x, middle - 15.0), vec2(undo, 30.0));
                 let button = icon_key(ui, place, ui.scope_id().with(("undo", redo)), icon, 15.0, enabled);
                 let why = crate::home::nothing_to(redo);
-                if button.hint_or_greyed(hint.as_str(), (!enabled).then_some(why)).clicked() {
+                if button.on_hover_text(if enabled { hint.as_str() } else { why }).clicked() {
                     state.menu_asked = Some(action);
                 }
                 x += undo + 8.0;
@@ -6317,7 +6224,7 @@ pub fn dock_bar(ui: &mut egui::Ui, state: &mut HomeState) {
                     },
                 )
                 .inner;
-            if slider.hint(t("dock.size", "Slide size")).changed() {
+            if slider.on_hover_text(t("dock.size", "Slide size")).changed() {
                 state.columns = 7 - size;
             }
             edge -= wide + 12.0;
@@ -6340,7 +6247,7 @@ pub fn dock_bar(ui: &mut egui::Ui, state: &mut HomeState) {
             paint_pill(ui.painter(), cell, on);
             let ink = if on || response.hovered() { TEXT } else { TEXT_DIM };
             icons::paint(ui.painter(), icon, Rect::from_center_size(cell.center(), vec2(13.0, 13.0)), ink);
-            if response.hint(hint).clicked() {
+            if response.on_hover_text(hint).clicked() {
                 state.slide_view = view;
             }
         }
@@ -6381,7 +6288,7 @@ fn version_switch_button(ui: &mut egui::Ui, state: &mut HomeState, place: Rect) 
         "Theme version: {now}. Choose a version, such as {example}, for every screen whose theme has it",
         &[("now", &now), ("example", &example)],
     );
-    let response = response.hint(hint);
+    let response = response.on_hover_text(hint);
     egui::Popup::menu(&response).show(|ui| {
         crate::live_tabs::menu_heading(ui, t("dock.version.show_in", "Show the screens in"));
         let keep = on.is_some_and(|on| on.keep);
@@ -6402,13 +6309,13 @@ fn version_switch_button(ui: &mut egui::Ui, state: &mut HomeState, place: Rect) 
                 on.is_some(),
                 egui::Button::selectable(keep, t("dock.version.keep", "Keep It Until Switched Back")),
             )
-            .hint(t("dock.version.keep.hint", "The version stays on when the next item goes on screen"));
+            .on_hover_text(t("dock.version.keep.hint", "The version stays on when the next item goes on screen"));
         if kept.clicked() {
             asked = Some(Ask::Keep(!keep));
         }
         if ui
             .button(t("dock.version.make", "Make or Change Versions\u{2026}"))
-            .hint(t("dock.version.make.hint", "Edit \u{203a} Themes"))
+            .on_hover_text(t("dock.version.make.hint", "Edit \u{203a} Themes"))
             .clicked()
         {
             state.menu_asked = Some(crate::menubar::Action::ThemesView);
@@ -6509,19 +6416,48 @@ pub fn media_strip(
         let middle = head.center().y;
         if !folded {
             // A grip on the top edge: drag it up to show more rows of the bin, down to show
-            // fewer; a double click puts it back.
-            let grip_area = Rect::from_min_size(pos2(head.center().x - 60.0, area.min.y), vec2(120.0, 14.0));
-            let grip = ui
-                .interact(grip_area, ui.scope_id().with("media grip"), Sense::click_and_drag())
-                .on_hover_cursor(egui::CursorIcon::ResizeVertical)
-                .hint(t("media.grip", "Drag up to show more pictures and videos, down to show fewer"));
-            if grip.dragged() {
-                state.media_strip_extra = (state.media_strip_extra - grip.drag_delta().y).clamp(0.0, room);
+            // fewer; a double click puts it back. The pointer is followed here directly (not
+            // through a widget), so nothing laid over the edge can take the drag away.
+            let grip_area = Rect::from_min_size(pos2(head.center().x - 80.0, area.min.y), vec2(160.0, 18.0));
+            let grip_id = ui.scope_id().with("media grip");
+            let (pointer_at, pressed, down, double) = ui.input(|input| {
+                (
+                    input.pointer.interact_pos(),
+                    input.pointer.primary_pressed(),
+                    input.pointer.primary_down(),
+                    input.pointer.button_double_clicked(egui::PointerButton::Primary),
+                )
+            });
+            let over = pointer_at.is_some_and(|at| grip_area.contains(at));
+            let held: Option<(f32, f32)> = ui.data(|data| data.get_temp(grip_id));
+            if pressed
+                && over
+                && !egui::Popup::is_any_open(ui.ctx())
+                && let Some(at) = pointer_at
+            {
+                ui.data_mut(|data| data.insert_temp(grip_id, (at.y, state.media_strip_extra)));
+            } else if let Some((from_y, from_extra)) = held {
+                match pointer_at {
+                    Some(at) if down => {
+                        state.media_strip_extra = (from_extra + (from_y - at.y)).clamp(0.0, room);
+                        ui.ctx().request_repaint();
+                    }
+                    _ => {
+                        ui.data_mut(|data| data.remove_temp::<(f32, f32)>(grip_id));
+                    }
+                }
             }
-            if grip.double_clicked() {
+            let dragging = ui.data(|data| data.get_temp::<(f32, f32)>(grip_id)).is_some();
+            if over && double {
                 state.media_strip_extra = 0.0;
             }
-            let ink = if grip.hovered() || grip.dragged() { TEXT_DIM } else { TEXT_FAINT };
+            if over || dragging {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            }
+            let grip = ui
+                .interact(grip_area, grip_id.with("hover"), Sense::hover())
+                .on_hover_text(t("media.grip", "Drag up to show more pictures and videos, down to show fewer"));
+            let ink = if grip.hovered() || dragging { TEXT_DIM } else { TEXT_FAINT };
             let pill = Rect::from_center_size(pos2(head.center().x, area.min.y + 7.0), vec2(36.0, 4.0));
             ui.painter().rect_filled(pill, 2.0, ink);
         }
@@ -6543,7 +6479,7 @@ pub fn media_strip(
             ui.painter().text(pos2(label.max.x + 12.0, middle), Align2::LEFT_CENTER, words, fixed(11.0), TEXT_FAINT);
             let place = Rect::from_center_size(pos2(head.max.x - 15.0, middle), egui::Vec2::splat(ICON_BUTTON));
             let open = icon_button(ui, place, ui.scope_id().with("unfold media"), Icon::ChevronUp, 1.0, false);
-            if open.hint(t("media.unfold", "Show the media strip")).clicked() {
+            if open.on_hover_text(t("media.unfold", "Show the media strip")).clicked() {
                 state.media_hidden = false;
             }
             return;
@@ -6552,12 +6488,12 @@ pub fn media_strip(
         // strip away, and how one picture or video gives way to the next.
         let place = Rect::from_center_size(pos2(head.max.x - 15.0, middle), egui::Vec2::splat(30.0));
         let add = icon_button(ui, place, ui.scope_id().with("add media"), Icon::Plus, 1.0, false);
-        if add.hint(t("media.add", "Add pictures or videos")).clicked() {
+        if add.on_hover_text(t("media.add", "Add pictures or videos")).clicked() {
             state.media_request = Some(crate::home::MediaRequest::Choose);
         }
         let place = place.translate(vec2(-32.0, 0.0));
         let fold = icon_button(ui, place, ui.scope_id().with("fold media"), Icon::ChevronDown, 0.6, false);
-        if fold.hint(t("media.fold", "Hide the media strip")).clicked() {
+        if fold.on_hover_text(t("media.fold", "Hide the media strip")).clicked() {
             state.media_hidden = true;
         }
         let transition = menu_pill(
@@ -6568,7 +6504,7 @@ pub fn media_strip(
             &transition_chip(state.media_transition),
             true,
         )
-        .hint(t("media.transition.hint", "How one picture or video gives way to the next"));
+        .on_hover_text(t("media.transition.hint", "How one picture or video gives way to the next"));
         egui::Popup::from_toggle_button_response(&transition)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| transition_picker(ui, &mut state.media_transition, "media"));
@@ -6587,8 +6523,7 @@ pub fn media_strip(
             let bin = ui.available_rect_before_wrap();
             let (pointer, mods, down) =
                 ui.input(|input| (input.pointer.interact_pos(), input.modifiers, input.pointer.primary_down()));
-            let background =
-                ui.interact(bin, ui.scope_id().with("media background"), Sense::click_and_drag()).no_hint();
+            let background = ui.interact(bin, ui.scope_id().with("media background"), Sense::click_and_drag());
             if background.clicked() {
                 state.picked_media.clear();
                 state.picking = crate::home::Picking::Media;
@@ -6608,9 +6543,8 @@ pub fn media_strip(
                     carried: false,
                 });
             }
-            // A media playlist shows only its own files, in the order it plays them. All Media
-            // and a playlist put together by hand (not following a folder) are reordered by
-            // dragging their tiles.
+            // A media playlist shows only its own files, in the order it plays them; one put
+            // together by hand (not following a folder) is reordered by dragging them.
             let shown = state
                 .media_playlist_shown
                 .and_then(|id| state.media_playlists.iter().find(|playlist| playlist.id == id))
@@ -6619,12 +6553,8 @@ pub fn media_strip(
                 Some(playlist) => crate::media::playlist_places(&playlist.files, show.media()),
                 None => (0..show.media().len()).collect(),
             };
-            let reorders = shown.as_ref().is_none_or(crate::media::Playlist::arranged_by_hand);
+            let reorders = shown.as_ref().is_some_and(crate::media::Playlist::arranged_by_hand);
             state.picked_media.retain(|at| order.contains(at));
-            // A mouse's wheel turns only up and down, and the window has no scroll bars: the rows
-            // scroll up and down with the wheel (the toolkit's own switch makes the wheel scroll
-            // an area that scrolls one way), so every picture can be reached without a trackpad.
-            ui.style_mut().always_scroll_the_only_direction = true;
             let scroll = egui::scroll_area::ScrollSource::MOUSE_WHEEL | egui::scroll_area::ScrollSource::SCROLL_BAR;
             egui::ScrollArea::vertical().id_salt("media row").scroll_source(scroll).auto_shrink([false, false]).show(
                 ui,
@@ -6638,23 +6568,18 @@ pub fn media_strip(
                         ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
                         let several = state.picked_media.len() > 1;
                         for (index, item) in order.iter().map(|at| (*at, &show.media()[*at])) {
-                            // A tile, its ⋯ and the menus they open go by the item, not by its
-                            // place: a menu open while the bin is put in another order from
-                            // elsewhere (the phone, `sp`, a folder followed) stays with its
-                            // picture, and closes if the picture leaves the bin.
-                            let (_, rect) = ui.allocate_space(image_size + vec2(0.0, 22.2));
-                            let response = ui.interact(rect, media_tile_id(ui, item.id), Sense::click_and_drag());
+                            let (rect, response) =
+                                ui.allocate_exact_size(image_size + vec2(0.0, 22.2), Sense::click_and_drag());
                             placed.push((index, rect));
                             // Its number, after Shift-modifier-M: the number shows it.
                             let numbers = &state.numbers;
                             if crate::keys::Numbers::picked(numbers, crate::keys::NumbersOf::Media, placed.len() - 1) {
                                 show_media_item(show, state, index, commands);
                             }
-                            // A drag starting on an item moves it to another place in the strip
-                            // (in a media playlist that follows a folder, whose order is the
-                            // folder's, it picks out the items it passes over); dragged out onto
-                            // a slide it becomes what the slide shows, onto the space under the
-                            // slides a slide of its own.
+                            // A drag starting on an item picks out the items it passes over while it
+                            // stays in the bin (in a media playlist's own view, moves it there);
+                            // dragged out onto a slide it becomes what the slide shows, onto the
+                            // space under the slides a slide of its own.
                             if response.drag_started()
                                 && let Some(start) = pointer
                             {
@@ -6718,7 +6643,6 @@ pub fn media_strip(
                             let (font, ink) =
                                 if live { (fixed_semibold(12.0), TALLY) } else { (fixed(12.0), TEXT_DIM) };
                             let name = tile_name(ui.ctx(), &item.name, show.media(), label.width(), font, ink);
-                            let cut = name.text().ends_with('\u{2026}');
                             ui.painter().with_clip_rect(label).galley(
                                 pos2(label.min.x, label.center().y - name.size().y / 2.0),
                                 name,
@@ -6731,13 +6655,9 @@ pub fn media_strip(
                                 egui::Vec2::splat(MORE_BUTTON),
                             );
                             ui.painter().rect_filled(place, 6.0, Color32::from_black_alpha(178));
-                            let more = more_button(ui, place, ui.scope_id().with(("media more", item.id)), near);
+                            let more = more_button(ui, place, ui.scope_id().with(("media more", index)), near);
                             egui::Popup::menu(&more).show(|ui| media_item_menu(ui, show, state, index, item));
-                            let hint = t(
-                                "quickhelp.media.tile",
-                                "Show this picture or video on the media layer, behind the words.",
-                            );
-                            response.full_name_and_hint(hint, cut.then_some(item.name.as_str())).context_menu(|ui| {
+                            response.on_hover_text(item.name.as_str()).context_menu(|ui| {
                                 media_item_menu(ui, show, state, index, item);
                             });
                         }
@@ -6747,7 +6667,6 @@ pub fn media_strip(
                             crate::keys::number_badge(ui.painter(), *rect, place + 1);
                         }
                     }
-                    state.media_tiles = placed.iter().map(|(_, rect)| *rect).collect();
                     sweep_media(ui, state, (&placed, show), bin, pointer, down, reorders);
                 },
             );
@@ -6766,12 +6685,6 @@ pub fn media_strip(
         }
     });
 }
-/// What a media strip tile's clicks, drags and right-click menu go by: the item itself, wherever
-/// it is in the bin.
-pub(crate) fn media_tile_id(ui: &egui::Ui, item: sp_model::Uuid) -> egui::Id {
-    ui.scope_id().with(("media tile", item))
-}
-
 /// A rounded-looking dashed outline: short dashes along each side of `rect`.
 fn dashed_rect(painter: &egui::Painter, rect: Rect, stroke: Stroke) {
     let (dash, gap) = (7.0, 5.0);
@@ -6792,10 +6705,9 @@ fn dashed_rect(painter: &egui::Painter, rect: Rect, stroke: Stroke) {
 /// Carries on a drag across the media bin (see `Sweep`): while the pointer is in the bin, a box
 /// from where it started to the pointer picks out every item it touches, and the row scrolls
 /// at its ends; once a drag that started on an item leaves the bin, that item is carried to be
-/// dropped on a slide. With `reorders` (All Media, or a media playlist put together by hand, is
-/// shown), a drag that started on an item moves it instead, with the others picked out with it:
-/// they go faint, an ink line shows where they would go, no tile moves meanwhile, and letting go
-/// in the strip puts them there. What is on screen stays on screen.
+/// dropped on a slide. With `reorders` (a media playlist put together by hand is shown), a drag
+/// that started on an item moves it instead, with the others picked out with it: they go faint,
+/// an ink line shows where they would go, and letting go in the strip puts them there.
 fn sweep_media(
     ui: &mut egui::Ui,
     state: &mut HomeState,
@@ -6818,7 +6730,7 @@ fn sweep_media(
             && moved(at)
         {
             let (slot, _) = drop_slot_across(&tiles, at);
-            move_in_strip(state, show, placed, &moving, slot);
+            move_in_media_playlist(state, show, placed, &moving, slot);
         }
         state.sweep = None;
         return;
@@ -6859,76 +6771,22 @@ fn sweep_media(
     scroll_strip_at_ends(ui, bin, at);
 }
 
-/// Puts `moving` (bin places, in the order shown) at `slot` among the items the strip shows
-/// (`placed`, in its order), and keeps the change: in the media playlist shown, its own order;
-/// in All Media, the bin's (the app is asked, since places in the bin change with it).
-fn move_in_strip(state: &mut HomeState, show: &Show, placed: &[(usize, Rect)], moving: &[usize], slot: usize) {
-    move_shown_media(state, show, &placed.iter().map(|(index, _)| *index).collect::<Vec<_>>(), moving, slot);
-}
-
-/// As [`move_in_strip`], by the bin places the strip shows, in its order (`shown`).
-fn move_shown_media(state: &mut HomeState, show: &Show, shown: &[usize], moving: &[usize], slot: usize) {
+/// Puts `moving` (bin places, in the order shown) at `slot` among the items the media playlist
+/// shown has in the strip (`placed`, in its order), and keeps the change.
+fn move_in_media_playlist(state: &mut HomeState, show: &Show, placed: &[(usize, Rect)], moving: &[usize], slot: usize) {
     let path = |index: &usize| show.media().get(*index).map(|item| item.path.clone());
+    let shown: Vec<std::path::PathBuf> = placed.iter().filter_map(|(index, _)| path(index)).collect();
     let carried: Vec<std::path::PathBuf> = moving.iter().filter_map(path).collect();
     let Some(playlist) =
         state.media_playlist_shown.and_then(|id| state.media_playlists.iter_mut().find(|playlist| playlist.id == id))
     else {
-        // All Media shows the whole bin, in the bin's order.
-        let order = crate::media::moved_order(show.media().len(), moving, slot);
-        if order.iter().enumerate().any(|(now, was)| now != *was) {
-            state.media_request = Some(crate::home::MediaRequest::Move(moving.to_vec(), slot));
-        }
         return;
     };
-    if !playlist.arranged_by_hand() {
-        return;
-    }
-    let shown: Vec<std::path::PathBuf> = shown.iter().filter_map(path).collect();
     let files = crate::media::moved_files(&playlist.files, &shown, &carried, slot);
     if files != playlist.files {
         playlist.files = files;
         state.media_playlists_changed = true;
     }
-}
-
-/// The bin places the media strip shows, in its order: the media playlist shown's files, or in
-/// All Media the whole bin.
-fn media_shown(show: &Show, state: &HomeState) -> Vec<usize> {
-    match state.media_playlist_shown.and_then(|id| state.media_playlists.iter().find(|p| p.id == id)) {
-        Some(playlist) => crate::media::playlist_places(&playlist.files, show.media()),
-        None => (0..show.media().len()).collect(),
-    }
-}
-
-/// Where Move Left and Move Right in a tile's menu would put the bin's item `index`, as the
-/// place among the strip's items [`move_shown_media`] takes: none for the one that can't be
-/// chosen (the first has no left, the last no right; a media playlist that follows a folder
-/// has neither).
-pub(crate) fn media_moves(show: &Show, state: &HomeState, index: usize) -> (Option<usize>, Option<usize>) {
-    let by_hand = state
-        .media_playlist_shown
-        .and_then(|id| state.media_playlists.iter().find(|p| p.id == id))
-        .is_none_or(crate::media::Playlist::arranged_by_hand);
-    let shown = media_shown(show, state);
-    let Some(at) = shown.iter().position(|place| *place == index).filter(|_| by_hand) else { return (None, None) };
-    (at.checked_sub(1), (at + 1 < shown.len()).then_some(at + 2))
-}
-
-/// Why nothing in the strip can be moved, when the media playlist shown follows a folder: what
-/// its greyed Move Left and Move Right say under the pointer. None when things can be moved.
-pub(crate) fn media_order_fixed(state: &HomeState) -> Option<&'static str> {
-    let shown = state.media_playlist_shown.and_then(|id| state.media_playlists.iter().find(|p| p.id == id))?;
-    (!shown.arranged_by_hand())
-        .then(|| t("media.move.follows_a_folder", "This playlist follows a folder; its order is the folder\u{2019}s."))
-}
-
-/// Move Left (or, `right`, Move Right) for the bin's item `index`, as its menu does it; whether
-/// there was a place to go.
-pub(crate) fn move_media_one(state: &mut HomeState, show: &Show, index: usize, right: bool) -> bool {
-    let (left, to_right) = media_moves(show, state, index);
-    let Some(slot) = (if right { to_right } else { left }) else { return false };
-    move_shown_media(state, show, &media_shown(show, state), &[index], slot);
-    true
 }
 
 /// While something is dragged in the media strip, it scrolls when the pointer is near its ends.
@@ -7198,7 +7056,7 @@ fn empty_media_place(ui: &mut egui::Ui, show: &Show, state: &mut HomeState) {
     dashed_rect(painter, button.shrink(1.0), Stroke::new(1.5, if hot { TEXT_DIM } else { LINE }));
     painter.text(button.center(), Align2::CENTER_CENTER, words, semibold(13.0), if hot { TEXT } else { TEXT_DIM });
     if response
-        .hint(t(
+        .on_hover_text(t(
             "media.samples.hint",
             "Seven pictures and a video to put behind the words, in a media playlist of their own",
         ))
@@ -7217,8 +7075,8 @@ fn media_playlist_picker(ui: &egui::Ui, show: &Show, state: &mut HomeState, left
         state.media_playlist_shown = None;
     }
     let label = shown.map_or_else(|| t("media.all", "All Media").to_owned(), |playlist| playlist.name.clone());
-    let picker =
-        menu_pill(ui, "media source", left, middle, &label, false).hint(t("media.choose", "Choose a media playlist"));
+    let picker = menu_pill(ui, "media source", left, middle, &label, false)
+        .on_hover_text(t("media.choose", "Choose a media playlist"));
     let place = picker.rect;
     // Testing aid: SOFTPRESENTER_CAPTURE_MEDIA_MENU=1 opens this menu once, for a capture.
     static MENU_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -7262,7 +7120,7 @@ fn media_playlist_menu(show: &Show, state: &mut HomeState, picker: &egui::Respon
             let ask_name = egui::Id::unique("media playlist name asked");
             if ui
                 .button(t("media.new_playlist", "New Media Playlist\u{2026}"))
-                .hint(t("media.new_playlist.hint", "Add media to it from an item's right-click menu"))
+                .on_hover_text(t("media.new_playlist.hint", "Add media to it from an item's right-click menu"))
                 .clicked()
             {
                 let made = crate::media::Playlist::new(crate::media::new_playlist_name(&state.media_playlists));
@@ -7275,7 +7133,7 @@ fn media_playlist_menu(show: &Show, state: &mut HomeState, picker: &egui::Respon
             if crate::samples::offered(show.media())
                 && ui
                     .button(t("media.add_samples", "Add the Sample Backgrounds"))
-                    .hint(t(
+                    .on_hover_text(t(
                         "media.samples.hint",
                         "Seven pictures and a video to put behind the words, in a media playlist of their own",
                     ))
@@ -7296,7 +7154,7 @@ fn media_playlist_menu(show: &Show, state: &mut HomeState, picker: &egui::Respon
                         "Add to Playlist {name}",
                         &[("name", &crate::i18n::quoted(&front))],
                     ))
-                    .hint(t(
+                    .on_hover_text(t(
                         "media.add_to_playlist.play",
                         "Put it in the running order of the playlist in front, to play it from there",
                     ))
@@ -7316,11 +7174,11 @@ fn media_playlist_menu(show: &Show, state: &mut HomeState, picker: &egui::Respon
                     }
                 } else if ui
                     .add_enabled(!empty, egui::Button::new(t("media.play_playlist", "Play This Playlist")))
-                    .hint(t(
+                    .on_hover_text(t(
                         "media.play_playlist.hint",
-                        "Its pictures (8 seconds each) and videos (to their end) in turn, round and round",
+                        "Its pictures (8 seconds each unless set under Seconds per picture) and videos (to their end) in turn, round and round",
                     ))
-                    .reason(nothing_to_play())
+                    .on_disabled_hover_text(nothing_to_play())
                     .clicked()
                 {
                     state.media_request = Some(crate::home::MediaRequest::PlayPlaylist(Some(id)));
@@ -7356,7 +7214,7 @@ fn media_playlist_menu(show: &Show, state: &mut HomeState, picker: &egui::Respon
                     None => {
                         if ui
                             .button(t("media.follow", "Follow a Folder…"))
-                            .hint(t(
+                            .on_hover_text(t(
                                 "media.follow.hint",
                                 "The pictures and videos in a folder join this playlist as they come and change",
                             ))
@@ -7370,21 +7228,7 @@ fn media_playlist_menu(show: &Show, state: &mut HomeState, picker: &egui::Respon
                 ui.separator();
                 // How long each picture stays up when the playlist plays, on the media layer or
                 // the Announcements layer.
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(t("media.picture_seconds", "Seconds per picture")).color(TEXT_DIM));
-                    let seconds = ui
-                        .add(
-                            egui::DragValue::new(&mut state.media_playlists[at].picture_seconds)
-                                .range(1..=3600)
-                                .speed(0.2)
-                                .suffix(" s"),
-                        )
-                        .hint(t(
-                            "media.picture_seconds.hint",
-                            "How long each picture stays up when this playlist plays, here or on the Announcements layer. A video plays to its end.",
-                        ));
-                    state.media_playlists_changed |= seconds.changed();
-                });
+                picture_seconds_row(ui, state, id);
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(t("media.name", "Name")).color(TEXT_DIM));
                     let field = ui.add(
@@ -7408,7 +7252,7 @@ fn media_playlist_menu(show: &Show, state: &mut HomeState, picker: &egui::Respon
                 });
                 if ui
                     .button(t("media.delete_playlist", "Delete Playlist"))
-                    .hint(t("media.delete_playlist.hint", "The media stays in All Media"))
+                    .on_hover_text(t("media.delete_playlist.hint", "The media stays in All Media"))
                     .clicked()
                 {
                     state.media_playlists.remove(at);
@@ -7443,7 +7287,7 @@ fn media_item_menu(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, index:
                 t("media.scaling.stretch.hint", "Stretch it to the screen's shape"),
             ),
         ] {
-            if ui.add(egui::Button::selectable(item.fit == fit, name)).hint(hint).clicked() {
+            if ui.add(egui::Button::selectable(item.fit == fit, name)).on_hover_text(hint).clicked() {
                 state.media_request = Some(MediaRequest::Look(index, fit, item.looping));
                 ui.close();
             }
@@ -7452,7 +7296,7 @@ fn media_item_menu(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, index:
     if crate::media::is_video(&item.path)
         && ui
             .add(egui::Button::selectable(item.looping, t("media.loop", "Loop")))
-            .hint(t("media.loop.hint", "Start again at the end; otherwise stay on the last picture"))
+            .on_hover_text(t("media.loop.hint", "Start again at the end; otherwise stay on the last picture"))
             .clicked()
     {
         state.media_request = Some(MediaRequest::Look(index, item.fit, !item.looping));
@@ -7460,7 +7304,7 @@ fn media_item_menu(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, index:
     }
     if ui
         .button(t("media.add_as_slide", "Add to Song as Slide"))
-        .hint(t(
+        .on_hover_text(t(
             "media.add_as_slide.hint",
             "A slide that shows this when it goes on screen, after the song's chosen slide",
         ))
@@ -7472,7 +7316,7 @@ fn media_item_menu(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, index:
     let front = state.services.front().name.clone();
     if ui
         .button(tf("media.add_to_playlist", "Add to Playlist {name}", &[("name", &crate::i18n::quoted(&front))]))
-        .hint(t(
+        .on_hover_text(t(
             "media.add_to_playlist.show",
             "Put it in the running order of the playlist in front, to show it from there",
         ))
@@ -7505,25 +7349,6 @@ fn media_item_menu(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, index:
         }
     });
     ui.separator();
-    // One place at a time, as a drag moves it: greyed at either end (and in a media playlist
-    // that follows a folder, whose order is the folder's).
-    let (left, right) = media_moves(show, state, index);
-    let why = media_order_fixed(state);
-    for (to, right, words) in
-        [(left, false, t("media.move_left", "Move Left")), (right, true, t("media.move_right", "Move Right"))]
-    {
-        let key = ui.add_enabled(to.is_some(), egui::Button::new(words));
-        // Greyed because the folder keeps the order: it says so, as other greyed controls do.
-        let key = match why {
-            Some(why) => key.reason(why),
-            None => key,
-        };
-        if key.clicked() {
-            move_media_one(state, show, index, right);
-            ui.close();
-        }
-    }
-    ui.separator();
     // Every item picked out, when this is one of them.
     let these = if state.picked_media.contains(&index) { state.picked_media.clone() } else { vec![index] };
     let shown = state.media_playlist_shown.and_then(|id| state.media_playlists.iter().find(|p| p.id == id));
@@ -7531,8 +7356,12 @@ fn media_item_menu(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, index:
         Some(playlist) => {
             let words = remove_words(&these, &playlist.name);
             if !playlist.arranged_by_hand() {
-                ui.add_enabled(false, egui::Button::new(words)).reason(follows_a_folder());
-            } else if ui.button(words).hint(t("media.remove.hint", "Taken out of this media playlist only")).clicked() {
+                ui.add_enabled(false, egui::Button::new(words)).on_disabled_hover_text(follows_a_folder());
+            } else if ui
+                .button(words)
+                .on_hover_text(t("media.remove.hint", "Taken out of this media playlist only"))
+                .clicked()
+            {
                 remove_from_media_playlist(show, state, &these);
                 ui.close();
             }
@@ -8501,10 +8330,7 @@ pub mod tests {
                 ..RawInput::default()
             };
             let preview = crate::home::Preview { amount: 1.0, ..Default::default() };
-            let output = ctx.run_ui(input, |ui| {
-                crate::quick_help::set_on(ui.ctx(), state.quick_help);
-                preview_block(ui, show, state, preview, block, true)
-            });
+            let output = ctx.run_ui(input, |ui| preview_block(ui, show, state, preview, block, true));
             drawn.clear();
             output.shapes.iter().for_each(|clipped| words(&clipped.shape, &mut drawn));
             output.drop_without_applying_deltas();
@@ -8587,28 +8413,19 @@ pub mod tests {
             long.starts_with(kept) && kept.len() > 8 && kept.len() < long.len(),
             "after whole letters: {heading:?}"
         );
-        // Hovered, the whole name shows, Quick Help off as on; on, over what a click does.
+        // Hovered, the whole name shows, over what a click does.
         let choose = crate::keys::hint("Choose a playlist or a library", "P", false);
-        let hover = |state: &mut HomeState| {
-            (0..3).flat_map(|_| frame(state, vec![Event::PointerMoved(place.center())])).collect::<Vec<_>>()
-        };
-        let hovered = hover(&mut state);
-        assert!(hovered.iter().any(|(whole, ..)| whole == long), "{hovered:?}");
-        assert!(!hovered.iter().any(|(whole, ..)| whole.contains(&choose)), "{hovered:?}");
-        crate::quick_help::set_on(&ctx, true);
-        let hovered = hover(&mut state);
+        let hovered =
+            (0..3).flat_map(|_| frame(&mut state, vec![Event::PointerMoved(place.center())])).collect::<Vec<_>>();
         assert!(hovered.iter().any(|(whole, ..)| *whole == format!("{long}\n{choose}")), "{hovered:?}");
-        // A name that fits is as it was: whole, and its hover only says what a click does, and
-        // only with Quick Help on.
+        // A name that fits is as it was: whole, and its hover only says what a click does.
         state.libraries[0].name = "Hymns".to_owned();
         let drawn_lines = frame(&mut state, vec![]);
         assert!(drawn_lines.iter().any(|(whole, shown, _)| whole == "Hymns" && shown == "Hymns"), "{drawn_lines:?}");
-        let hovered = hover(&mut state);
+        let hovered =
+            (0..3).flat_map(|_| frame(&mut state, vec![Event::PointerMoved(place.center())])).collect::<Vec<_>>();
         assert!(hovered.iter().any(|(whole, ..)| *whole == choose), "{hovered:?}");
         assert!(!hovered.iter().any(|(whole, ..)| whole.starts_with("Hymns\n")), "{hovered:?}");
-        crate::quick_help::set_on(&ctx, false);
-        let hovered = hover(&mut state);
-        assert!(!hovered.iter().any(|(whole, ..)| whole.contains(&choose)), "off, nothing: {hovered:?}");
 
         // The readout under the preview: the slide's group, then a song too long for the room.
         let title = "The Long Road Home Through the Quiet Valley";
@@ -8620,9 +8437,7 @@ pub mod tests {
         let whose = words.iter().find(|w| w.starts_with(" \u{b7} THE LONG")).expect("the song's name");
         assert!(whose.ends_with('\u{2026}') && !whose.contains("VALLEY"), "cut short with an ellipsis: {whose:?}");
         assert!(words.iter().any(|w| *w == group.to_uppercase()), "the group whole: {words:?}");
-        // Resting the pointer on it says the whole of it, over what a click does (that with Quick
-        // Help on).
-        state.quick_help = true;
+        // Resting the pointer on it says the whole of it, over what a click does.
         let over = pos2(200.0, 263.0);
         let mut frames = vec![vec![Event::PointerMoved(over)]];
         frames.extend((0..9).map(|_| vec![]));
@@ -8920,15 +8735,6 @@ pub mod tests {
     /// Where a frame drew the line `words` (in a menu too), at its middle; `None` if it didn't.
     pub fn place_of(output: &egui::FullOutput, words: &str) -> Option<egui::Pos2> {
         output.shapes.iter().find_map(|clipped| text_place(&clipped.shape, words))
-    }
-
-    /// The middle of the list key called `words` ("Add", "Duplicate", "Delete", or an arrow) in
-    /// the frame `ctx` drew last, for a click on it whether the keys show their names or, on a
-    /// computer whose letters are wider, their pictures.
-    pub fn list_key_place(ctx: &egui::Context, words: &str) -> Option<egui::Pos2> {
-        let at = ListKey::ALL.into_iter().position(|key| key.words() == words)?;
-        let drawn = ctx.data(|data| data.get_temp::<([Rect; 5], bool, f32)>(list_keys_drawn_id()))?;
-        Some(drawn.0[at].center())
     }
 
     /// Where a frame drew `words` last, on top of the rest (in an open menu, say, when the same

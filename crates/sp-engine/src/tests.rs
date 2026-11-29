@@ -580,24 +580,6 @@ fn removing_or_adding_a_slide_before_the_live_one_keeps_it_live() {
 }
 
 #[test]
-fn media_put_in_another_order_keeps_the_one_on_screen() {
-    let mut s = show();
-    for name in ["a", "b", "c"] {
-        s.add_media(sp_model::MediaItem::new(name.to_owned(), name.into()));
-    }
-    s.apply(Command::ShowMedia(2));
-    let names = |s: &Show| s.media().iter().map(|item| item.name.clone()).collect::<Vec<_>>();
-    assert!(s.reorder_media(&[2, 0, 1]));
-    assert_eq!(names(&s), ["c", "a", "b"]);
-    assert_eq!(s.live_media(), Some(0), "the same picture, at its new place");
-    assert!(!s.reorder_media(&[0, 1, 2]), "the order it has changes nothing");
-    for wrong in [&[0, 1][..], &[0, 0, 1], &[0, 1, 3]] {
-        assert!(!s.reorder_media(wrong), "{wrong:?} is not every item once");
-    }
-    assert_eq!((names(&s), s.live_media()), (vec!["c".to_owned(), "a".to_owned(), "b".to_owned()], Some(0)));
-}
-
-#[test]
 fn removing_a_picture_keeps_the_one_on_screen_or_takes_it_off() {
     let mut s = show();
     for name in ["a", "b", "c"] {
@@ -627,20 +609,6 @@ fn a_replaced_presentation_keeps_the_live_slide_by_its_id() {
     let without_b = Arc::new(before.without_slide(1).unwrap());
     s.replace_presentation_following(0, without_b);
     assert_eq!(s.live(), None);
-}
-
-#[test]
-fn a_replaced_presentation_keeps_its_last_slide_live_when_one_before_it_goes() {
-    let mut s = show();
-    s.apply(Command::GoTo(SlideRef { presentation: 0, slide: 2 }));
-    s.apply(Command::HideWords);
-    let before = s.presentations()[0].clone();
-    // A goes: C, the last slide, is now the second, and stays live, its words still hidden, and
-    // the place Next goes on from.
-    assert!(s.replace_presentation_following(0, Arc::new(before.without_slide(0).unwrap())).slides);
-    assert_eq!((s.live(), s.cursor()), (at(0, 1), at(0, 1)));
-    assert_eq!(s.live_slide().unwrap().1.objects[0].as_text(), Some("C"));
-    assert!(s.words_hidden(), "the words stay hidden");
 }
 
 /// Verse 1, Chorus, Verse 2 (one slide each), arranged Verse 1, Chorus, Verse 2, Chorus.
@@ -704,38 +672,6 @@ fn a_deleted_group_or_an_undo_keeps_the_place_in_the_arrangement() {
     // Undo puts Verse 2 back; the second chorus is still the one on screen.
     s.replace_presentation_following(0, before);
     assert_eq!((s.live(), s.position()), (at(0, 1), Some((3, 4))));
-}
-
-#[test]
-fn another_presentation_put_in_its_place_keeps_a_songs_place_in_its_arrangement() {
-    // Verse 1, Chorus, Verse 2, Chorus, Verse 3, on its second chorus, with a Bible passage, say,
-    // put in another place by its slides' ids (`replace_presentation_following`) or by place: Next
-    // goes on to Verse 3, never back to Verse 2 after the first chorus. On screen, and cleared.
-    let mut song = parse_song_text("Song", "[Verse 1]\nA\n\n[Chorus]\nC\n\n[Verse 2]\nD\n\n[Verse 3]\nE\n");
-    let ids: Vec<sp_model::Uuid> = song.groups.iter().map(|group| group.id).collect();
-    let mut arrangement = song.new_arrangement(|n| format!("Arrangement {n}"));
-    arrangement.groups = vec![ids[0], ids[1], ids[2], ids[1], ids[3]];
-    song.arrangement = Some(arrangement.id);
-    song.arrangements.push(arrangement);
-    let song = Arc::new(song);
-    for (cleared, following) in [(false, true), (true, true), (false, false), (true, false)] {
-        let mut s = Show::new(vec![song.clone(), Arc::new(parse_song_text("Bible", "X\n\nY\n"))]);
-        s.apply(Command::GoToStep { presentation: 0, step: 3 });
-        if cleared {
-            s.apply(Command::Clear(Layer::Slides));
-        }
-        assert_eq!((s.cursor(), s.position()), (at(0, 1), Some((3, 5))), "the second chorus");
-        let passage = Arc::new(parse_song_text("Bible", "Z\n\nW\n"));
-        if following {
-            s.replace_presentation_following(1, passage);
-        } else {
-            s.replace_presentation(1, passage);
-        }
-        assert_eq!(s.position(), Some((3, 5)), "cleared {cleared}, following {following}: still the second chorus");
-        assert_eq!(s.upcoming(), at(0, 3), "Verse 3 is next");
-        s.apply(Command::Next);
-        assert_eq!((s.live(), s.position()), (at(0, 3), Some((4, 5))), "cleared {cleared}, following {following}");
-    }
 }
 
 #[test]

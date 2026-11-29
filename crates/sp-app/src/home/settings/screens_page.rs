@@ -12,7 +12,6 @@ use sp_engine::Show;
 use super::parts;
 use crate::home::HomeState;
 use crate::i18n::{t, tf, tn};
-use crate::quick_help::Hint;
 use crate::screens::{Kind, Output, Screen};
 use crate::studio::{
     CARD, CARE, Flat, LINE, PANEL, READY, TEXT, TEXT_DIM, TEXT_FAINT, fixed, fixed_semibold, flat_button, semibold,
@@ -168,7 +167,7 @@ fn check_strip(ui: &mut egui::Ui, state: &mut HomeState) {
     let look_now = if state.identify { Flat::On } else { Flat::Plain };
     let identify_response = flat_button(ui, key, ui.scope_id().with("identify"), words, font, look_now, true);
     if identify_response
-        .hint(t(
+        .on_hover_text(t(
             "settings.screens.identify.hint",
             "Each screen shows its name and colour. The room and the stream see it.",
         ))
@@ -189,9 +188,7 @@ fn check_strip(ui: &mut egui::Ui, state: &mut HomeState) {
         ui.add_space(8.0 - ui.spacing().item_spacing.y);
         ui.allocate_exact_size(vec2(width, 30.0), Sense::hover()).0.min
     };
-    let test = t("quickhelp.screens.test", "Put a test picture on the screens, for lining them up.");
-    let hints = [t("quickhelp.screens.test_off", "Take the test picture off the screens."), test, test, test];
-    let (track, clicked) = crate::studio::pill_switch(ui, "test pattern", switch_at, &labels, &hints, chosen, &look);
+    let (track, clicked) = crate::studio::pill_switch(ui, "test pattern", switch_at, &labels, &[], chosen, &look);
     if let Some(at) = clicked {
         state.test_pattern = patterns[at].0;
     }
@@ -251,14 +248,12 @@ fn switches(ui: &mut egui::Ui, state: &mut HomeState, show: &Show) {
             ui.painter().galley(pos2(x, place.center().y - caption_height / 2.0), caption.clone(), TEXT_FAINT);
             let rect = Rect::from_min_size(pos2(x + caption.size().x + 10.0, place.min.y), key);
             let mut response = parts::on_off(ui, rect, ui.scope_id().with(("screens switch", *at)), on);
-            response = response.hint(match at {
-                0 => t("topbar.screens.audience.hint", "Audience screens on or off"),
-                1 => t("topbar.screens.stage.hint", "Stage screens on or off"),
-                _ => t(
+            if *at == 2 {
+                response = response.on_hover_text(t(
                     "settings.screens.details.hint",
                     "A technical line on every card: the output in full, its format and keyer, see-through or key, theme, layers, edges",
-                ),
-            });
+                ));
+            }
             if response.clicked() {
                 clicked = Some(*at);
             }
@@ -446,18 +441,12 @@ fn technical(screen: &Screen, state: &HomeState) -> Vec<String> {
         (look.messages, t("screens.look.messages", "Messages")),
         (look.announcements, t("screens.look.announcements", "Announcements")),
     ];
-    let shown: Vec<String> =
-        layers.iter().filter(|(on, _)| *on).map(|(_, name)| crate::i18n::in_a_list(name)).collect();
+    let shown: Vec<String> = layers.iter().filter(|(on, _)| *on).map(|(_, name)| name.to_lowercase()).collect();
     parts.push(match shown.len() {
         5 => t("settings.screens.tech.every_layer", "every layer").to_owned(),
         0 => t("settings.screens.tech.no_layers", "no layers").to_owned(),
         _ => shown.join(", "),
     });
-    // VoxLive's captions left out: a choice made for this screen (a stream), said beside its
-    // layers, outside their count.
-    if !look.voxlive {
-        parts.push(t("settings.screens.tech.no_voxlive", "no VoxLive captions").to_owned());
-    }
     if look.mask.iter().any(|edge| *edge > 0.0) {
         let edges: Vec<String> = look.mask.iter().map(|edge| format!("{}", edge.round() as i32)).collect();
         parts.push(tf("settings.screens.tech.edges", "edges {edges}", &[("edges", &edges.join("\u{b7}"))]));
@@ -554,7 +543,7 @@ fn draw_card(ui: &egui::Ui, rect: Rect, card: &CardView, screen: &Screen, identi
         ),
         None => tf("settings.screens.open", "Set up {name} in the Screens window", &[("name", &screen.name)]),
     };
-    let response = response.hint(hint);
+    let response = response.on_hover_text(hint);
     let mut asked = response.clicked().then_some(CardAsked::Open);
     ui.painter().rect_filled(rect, CARD_CORNER, CARD);
     let inner = rect.width() - 2.0 * CARD_PAD;
@@ -572,11 +561,10 @@ fn draw_card(ui: &egui::Ui, rect: Rect, card: &CardView, screen: &Screen, identi
     let switch = parts::on_off(ui, key_rect, ui.scope_id().with(("screen on", screen.id)), card.on);
     // A screen with nowhere to go yet (a new one) is set up in the Screens window first.
     let nowhere = screen.output == Output::Off;
-    // Why it doesn't simply switch on, always.
     let switch = if nowhere {
-        switch.greyed(t("settings.screens.off.hint", "Choose where it goes, in the Screens window"))
+        switch.on_hover_text(t("settings.screens.off.hint", "Choose where it goes, in the Screens window"))
     } else {
-        switch.hint(t("quickhelp.screens.switch", "Switch this screen on or off."))
+        switch
     };
     if switch.clicked() {
         asked = Some(match (card.on, nowhere) {
@@ -699,9 +687,7 @@ fn paint_picture(ui: &egui::Ui, picture: Rect, card: &CardView, screen: &Screen,
 
 /// The dashed card that adds a screen. True when clicked.
 fn add_card(ui: &egui::Ui, rect: Rect) -> bool {
-    let response = ui
-        .interact(rect, ui.scope_id().with("add a screen"), Sense::click())
-        .hint(t("quickhelp.screens.add", "Add a screen, starting from what it is for."));
+    let response = ui.interact(rect, ui.scope_id().with("add a screen"), Sense::click());
     let hovered = response.hovered();
     let edge = if hovered { TEXT_FAINT } else { LINE };
     let mut outline = parts::rounded_outline(rect.shrink(0.75), CARD_CORNER);
@@ -876,21 +862,6 @@ mod tests {
     }
 
     #[test]
-    fn details_say_a_screen_leaves_voxlives_captions_out_beside_its_layers() {
-        crate::i18n::with_language(crate::i18n::Language::English, || {
-            let mut state = state();
-            let screen = Screen::new("Stream".to_owned(), Output::Window);
-            let line = |screen: &Screen, state: &HomeState| technical(screen, state)[1].clone();
-            assert!(!line(&screen, &state).contains("VoxLive"), "{}", line(&screen, &state));
-            let stream =
-                Screen { look: crate::screens::Look { voxlive: false, ..crate::screens::Look::default() }, ..screen };
-            state.screens.push(stream.clone());
-            let said = line(&stream, &state);
-            assert!(said.ends_with("every layer \u{b7} no VoxLive captions"), "outside the layers' count: {said}");
-        });
-    }
-
-    #[test]
     fn a_cards_keys_do_what_the_screens_window_does() {
         let show = Show::new(Vec::new());
         let mut state = state();
@@ -940,8 +911,7 @@ mod tests {
     #[test]
     fn screens_fits_the_narrowest_settings_window() {
         use crate::i18n::Language;
-        for language in [Language::English, Language::Russian, Language::Ukrainian, Language::Spanish, Language::German]
-        {
+        for language in [Language::English, Language::Russian, Language::Ukrainian, Language::Spanish] {
             crate::i18n::with_language(language, || {
                 let show = Show::new(Vec::new());
                 let mut state = state();

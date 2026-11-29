@@ -1,6 +1,6 @@
 //! The computer's language, for the Bible view: when nothing typed says which language the
 //! operator reads, a session starts in the computer's (Russian if its first language is
-//! Russian, Ukrainian if Ukrainian, German if German, otherwise English).
+//! Russian, Ukrainian if Ukrainian, otherwise English).
 //!
 //! Each system is asked in its own way, as the clock asks for its setting (`clock.rs`): on a
 //! Mac the user's preferred languages (the global `AppleLanguages` default, read with
@@ -15,14 +15,13 @@
 
 use std::sync::{Arc, OnceLock};
 
-/// The Bible language a language tag stands for: `ru`, `uk` or `de`, otherwise `en`. Takes the
-/// tags systems write (`ru-RU`, `uk`, `ru_UA.UTF-8`, `de-AT`, `en-US@calendar=…`).
+/// The Bible language a language tag stands for: `ru` or `uk`, otherwise `en`. Takes the tags
+/// systems write (`ru-RU`, `uk`, `ru_UA.UTF-8`, `en-US@calendar=…`).
 pub fn bible_language(tag: &str) -> &'static str {
     let first = tag.trim().split(['-', '_', '.', '@']).next().unwrap_or("").to_ascii_lowercase();
     match first.as_str() {
         "ru" | "rus" => "ru",
         "uk" | "ukr" => "uk",
-        "de" | "deu" | "ger" => "de",
         _ => "en",
     }
 }
@@ -127,8 +126,8 @@ impl SystemLanguage {
         if cfg!(test) {
             return;
         }
-        // Testing aid: SOFTPRESENTER_LANGUAGE=ru (or uk, es, de, en) stands in for the computer's
-        // language, so a test copy can start as a Russian, Ukrainian, Spanish or German computer would
+        // Testing aid: SOFTPRESENTER_LANGUAGE=ru (or uk, es, en) stands in for the computer's
+        // language, so a test copy can start as a Russian, Ukrainian or Spanish computer would
         // (the Bible view and the app's own words both follow it, unless the Language setting
         // chose one). Several, separated by commas (ru,uk,en), stand in for its preferred
         // languages, its own first (the Bibles window lists Bibles in them first).
@@ -146,7 +145,7 @@ impl SystemLanguage {
         });
     }
 
-    /// `en`, `ru`, `uk` or `de`, once the computer has answered.
+    /// `en`, `ru` or `uk`, once the computer has answered.
     pub fn get(&self) -> Option<&'static str> {
         self.read.get().map(|tag| bible_language(tag))
     }
@@ -174,10 +173,7 @@ mod tests {
             ("uk", "uk"),
             ("uk_UA.UTF-8@euro", "uk"),
             ("en-US", "en"),
-            ("de-DE", "de"),
-            ("de-CH", "de"),
-            ("de_AT.UTF-8", "de"),
-            ("fr-FR", "en"),
+            ("de-DE", "en"),
             ("be-BY", "en"),
             ("", "en"),
         ] {

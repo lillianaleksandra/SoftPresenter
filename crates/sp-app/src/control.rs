@@ -1114,7 +1114,6 @@ Running the show
 
 Layers and controls
   media show ITEM | media add FILE… | media samples | media delete ITEM --yes
-  media move ITEM left|right | media move ITEM to N
   media-playlist play NAME | media-playlist stop
   message show NAME | message hide
   prop show NAME | prop hide NAME
@@ -1172,7 +1171,7 @@ Layers and controls
   bible history                the passages looked up
   bible view [page|slides]     the chapter as a page to read, or the passage's slides
   bible books [keypad|lists]   the books as a keypad, or as lists
-  bible language [auto|en|ru|uk|de] the language the operator reads the page in (never the slides)
+  bible language [auto|en|ru|uk]   the language the operator reads the page in (never the slides)
   bibles | bible install NAME|FILE | bible remove NAME --yes
 
 Songs, libraries and playlists
@@ -1317,8 +1316,6 @@ Screens and settings
                                background=solid|see-through alpha=straight|premultiplied
                                key=SCREEN|none (shows that screen's key: white where solid)
                                sound=on|off (an NDI screen sends what the app plays; on)
-                               voxlive=on|off (off: nothing in place of VoxLive's captions)
-  screen SCREEN voxlive on|off the same, the short way
   screen delete SCREEN --yes
   settings                     the choices kept between runs
   groups                       each group's colour, and the letter key that jumps to it
@@ -1327,7 +1324,7 @@ Screens and settings
                                end_mark=on|off (a mark under a song's last slide as sung)
                                start_with=nothing|media-playlist:NAME|announcements:SONG
                                view=grid|words|table columns=1-12
-                               language=auto|en|es|ru|uk|de (the app's own words)
+                               language=auto|en|es|ru|uk (the app's own words)
   view words [SONG]            Edit Words: a song's words as text to change (view reflow too)
   help COMMAND                 the help for one command
 
@@ -1411,20 +1408,6 @@ fn job_reply(job: u64, kept: Option<&Option<Result<String, String>>>, run: &str)
         Some(Some(Ok(said))) => Reply::with(said.clone(), facts(Some(true))),
         Some(Some(Err(problem))) => Reply { ok: false, text: problem.clone(), data: facts(Some(true)) },
     }
-}
-
-/// The media bin item a command names: by its id (what the remote page sends, since the item's
-/// number changes whenever the bin is put in another order, and the page's list can be a moment
-/// behind), else by its number or name as [`find`] takes them.
-pub(crate) fn find_media(bin: &[sp_model::MediaItem], typed: &str) -> Result<usize, String> {
-    if let Ok(id) = sp_model::Uuid::parse_str(typed.trim()) {
-        return bin
-            .iter()
-            .position(|item| item.id == id)
-            .ok_or_else(|| "That picture or video is no longer in the media bin.".to_owned());
-    }
-    let names: Vec<String> = bin.iter().map(|item| item.name.clone()).collect();
-    find("media item", &names, typed)
 }
 
 /// A thing found by what was typed: its place in the list.
@@ -2547,9 +2530,6 @@ impl crate::App {
                 if let Some(background) = crate::screens::background_words(&state.screens, at) {
                     line.push_str(&format!("; {background}"));
                 }
-                if screen.kind == crate::screens::Kind::Audience && !screen.look.voxlive {
-                    line.push_str("; no VoxLive captions");
-                }
                 if matches!(screen.output, crate::screens::Output::Ndi(_)) && !screen.sound {
                     line.push_str("; no sound");
                 }
@@ -2590,9 +2570,6 @@ impl crate::App {
                     "background": if see_through.is_some() { "see-through" } else { "solid" },
                     "alpha": see_through.map(crate::screens::Alpha::name),
                     "key_of": key_of,
-                    // Whether it shows VoxLive's captions while they are on screen (an audience
-                    // screen's switch; a stage screen never does).
-                    "voxlive": audience.then_some(screen.look.voxlive),
                     "sound": matches!(screen.output, crate::screens::Output::Ndi(_)).then_some(screen.sound),
                     "rate": matches!(screen.output, crate::screens::Output::Ndi(_)).then(|| screen.rate.name()),
                     "key_trouble": trouble(at),
@@ -3095,7 +3072,7 @@ impl crate::App {
         }
         match args.get(1).map(|w| w.to_lowercase()).as_deref() {
             Some("show") => {
-                let at = crate::control::find_media(self.show.media(), &rest(args, 2))?;
+                let at = find("media item", &self.media_names(), &rest(args, 2))?;
                 self.apply(vec![Command::ShowMedia(at)]);
                 Ok(Reply::done(format!("Showing {}.", self.show.media()[at].name)))
             }
@@ -3171,52 +3148,11 @@ impl crate::App {
                 }
                 Ok(Reply::with(text, serde_json::json!({"added": names, "playlist": playlist, "skipped": skipped})))
             }
-            Some("move") => {
-                // The bin's own order, which All Media shows: one place left or right, as the
-                // tile's menu moves it, or to a place by its number.
-                const USAGE: &str = "media move ITEM left|right | media move ITEM to N";
-                let names = self.media_names();
-                let (item, slot) = match &args[2..] {
-                    [item @ .., to, place] if to.eq_ignore_ascii_case("to") && !item.is_empty() => {
-                        let at = crate::control::find_media(self.show.media(), &item.join(" "))?;
-                        let place: usize = place.parse().map_err(|_| USAGE.to_owned())?;
-                        if !(1..=names.len()).contains(&place) {
-                            return Err(format!("The media bin has {} items; there is no place {place}.", names.len()));
-                        }
-                        // After the item now at that place when it is moving right.
-                        (at, if place - 1 > at { place } else { place - 1 })
-                    }
-                    [item @ .., way] if !item.is_empty() => {
-                        let at = crate::control::find_media(self.show.media(), &item.join(" "))?;
-                        let right = match way.to_lowercase().as_str() {
-                            "left" => false,
-                            "right" => true,
-                            _ => return Err(USAGE.to_owned()),
-                        };
-                        match (right, at) {
-                            (false, 0) => return Err(format!("{} is already first.", names[at])),
-                            (true, at) if at + 1 == names.len() => {
-                                return Err(format!("{} is already last.", names[at]));
-                            }
-                            (false, at) => (at, at - 1),
-                            (true, at) => (at, at + 2),
-                        }
-                    }
-                    _ => return Err(USAGE.to_owned()),
-                };
-                let name = names[item].clone();
-                let id = self.show.media()[item].id;
-                self.with_state(|state| state.media_request = Some(crate::home::MediaRequest::Move(vec![item], slot)));
-                self.handle_media_request();
-                let names = self.media_names();
-                let place = self.show.media().iter().position(|media| media.id == id).map_or(0, |at| at + 1);
-                Ok(Reply::with(format!("{name} is now number {place} in the media bin."), serde_json::json!(names)))
-            }
             Some("delete") => {
                 let yes = args.iter().any(|w| w == "--yes");
                 let words: Vec<String> =
                     args.get(2..).unwrap_or_default().iter().filter(|w| *w != "--yes").cloned().collect();
-                let at = crate::control::find_media(self.show.media(), &words.join(" "))?;
+                let at = find("media item", &self.media_names(), &words.join(" "))?;
                 let name = self.show.media()[at].name.clone();
                 if !yes {
                     return Err(format!("Deleting {name} from the media bin can't be undone. Add --yes to do it."));
@@ -3382,7 +3318,7 @@ impl crate::App {
         }
         let (what, name) = match args.get(1).map(|w| w.to_lowercase()).as_deref() {
             Some("media") if args.len() > 2 => {
-                let at = crate::control::find_media(self.show.media(), &rest(args, 2))?;
+                let at = find("media item", &self.media_names(), &rest(args, 2))?;
                 let item = &self.show.media()[at];
                 (Announce::Media(item.id), item.name.clone())
             }
@@ -3581,8 +3517,7 @@ impl crate::App {
         let Some((slot, passage)) = found else {
             return Err(message.unwrap_or_else(|| format!("Could not look up {reference}.")));
         };
-        let asked = self.running.as_ref().and_then(|running| running.home_state.bible.asked_slides(slot));
-        crate::place_passage(&mut self.show, slot, passage, asked);
+        self.show.replace_presentation(slot, std::sync::Arc::new(passage));
         if let Some(into) = add_to {
             let list = self.playlist_at_for_cli(into.as_deref())?;
             let state = &mut self.running.as_mut().ok_or("The app isn't ready.")?.home_state;
@@ -4098,27 +4033,6 @@ mod tests {
     }
 
     use super::*;
-
-    #[test]
-    fn a_media_item_is_named_by_its_id_its_number_or_its_name() {
-        let bin: Vec<sp_model::MediaItem> = ["Blue.png", "Green.png", "Red.png"]
-            .iter()
-            .map(|name| sp_model::MediaItem::new((*name).into(), (*name).into()))
-            .collect();
-        // By id, wherever it is in the bin: the number a page saw a moment ago may be another
-        // picture's by now.
-        assert_eq!(find_media(&bin, &bin[2].id.to_string()), Ok(2));
-        let moved = vec![bin[2].clone(), bin[0].clone(), bin[1].clone()];
-        assert_eq!(find_media(&moved, &bin[2].id.to_string()), Ok(0));
-        assert_eq!(find_media(&moved, &format!(" {} ", bin[1].id)), Ok(2));
-        // An id of something no longer there is refused, never taken for a number or a name.
-        let gone = sp_model::Uuid::new_v4().to_string();
-        assert_eq!(find_media(&bin, &gone), Err("That picture or video is no longer in the media bin.".to_owned()));
-        // By number and by name, as before.
-        assert_eq!(find_media(&bin, "2"), Ok(1));
-        assert_eq!(find_media(&bin, "red"), Ok(2));
-        assert!(find_media(&bin, "purple").is_err());
-    }
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()

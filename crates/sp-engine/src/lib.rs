@@ -286,22 +286,6 @@ impl Show {
         }
     }
 
-    /// Puts the media bin in another order: `order` names every item once by the place it has
-    /// now, in the order they are to have (anything else changes nothing). What is on screen
-    /// stays on screen: only its place changes, so nothing is told to the screens.
-    pub fn reorder_media(&mut self, order: &[usize]) -> bool {
-        let mut seen = vec![false; self.media.len()];
-        let whole = order.len() == self.media.len()
-            && order.iter().all(|at| seen.get_mut(*at).is_some_and(|seen| !std::mem::replace(seen, true)));
-        if !whole || order.iter().enumerate().all(|(now, was)| now == *was) {
-            return false;
-        }
-        let mut items: Vec<Option<MediaItem>> = std::mem::take(&mut self.media).into_iter().map(Some).collect();
-        self.media = order.iter().filter_map(|was| items[*was].take()).collect();
-        self.live_media = self.live_media.and_then(|live| order.iter().position(|was| *was == live));
-        true
-    }
-
     /// Takes a picture out of the media bin. If it was on screen it is taken off.
     pub fn remove_media(&mut self, index: usize) -> Changes {
         if index >= self.media.len() {
@@ -401,33 +385,23 @@ impl Show {
         };
         let (live_at, cursor_at) = (live_id.map(place_of), cursor_id.map(place_of));
         let was = self.cursor_occurrence(index);
-        let words_hidden = self.words_hidden;
         let changes = self.replace_presentation(index, presentation);
-        // Each found again by its id, wherever it now is. (`replace_presentation` goes by place
-        // alone, and takes off one past the new end: the last slide when one before it went.)
-        match live_at {
-            Some(Some(slide)) => {
-                self.live = Some(SlideRef { presentation: index, slide });
-                self.words_hidden = words_hidden;
+        if let (Some(found), Some(live)) = (live_at, self.live.as_mut().filter(|live| live.presentation == index)) {
+            match found {
+                Some(slide) => live.slide = slide,
+                None => {
+                    self.live = None;
+                    self.words_hidden = false;
+                }
             }
-            Some(None) => {
-                self.live = None;
-                self.words_hidden = false;
+        }
+        if let (Some(found), Some(cursor)) = (cursor_at, self.cursor.as_mut().filter(|c| c.presentation == index)) {
+            match found {
+                Some(slide) => cursor.slide = slide,
+                None => self.cursor = None,
             }
-            None => {}
         }
-        match cursor_at {
-            Some(Some(slide)) => self.cursor = Some(SlideRef { presentation: index, slide }),
-            Some(None) => self.cursor = None,
-            None => {}
-        }
-        // The cursor's place in the play order, worked out again only when the cursor was in
-        // this presentation: one in another (a song on its second chorus while a Bible passage is
-        // put in its place) keeps its place, or Next would go back to the slide after the first
-        // chorus.
-        if cursor_id.is_some() || self.cursor.is_some_and(|c| c.presentation == index) {
-            self.step = self.cursor.filter(|c| c.presentation == index).and_then(|cursor| self.nth_place(cursor, was));
-        }
+        self.step = self.cursor.filter(|c| c.presentation == index).and_then(|cursor| self.nth_place(cursor, was));
         changes
     }
 

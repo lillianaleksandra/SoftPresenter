@@ -19,8 +19,7 @@ use egui::{Align2, Color32, FontId, Key, Rect, Stroke, StrokeKind, pos2, vec2};
 use crate::home::HomeState;
 use crate::i18n::t;
 use crate::key_table::{KeyAction, KeyTable};
-use crate::quick_help::Hint;
-use crate::studio::{CARE, SELECTED, TEXT, TEXT_DIM, TEXT_FAINT, fixed, fixed_semibold, semibold};
+use crate::studio::{CARE, LINE, SELECTED, TEXT, TEXT_DIM, TEXT_FAINT, fixed, fixed_semibold, semibold};
 
 /// How long the numbers after modifier-1 to 7 (or Shift-modifier-M) stay.
 pub const NUMBERS_FOR: f64 = 4.0;
@@ -57,18 +56,13 @@ impl Numbers {
 }
 
 /// The modifier in front of a key, as a tag or the list writes it.
-pub fn modifier() -> String {
-    if cfg!(target_os = "macos") { "\u{2318}".to_owned() } else { format!("{}+", ctrl_word()) }
+pub fn modifier() -> &'static str {
+    if cfg!(target_os = "macos") { "\u{2318}" } else { "Ctrl+" }
 }
 
 /// Shift with the modifier.
 pub fn shift_modifier() -> String {
-    if cfg!(target_os = "macos") { "\u{21e7}\u{2318}".to_owned() } else { format!("{}+{}+", ctrl_word(), shift_word()) }
-}
-
-/// The word for the Control key off a Mac, as the language's keyboards print it (Strg in German).
-fn ctrl_word() -> &'static str {
-    t("keys.cap.ctrl", "Ctrl")
+    if cfg!(target_os = "macos") { "\u{21e7}\u{2318}".to_owned() } else { format!("Ctrl+{}+", shift_word()) }
 }
 
 /// The word for the Shift key off a Mac, as the language's keyboards print it (Mayús in Spanish).
@@ -162,7 +156,7 @@ fn chord_on(mac: bool, control: bool, option: bool, shift: bool, command: bool, 
         }
     } else {
         // Off a Mac the command key is Ctrl, so Control and Command are one key there.
-        for (on, word) in [(control || command, ctrl_word()), (option, "Alt"), (shift, shift_word())] {
+        for (on, word) in [(control || command, "Ctrl"), (option, "Alt"), (shift, shift_word())] {
             if on {
                 chord.push_str(word);
                 chord.push('+');
@@ -693,13 +687,16 @@ pub fn key_sheet(ctx: &egui::Context, state: &mut HomeState) {
         ui.set_clip_rect(screen);
         // The whole window under it takes the pointer, so nothing there is clicked; a click
         // outside the sheet puts it away.
-        let outside = ui.allocate_rect(screen, egui::Sense::click()).no_hint();
+        let outside = ui.allocate_rect(screen, egui::Sense::click());
         if outside.clicked() && !outside.interact_pointer_pos().is_some_and(|at| sheet.contains(at)) {
             state.key_sheet = false;
         }
         // The window under it is dimmed, in the sheet's own layer so the sheet stays bright.
+        ui.painter().with_clip_rect(screen).rect_filled(screen, 0.0, Color32::from_black_alpha(153));
         let painter = ui.painter().clone();
-        crate::studio::paint_sheet(&painter, screen, sheet);
+        painter.rect_filled(sheet.translate(vec2(0.0, 30.0)).expand(30.0), 48.0, Color32::from_black_alpha(40));
+        painter.rect_filled(sheet, 18.0, Color32::from_rgb(0x1f, 0x1f, 0x1f));
+        painter.rect_stroke(sheet, 18.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
         painter.text(
             pos2(sheet.min.x + 18.0, sheet.min.y + 29.0),
             Align2::LEFT_CENTER,
@@ -718,7 +715,7 @@ pub fn key_sheet(ctx: &egui::Context, state: &mut HomeState) {
             Rect::from_center_size(close.center(), vec2(14.0, 14.0)),
             TEXT_DIM,
         );
-        if close_response.hint(t("keys.close", "Close (Esc)")).clicked() {
+        if close_response.on_hover_text(t("keys.close", "Close (Esc)")).clicked() {
             state.key_sheet = false;
         }
         // Two columns of groups, in a body that scrolls when the window is too short for all.
@@ -818,7 +815,8 @@ pub fn key_sheet(ctx: &egui::Context, state: &mut HomeState) {
             (sheet.max.x - 18.0 - done_wide - 12.0 - left).max(60.0),
         );
         painter.galley(pos2(left, track.center().y - note.size().y / 2.0), note, TEXT_FAINT);
-        switch_response.hint(t("keys.show_on_buttons.hint", "Write each button's key beside it, all the time"));
+        switch_response
+            .on_hover_text(t("keys.show_on_buttons.hint", "Write each button's key beside it, all the time"));
         let done = Rect::from_min_size(pos2(sheet.max.x - 18.0 - done_wide, foot + 12.5), vec2(done_wide, 30.0));
         let done_response = ui.interact(done, ui.scope_id().with("done keys"), egui::Sense::click());
         painter.rect_filled(done, 9.0, if done_response.hovered() { Color32::WHITE } else { TEXT });
@@ -829,7 +827,7 @@ pub fn key_sheet(ctx: &egui::Context, state: &mut HomeState) {
             FontId::proportional(12.5),
             Color32::from_rgb(0x19, 0x19, 0x19),
         );
-        if done_response.hint(t("quickhelp.sheet.close", "Close this window.")).clicked() {
+        if done_response.clicked() {
             state.key_sheet = false;
         }
     });
@@ -863,21 +861,6 @@ mod tests {
             );
             assert_eq!(hint_key("N"), "Ctrl+N");
         }
-    }
-
-    #[test]
-    fn off_a_mac_the_keys_are_named_as_the_languages_keyboards_print_them() {
-        use crate::i18n::{Language, with_language};
-        let chord = || chord_on(false, false, false, true, true, "1");
-        assert_eq!(with_language(Language::English, chord), "Ctrl+Shift+1");
-        assert_eq!(with_language(Language::German, chord), "Strg+Umschalt+1");
-        assert_eq!(with_language(Language::Spanish, chord), "Ctrl+May\u{fa}s+1");
-        assert_eq!(with_language(Language::Russian, chord), "Ctrl+Shift+1");
-        // A Mac's keys are its symbols in every language.
-        assert_eq!(
-            with_language(Language::German, || chord_on(true, false, false, true, true, "1")),
-            "\u{21e7}\u{2318}1"
-        );
     }
 
     fn press(

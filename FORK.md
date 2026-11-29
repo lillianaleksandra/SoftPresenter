@@ -9,21 +9,19 @@ under Unreleased. This page is for building the program and sharing the fork.
 
 - **Stage items:** a Current Slide or Next Slide object can show All, Main or Translation
   (Edit › Stage, the Text tab).
-- **Linked Text:** Main and Translation, in the Shows row of the Text tab.
+- **Theme boxes:** a Used For choice in the Theme Editor: Main, Translation, Bible 1,
+  Reference 1, Bible 2, Reference 2.
+- **Linked Text:** Main and Translation, on the Text tab.
 - **Screens:** Settings › Screens › Look has Song translation, Bible 1 and Bible 2 ticks, so a
   lower third on NDI can leave out the translation of songs and still show two Bibles.
-- **Media bin:** a grip on the Media strip's top edge pulls it up to show more rows, and the
-  rows scroll when they don't all fit.
-- **Media playlists:** Seconds per picture, in the playlist's menu beside MEDIA.
 
 ## Set up a stream (NDI) screen with two Bibles and no song translation
 
 1. Edit › Themes: make a theme for the stream (a lower third), with a Main box and a
    Translation box for songs.
 2. In the same theme, add a template with the boxes the stream shows for a Bible slide, such as
-   the first Bible's verse and reference (and the second Bible's, for two Bibles). Give each
-   box its job with Holds in the Text tab: Main and Reference for the first Bible, Translation
-   and Translation reference for the second. Right-click the template and make it the Bible
+   Bible 1 and Reference 1 (add Bible 2 and Reference 2 for two Bibles). Give each box its job
+   under Used For in the right-hand panel. Right-click the template and make it the Bible
    template.
 3. Settings › Screens: open the NDI screen's card. Under Theme, pick the stream's theme. Set
    Background to See-through.

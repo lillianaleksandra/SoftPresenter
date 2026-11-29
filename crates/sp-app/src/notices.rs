@@ -19,7 +19,6 @@
 
 use crate::i18n::t;
 use crate::outside::Waiting;
-use crate::quick_help::Hint;
 use crate::studio::{CARD, CARE, LINE, TEXT, TEXT_DIM, TEXT_FAINT};
 use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, pos2, vec2};
 use serde::Serialize;
@@ -103,14 +102,6 @@ pub struct Cue {
     pub since: Option<f64>,
     /// What it goes under, chosen when it is first drawn.
     pub under: Option<Rect>,
-}
-
-impl Cue {
-    /// A refusal said now, for [`draw_cue`]; noted in the log, as [`Notices::refuse`] notes one.
-    pub fn new(text: &str) -> Cue {
-        crate::applog::event("refused", text);
-        Cue { text: text.to_owned(), since: None, under: None }
-    }
 }
 
 /// How the status button looks.
@@ -641,7 +632,7 @@ pub fn button(ui: &mut egui::Ui, state: &mut crate::home::HomeState, rect: Rect,
         Look::New => t("notices.button.new", "New notices"),
         Look::Quiet => t("notices.title", "Notices"),
     };
-    let response = if open { response } else { response.hint(hint) };
+    let response = if open { response } else { response.on_hover_text(hint) };
     let frame = egui::Frame::new()
         .fill(LIST_FILL)
         .corner_radius(14.0)
@@ -682,7 +673,7 @@ fn list(ui: &mut egui::Ui, state: &mut crate::home::HomeState, form: &crate::clo
     let clearable = state.notices.clearable();
     let flat = crate::studio::Flat::Plain;
     if crate::studio::flat_button(ui, clear, list_id().with("clear"), clear_all, font, flat, clearable)
-        .hint(t("notices.clear_all.hint", "Empty the list (a question stays until it is answered)"))
+        .on_hover_text(t("notices.clear_all.hint", "Empty the list (a question stays until it is answered)"))
         .clicked()
     {
         state.notices.clear_all();
@@ -842,7 +833,7 @@ pub fn ask_strip(ui: &egui::Ui, state: &mut crate::home::HomeState, band: Rect, 
         main,
         true,
     )
-    .hint(t("notices.ask.reload.hint", "Take the file's version (SoftPresenter's changes to it go)"))
+    .on_hover_text(t("notices.ask.reload.hint", "Take the file's version (SoftPresenter's changes to it go)"))
     .clicked()
     {
         state.waiting_choice = Some((about, true));
@@ -857,7 +848,7 @@ pub fn ask_strip(ui: &egui::Ui, state: &mut crate::home::HomeState, band: Rect, 
         plain,
         true,
     )
-    .hint(t("notices.ask.keep_mine.hint", "Save SoftPresenter's version over the file"))
+    .on_hover_text(t("notices.ask.keep_mine.hint", "Save SoftPresenter's version over the file"))
     .clicked()
     {
         state.waiting_choice = Some((about, false));
@@ -885,30 +876,20 @@ pub fn paint_cue(ctx: &egui::Context, notices: &mut Notices) {
         notices.clicked = Some((Rect::from_center_size(at, vec2(1.0, 18.0)), now));
     }
     let readout = notices.readout.take();
-    let clicked = notices.clicked;
-    draw_cue(ctx, &mut notices.cue, || {
-        let recent = clicked.filter(|(_, at)| now - at <= CLICK_NEAR).map(|(rect, _)| rect);
+    let Some(cue) = notices.cue.as_mut() else { return };
+    let since = *cue.since.get_or_insert(now);
+    let under = *cue.under.get_or_insert_with(|| {
+        let recent = notices.clicked.filter(|(_, at)| now - at <= CLICK_NEAR).map(|(rect, _)| rect);
         recent.or(readout).unwrap_or_else(|| {
             let screen = ctx.content_rect();
             Rect::from_center_size(pos2(screen.center().x, crate::studio::TOP_BAR), vec2(0.0, 0.0))
         })
     });
-}
-
-/// A refusal's cue for a window of its own (a sheet in the Settings window, where the main
-/// window's [`paint_cue`] doesn't draw): `Cue::new` it when the refusal comes, and draw it here
-/// every frame, under what `under` gives the first time it is drawn.
-pub fn draw_cue(ctx: &egui::Context, cue: &mut Option<Cue>, under: impl FnOnce() -> Rect) {
-    let now = ctx.input(|input| input.time);
-    let Some(shown_cue) = cue.as_mut() else { return };
-    let since = *shown_cue.since.get_or_insert(now);
-    let under = *shown_cue.under.get_or_insert_with(under);
     let age = now - since;
     if age >= CUE_FOR {
-        *cue = None;
+        notices.cue = None;
         return;
     }
-    let Some(cue) = cue.as_ref() else { return };
     let shown = (age / CUE_FADE).min((CUE_FOR - age) / CUE_FADE).clamp(0.0, 1.0) as f32;
     if shown < 1.0 {
         ctx.request_repaint();
@@ -1312,7 +1293,7 @@ mod tests {
     #[test]
     fn a_service_out_of_reach_is_said_in_plain_words() {
         use crate::i18n::{Language, with_language};
-        for language in Language::ALL {
+        for language in [Language::English, Language::Spanish, Language::Russian, Language::Ukrainian] {
             let words = with_language(language, || unreachable("VoxLive"));
             assert!(words.starts_with("VoxLive") || words.contains(" VoxLive"), "{words}");
             assert!(words.contains("SoftPresenter") && !words.contains('{'), "{words}");
@@ -1321,7 +1302,7 @@ mod tests {
             with_language(Language::English, || unreachable("VoxLive")),
             "VoxLive can't be reached. SoftPresenter keeps trying. Check this computer's internet connection."
         );
-        for language in Language::ALL {
+        for language in [Language::English, Language::Spanish, Language::Russian, Language::Ukrainian] {
             let words = with_language(language, || unreachable_try_again("TimelyChurch"));
             assert!(words.contains("TimelyChurch") && !words.contains('{'), "{words}");
         }

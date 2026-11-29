@@ -15,9 +15,7 @@ use sp_model::{Presentation, Uuid};
 
 use super::*;
 use crate::i18n::{t, tf, tk, tn};
-use crate::key_table::{ClickDoes, slide_click_does};
 use crate::outside::Waiting;
-use crate::quick_help::Hint;
 use crate::service::{Item, SavedPassage};
 use crate::studio::{
     CARD, ICON_BUTTON, ItemAsk, LINE, MORE_BUTTON, PANEL, RADIUS, ROW_HOVER, SongAsks, TALLY, TEXT, TEXT_DIM,
@@ -562,78 +560,6 @@ impl SlideDeck {
             state.live_item = self.item;
         }
     }
-
-    /// Picks a slide of the deck for Enter, as a click does when set to a double-click (Settings
-    /// › Keys): its song is chosen and its item opened, as when it goes on screen, but nothing
-    /// goes on screen. Under an arrangement it keeps the place in the order sung clicked
-    /// (`step`), for Enter to go to (`HomeState::pick_command`). It is in view already, so the
-    /// view stays where it is.
-    fn pick_slide(
-        &self,
-        show: &Show,
-        state: &mut HomeState,
-        here: SlideRef,
-        step: Option<usize>,
-        commands: &mut Vec<Command>,
-    ) {
-        let bible = state.bible_view_now();
-        if !bible && show.selected() != here.presentation && !commands.contains(&Command::Select(here.presentation)) {
-            commands.push(Command::Select(here.presentation));
-        }
-        if self.item.is_some() {
-            state.services.chosen = self.item;
-        }
-        state.set_pick(show, here, bible);
-        if let Some(picked) = state.picked.as_mut() {
-            picked.step = step;
-        }
-        state.pick_scroll = 0;
-    }
-
-    /// Picks a slide of a playlist's Bible passage for Enter, as a click does when set to a
-    /// double-click: the passage is looked up as a click on its slide looks it up, and once the
-    /// app has put it there its slide is the one picked, the passage chosen and its item opened;
-    /// nothing goes on screen. It goes into the Bible page's place that neither is on screen nor
-    /// holds the slide last on screen (the show's cursor, after a clear): Next goes on from that
-    /// slide, so a passage picked in its place would be gone on through from where it stood.
-    fn pick_passage_slide(&self, show: &Show, state: &mut HomeState, slide: usize, commands: &mut Vec<Command>) {
-        if self.item.is_some() {
-            state.services.chosen = self.item;
-        }
-        let Some(saved) = &self.passage else { return };
-        let kept = show.live().or(show.cursor()).map(|at| at.presentation);
-        state.bible.open_saved(saved, kept, crate::home::SlidesOf::Passage);
-        state.bible.go_live = None;
-        let made = state.bible.pending.as_ref().map(|(slot, passage)| (*slot, passage.slide_count()));
-        if let Some((slot, _)) = made.filter(|(_, count)| slide < *count) {
-            commands.push(Command::Select(slot));
-            state.set_pick(show, SlideRef { presentation: slot, slide }, false);
-            state.pick_scroll = 0;
-        }
-    }
-
-    /// Whether `at` is a slide of this deck when the deck is a playlist's Bible passage: in one
-    /// of the Bible page's places, made of the same passage (by its name, as `live_slide` knows
-    /// it on screen).
-    fn passage_holds(&self, show: &Show, state: &HomeState, at: SlideRef) -> bool {
-        self.at.is_none()
-            && state.bible.slots.is_some_and(|slots| slots.contains(&at.presentation))
-            && show
-                .presentations()
-                .get(at.presentation)
-                .is_some_and(|up| up.title == self.deck.title && at.slide < self.deck.slide_count())
-    }
-}
-
-/// What a plain click on a slide's tile does (`response`, just clicked), by Settings › Keys'
-/// Show a slide with (`key_table::slide_click_does`): `live_item` is whether a slide of its song
-/// or passage is on screen, `here_live` whether this one is. A double-click counts only when its
-/// first click was on this same tile a moment before, which every plain click notes
-/// ([`HomeState::second_click_on`]).
-fn click_does(state: &mut HomeState, response: &egui::Response, live_item: bool, here_live: bool) -> ClickDoes {
-    let within = response.ctx.options(|options| options.input_options.max_double_click_delay);
-    let same = state.second_click_on(response.id, response.ctx.input(|input| input.time), within);
-    slide_click_does(state.slide_click(), live_item, response.double_clicked(), same, here_live)
 }
 
 /// What the middle of the Service view shows: the playlist in front, every item of it, when the
@@ -981,7 +907,7 @@ pub fn slide_scroll(
         let sheet = Sheet { origin, left, grid, columns, clip };
         // Between the slides: a click picks nothing; a drag draws a box that picks out every
         // slide it touches.
-        let background = ui.interact(clip, ui.scope_id().with("slide background"), Sense::click_and_drag()).no_hint();
+        let background = ui.interact(clip, ui.scope_id().with("slide background"), Sense::click_and_drag());
         if background.clicked() {
             state.picked_slides.clear();
             state.selected_slide = None;
@@ -1180,7 +1106,7 @@ pub fn slide_scroll(
                         at.iter().map(|at| thumb(ThumbOf::Media(*at)).map(|(texture, _)| texture)).collect();
                     let response = item_tile(ui, &sheet, tile, ("media tile", *item), &pictures, &words, live, length);
                     if let Some(at) = at
-                        && response.hint(t("slides.media.show_hint", "Show it on the screens")).clicked()
+                        && response.on_hover_text(t("slides.media.show_hint", "Show it on the screens")).clicked()
                     {
                         state.services.chosen = Some(*item);
                         crate::studio::show_media_item(show, state, *at, commands);
@@ -1211,9 +1137,9 @@ pub fn slide_scroll(
                     if !*gone
                         && *count > 0
                         && response
-                            .hint(t(
+                            .on_hover_text(t(
                                 "slides.playlist.hint",
-                                "Play its pictures (8 seconds each) and videos in turn, round and round",
+                                "Play its pictures (8 seconds each unless set under Seconds per picture) and videos in turn, round and round",
                             ))
                             .clicked()
                     {
@@ -1360,12 +1286,8 @@ fn draw_slides(
         }
     }
     let live = deck.live_slide(show, state);
-    // The slide picked to go on screen next by Enter: drawn picked out, never orange. A
-    // playlist's passage picked is in a Bible page's place, which its tiles know by its name;
-    // a slide picked at a place in the order sung is drawn at that place.
+    // The slide picked to go on screen next by Enter: drawn picked out, never orange.
     let cue = state.pick(show);
-    let passage_cue = cue.filter(|cue| deck.passage_holds(show, state, *cue)).map(|cue| cue.slide);
-    let cue_step = state.picked.as_ref().and_then(|picked| picked.step);
     // The tiles in the order they stand: as written, or in the order sung.
     let order = entries(song);
     let arranged = song.active_arrangement().is_some();
@@ -1465,10 +1387,6 @@ fn draw_slides(
                         state.pending_edit = Some((here, slide_with_media(slide, Some(item.id))));
                     }
                 }
-                // What a plain click does, by Settings › Keys' Show a slide with: puts the slide on
-                // screen, picks it for Enter, or nothing more (`slide_click_does`).
-                let plain = response.clicked() && !(mods.command || mods.shift);
-                let does = plain.then(|| click_does(state, &response, live.is_some(), live == Some(index)));
                 // A click on a slide takes over from one picked by the keys.
                 if response.clicked() {
                     state.picked = None;
@@ -1484,41 +1402,30 @@ fn draw_slides(
                     state.picked_slides.clear();
                     // Delete no longer means the songs or media last picked out.
                     state.picking = Picking::Nothing;
-                    match does {
-                        // Under an arrangement, the song goes to that place in the order sung.
-                        Some(ClickDoes::Show) => match entry.step {
-                            Some(step) => {
-                                commands.push(Command::GoToStep { presentation: which, step });
-                                if deck.item.is_some() {
-                                    state.services.chosen = deck.item;
-                                    state.live_item = deck.item;
-                                }
+                    // Under an arrangement, the song goes to that place in the order sung.
+                    match entry.step {
+                        Some(step) => {
+                            commands.push(Command::GoToStep { presentation: which, step });
+                            if deck.item.is_some() {
+                                state.services.chosen = deck.item;
+                                state.live_item = deck.item;
                             }
-                            None => deck.show_slide(show, state, index, commands),
-                        },
-                        Some(ClickDoes::Pick) => deck.pick_slide(show, state, here, entry.step, commands),
-                        Some(ClickDoes::Nothing) | None => {}
+                        }
+                        None => deck.show_slide(show, state, index, commands),
                     }
                 }
                 if response.secondary_clicked() {
                     state.selected_slide = Some(here);
                 }
             }
-            // A playlist's Bible passage: a click puts the slide on screen, and that is all. Set to
-            // a double-click, a click on one not on screen looks it up and picks the slide, for
-            // Enter, and a double-click puts the slide on.
+            // A playlist's Bible passage: a click puts the slide on screen, and that is all.
             None => {
                 if response.clicked() {
-                    let does = click_does(state, &response, live.is_some(), live == Some(index));
                     state.picked = None;
                     state.selected_slide = None;
                     state.picked_slides.clear();
                     state.picking = Picking::Nothing;
-                    match does {
-                        ClickDoes::Show => deck.show_slide(show, state, index, commands),
-                        ClickDoes::Pick => deck.pick_passage_slide(show, state, index, commands),
-                        ClickDoes::Nothing => {}
-                    }
+                    deck.show_slide(show, state, index, commands);
                 }
             }
         }
@@ -1528,26 +1435,16 @@ fn draw_slides(
             && !deck.made
             && let Some(key) = sp_model::key_for_group(&group.name)
         {
-            response.clone().hint(tf(
+            response.clone().on_hover_text(tf(
                 "slides.group_key",
                 "{group} (key {key})",
                 &[("group", &group.name), ("key", &key.to_string())],
             ));
-        } else {
-            response.clone().hint(t("quickhelp.slides.slide", "Put this slide on screen."));
         }
         let is_live = live_at == Some(at);
         // The slide that waits for Enter: in ink, never orange, and not the blue of slides
         // picked out to change several at once.
-        let picked_here = match here {
-            Some(here) => cue == Some(here),
-            None => passage_cue == Some(index),
-        };
-        let at_its_place = match cue_step {
-            Some(step) => entry.step == Some(step),
-            None => !entry.again,
-        };
-        let cued = !is_live && picked_here && at_its_place;
+        let cued = !is_live && !entry.again && here.is_some() && cue == here;
         let picked =
             !cued && here.is_some_and(|here| state.selected_slide == Some(here) || state.picked_slides.contains(&here));
         // A slide of the passage asked for, among its chapter's on the Bible page: a fine faint
@@ -1682,7 +1579,7 @@ fn draw_slides(
                     if let Some(hover) = tag.hover {
                         // Only hovering: a click on the tag is still a click on the slide.
                         let id = ui.scope_id().with(("tag", slide.id, tag.words.clone()));
-                        ui.interact(place, id, Sense::hover()).full_name(hover);
+                        ui.interact(place, id, Sense::hover()).on_hover_text(hover);
                     }
                     right = place.min.x - 4.0;
                 }
@@ -1808,7 +1705,7 @@ fn draw_slides(
         if let (Some(place), Some(here)) = (pencil, here) {
             let strength = if near { 1.0 } else { 0.5 };
             let button = icon_button(ui, place, id.with("pencil"), Icon::Pencil, strength, false);
-            if button.hint(t("slides.edit_this", "Edit this slide")).clicked() {
+            if button.on_hover_text(t("slides.edit_this", "Edit this slide")).clicked() {
                 state.editing = EditDraft::of(show, here);
             }
         }
@@ -1837,10 +1734,9 @@ fn draw_slides(
 }
 
 /// What a slide's strip names it: its group, and its label after a dot when it has one (the
-/// label alone in a group with no name). One of the app's own labels, which a song keeps in
-/// English, is said in the language set, as the Label menus say it.
+/// label alone in a group with no name).
 pub(super) fn strip_name(group: &sp_model::Group, slide: &Slide) -> String {
-    match slide.label.as_deref().filter(|label| !label.is_empty()).map(super::slide_label_words) {
+    match slide.label.as_deref().filter(|label| !label.is_empty()) {
         Some(label) if group.name.is_empty() => label.to_owned(),
         Some(label) => format!("{} \u{b7} {label}", group.name),
         None => group.name.clone(),
@@ -2034,7 +1930,8 @@ fn placeholder_tile(
         crate::studio::fill_placeholder(state, item, filled);
     }
     // Or a song chosen from a list.
-    let response = response.hint(t("slides.placeholder.hint", "Fill the placeholder with a song from the library"));
+    let response =
+        response.on_hover_text(t("slides.placeholder.hint", "Fill the placeholder with a song from the library"));
     let mut picked = None;
     egui::Popup::from_toggle_button_response(&response)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -2089,9 +1986,7 @@ fn item_bar(
     // Or a song of the song catalog being looked at, as made, whose tools put it to use.
     let catalog = slides.and_then(|slides| state.catalog.held_at(slides.at?)).cloned();
     let id = ui.scope_id().with(("bar", item, slides.and_then(|slides| slides.at)));
-    let response = ui
-        .interact(bar, id, Sense::click())
-        .hint(t("quickhelp.slides.bar", "This item\u{2019}s name and tools. Its menu is on a right-click."));
+    let response = ui.interact(bar, id, Sense::click());
     // A picture or video dropped on a song's bar becomes a slide of its own at the song's end
     // (after the slide on screen, when that is in it); an ink outline shows it will.
     if let Some((at, _)) = song {
@@ -2182,7 +2077,7 @@ fn item_bar(
         let drawn = painter.text(pos2(x, middle), Align2::LEFT_CENTER, words, font, ink);
         if let Some((at, song)) = song {
             let slides = song.slide_count();
-            let name = ui.interact(drawn.intersect(bar), id.with("name"), Sense::click()).hint(tn(
+            let name = ui.interact(drawn.intersect(bar), id.with("name"), Sense::click()).on_hover_text(tn(
                 "slides.name.hint",
                 slides as u64,
                 "{n} slide \u{b7} double-click to rename",
@@ -2214,7 +2109,7 @@ fn item_bar(
                 "From {source}, not in your library: it joins it, in {library}, once you add it to a playlist or change it. Putting it on screen adds nothing.",
                 &[("source", crate::catalog::SOURCE_NAME), ("library", crate::catalog::LIBRARY_NAME)],
             );
-            ui.interact(drawn.intersect(bar), id.with("catalog"), Sense::hover()).status(hint);
+            ui.interact(drawn.intersect(bar), id.with("catalog"), Sense::hover()).on_hover_text(hint);
         }
     }
     // A passage's version button, after its kind.
@@ -2233,7 +2128,7 @@ fn item_bar(
         (None, Some((at, _))) => {
             if ui
                 .button(t("slides.add_slide", "Add Slide"))
-                .hint(t("slides.add_slide.hint", "Add a slide laid out like the last one"))
+                .on_hover_text(t("slides.add_slide.hint", "Add a slide laid out like the last one"))
                 .clicked()
             {
                 state.add_slide = Some(at);
@@ -2267,10 +2162,15 @@ fn item_bar(
             "Edit Words: the song joins your library, in {library}, to be changed",
             library,
         );
-        if icon_button(ui, place(), id.with("catalog add"), Icon::Plus, strength, false).hint(add_hint).clicked() {
+        if icon_button(ui, place(), id.with("catalog add"), Icon::Plus, strength, false)
+            .on_hover_text(add_hint)
+            .clicked()
+        {
             catalog_add(state, held);
         }
-        if icon_button(ui, place(), id.with("catalog words"), Icon::Reflow, strength, false).hint(words_hint).clicked()
+        if icon_button(ui, place(), id.with("catalog words"), Icon::Reflow, strength, false)
+            .on_hover_text(words_hint)
+            .clicked()
         {
             state.catalog.join(held, crate::catalog_songs::Then::Words);
         }
@@ -2287,7 +2187,7 @@ fn item_bar(
             rect.intersect(bar)
         };
         let info = icon_button(ui, place(), id.with("details"), Icon::Status, strength, false)
-            .hint(t("slides.details", "Details: the song's writer, publisher and CCLI number"));
+            .on_hover_text(t("slides.details", "Details: the song's writer, publisher and CCLI number"));
         egui::Popup::from_toggle_button_response(&info)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
@@ -2326,19 +2226,19 @@ fn item_bar(
             }
             None => t("slides.words.hint", "Edit Words: the song's words as text, to change").to_owned(),
         };
-        let words = icon_button(ui, place(), id.with("words"), Icon::Reflow, strength, false).hint(words_hint);
+        let words = icon_button(ui, place(), id.with("words"), Icon::Reflow, strength, false).on_hover_text(words_hint);
         if words.clicked() {
             state.reflow = Some((at, sp_model::to_song_text(song)));
         }
         let arranged = song.active_arrangement().is_some();
         let arrangement = icon_button(ui, place(), id.with("arrangement"), Icon::Arrangement, strength, arranged)
-            .hint(t("slides.arrangement", "Arrangement: play the song's groups in another order"));
+            .on_hover_text(t("slides.arrangement", "Arrangement: play the song's groups in another order"));
         arrangement_menu(at, song, state, &arrangement);
         if let Some(item) = item.filter(|item| crate::studio::can_show_with(state, *item)) {
             version_button(ui, show, state, place(), id.with("version"), item, strength);
         }
         let notes = icon_button(ui, place(), id.with("notes"), Icon::Notes, strength, state.show_notes)
-            .hint(t("slides.notes", "Notes: show the notes of the slide on screen"));
+            .on_hover_text(t("slides.notes", "Notes: show the notes of the slide on screen"));
         if notes.clicked() {
             state.show_notes = !state.show_notes;
         }
@@ -2470,7 +2370,7 @@ fn version_button(
             None => t("slides.version.none", "Show this with a theme version").to_owned(),
         },
     };
-    let response = response.hint(hint);
+    let response = response.on_hover_text(hint);
     egui::Popup::menu(&response).show(|ui| crate::studio::show_with_menu(ui, state, item, true));
 }
 
@@ -2526,7 +2426,7 @@ fn arrangement_menu(index: usize, song: &Presentation, state: &mut HomeState, bu
             if song.chorus_after_each_verse().is_some()
                 && ui
                     .button(t("slides.arrangement.chorus_after", "Chorus After Each Verse"))
-                    .hint(t(
+                    .on_hover_text(t(
                         "slides.arrangement.chorus_after.hint",
                         "Sing the chorus again after every verse; the order follows the song's parts until you change it",
                     ))
@@ -2540,7 +2440,7 @@ fn arrangement_menu(index: usize, song: &Presentation, state: &mut HomeState, bu
             }
             if ui
                 .button(t("slides.arrangement.new", "New Arrangement"))
-                .hint(t("slides.arrangement.new.hint", "Starts with the groups as written"))
+                .on_hover_text(t("slides.arrangement.new.hint", "Starts with the groups as written"))
                 .clicked()
             {
                 let made = song.new_arrangement(arrangement_name);
@@ -2790,7 +2690,7 @@ fn arrangement_strip(
         0.7,
     );
     let hint = t("slides.arrangement.hint", "Choose, make or change an arrangement");
-    arrangement_menu(index, song, state, &button.hint(hint));
+    arrangement_menu(index, song, state, &button.on_hover_text(hint));
     let mut groups: Option<Vec<Uuid>> = None;
     let count = layout.chips.len();
     let rects: Vec<Rect> = layout.chips.iter().map(|chip| chip.rect.translate(origin.to_vec2())).collect();
@@ -2839,7 +2739,7 @@ fn arrangement_strip(
         let arrow_ink = if on { Color32::WHITE } else { TEXT_DIM };
         let arrow_strength = if arrow_response.hovered() { 1.0 } else { 0.6 };
         icons::paint(ui.painter(), Icon::ChevronDown, arrow, arrow_ink.gamma_multiply(arrow_strength));
-        egui::Popup::menu(&arrow_response.hint(t("slides.chip.arrow", "Times, move or remove"))).show(|ui| {
+        egui::Popup::menu(&arrow_response.on_hover_text(t("slides.chip.arrow", "Times, move or remove"))).show(|ui| {
             if let Some(changed) = piece_menu(ui, arrangement, chip, count) {
                 groups = Some(changed);
             }
@@ -2848,8 +2748,10 @@ fn arrangement_strip(
         if response.drag_started() {
             response.dnd_set_drag_payload(PieceDrag { song: index, start: place.run.start });
         }
-        let response = response
-            .hint(t("slides.chip.hint", "Click to go there \u{b7} drag to move \u{b7} the arrow sets how many times"));
+        let response = response.on_hover_text(t(
+            "slides.chip.hint",
+            "Click to go there \u{b7} drag to move \u{b7} the arrow sets how many times",
+        ));
         if response.clicked() {
             commands.push(Command::GoToStep { presentation: index, step: place.first });
             if deck.item.is_some() {
@@ -2884,7 +2786,7 @@ fn arrangement_strip(
         ui.ctx().request_repaint();
     }
     let add = icon_button(ui, layout.add.translate(origin.to_vec2()), id.with("add"), Icon::Plus, 1.0, false)
-        .hint(t("slides.add_group", "Add a group to the end"));
+        .on_hover_text(t("slides.add_group", "Add a group to the end"));
     egui::Popup::menu(&add).show(|ui| {
         for group in &song.groups {
             if ui.button(group.name.as_str()).clicked() {
@@ -3012,40 +2914,21 @@ fn nothing_open(ui: &mut egui::Ui, show: &Show, state: &mut HomeState) {
         let wide = if playlist { 300.0 } else { 190.0 };
         ui.allocate_ui_with_layout(vec2(wide, 30.0), Layout::left_to_right(Align::Center), |ui| {
             if playlist {
-                if ui
-                    .button(t("slides.empty.add_bible", "Add a Bible passage"))
-                    .hint(t(
-                        "quickhelp.slides.add_bible",
-                        "Look a passage up on the Bible page, to add to this playlist.",
-                    ))
-                    .clicked()
-                {
+                if ui.button(t("slides.empty.add_bible", "Add a Bible passage")).clicked() {
                     state.bible_open = true;
                     state.bible.focus_lookup = true;
                 }
-                if ui
-                    .button(t("slides.empty.add_header", "Add a header"))
-                    .hint(t("left.add.header.hint", "A heading over the items under it"))
-                    .clicked()
-                {
+                if ui.button(t("slides.empty.add_header", "Add a header")).clicked() {
                     let name = t("left.add.header.name", "Header");
                     state.services.add(Item::Header { name: name.to_owned() });
                     let at = state.services.front().items.len() - 1;
                     state.renaming_header = Some((at, name.to_owned()));
                     state.rename_started = true;
                 }
-            } else if ui
-                .button(t("left.new_song", "New song"))
-                .hint(crate::keys::hint(t("left.new_song", "New song"), "N", false))
-                .clicked()
-            {
+            } else if ui.button(t("left.new_song", "New song")).clicked() {
                 state.new_song = true;
             }
-            if ui
-                .button(t("slides.empty.import", "Import\u{2026}"))
-                .hint(t("left.import", "Import songs or slides"))
-                .clicked()
-            {
+            if ui.button(t("slides.empty.import", "Import\u{2026}")).clicked() {
                 state.menu_asked = Some(Action::ImportSongs);
             }
         });
@@ -3104,7 +2987,7 @@ fn slide_menu(
     let all = these.len() >= presentation.slide_count();
     let cut = ui.add_enabled(!all, egui::Button::new(t("slides.menu.cut", "Cut")).shortcut_text(key("X")));
     let one_slide = t("slides.menu.one_slide", "A song always keeps one slide");
-    if cut.reason(one_slide).clicked() {
+    if cut.on_disabled_hover_text(one_slide).clicked() {
         copy_slides(ui.ctx(), state, presentation, &these);
         state.slide_request = Some((here, SlideRequest::DeleteMany(these.clone())));
         ui.close();
@@ -3116,7 +2999,7 @@ fn slide_menu(
     let clip = state.slide_clip.clone();
     let paste =
         ui.add_enabled(!clip.is_empty(), egui::Button::new(t("slides.menu.paste", "Paste")).shortcut_text(key("V")));
-    if paste.reason(t("slides.menu.paste.none", "Copy or cut a slide first")).clicked() {
+    if paste.on_disabled_hover_text(t("slides.menu.paste.none", "Copy or cut a slide first")).clicked() {
         state.slide_request = Some((here, SlideRequest::PasteAfter(clip)));
         ui.close();
     }
@@ -3136,33 +3019,32 @@ fn slide_menu(
     } else {
         t("slides.delete", "Delete").to_owned()
     };
-    if ui.add_enabled(!all, egui::Button::new(delete)).reason(one_slide).clicked() {
+    if ui.add_enabled(!all, egui::Button::new(delete)).on_disabled_hover_text(one_slide).clicked() {
         crate::home::delete_slides(state, which, &these);
         ui.close();
     }
     // One place up or down the song (with the slides picked with it).
     let (first, last) = (these.first().copied().unwrap_or(index), these.last().copied().unwrap_or(index));
     let up = ui.add_enabled(first > 0, egui::Button::new(t("left.move_up", "Move Up")));
-    if up.reason(t("left.at_top", "Already at the top")).clicked() {
+    if up.on_disabled_hover_text(t("left.at_top", "Already at the top")).clicked() {
         let to = first - 1;
         state.slide_request = Some((here, SlideRequest::Move { slides: these.clone(), to, after: false }));
         ui.close();
     }
     let down =
         ui.add_enabled(last + 1 < presentation.slide_count(), egui::Button::new(t("left.move_down", "Move Down")));
-    if down.reason(t("left.at_bottom", "Already at the bottom")).clicked() {
+    if down.on_disabled_hover_text(t("left.at_bottom", "Already at the bottom")).clicked() {
         let to = last + 1;
         state.slide_request = Some((here, SlideRequest::Move { slides: these.clone(), to, after: true }));
         ui.close();
     }
     ui.separator();
     // Where a group starts: this slide and the rest of its group take the name (several picked:
-    // just they become the group), in the language set. The group it is in now is ticked, named
-    // in whichever language: "Verse 1" ticks «Куплет 1».
+    // just they become the group). The group it is in now is ticked.
     let group_now = presentation.slide(index).map(|(group, _)| group.name.clone()).unwrap_or_default();
     ui.menu_button(t("slides.menu.group", "Group"), |ui| {
-        for name in group_names() {
-            if ui.add(egui::Button::selectable(sp_model::same_part(&group_now, name), name)).clicked() {
+        for name in GROUP_NAMES {
+            if ui.add(egui::Button::selectable(group_now.eq_ignore_ascii_case(name), name)).clicked() {
                 state.slide_request = Some((here, SlideRequest::Group(these.clone(), name.to_owned())));
                 ui.close();
             }
@@ -3280,11 +3162,11 @@ fn slide_menu(
             state.inspector.copied_style.is_some(),
             egui::Button::new(t("slides.menu.paste_style", "Paste Style")),
         )
-        .hint(t(
+        .on_hover_text(t(
             "slides.menu.paste_style.hint",
             "Give every text box on the slide (and the slides picked with it) the look that was copied",
         ))
-        .reason(t("slides.menu.paste_style.none", "Copy a style first"))
+        .on_disabled_hover_text(t("slides.menu.paste_style.none", "Copy a style first"))
         .clicked()
         && let Some(copied) = state.inspector.copied_style.clone()
     {
@@ -3305,9 +3187,9 @@ fn slide_menu(
             ui.close();
         }
         ui.separator();
-        for label in SLIDE_LABELS {
-            let name = crate::i18n::tg(label.0, label.1);
-            if ui.add(egui::Button::selectable(label_is(slide.label.as_deref(), label), name)).clicked() {
+        for name in SLIDE_LABELS {
+            let on = slide.label.as_deref() == Some(name);
+            if ui.add(egui::Button::selectable(on, name)).clicked() {
                 state.slide_request = edited(&|one| Slide { label: Some(name.to_owned()), ..one.clone() });
                 ui.close();
             }
@@ -3345,40 +3227,12 @@ fn slide_menu(
     }
 }
 
-/// Whether a slide's label is this one of the Label menu's, given in any language: a slide
-/// labelled "Repeat" has «Повтор» ticked in Russian.
-fn label_is(label: Option<&str>, offered: (&'static str, &'static str)) -> bool {
-    label.is_some_and(|label| crate::i18n::every_wording(offered).any(|said| said == label))
-}
-
 #[cfg(test)]
 mod tests {
     use egui::{Event, Modifiers, RawInput};
     use sp_model::parse_song_text;
 
     use super::*;
-
-    #[test]
-    fn a_slides_strip_says_the_apps_own_labels_in_the_language_set() {
-        let song = parse_song_text("S", "[Verse 1]\nWe lift our voices\n");
-        let (group, slide) = song.slide(0).expect("a slide");
-        let group = group.clone();
-        assert_eq!(group.name, "Verse 1");
-        let labelled = |label: &str| Slide { label: Some(label.to_owned()), ..slide.clone() };
-        for language in [crate::i18n::Language::Russian, crate::i18n::Language::Spanish] {
-            crate::i18n::with_language(language, || {
-                // One of the app's four labels, kept in English in the song's file.
-                let said = t("slides.label.blank", "Blank Slide");
-                assert_ne!(said, "Blank Slide", "{language:?} has its own words for it");
-                assert_eq!(strip_name(&group, &labelled("Blank Slide")), format!("Verse 1 \u{b7} {said}"));
-                // A label of the person's own is said as typed.
-                assert_eq!(strip_name(&group, &labelled("Bridge twice")), "Verse 1 \u{b7} Bridge twice");
-            });
-        }
-        crate::i18n::with_language(crate::i18n::Language::English, || {
-            assert_eq!(strip_name(&group, &labelled("Blank Slide")), "Verse 1 \u{b7} Blank Slide");
-        });
-    }
 
     /// One frame of the window with these events. Returns what it asked for.
     fn run(
@@ -3457,87 +3311,6 @@ mod tests {
             output.drop_without_applying_deltas();
         }
         state.slide_request.take().map(|(_, request)| request)
-    }
-
-    /// Opens `menu` in a slide's menu opened on `here`, clicks `words` in it, and returns what it
-    /// asked for.
-    fn slide_submenu_click(
-        show: &Show,
-        state: &mut HomeState,
-        here: SlideRef,
-        menu: &str,
-        words: &str,
-    ) -> Option<SlideRequest> {
-        use crate::studio::tests::{click_frames, drawn, place_of, place_on_top, styled};
-        let ctx = styled();
-        let song = show.presentations()[here.presentation].clone();
-        let slide = song.slide(here.slide).map(|(_, slide)| slide.clone()).expect("a slide");
-        let output = drawn(&ctx, vec![], |ui| slide_menu(ui, show, state, &song, here, &slide));
-        let at = place_of(&output, menu).unwrap_or_else(|| panic!("{menu} is offered"));
-        output.drop_without_applying_deltas();
-        for events in click_frames(at, egui::PointerButton::Primary) {
-            drawn(&ctx, events, |ui| slide_menu(ui, show, state, &song, here, &slide)).drop_without_applying_deltas();
-        }
-        // A menu is drawn from its second frame, once it knows its size.
-        drawn(&ctx, vec![], |ui| slide_menu(ui, show, state, &song, here, &slide)).drop_without_applying_deltas();
-        let output = drawn(&ctx, vec![], |ui| slide_menu(ui, show, state, &song, here, &slide));
-        let at = place_on_top(&output, words).unwrap_or_else(|| panic!("{words} is offered in {menu}"));
-        output.drop_without_applying_deltas();
-        for events in click_frames(at, egui::PointerButton::Primary) {
-            drawn(&ctx, events, |ui| slide_menu(ui, show, state, &song, here, &slide)).drop_without_applying_deltas();
-        }
-        state.slide_request.take().map(|(_, request)| request)
-    }
-
-    #[test]
-    fn the_group_and_label_menus_offer_their_names_in_the_language_set() {
-        use crate::i18n::{Language, with_language};
-        // A song you already have, its parts named in English.
-        let song = Arc::new(parse_song_text("Song", "[Verse 1]\nOne\n\nTwo\n\n[Chorus]\nThree\n"));
-        let show = Show::new(vec![song.clone()]);
-        let mut state = HomeState::default();
-        let second = SlideRef { presentation: 0, slide: 1 };
-        // In Russian the second slide starts «Припев 2», in Russian.
-        let asked =
-            with_language(Language::Russian, || slide_submenu_click(&show, &mut state, second, "Часть", "Припев 2"));
-        let Some(SlideRequest::Group(slides, name)) = asked else { panic!("asked {asked:?}") };
-        assert_eq!((slides.as_slice(), name.as_str()), ([1].as_slice(), "Припев 2"));
-        let grouped = song.with_group_over(&slides, &name).expect("grouped");
-        // Only that slide's group is named: the others keep their English names.
-        let names: Vec<&str> = grouped.groups.iter().map(|group| group.name.as_str()).collect();
-        assert_eq!(names, ["Verse 1", "Припев 2", "Chorus"]);
-        assert_eq!(grouped.groups[1].color, sp_model::group_color("Chorus 2"));
-        assert_eq!(sp_model::key_for_group(&grouped.groups[1].name), Some('X'), "the key of Chorus 2");
-        // In English the menu is as it was.
-        let asked = slide_submenu_click(&show, &mut state, second, "Group", "Bridge");
-        assert_eq!(asked, Some(SlideRequest::Group(vec![1], "Bridge".to_owned())));
-        // A label is given in the language set too.
-        let labelled = |request: Option<SlideRequest>| match request {
-            Some(SlideRequest::Edit(edits)) => edits.into_iter().map(|(_, slide)| slide.label).collect::<Vec<_>>(),
-            other => panic!("asked {other:?}"),
-        };
-        let asked =
-            with_language(Language::Ukrainian, || slide_submenu_click(&show, &mut state, second, "Мітка", "Повтор"));
-        assert_eq!(labelled(asked), [Some("Повтор".to_owned())]);
-        let asked = with_language(Language::Spanish, || {
-            slide_submenu_click(&show, &mut state, second, "Etiqueta", "Diapositiva en blanco")
-        });
-        assert_eq!(labelled(asked), [Some("Diapositiva en blanco".to_owned())]);
-        let asked = slide_submenu_click(&show, &mut state, second, "Label", "Spoken Word");
-        assert_eq!(labelled(asked), [Some("Spoken Word".to_owned())]);
-    }
-
-    #[test]
-    fn a_label_given_in_any_language_is_ticked_in_every_language() {
-        let [blank, _, repeat, _] = SLIDE_LABELS;
-        for label in ["Repeat", "Repetir", "Повтор"] {
-            assert!(label_is(Some(label), repeat), "{label}");
-            assert!(!label_is(Some(label), blank), "{label}");
-        }
-        assert!(label_is(Some("Пустой слайд"), blank));
-        assert!(label_is(Some("Порожній слайд"), blank));
-        assert!(!label_is(Some("Repeat twice"), repeat), "a label of the church's own is none of them");
-        assert!(!label_is(None, repeat));
     }
 
     #[test]
@@ -3706,229 +3479,6 @@ mod tests {
         assert_eq!(state.services.chosen, Some(1));
     }
 
-    /// One frame at `time`, then what it asked for carried out, as the app does. Returns what it
-    /// asked for.
-    fn frame_applied(
-        ctx: &egui::Context,
-        show: &mut Show,
-        state: &mut HomeState,
-        events: Vec<Event>,
-        time: f64,
-    ) -> Vec<Command> {
-        let mut at = time - 0.1;
-        let asked = run(ctx, show, state, events, &mut at);
-        for command in &asked {
-            show.apply(*command);
-        }
-        asked
-    }
-
-    /// Down and up at `at`, at `time` and a little after, each a frame carried out by the app.
-    fn press_and_release(
-        ctx: &egui::Context,
-        show: &mut Show,
-        state: &mut HomeState,
-        at: egui::Pos2,
-        time: f64,
-    ) -> Vec<Command> {
-        let button = |pressed| Event::PointerButton {
-            pos: at,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        let mut asked = frame_applied(ctx, show, state, vec![Event::PointerMoved(at), button(true)], time);
-        asked.extend(frame_applied(ctx, show, state, vec![button(false)], time + 0.03));
-        asked
-    }
-
-    #[test]
-    fn set_to_a_double_click_the_slide_on_screen_double_clicked_adds_nothing_and_slides_moved_between_clicks_only_pick()
-    {
-        let (mut show, mut state) = playlist(&[("Alpha", 3), ("Beta", 12)]);
-        state.choose_slide_click(crate::key_table::SlideClick::Double);
-        show.apply(Command::GoTo(SlideRef { presentation: 0, slide: 0 }));
-        let ctx = egui::Context::default();
-        frame_applied(&ctx, &mut show, &mut state, Vec::new(), 0.0);
-        frame_applied(&ctx, &mut show, &mut state, Vec::new(), 0.1);
-        // A double-click on the slide on screen: its first click is a click in the item on
-        // screen (it brings back words hidden, as ever); its second asks for nothing.
-        let alpha = rect_of(&state, 0, 0).center() - vec2(0.0, STRIP);
-        let first = press_and_release(&ctx, &mut show, &mut state, alpha, 0.5);
-        assert_eq!(first, vec![Command::GoTo(SlideRef { presentation: 0, slide: 0 })]);
-        let second = press_and_release(&ctx, &mut show, &mut state, alpha, 0.6);
-        assert!(second.is_empty(), "{second:?}");
-        // A double-click whose slides moved under the pointer between its clicks (here the
-        // number of slides a row changed; on a computer, the column still scrolling): its
-        // second click lands on another slide, which it only picks.
-        let beta = SlideRef { presentation: 1, slide: 1 };
-        let at = rect_of(&state, 1, 1).center() - vec2(0.0, STRIP);
-        let asked = press_and_release(&ctx, &mut show, &mut state, at, 2.0);
-        assert!(!went_live(&asked), "{asked:?}");
-        assert_eq!(state.pick(&show), Some(beta), "the first click picks Beta's second slide");
-        let under =
-            |state: &HomeState| state.slide_rects.iter().find(|(_, rect)| rect.contains(at)).map(|(here, _)| *here);
-        let mut moved = None;
-        let ways: [fn(&mut HomeState); 4] = [
-            |state| state.slide_view = SlideView::Table,
-            |state| state.slide_view = SlideView::Easy,
-            |state| state.columns = 2,
-            |state| state.columns = 7,
-        ];
-        for way in ways {
-            let (view, columns) = (state.slide_view, state.columns);
-            way(&mut state);
-            frame_applied(&ctx, &mut show, &mut state, Vec::new(), 2.05);
-            if let Some(other) = under(&state).filter(|other| *other != beta && other.presentation == 1) {
-                moved = Some(other);
-                break;
-            }
-            (state.slide_view, state.columns) = (view, columns);
-        }
-        let other = moved.expect("another of Beta\u{2019}s slides under the pointer");
-        let asked = press_and_release(&ctx, &mut show, &mut state, at, 2.1);
-        assert!(!went_live(&asked), "{asked:?}");
-        assert_eq!(show.live(), Some(SlideRef { presentation: 0, slide: 0 }), "Alpha stays on screen");
-        assert_eq!(state.pick(&show), Some(other), "the slide it landed on is picked, and only picked");
-        // A third click straight after is a triple-click, which counts as one click: it stays
-        // picked. A double-click of its own on it puts it on screen.
-        let asked = press_and_release(&ctx, &mut show, &mut state, at, 2.2);
-        assert!(!went_live(&asked), "{asked:?}");
-        assert_eq!(state.pick(&show), Some(other));
-        press_and_release(&ctx, &mut show, &mut state, at, 3.0);
-        let asked = press_and_release(&ctx, &mut show, &mut state, at, 3.1);
-        assert!(asked.contains(&Command::GoTo(other)), "{asked:?}");
-        assert_eq!(show.live(), Some(other));
-    }
-
-    #[test]
-    fn set_to_a_double_click_a_click_on_a_playlists_passage_picks_that_verse_for_enter_and_a_double_click_shows_it() {
-        let (mut show, mut state) = playlist(&[("Alpha", 1)]);
-        state.choose_slide_click(crate::key_table::SlideClick::Double);
-        let slots = [show.add_presentation(song("", 0)), show.add_presentation(song("", 0))];
-        state.bible.slots = Some(slots);
-        let saved = SavedPassage { lookup: "John 3:16-18".to_owned(), ..state.bible.settings() };
-        state.services.add(Item::Passage(saved));
-        state.services.chosen = Some(0);
-        let alpha_on = SlideRef { presentation: 0, slide: 0 };
-        show.apply(Command::GoTo(alpha_on));
-        let ctx = egui::Context::default();
-        frame_applied(&ctx, &mut show, &mut state, Vec::new(), 0.0);
-        frame_applied(&ctx, &mut show, &mut state, Vec::new(), 0.1);
-        let alpha = rect_of(&state, 0, 0);
-        let second = alpha.center() + vec2(alpha.width() + GAP_X, alpha.height() + INSET + ITEM_BAR + INSET);
-        // One click on John 3:17: the passage is looked up, its item opened; nothing goes on.
-        let asked = press_and_release(&ctx, &mut show, &mut state, second, 0.5);
-        assert!(!went_live(&asked), "{asked:?}");
-        assert!(state.bible.go_live.is_none(), "nothing to go on screen");
-        assert_eq!(state.services.chosen, Some(1), "its item is the open one");
-        let (slot, passage) = state.bible.pending.take().expect("the passage was looked up");
-        assert!(asked.contains(&Command::Select(slot)), "{asked:?}");
-        // As the app does next: the passage goes into its place; the verse clicked is picked.
-        let asked = state.bible.asked_slides(slot);
-        crate::place_passage(&mut show, slot, passage, asked);
-        frame_applied(&ctx, &mut show, &mut state, Vec::new(), 0.55);
-        let verse = SlideRef { presentation: slot, slide: 1 };
-        assert_eq!(state.pick(&show), Some(verse), "John 3:17 picked");
-        assert_eq!(show.live(), Some(alpha_on), "Alpha stays on screen");
-        assert!(state.playlist_open, "the playlist stays");
-        // Enter (Show Selected, Space taking the pick) puts that verse on, not the passage's first.
-        assert_eq!(state.pick_command(&show), Some(Command::GoTo(verse)));
-        let listed = crate::running::Listed::Playlist(state.services.chosen);
-        assert_eq!(
-            crate::running::enter(&[], listed, state.pick(&show)),
-            Some(crate::running::Do::Show(Command::GoTo(verse)))
-        );
-        // The second click of a double-click on it: looked up again, that verse to go on screen.
-        press_and_release(&ctx, &mut show, &mut state, second, 0.6);
-        assert_eq!(state.bible.go_live, Some(1), "the second verse");
-        assert!(state.bible.pending.is_some());
-    }
-
-    #[test]
-    fn a_passage_picked_by_a_click_after_a_clear_leaves_the_place_cleared_for_next_to_go_on_from() {
-        let (mut show, mut state) = playlist(&[("Alpha", 1)]);
-        state.choose_slide_click(crate::key_table::SlideClick::Double);
-        let slots = [show.add_presentation(song("", 0)), show.add_presentation(song("", 0))];
-        state.bible.slots = Some(slots);
-        let saved = SavedPassage { lookup: "John 3:16-18".to_owned(), ..state.bible.settings() };
-        state.services.add(Item::Passage(saved.clone()));
-        state.services.chosen = Some(0);
-        // A verse from the Bible view on screen, then cleared: the show's cursor stays on it.
-        let reading = SavedPassage { lookup: "Psalm 23:1-3".to_owned(), ..state.bible.settings() };
-        state.bible.open_saved(&reading, None, crate::home::SlidesOf::Passage);
-        let (cleared, passage) = state.bible.pending.take().expect("looked up");
-        let read_title = passage.title.clone();
-        show.replace_presentation(cleared, Arc::new(passage));
-        show.apply(Command::GoTo(SlideRef { presentation: cleared, slide: 0 }));
-        show.apply(Command::ClearAll);
-        assert_eq!((show.live(), show.cursor()), (None, Some(SlideRef { presentation: cleared, slide: 0 })));
-        let ctx = egui::Context::default();
-        frame_applied(&ctx, &mut show, &mut state, Vec::new(), 0.0);
-        frame_applied(&ctx, &mut show, &mut state, Vec::new(), 0.1);
-        let alpha = rect_of(&state, 0, 0);
-        let second = alpha.center() + vec2(alpha.width() + GAP_X, alpha.height() + INSET + ITEM_BAR + INSET);
-        // A click on the playlist passage's John 3:17: it is looked up into the other place, so
-        // the place cleared still holds the reading the cursor is on.
-        press_and_release(&ctx, &mut show, &mut state, second, 0.5);
-        let (slot, passage) = state.bible.pending.take().expect("the passage was looked up");
-        assert_ne!(slot, cleared, "not into the place the show's cursor is on");
-        show.replace_presentation(slot, Arc::new(passage));
-        frame_applied(&ctx, &mut show, &mut state, Vec::new(), 0.55);
-        assert_eq!(state.pick(&show), Some(SlideRef { presentation: slot, slide: 1 }));
-        let at_cursor = show.presentations()[cleared].title.clone();
-        assert_eq!(at_cursor, read_title, "the reading cleared is still where the cursor is");
-        // So no item of the playlist holds the cursor (as `cursor_item` finds it), and Next from
-        // the phone or a Stream Deck, aimed at the passage's item with nothing on screen, starts
-        // that item, as before, never the slide after the cursor in the passage picked.
-        assert!(!state.bible.holds_kept(cleared, &at_cursor, &saved.lookup));
-        let stops = [crate::running::Stop::Song { at: 0, slides: true }, crate::running::Stop::Passage];
-        let titles = ["Alpha".to_owned(), saved.lookup.clone()];
-        let situation = crate::running::Situation {
-            stops: &stops,
-            titles: &titles,
-            open: Some(1),
-            here: crate::running::Here::Elsewhere,
-            at_end: false,
-            at_start: true,
-            continuous: false,
-            picked: None,
-            showing: false,
-        };
-        assert_eq!(crate::running::step(&situation, true), crate::running::Do::Start { item: 1, last: false });
-    }
-
-    #[test]
-    fn set_to_a_double_click_a_group_sung_again_picked_by_a_click_goes_on_at_that_place() {
-        let (mut show, mut state) = arranged();
-        state.choose_slide_click(crate::key_table::SlideClick::Double);
-        // The song was on screen and was cleared: nothing is on screen, so a click only picks.
-        show.apply(Command::GoTo(SlideRef { presentation: 0, slide: 0 }));
-        show.apply(Command::ClearAll);
-        let ctx = egui::Context::default();
-        frame_applied(&ctx, &mut show, &mut state, Vec::new(), 0.0);
-        frame_applied(&ctx, &mut show, &mut state, Vec::new(), 0.1);
-        // Verse 2 is the fifth tile; the one before it is the chorus sung the third time.
-        let (_, place) = state.slide_rects.iter().find(|(at, _)| at.slide == 2).copied().expect("Verse 2's tile");
-        let third = Rect::from_min_size(place.min - vec2(place.width() + GAP_X, 0.0), place.size());
-        let asked = press_and_release(&ctx, &mut show, &mut state, third.center(), 0.5);
-        assert!(!went_live(&asked), "{asked:?}");
-        let chorus = SlideRef { presentation: 0, slide: 1 };
-        assert_eq!(state.pick(&show), Some(chorus));
-        // Enter goes to that place in the order sung …
-        let enter = state.pick_command(&show);
-        assert_eq!(enter, Some(Command::GoToStep { presentation: 0, step: 3 }));
-        show.apply(enter.expect("picked"));
-        assert_eq!(show.live(), Some(chorus));
-        assert_eq!(show.position().map(|(step, _)| step), Some(3));
-        // … so Next goes on to Verse 2, not to the chorus after the first.
-        show.apply(Command::Next);
-        assert_eq!(show.live(), Some(SlideRef { presentation: 0, slide: 2 }));
-        // A slide picked by the keys has no place: Enter puts the slide on, as ever.
-        state.set_pick(&show, chorus, false);
-        assert_eq!(state.pick_command(&show), Some(Command::GoTo(chorus)));
-    }
-
     #[test]
     fn a_click_on_a_bar_held_at_the_top_is_the_bars_not_the_slide_under_it() {
         let (show, mut state) = playlist(&[("Alpha", 60), ("Beta", 3)]);
@@ -4024,8 +3574,7 @@ mod tests {
         assert_eq!(state.services.chosen, Some(1), "and the passage is the open item");
         assert!(!state.bible_open, "the Service view stays");
         // As the app does next: the passage goes into its place and its slide on screen.
-        let asked = state.bible.asked_slides(slot);
-        crate::place_passage(&mut show, slot, looked_up, asked);
+        show.replace_presentation(slot, Arc::new(looked_up));
         show.apply(Command::GoTo(SlideRef { presentation: slot, slide: 1 }));
         let made = decks(&show, &mut state, &mut Vec::new());
         let Some(Deck::Slides(passage)) = made.get(1) else { panic!("the passage is slides") };
@@ -4300,7 +3849,6 @@ mod tests {
         // In Russian it is made with its Russian name.
         assert_eq!(with_language(Language::Russian, chorus_after_name), "Припев после каждого куплета");
         assert_eq!(with_language(Language::Ukrainian, chorus_after_name), "Приспів після кожного куплету");
-        assert_eq!(with_language(Language::German, chorus_after_name), "Refrain nach jeder Strophe");
         // A song without a chorus isn't offered it.
         let verses = parse_song_text("Verses", "[Verse 1]\nA\n\n[Verse 2]\nB\n");
         let ctx = egui::Context::default();

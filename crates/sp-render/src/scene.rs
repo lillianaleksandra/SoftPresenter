@@ -108,86 +108,16 @@ pub fn build_under(layers: &Layers, theme: &Theme, target_w: u32, target_h: u32)
     scene
 }
 
-/// What the Edit view draws behind the slide it is editing, in place of the black a screen has
-/// there: one colour, or a checker of two in squares `square` slide units a side. It shows only
-/// where the slide is see-through or plain black: a theme's own background colour (other than
-/// plain black) or picture is drawn over it, as on a screen.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum EditorBackdrop {
-    Colour(Rgba),
-    Checker { square: f32, colours: [Rgba; 2] },
-}
-
-/// True when a theme's background colour is the plain black a screen is anyway (or it has
-/// none): the Edit view's backdrop shows through there.
-pub fn plain_black(background: Option<Rgba>) -> bool {
-    background.is_none_or(|colour| colour.a == 255 && (colour.r, colour.g, colour.b) == (0, 0, 0))
-}
-
-/// Draws every layer as [`build_layers`] does, for the Edit view's picture of the slide being
-/// edited: over `backdrop` in place of the black base, and without the theme's background
-/// colour where that is plain black. Nothing a screen draws goes through here.
-pub fn build_layers_for_editor(
-    fonts: &mut Fonts,
-    layers: &Layers,
-    theme: &Theme,
-    backdrop: EditorBackdrop,
-    target_w: u32,
-    target_h: u32,
-) -> Built {
-    let mut scene = Scene::new();
-    let whole = Rect::new(0.0, 0.0, f64::from(target_w), f64::from(target_h));
-    match backdrop {
-        EditorBackdrop::Colour(colour) => scene.fill(Fill::NonZero, Affine::IDENTITY, color(colour), None, &whole),
-        EditorBackdrop::Checker { square, colours } => {
-            scene.fill(Fill::NonZero, Affine::IDENTITY, color(colours[0]), None, &whole);
-            let (x, y, w, _) = fit_rect(target_w, target_h);
-            let to_target = Affine::translate((x, y)) * Affine::scale(w / f64::from(SLIDE_WIDTH));
-            let square = f64::from(square.max(8.0));
-            let across = (f64::from(SLIDE_WIDTH) / square).ceil() as usize;
-            let down = (f64::from(SLIDE_HEIGHT) / square).ceil() as usize;
-            let slide_area = Rect::new(0.0, 0.0, f64::from(SLIDE_WIDTH), f64::from(SLIDE_HEIGHT));
-            scene.push_clip_layer(Fill::NonZero, to_target, &slide_area);
-            // Every other square in the second colour, as one shape.
-            let mut squares = BezPath::new();
-            for row in 0..down {
-                for column in (row % 2..across).step_by(2) {
-                    let (left, top) = (column as f64 * square, row as f64 * square);
-                    squares.extend(Rect::new(left, top, left + square, top + square).path_elements(0.1));
-                }
-            }
-            scene.fill(Fill::NonZero, to_target, color(colours[1]), None, &squares);
-            scene.pop_layer();
-        }
-    }
-    paint_theme_and_media(&mut scene, layers, theme, !plain_black(theme.background), target_w, target_h);
-    let overflow = paint_over(&mut scene, fonts, layers, theme, target_w, target_h);
-    Built { scene, overflow }
-}
-
 /// The backdrop, the theme's colour under the media, and the media (or the theme's picture).
 fn paint_under(scene: &mut Scene, layers: &Layers, theme: &Theme, target_w: u32, target_h: u32) {
     let whole = Rect::new(0.0, 0.0, f64::from(target_w), f64::from(target_h));
     let backdrop = layers.backdrop.map_or(Color::BLACK, color);
     scene.fill(Fill::NonZero, Affine::IDENTITY, backdrop, None, &whole);
-    paint_theme_and_media(scene, layers, theme, true, target_w, target_h);
-}
-
-/// The theme's colour under the media (when `colour` says to draw it), and the media (or the
-/// theme's picture), over whatever the base is.
-fn paint_theme_and_media(
-    scene: &mut Scene,
-    layers: &Layers,
-    theme: &Theme,
-    colour: bool,
-    target_w: u32,
-    target_h: u32,
-) {
     let (x, y, w, _) = fit_rect(target_w, target_h);
     let to_target = Affine::translate((x, y)) * Affine::scale(w / f64::from(SLIDE_WIDTH));
 
     // The theme's background colour fills the slide, under the media. A cleared screen stays black.
-    if let (Some(background), Some(_), true) = (theme.background, layers.slide, colour) {
+    if let (Some(background), Some(_)) = (theme.background, layers.slide) {
         let slide_area = Rect::new(0.0, 0.0, f64::from(SLIDE_WIDTH), f64::from(SLIDE_HEIGHT));
         scene.fill(Fill::NonZero, to_target, color(background), None, &slide_area);
     }
@@ -322,16 +252,14 @@ pub fn build_overlay(fonts: &mut Fonts, slide: &Slide, theme: &Theme, target_w: 
 }
 
 /// Where a box's words came to lie when they were drawn, in slide units: the size they were
-/// fitted to, the middle of their box across the slide, their first line's top and last line's
-/// bottom, and how far left and right their lines reach.
+/// fitted to, the middle of their box across the slide, and their first line's top and last
+/// line's bottom.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Laid {
     pub size: f32,
     pub centre: f32,
     pub top: f32,
     pub bottom: f32,
-    pub left: f32,
-    pub right: f32,
 }
 
 /// The end of a song's mark as it is drawn: its letters' size, its top, and the place across
@@ -345,455 +273,50 @@ pub(crate) struct EndMark {
 }
 
 /// How far under the lowest words the mark's top is when it goes under them, in lines of the
-/// largest words; and the least it is, on a full slide where the mark is pressed against the
-/// lowest it may go.
+/// largest words.
 const END_MARK_GAP: f32 = 0.5;
-const END_MARK_LEAST_GAP: f32 = 0.25;
-
-/// The smallest the mark is drawn, as a share of the largest words' size, where the words
-/// can't be made smaller for it: the smallest size a theme can choose for it. With less room
-/// than that it is left out.
-const END_MARK_LEAST: f32 = 0.4;
-
-/// A box of a slide's words as it was laid out: the place of its object on the slide, where
-/// its words lie, and how solid the box is.
-type Words = (usize, Laid, f32);
-
-/// The largest of a slide's words (the first of them), which the mark takes its look and size
-/// from, and the lowest (the last of them), which it goes under: as the slide lists its boxes.
-fn largest_and_lowest(words: &[Words]) -> Option<(Words, Words)> {
-    let largest = words.iter().copied().reduce(|best, next| if next.1.size > best.1.size { next } else { best })?;
-    let lowest = words.iter().copied().reduce(|best, next| if next.1.bottom >= best.1.bottom { next } else { best })?;
-    Some((largest, lowest))
-}
-
-/// The room for the mark under the lowest words (`lowest`), down to `floor`, the least gap kept,
-/// and the size the theme wants it at beside the largest words (`sized`). Whether it fits and
-/// where it goes are both worked out from these, so they never disagree by a rounding: words
-/// that made room for the mark always get it.
-fn end_mark_room(sized: Laid, lowest: Laid, floor: f32, look: &sp_model::EndLook) -> (f32, f32) {
-    (floor - (lowest.bottom + sized.size * END_MARK_LEAST_GAP), sized.size * f32::from(look.size) / 100.0)
-}
-
-/// Whether the mark has room on the slide at the size the theme gives it: under the lowest
-/// words with the least gap, it ends no lower than `floor`.
-fn end_mark_fits(words: &[(usize, Laid, f32)], floor: f32, look: &sp_model::EndLook) -> bool {
-    largest_and_lowest(words).is_some_and(|((_, sized, _), (_, lowest, _))| {
-        let (room, wanted) = end_mark_room(sized, lowest, floor, look);
-        room >= wanted
-    })
-}
 
 /// Where the end of a song's mark goes under a slide's words as they were laid out (`words`,
 /// each with the place of its object on the slide and how solid that box is), with the look the
 /// theme gives it (`look`): at its share of the size the largest words were fitted to (80% as
-/// it comes), centred on the lowest words' box, and no more solid than either box. With it,
-/// which words are the largest: the mark takes their look.
-///
-/// Under the last line, its top is half a line of the largest words under the lowest words'
-/// last line, wherever that leaves it above `floor`, the lowest it may reach (the bottom of the
-/// screen, or the copyright line's top): it may lie below the words' box. On a full slide it
-/// moves up against `floor`, the gap closing to a quarter line at the least. For a look that
-/// puts it at the bottom of the screen, it lies against `floor`.
-///
-/// With no room for it at its size even so (the words make room for it first, where their box
-/// lets them: [`end_mark_shorter_box`]), it is drawn smaller, in the room there
-/// is, down to 40% of the largest words' size. `None` when the slide has no words, or there
-/// isn't that much room: it never lies over the words, and never past `floor`.
+/// it comes), centred on the lowest words' box, and no more solid than either box. Its top is
+/// half a line of the largest words under the lowest words' last line, or, for a look that
+/// puts it at the bottom of the screen, as low as `floor` lets it go. With it, which words are
+/// the largest: the mark takes their look. `None` when the slide has no words, or the mark
+/// under the words would pass `floor`, wherever it is to go: the words are never moved or made
+/// smaller for it, and it never lies over them.
 fn end_mark_place(words: &[(usize, Laid, f32)], floor: f32, look: &sp_model::EndLook) -> Option<(usize, EndMark)> {
-    let ((largest, sized, sized_opacity), (_, lowest, lowest_opacity)) = largest_and_lowest(words)?;
-    // The room under the words, the least gap kept, as `end_mark_fits` has it.
-    let (room, wanted) = end_mark_room(sized, lowest, floor, look);
-    let size = if room >= wanted {
-        wanted
-    } else if room >= sized.size * END_MARK_LEAST {
-        room.min(wanted)
-    } else {
-        return None;
-    };
+    // The first of the largest, and the last of the lowest: as the slide lists its boxes.
+    let (largest, sized, sized_opacity) =
+        words.iter().copied().reduce(|best, next| if next.1.size > best.1.size { next } else { best })?;
+    let (_, lowest, lowest_opacity) =
+        words.iter().copied().reduce(|best, next| if next.1.bottom >= best.1.bottom { next } else { best })?;
+    let size = sized.size * f32::from(look.size) / 100.0;
+    let under = lowest.bottom + sized.size * END_MARK_GAP;
     // The mark is one line as tall as its letters' size: this is the lowest its top may be.
     let lowest_top = floor - size;
     let mark = EndMark {
         size,
         top: match look.place {
-            sp_model::EndPlace::Under => (lowest.bottom + sized.size * END_MARK_GAP).min(lowest_top),
+            sp_model::EndPlace::Under => under,
             sp_model::EndPlace::Bottom => lowest_top,
         },
         centre: lowest.centre,
         opacity: sized_opacity.min(lowest_opacity).clamp(0.0, 1.0),
     };
-    Some((largest, mark))
-}
-
-/// A slide's box of the song's own words: its look, and its place as the slide or the theme
-/// gives it (a box that grows round its words is fitted to them when it is drawn: see
-/// [`drawn_place`]). `None` for anything else, and for words turned or flipped (they lie
-/// somewhere else than their layout says: the mark is never put under those).
-fn song_words_box<'a>(
-    template: &sp_model::ThemeTemplate,
-    at: usize,
-    object: &'a Object,
-) -> Option<crate::fonts::WordsBox<'a>> {
-    let ObjectKind::Text { text, style, spans } = &object.kind else { return None };
-    let straight = object.rotation == 0.0 && !object.flip_h && !object.flip_v;
-    if object.hidden || !straight || !object.holds_song_words() {
-        return None;
-    }
-    let style = template.text_style(object.role.as_ref(), style)?;
-    let rect = object.frame.unwrap_or_else(|| template.place_for(object.role.as_ref()));
-    let main = object.role.as_ref() == Some(&sp_model::Role::primary());
-    Some(crate::fonts::WordsBox { at, main, text, spans, style, rect, paragraphs: object.shown_paragraphs })
-}
-
-/// The place a box of words is drawn in: its own, or for a box set to fit its text, that place
-/// grown or shrunk about its middle to the text's height.
-fn drawn_place(fonts: &mut Fonts, words: &crate::fonts::WordsBox) -> SlideRect {
-    if words.style.scaling == Scaling::ContainerUpOrDown {
-        fitted_container(fonts, words.text, words.spans, &words.style, words.rect)
-    } else {
-        words.rect
-    }
-}
-
-/// How the end of a song's mark goes on a last slide: worked out once for a slide
-/// ([`end_mark_plan`]) and remembered with the fonts, so a slide drawn again and again only
-/// looks it up.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum MarkPlan {
-    /// One mark, under the lowest of the song's words, as it always was: on a slide in one
-    /// language, at the bottom of the screen, and where the theme asks for it under the last
-    /// words only. With it, the box whose words are fitted to a shorter box than theirs to make
-    /// room for it, and by how much ([`end_mark_shorter_box`]); `None` when none is.
-    One(Option<(usize, f32)>),
-    /// A mark under each language's words, on a slide with the main language's and the
-    /// translation's, the lowest words' first.
-    Each(Vec<LanguageMark>),
-}
-
-/// The mark under one language's words, on a slide in two languages.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct LanguageMark {
-    /// Under the main language's words (`true`), or the translation's.
-    pub main: bool,
-    /// How far down the slide it may reach: the slide's own floor, or for words with the other
-    /// language's under them, a quarter of a line of its words over the first line of those.
-    /// `None` when it is left out because under its words it would lie over the other
-    /// language's (words beside them that reach lower, or found where it would be drawn). With
-    /// a floor, it is still left out where there is no room for it even at its smallest.
-    pub floor: Option<f32>,
-    /// The box of its words fitted to a shorter box than theirs, to make room for it, and by how
-    /// much; `None` when none is.
-    pub cut: Option<(usize, f32)>,
-}
-
-impl MarkPlan {
-    /// How much shorter the box of the object at `at` is taken to be while its words are fitted
-    /// and placed, if it makes room for a mark.
-    fn cut_for(&self, at: usize) -> Option<f32> {
-        let cut = |made_room: Option<(usize, f32)>| made_room.filter(|(box_at, _)| *box_at == at).map(|(_, by)| by);
-        match self {
-            MarkPlan::One(made_room) => cut(*made_room),
-            MarkPlan::Each(languages) => languages.iter().find_map(|language| cut(language.cut)),
-        }
-    }
-}
-
-/// Whether a slide's object holds the main language's words (and not the translation's).
-fn main_words(slide: &Slide, at: usize) -> bool {
-    slide.objects.get(at).is_some_and(|object| object.role.as_ref() == Some(&sp_model::Role::primary()))
-}
-
-/// How the end of a song's mark goes on a last slide due one (`floor`: how far down it may
-/// reach), with the look the theme gives it (`look`).
-///
-/// One mark, as it always was ([`MarkPlan::One`]), unless the slide has the song's words in two
-/// languages and the theme puts the mark under the last line, under each language's words:
-/// then a mark under each ([`MarkPlan::Each`], [`each_language_marks`]).
-///
-/// Worked out once for a slide: what it came to is remembered with the fonts
-/// (`Fonts::mark_room`), by the words, their looks and places, `floor`, and the mark's look
-/// (all of it but its colour, which moves nothing), so a slide drawn again and again (behind a
-/// playing video, in the Program preview) only looks it up. Everything the plan comes to
-/// follows from those, the floor of one language's mark over the other language's words among
-/// it (where those words are drawn is their box, look and place, and their own mark's look and
-/// floor). The words are laid out in the slide's own units, so one plan serves a screen of
-/// any size.
-fn end_mark_plan(
-    fonts: &mut Fonts,
-    slide: &Slide,
-    template: &sp_model::ThemeTemplate,
-    look: &sp_model::EndLook,
-    floor: f32,
-    time: f32,
-) -> MarkPlan {
-    let boxes: Vec<crate::fonts::WordsBox> = slide
-        .objects
-        .iter()
-        .enumerate()
-        .filter_map(|(at, object)| song_words_box(template, at, object))
-        // Words that scroll lie nowhere for long: the mark is never put under them.
-        .filter(|words| words.style.scroll == sp_model::Scroll::None)
-        .collect();
-    if boxes.is_empty() {
-        return MarkPlan::One(None);
-    }
-    if let Some(known) = fonts.mark_room(&boxes, floor, look) {
-        return known;
-    }
-    let plan = work_out_marks(fonts, slide, &boxes, look, floor, time);
-    fonts.remember_mark_room(&boxes, floor, look, plan.clone());
-    plan
-}
-
-/// A box of a slide's song words, measured: the box, the place its words are drawn in, and
-/// whether they spill out of it.
-type Measured<'a, 'b> = (&'b crate::fonts::WordsBox<'a>, SlideRect, bool);
-
-/// What [`end_mark_plan`] remembers: the words measured as they will be drawn, with nothing
-/// drawn, and where the marks go worked out.
-fn work_out_marks(
-    fonts: &mut Fonts,
-    slide: &Slide,
-    boxes: &[crate::fonts::WordsBox],
-    look: &sp_model::EndLook,
-    floor: f32,
-    time: f32,
-) -> MarkPlan {
-    let mut places: Vec<Measured> = Vec::new();
-    let mut words = Vec::new();
-    for b in boxes {
-        let rect = drawn_place(fonts, b);
-        let (spilt, laid) = measure_text_box(fonts, (b.text, b.spans), &b.style, rect, time, b.paragraphs);
-        let Some(laid) = laid else { continue };
-        places.push((b, rect, spilt));
-        words.push((b.at, laid, slide.objects.get(b.at).map_or(1.0, |object| object.opacity)));
-    }
-    let each = look.place == sp_model::EndPlace::Under && look.under == sp_model::EndUnder::EachLanguage;
-    let languages = [true, false].map(|main| {
-        let at: Vec<usize> = (0..words.len()).filter(|n| main_words(slide, words[*n].0) == main).collect();
-        (main, at)
-    });
-    if !each || languages.iter().any(|(_, at)| at.is_empty()) {
-        return MarkPlan::One(end_mark_shorter_box(fonts, &places, &words, look, floor, time));
-    }
-    each_language_marks(fonts, &places, &words, languages, look, floor, time)
-}
-
-/// How wide the end of a song's mark is drawn at `size` in the look of the words it follows.
-fn end_mark_width(fonts: &mut Fonts, words: &BoxStyle, size: f32, mark: sp_model::EndMark) -> f32 {
-    let style = end_mark_style(words, size, None);
-    lay_out_within(fonts, &mark.text(), &[], &style, size, None).width()
-}
-
-/// A mark under each language's words ([`MarkPlan::Each`]), each placed, sized and fitted as the
-/// one mark always is ([`end_mark_place`], [`end_mark_shorter_box`]), with its own words alone:
-/// the lowest language's first, against the slide's floor, as one mark would be.
-///
-/// Words with the other language's under them (stacked, the one over the other) have their mark
-/// between the two, over a floor a quarter of a line of their words above the other's first line
-/// as it is drawn (after that language's words made room for their own mark): their words make
-/// room for it as one mark's do, and never the other language's. Words beside the other
-/// language's (side by side) each have their mark under them, against the slide's floor: the
-/// other's are no floor to a mark that clears them across the slide. Words with the other
-/// language's beside them and reaching lower, where the mark would lie, get none.
-///
-/// Last, each mark is checked where it will be drawn, at its size and width, against the box
-/// round the other language's lines (from the first line's top to the last line's bottom, as
-/// far across as the widest reaches): one that would lie in it is left out. A mark is never
-/// drawn over words.
-fn each_language_marks(
-    fonts: &mut Fonts,
-    places: &[Measured],
-    words: &[Words],
-    languages: [(bool, Vec<usize>); 2],
-    look: &sp_model::EndLook,
-    floor: f32,
-    time: f32,
-) -> MarkPlan {
-    // The lowest words' language first.
-    let lowest = |at: &[usize]| at.iter().map(|n| words[*n].1.bottom).fold(f32::MIN, f32::max);
-    let mut languages = languages;
-    languages.sort_by(|(_, a), (_, b)| lowest(b).total_cmp(&lowest(a)));
-    // Each language's words as they will be drawn, and the look of its largest words.
-    let mut drawn: Vec<(bool, Vec<Words>, BoxStyle)> = Vec::new();
-    let mut plan = Vec::new();
-    for (main, at) in &languages {
-        let theirs: Vec<Words> = at.iter().map(|n| words[*n]).collect();
-        let their_places: Vec<Measured> = at.iter().map(|n| places[*n]).collect();
-        let Some(((largest, sized, _), (_, low, _))) = largest_and_lowest(&theirs) else { continue };
-        let Some(style) = their_places.iter().find(|(b, _, _)| b.at == largest).map(|(b, _, _)| b.style.clone()) else {
-            continue;
-        };
-        // Across the slide, the mark at its size reaches this far either side of its middle,
-        // and a quarter of a line more, for outlines and shadows: the lines it may meet.
-        let clear = sized.size * END_MARK_LEAST_GAP;
-        let reach = end_mark_width(fonts, &style, sized.size * f32::from(look.size) / 100.0, look.mark) / 2.0 + clear;
-        let mut own_floor = Some(floor);
-        for (_, other, _) in drawn.iter().flat_map(|(_, words, _)| words) {
-            let across = other.left < low.centre + reach && other.right > low.centre - reach;
-            if !across || other.bottom <= low.bottom {
-                continue;
-            }
-            own_floor =
-                if other.top >= low.bottom { own_floor.map(|floor| floor.min(other.top - clear)) } else { None };
-        }
-        let cut = own_floor.and_then(|floor| end_mark_shorter_box(fonts, &their_places, &theirs, look, floor, time));
-        // Its words as they will be drawn: in a shorter box where they make room.
-        let mut theirs = theirs;
-        if let Some((cut_at, by)) = cut
-            && let Some(n) = theirs.iter().position(|(at, _, _)| *at == cut_at)
-            && let Some((b, rect, _)) = their_places.iter().find(|(b, _, _)| b.at == cut_at)
-        {
-            let shorter = SlideRect { h: (rect.h - by).max(1.0), ..*rect };
-            if let (_, Some(laid)) = measure_text_box(fonts, (b.text, b.spans), &b.style, shorter, time, b.paragraphs) {
-                theirs[n].1 = laid;
-            }
-        }
-        drawn.push((*main, theirs, style));
-        plan.push(LanguageMark { main: *main, floor: own_floor, cut });
-    }
-    // Where each mark will be drawn, checked against the other language's lines.
-    for (n, (_, theirs, style)) in drawn.iter().enumerate() {
-        let Some(floor) = plan[n].floor else { continue };
-        let Some((_, mark)) = end_mark_place(theirs, floor, look) else { continue };
-        let Some(((_, sized, _), _)) = largest_and_lowest(theirs) else { continue };
-        let reach = end_mark_width(fonts, style, mark.size, look.mark) / 2.0 + sized.size * END_MARK_LEAST_GAP;
-        let over = drawn.iter().enumerate().filter(|(other, _)| *other != n).flat_map(|(_, (_, words, _))| words).any(
-            |(_, other, _)| {
-                other.left < mark.centre + reach
-                    && other.right > mark.centre - reach
-                    && other.top < mark.top + mark.size
-                    && other.bottom > mark.top
-            },
-        );
-        if over {
-            plan[n].floor = None;
-        }
-    }
-    MarkPlan::Each(plan)
-}
-
-/// On a last slide too full for the end of a song's mark at its size, even pressed against
-/// `floor`: how much shorter, at its bottom, the lowest words' box is taken to be while its
-/// words are fitted and placed, so that they leave the mark its room. With it, which object
-/// that box is. In the shorter box the words are fitted as their box fits them: where the box
-/// had room to spare they only move up in it, at their size; where it had none they come out a
-/// little smaller, if the theme makes words smaller to fit (or bigger to fill). `words` are the
-/// words the mark goes under, as they were measured, and `places` their boxes, in the same order.
-///
-/// `None` when there is room as it is, and when no shorter box gives it without the words
-/// spilling out of their box: words that keep their size in a box they fill, words already at
-/// their least size, a box that grows round its words. The mark is then drawn smaller
-/// ([`end_mark_place`]).
-///
-/// The least cut that gives the mark its room is looked for. It is worked out once for a slide,
-/// with the rest of its plan ([`end_mark_plan`]).
-fn end_mark_shorter_box(
-    fonts: &mut Fonts,
-    places: &[Measured],
-    words: &[Words],
-    look: &sp_model::EndLook,
-    floor: f32,
-    time: f32,
-) -> Option<(usize, f32)> {
-    if end_mark_fits(words, floor, look) {
-        return None;
-    }
-    let ((_, sized, _), (lowest, low, _)) = largest_and_lowest(words)?;
-    let place = words.iter().position(|(at, _, _)| *at == lowest)?;
-    let (b, rect, spilt) = places[place];
-    // Words that spill out of their box already, or whose box is made to fit them, have
-    // nothing to give.
-    if spilt || b.style.scaling == Scaling::ContainerUpOrDown {
-        return None;
-    }
-    // How far the mark, at its size and with the least gap, passes the floor as things are.
-    let short_by = low.bottom + sized.size * END_MARK_LEAST_GAP + sized.size * f32::from(look.size) / 100.0 - floor;
-    // The trials' sizes are not remembered: only the one the slide is then drawn at is.
-    fonts.trying = true;
-    // Whether the mark has its room with the box this much shorter, the words still inside it.
-    let mut fits_with = |cut: f32| {
-        let shorter = SlideRect { h: (rect.h - cut).max(1.0), ..rect };
-        let (spilt, laid) = measure_text_box(fonts, (b.text, b.spans), &b.style, shorter, time, b.paragraphs);
-        let Some(laid) = laid.filter(|_| !spilt) else { return false };
-        let mut trial = words.to_vec();
-        trial[place].1 = laid;
-        end_mark_fits(&trial, floor, look)
-    };
-    // The cuts tried, least first. Words in the middle of a box with room to spare move up by
-    // half of what the box loses, and words at its bottom by all of it, so the shortfall and
-    // twice the shortfall come first; then a sixteenth of the box at a time, for words that
-    // must come out smaller, which they do in steps. As the box gets shorter the words' last
-    // line only ever moves up, until they would spill out of it: so the first cut that gives
-    // the room is near the least that does, and halving between it and the one before finds
-    // that. A small cut is never passed over for a large one.
-    let mut cuts: Vec<f32> =
-        [short_by, short_by * 2.0].into_iter().chain((1..=14).map(|n| rect.h * n as f32 / 16.0)).collect();
-    cuts.retain(|cut| *cut > 0.0 && *cut < rect.h);
-    cuts.sort_by(f32::total_cmp);
-    let mut too_little = 0.0;
-    let mut enough = None;
-    for cut in cuts {
-        if fits_with(cut) {
-            enough = Some(cut);
-            break;
-        }
-        too_little = cut;
-    }
-    if let Some(enough) = enough.as_mut() {
-        for _ in 0..8 {
-            let middle = (too_little + *enough) / 2.0;
-            if fits_with(middle) {
-                *enough = middle;
-            } else {
-                too_little = middle;
-            }
-        }
-    }
-    fonts.trying = false;
-    enough.map(|cut| (b.at, cut))
-}
-
-/// Why a slide due the end of a song's mark was drawn without it (or without one of its two).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MarkLeftOut {
-    /// There was no room for it under the words, even at its smallest.
-    NoRoom,
-    /// Under one language's words it would have lain over the other language's words beside
-    /// them, so it was left out on purpose.
-    OverTheOtherLanguage,
-}
-
-thread_local! {
-    /// The slide last drawn on this thread that was due the end of a song's mark and got none
-    /// (or not every one), and why, until it is asked for ([`take_end_mark_left_out`]) or the
-    /// same slide is drawn with every mark.
-    static END_MARK_LEFT_OUT: std::cell::Cell<Option<(sp_model::Uuid, MarkLeftOut)>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// The slide (by its id) that was drawn on this thread since the last call due the end of a
-/// song's mark and without it (or one of its two), and why: for the app to say so in its log,
-/// once, of that slide, whichever drawing found it (a screen's, the Program preview's, an NDI
-/// picture's).
-pub fn take_end_mark_left_out() -> Option<(sp_model::Uuid, MarkLeftOut)> {
-    END_MARK_LEFT_OUT.with(|left_out| left_out.replace(None))
+    (under <= lowest_top).then_some((largest, mark))
 }
 
 /// What drawing a slide's objects came to: whether any text overflowed its box; where the
 /// song's words lie, box by box (with the place of its object on the slide and how solid the
 /// box is), which is looked at only for a slide that asks for the end of a song's mark (and in
-/// the tests); the mark under the lowest words, if it was drawn; and every mark drawn, the
-/// lowest words' first, each with the object whose words' look it took (the largest words it
-/// is under).
+/// the tests); and that mark, if it was drawn.
 pub(crate) struct Painted {
     pub overflow: bool,
     #[cfg_attr(not(test), expect(dead_code, reason = "the tests compare the words with the mark on and off"))]
     pub words: Vec<(usize, Laid, f32)>,
     #[cfg_attr(not(test), expect(dead_code, reason = "the tests look at where the mark went"))]
     pub end_mark: Option<EndMark>,
-    #[cfg_attr(not(test), expect(dead_code, reason = "the tests look at where each mark went"))]
-    pub end_marks: Vec<(usize, EndMark)>,
 }
 
 /// Draws a slide's objects, and under its words the end of a song's mark when the slide asks
@@ -813,14 +336,6 @@ fn draw_objects(
     // The slide is drawn with one of the theme's templates: the one it names, or the one
     // that suits what is on it.
     let template = theme.template_for(slide);
-    // Where the marks go. A last slide too full for one: the words it goes under are fitted to
-    // a shorter box, so they move up in theirs, or come out a little smaller, and leave it room.
-    let plan = match (slide.end_mark, template) {
-        (Some(floor), Some(template)) if !slide.words_hidden => {
-            Some(end_mark_plan(fonts, slide, template, &theme.end_look, floor, time))
-        }
-        _ => None,
-    };
     for (at, object) in slide.objects.iter().enumerate().filter(|(_, object)| !object.hidden) {
         let Some(template) = template else { continue };
         let rect = object.frame.unwrap_or_else(|| template.place_for(object.role.as_ref()));
@@ -924,14 +439,8 @@ fn draw_objects(
         {
             // The theme's style for the object's role, with the object's own settings over it.
             let Some(style) = template.text_style(object.role.as_ref(), style) else { continue };
-            // The words that make room for the mark are fitted to a shorter box than theirs
-            // (the box itself, drawn above, is as ever).
-            let words_rect = match plan.as_ref().and_then(|plan| plan.cut_for(at)) {
-                Some(cut) => SlideRect { h: (rect.h - cut).max(1.0), ..rect },
-                None => rect,
-            };
             let (spilt, laid) =
-                draw_text_box(scene, fonts, placed, (text, spans), &style, words_rect, time, object.shown_paragraphs);
+                draw_text_box(scene, fonts, placed, (text, spans), &style, rect, time, object.shown_paragraphs);
             overflow |= spilt;
             // The mark goes under the song's own words (the main language's and the
             // translation's), never under a caption, a clock or a deck's text box. Words in a
@@ -947,70 +456,19 @@ fn draw_objects(
         }
     }
     // The end of a song's mark, on a layer of its own over the slide's objects: the words above
-    // were laid out and drawn without it. Each mark takes the look of the largest words it is
-    // under.
+    // were laid out and drawn without it.
     let mut end_mark = None;
-    let mut end_marks = Vec::new();
-    // Whether a mark was due under words that were drawn and left out, and why (the first found).
-    let mut left_out = None;
-    let mut draw_mark = |scene: &mut Scene, fonts: &mut Fonts, largest: usize, mark: EndMark| -> bool {
-        let Some(template) = template else { return false };
-        let Some(object) = slide.objects.get(largest) else { return false };
-        let ObjectKind::Text { style, .. } = &object.kind else { return false };
-        let Some(look) = template.text_style(object.role.as_ref(), style) else { return false };
+    if let (Some(floor), Some(template)) = (slide.end_mark, template)
+        && !slide.words_hidden
+        && let Some((largest, mark)) = end_mark_place(&words, floor, &theme.end_look)
+        && let Some(object) = slide.objects.get(largest)
+        && let ObjectKind::Text { style, .. } = &object.kind
+        && let Some(look) = template.text_style(object.role.as_ref(), style)
+    {
         draw_end_mark(scene, fonts, to_target, &look, mark, &theme.end_look);
-        end_marks.push((largest, mark));
-        true
-    };
-    match (slide.end_mark, &plan) {
-        (Some(floor), Some(MarkPlan::One(_))) => {
-            if let Some((largest, mark)) = end_mark_place(&words, floor, &theme.end_look)
-                && draw_mark(scene, fonts, largest, mark)
-            {
-                end_mark = Some(mark);
-            }
-            if !words.is_empty() && end_mark.is_none() {
-                left_out = Some(MarkLeftOut::NoRoom);
-            }
-        }
-        (Some(_), Some(MarkPlan::Each(languages))) => {
-            for (n, language) in languages.iter().enumerate() {
-                let theirs: Vec<Words> =
-                    words.iter().copied().filter(|(at, _, _)| main_words(slide, *at) == language.main).collect();
-                if theirs.is_empty() {
-                    continue;
-                }
-                let Some(floor) = language.floor else {
-                    left_out.get_or_insert(MarkLeftOut::OverTheOtherLanguage);
-                    continue;
-                };
-                match end_mark_place(&theirs, floor, &theme.end_look) {
-                    Some((largest, mark)) if draw_mark(scene, fonts, largest, mark) => {
-                        if n == 0 {
-                            end_mark = Some(mark);
-                        }
-                    }
-                    _ => {
-                        left_out.get_or_insert(MarkLeftOut::NoRoom);
-                    }
-                }
-            }
-        }
-        _ => {}
+        end_mark = Some(mark);
     }
-    // Due, with words to go under, and left out: the app's log says so, and why, of this slide.
-    // Drawn with every mark after all (another theme's screen, another floor), it has nothing
-    // to say.
-    if slide.end_mark.is_some() && !slide.words_hidden && !words.is_empty() {
-        END_MARK_LEFT_OUT.with(|noted| {
-            if let Some(why) = left_out {
-                noted.set(Some((slide.id, why)));
-            } else if noted.get().is_some_and(|(id, _)| id == slide.id) {
-                noted.set(None);
-            }
-        });
-    }
-    Painted { overflow, words, end_mark, end_marks }
+    Painted { overflow, words, end_mark }
 }
 
 /// The look the end of a song's mark is drawn in: the face, weight, outline and shadow of the
@@ -2066,34 +1524,6 @@ fn draw_text_box(
     time: f32,
     paragraphs: Option<usize>,
 ) -> (bool, Option<Laid>) {
-    text_box(Some(scene), fonts, to_target, words, style, rect, time, paragraphs)
-}
-
-/// Whether a box's words would overflow, and where they would lie, if it were drawn in `rect`,
-/// drawing nothing: the same fitting and placing as [`draw_text_box`], which it is.
-fn measure_text_box(
-    fonts: &mut Fonts,
-    words: (&str, &[TextSpan]),
-    style: &BoxStyle,
-    rect: SlideRect,
-    time: f32,
-    paragraphs: Option<usize>,
-) -> (bool, Option<Laid>) {
-    text_box(None, fonts, Affine::IDENTITY, words, style, rect, time, paragraphs)
-}
-
-/// [`draw_text_box`], or with no scene only its fitting and placing ([`measure_text_box`]).
-#[allow(clippy::too_many_arguments)]
-fn text_box(
-    scene: Option<&mut Scene>,
-    fonts: &mut Fonts,
-    to_target: Affine,
-    words: (&str, &[TextSpan]),
-    style: &BoxStyle,
-    rect: SlideRect,
-    time: f32,
-    paragraphs: Option<usize>,
-) -> (bool, Option<Laid>) {
     // Text moving sideways runs on one long line.
     let drawn = style.drawn(words.0, words.1, style.scroll.sideways());
     let (text, spans) = (&*drawn.text, &*drawn.spans);
@@ -2142,20 +1572,9 @@ fn text_box(
             let line_top = (top + f64::from(metrics.block_min_coord) + gap) as f32;
             let bottom = (top + f64::from(metrics.block_max_coord) + gap) as f32;
             let top = laid.map_or(line_top, |above| above.top);
-            // The line's reach across: from where it starts to where its last letter ends (a
-            // justified line, spread over the box, its whole width).
-            let (start, end) = if style.align == Align::Justify {
-                (metrics.inline_min_coord, metrics.inline_max_coord)
-            } else {
-                (metrics.offset, metrics.offset + metrics.advance)
-            };
-            let (start, end) = ((left + f64::from(start)) as f32, (left + f64::from(end)) as f32);
-            let (start, end) = laid.map_or((start, end), |above| (above.left.min(start), above.right.max(end)));
-            laid = Some(Laid { size, centre: rect.x + rect.w / 2.0, top, bottom, left: start, right: end });
+            laid = Some(Laid { size, centre: rect.x + rect.w / 2.0, top, bottom });
         }
     }
-    // Only measured: where the words lie is all that was asked.
-    let Some(scene) = scene else { return (overflow, laid) };
     // Scrolling text shows only inside its box.
     let clipped = scroll != sp_model::Scroll::None;
     if clipped {
@@ -2302,41 +1721,6 @@ mod tests {
 
     use super::*;
     use sp_model::Role;
-
-    #[test]
-    fn the_editors_backdrop_shows_only_through_no_background_or_plain_black() {
-        // No background colour, or the plain black a screen is anyway: the backdrop shows.
-        assert!(plain_black(None));
-        assert!(plain_black(Some(Rgba { r: 0, g: 0, b: 0, a: 255 })));
-        // A theme's own colour, even a dark one or a see-through black, is drawn as on screen.
-        assert!(!plain_black(Some(Rgba { r: 10, g: 20, b: 30, a: 255 })));
-        assert!(!plain_black(Some(Rgba { r: 0, g: 0, b: 1, a: 255 })));
-        assert!(!plain_black(Some(Rgba { r: 0, g: 0, b: 0, a: 128 })));
-        // The editor's picture draws the same words as a screen's, over either backdrop, and
-        // a screen's own scene is built without any of it.
-        let mut fonts = Fonts::new();
-        let theme = Theme::builtin();
-        let slide = slide("We lift our voices", None);
-        let layers = Layers {
-            media_fit: ImageFit::Fill,
-            media: None,
-            slide: Some(&slide),
-            overlay: None,
-            time: 0.0,
-            backdrop: None,
-            mask: [0.0; 4],
-            announcement: None,
-        };
-        let on_screen = build_layers(&mut fonts, &layers, &theme, 1920, 1080);
-        let greys = [Rgba { r: 28, g: 28, b: 28, a: 255 }, Rgba { r: 42, g: 42, b: 42, a: 255 }];
-        for backdrop in [
-            EditorBackdrop::Colour(Rgba { r: 0xb9, g: 0xb9, b: 0xb9, a: 255 }),
-            EditorBackdrop::Checker { square: 80.0, colours: greys },
-        ] {
-            let edited = build_layers_for_editor(&mut fonts, &layers, &theme, backdrop, 1920, 1080);
-            assert_eq!(edited.overflow, on_screen.overflow, "{backdrop:?}");
-        }
-    }
 
     fn slide(primary: &str, translation: Option<&str>) -> Slide {
         let mut boxes = vec![Object::text(Role::primary(), primary)];
@@ -2737,10 +2121,8 @@ mod tests {
         assert!((mark.centre - (place.x + place.w / 2.0)).abs() < 0.01, "centred on the box: {mark:?} in {place:?}");
         assert_eq!(mark.centre, laid.centre);
 
-        // Two languages, under the last words only: the look of the largest words, under the
-        // lower block.
-        let last = Theme { end_look: last_words_only(), ..theme.clone() };
-        let drawn = drawn_with_mark(&slide("One\nTwo", Some("Uno\nDos")), &last, Some(FLOOR));
+        // Two languages: the look of the largest words, under the lower block.
+        let drawn = drawn_with_mark(&slide("One\nTwo", Some("Uno\nDos")), &theme, Some(FLOOR));
         let [(_, first, _), (_, second, _)] = drawn.words[..] else { panic!("two boxes: {:?}", drawn.words) };
         let (largest, lowest) = (first.size.max(second.size), first.bottom.max(second.bottom));
         assert!(first.size != second.size && first.bottom != second.bottom, "{first:?} {second:?}");
@@ -2757,8 +2139,7 @@ mod tests {
 
     #[test]
     fn the_mark_goes_under_the_songs_words_only_and_is_as_solid_as_they_are() {
-        // One mark, under the last words only, as the mark always was.
-        let theme = Theme { end_look: last_words_only(), ..Theme::builtin() };
+        let theme = Theme::builtin();
         let song = slide("One\nTwo", Some("Uno\nDos"));
         let plain = drawn_with_mark(&song, &theme, Some(FLOOR)).end_mark.expect("room");
         assert_eq!(plain.opacity, 1.0);
@@ -2788,13 +2169,6 @@ mod tests {
         assert_eq!(mark, EndMark { opacity: 0.4, ..plain });
         faint.objects[0].opacity = 0.25;
         assert_eq!(drawn_with_mark(&faint, &theme, Some(FLOOR)).end_mark.map(|mark| mark.opacity), Some(0.25));
-        // Under each language's words: each mark as solid as the words it is under.
-        let each = drawn_with_mark(&faint, &Theme::builtin(), Some(FLOOR));
-        let solid: Vec<(usize, f32)> = each.end_marks.iter().map(|(at, mark)| (*at, mark.opacity)).collect();
-        assert_eq!(solid, [(1, 0.4), (0, 0.25)], "the translation's, lowest, first");
-        // And a caption is no language: still the song's two marks.
-        let each = drawn_with_mark(&footed, &Theme::builtin(), Some(FLOOR));
-        assert_eq!(each.end_marks.iter().map(|(at, _)| *at).collect::<Vec<_>>(), [1, 0]);
     }
 
     #[test]
@@ -2813,342 +2187,21 @@ mod tests {
         }
     }
 
-    /// The built-in theme with its song words' box over most of the slide (60 to 1000 down it),
-    /// as many churches set theirs, and the words fitted as `scaling` says.
-    fn tall(scaling: Scaling) -> Theme {
-        let mut theme = Theme::builtin();
-        for template in &mut theme.templates {
-            for look in &mut template.boxes {
-                if look.role == Role::primary() {
-                    look.rect = SlideRect { x: 80.0, y: 60.0, w: 1760.0, h: 940.0 };
-                    look.scaling = scaling;
-                }
-            }
-        }
-        theme
-    }
-
-    /// A last slide of `n` written lines.
-    fn lines(n: usize) -> String {
-        (1..=n).map(|at| format!("Line {at} of the last verse sung")).collect::<Vec<_>>().join("\n")
-    }
-
-    /// The copyright line's top, the floor the app gives while that line shows.
-    const OVER_THE_COPYRIGHT_LINE: f32 = 1020.0;
-
     #[test]
-    fn the_mark_moves_down_as_far_as_the_floor_before_anything_is_made_smaller() {
+    fn no_mark_when_the_words_fill_to_the_bottom_or_meet_the_copyright_line() {
         let theme = Theme::builtin();
         let short = slide("One\nTwo", None);
-        let off = drawn_with_mark(&short, &theme, None);
-        let (_, laid, _) = off.words[0];
-        let size = 0.8 * laid.size;
-        // Room for half a line's gap, to a hair: where it always was.
-        let roomy = laid.bottom + 0.5 * laid.size + size;
-        let mark = drawn_with_mark(&short, &theme, Some(roomy + 0.01)).end_mark.expect("room");
-        assert!((mark.top - (laid.bottom + 0.5 * laid.size)).abs() < 0.01 && mark.size == size, "{mark:?}");
-        // Less than that, down to a quarter line's gap: the mark moves up against the floor at
-        // its own size, and the words stay as they are.
-        for gap in [0.49, 0.4, 0.26] {
-            let floor = laid.bottom + gap * laid.size + size;
-            let on = drawn_with_mark(&short, &theme, Some(floor));
-            let mark = on.end_mark.unwrap_or_else(|| panic!("a gap of {gap} of a line"));
-            assert_eq!(on.words, off.words, "{gap}: the words are not touched");
-            assert!(mark.size == size && (mark.top + mark.size - floor).abs() < 0.01, "{gap}: {mark:?} over {floor}");
-        }
-        // It may lie below the words' box, which is no limit to it: only the floor is.
-        let mut boxed = slide("One\nTwo", None);
-        boxed.objects[0].frame = Some(SlideRect { x: 60.0, y: 600.0, w: 1800.0, h: 260.0 });
-        let on = drawn_with_mark(&boxed, &theme, Some(FLOOR));
-        let (mark, (_, laid, _)) = (on.end_mark.expect("room under the box"), on.words[0]);
-        assert!(mark.top + mark.size > 860.0, "{mark:?} ends under the box, which ends at 860");
-        assert!((mark.top - (laid.bottom + 0.5 * laid.size)).abs() < 0.01, "{mark:?} under {laid:?}");
-    }
-
-    #[test]
-    fn a_full_last_slide_makes_its_words_a_little_smaller_for_the_mark() {
-        let usual = sp_model::EndLook::default();
-        let theme = tall(Scaling::TextDown);
-        for n in [7, 8, 10] {
-            let song = slide(&lines(n), None);
-            let off = drawn_with_mark(&song, &theme, None);
-            let (_, before, _) = off.words[0];
-            for floor in [FLOOR, OVER_THE_COPYRIGHT_LINE] {
-                for place in [sp_model::EndPlace::Under, sp_model::EndPlace::Bottom] {
-                    for mark in sp_model::EndMark::ALL {
-                        for size in [40, 80, 160] {
-                            let look = sp_model::EndLook { mark, size, place, ..usual };
-                            let said = format!("{n} lines, floor {floor}, {look:?}");
-                            let themed = Theme { end_look: look, ..theme.clone() };
-                            let on = drawn_with_mark(&song, &themed, Some(floor));
-                            let [(_, laid, _)] = on.words[..] else { panic!("{said}: one box of words") };
-                            let drawn = on.end_mark.unwrap_or_else(|| panic!("{said}: no mark; words {laid:?}"));
-                            // At the theme's own size beside the words as they came out.
-                            let wanted = laid.size * f32::from(size) / 100.0;
-                            assert!((drawn.size - wanted).abs() < 0.01, "{said}: {drawn:?} of words at {}", laid.size);
-                            // On the screen, clear of the floor, and never over the words: a
-                            // quarter of a line under them at the least.
-                            assert!(drawn.top + drawn.size <= floor + 0.01, "{said}: {drawn:?} passes the floor");
-                            assert!(drawn.top >= laid.bottom + 0.25 * laid.size - 0.01, "{said}: {drawn:?}, {laid:?}");
-                            // The words are no bigger than without it, never under their
-                            // least size, and still start no higher than their box.
-                            let least = themed.templates[0].boxes[0].min_size;
-                            assert!(laid.size <= before.size + 0.01 && laid.size >= least - 0.01, "{said}: {laid:?}");
-                            assert!(laid.top >= 60.0 - 0.01 && !on.overflow, "{said}: {laid:?}");
-                            // No smaller, and no higher, than they need be: the room left over
-                            // is no more than one step of their size frees (4% of their block).
-                            if laid != before {
-                                let spare = floor - (laid.bottom + 0.25 * laid.size + drawn.size);
-                                let step = 0.04 * (laid.bottom - laid.top) + 2.0;
-                                assert!(
-                                    (-0.01..step).contains(&spare),
-                                    "{said}: {spare} to spare, a step frees {step}"
-                                );
-                            }
-                            if place == sp_model::EndPlace::Bottom {
-                                assert!((drawn.top + drawn.size - floor).abs() < 0.01, "{said}: {drawn:?}");
-                            }
-                        }
-                    }
-                }
-            }
-            // The usual mark on an 8-line slide: the words do get smaller, and not by much.
-            if n == 8 {
-                let on = drawn_with_mark(&song, &theme, Some(FLOOR));
-                let (_, laid, _) = on.words[0];
-                assert!(
-                    laid.size < before.size && laid.size > 0.75 * before.size,
-                    "{} from {}",
-                    laid.size,
-                    before.size
-                );
-            }
-        }
-        // A slide with room as it is keeps its words exactly, in the same theme.
-        let roomy = slide(&lines(4), None);
-        assert_eq!(drawn_with_mark(&roomy, &theme, Some(FLOOR)).words, drawn_with_mark(&roomy, &theme, None).words);
-    }
-
-    #[test]
-    fn at_the_bottom_of_the_screen_the_mark_shows_wherever_it_clears_the_words() {
-        // Seven lines in a tall box whose words keep their size: no room for the usual gap
-        // under them, but the mark at the bottom is clear of them. It was left out.
-        let theme = tall(Scaling::None);
-        let low =
-            Theme { end_look: sp_model::EndLook { place: sp_model::EndPlace::Bottom, ..Default::default() }, ..theme };
-        let song = slide(&lines(4), None);
-        let off = drawn_with_mark(&song, &low, None);
-        let (_, laid, _) = off.words[0];
-        let size = 0.8 * laid.size;
-        let floor = laid.bottom + 0.3 * laid.size + size;
-        let on = drawn_with_mark(&song, &low, Some(floor));
-        let mark = on.end_mark.expect("the bottom clears the words");
+        let (_, laid, _) = drawn_with_mark(&short, &theme, None).words[0];
+        let bottom = laid.bottom + 0.5 * laid.size + 0.8 * laid.size;
+        // Room to a hair, and none a hair less: the slide's own 3%, or the copyright line's top.
+        assert!(drawn_with_mark(&short, &theme, Some(bottom + 0.01)).end_mark.is_some());
+        assert!(drawn_with_mark(&short, &theme, Some(bottom - 0.01)).end_mark.is_none());
+        // Words that fill their box to the foot of the slide leave it no room, and stay as they are.
+        let mut full = slide("One\nTwo\nThree\nFour\nFive\nSix\nSeven\nEight", None);
+        full.objects[0].frame = Some(SlideRect { x: 60.0, y: 40.0, w: 1800.0, h: 1000.0 });
+        let (off, on) = (drawn_with_mark(&full, &theme, None), drawn_with_mark(&full, &theme, Some(FLOOR)));
+        assert!(on.end_mark.is_none(), "{:?} under {:?}", on.end_mark, on.words);
         assert_eq!(on.words, off.words);
-        assert!(mark.size == size && (mark.top + mark.size - floor).abs() < 0.01, "{mark:?}");
-        assert!(mark.top >= laid.bottom + 0.25 * laid.size, "{mark:?} over {laid:?}");
-    }
-
-    /// The song's slide with its words' box drawn close round the words as `theme` lays them
-    /// out: a box they fill, with no room to spare in it.
-    fn hugged(song: &Slide, theme: &Theme) -> Slide {
-        let (_, laid, _) = drawn_with_mark(song, theme, None).words[0];
-        let mut hugged = song.clone();
-        hugged.objects[0].frame =
-            Some(SlideRect { x: 80.0, y: laid.top - 0.25, w: 1760.0, h: laid.bottom - laid.top + 0.5 });
-        hugged
-    }
-
-    #[test]
-    fn words_with_room_to_spare_in_their_box_move_up_in_it_at_their_size() {
-        // Four lines, which keep their size, in the middle of a tall box: with the floor close
-        // under them the box is taken shorter, and they sit higher in it, no smaller.
-        for scaling in [Scaling::None, Scaling::TextDown] {
-            let theme = tall(scaling);
-            let song = slide(&lines(4), None);
-            let off = drawn_with_mark(&song, &theme, None);
-            let (_, laid, _) = off.words[0];
-            let floor = laid.bottom + 0.25 * laid.size + 0.8 * laid.size - 40.0;
-            let on = drawn_with_mark(&song, &theme, Some(floor));
-            let (mark, (_, moved, _)) = (on.end_mark.unwrap_or_else(|| panic!("{scaling:?}")), on.words[0]);
-            assert_eq!(moved.size, laid.size, "{scaling:?}: no smaller");
-            assert!(moved.top < laid.top && moved.top >= 60.0, "{scaling:?}: higher, inside the box: {moved:?}");
-            assert!((mark.size - 0.8 * laid.size).abs() < 0.01, "{scaling:?}: {mark:?}");
-            assert!(mark.top + mark.size <= floor + 0.01 && mark.top >= moved.bottom + 0.25 * moved.size - 0.01);
-            assert!(!on.overflow && take_end_mark_left_out().is_none());
-        }
-    }
-
-    #[test]
-    fn words_that_keep_their_size_get_a_smaller_mark_and_below_its_least_none() {
-        // Words that fill their box and can't be made smaller: a theme that keeps their size,
-        // one whose box grows round them, and words already at their least size.
-        let mut at_least = tall(Scaling::TextDown);
-        for template in &mut at_least.templates {
-            for look in &mut template.boxes {
-                look.min_size = look.size;
-            }
-        }
-        for (said, theme) in [
-            ("their size kept", tall(Scaling::None)),
-            ("the box grows round them", tall(Scaling::ContainerUpOrDown)),
-            ("at their least size", at_least),
-        ] {
-            let song = hugged(&slide(&lines(4), None), &theme);
-            let off = drawn_with_mark(&song, &theme, None);
-            let (_, laid, _) = off.words[0];
-            let quarter = 0.25 * laid.size;
-            // Room for the mark at 60% of the words' size, not at its own 80%: drawn at 60%,
-            // against the floor, a quarter line under the words, which stay as they are.
-            let floor = laid.bottom + quarter + 0.6 * laid.size;
-            let on = drawn_with_mark(&song, &theme, Some(floor));
-            let mark = on.end_mark.unwrap_or_else(|| panic!("{said}: a smaller mark"));
-            assert_eq!(on.words, off.words, "{said}: the words keep their size and place");
-            assert!((mark.size - 0.6 * laid.size).abs() < 0.01, "{said}: {mark:?}");
-            assert!((mark.top - (laid.bottom + quarter)).abs() < 0.01, "{said}: {mark:?}");
-            assert!(take_end_mark_left_out().is_none());
-            // Down to 40% of the words' size, to a hair; less room than that, and it is left
-            // out, and that is noted for the log.
-            let least = laid.bottom + quarter + 0.4 * laid.size;
-            let on = drawn_with_mark(&song, &theme, Some(least + 0.01));
-            assert!(on.end_mark.is_some_and(|mark| (mark.size - 0.4 * laid.size).abs() < 0.02), "{said}");
-            let on = drawn_with_mark(&song, &theme, Some(least - 0.01));
-            assert_eq!((on.end_mark, &on.words), (None, &off.words), "{said}");
-            assert_eq!(take_end_mark_left_out(), Some((song.id, MarkLeftOut::NoRoom)), "{said}: noted, of this slide");
-            assert_eq!(take_end_mark_left_out(), None, "{said}: noted once");
-            // Drawn again with room, before anyone asked: it has nothing to say any more.
-            drawn_with_mark(&song, &theme, Some(least - 0.01));
-            drawn_with_mark(&song, &theme, Some(FLOOR + 400.0));
-            assert_eq!(take_end_mark_left_out(), None, "{said}: it fits after all");
-            // A theme that asks for a mark of 40% keeps it at that where there is the room.
-            let small = Theme { end_look: sp_model::EndLook { size: 40, ..Default::default() }, ..theme.clone() };
-            let on = drawn_with_mark(&song, &small, Some(least + 0.01));
-            assert!(on.end_mark.is_some_and(|mark| (mark.size - 0.4 * laid.size).abs() < 0.01), "{said}");
-        }
-    }
-
-    #[test]
-    fn a_small_cut_is_found_where_a_large_one_would_spill() {
-        // Eight lines that fill a tall box, in a theme whose words may get only a little
-        // smaller: one step of 4%, and not two. That step gives the mark its room; a box cut
-        // by a quarter would need the words far smaller than they may be, and spill.
-        let song = slide(&lines(8), None);
-        let (_, before, _) = drawn_with_mark(&song, &tall(Scaling::TextDown), None).words[0];
-        let mut theme = tall(Scaling::TextDown);
-        for template in &mut theme.templates {
-            for look in &mut template.boxes {
-                look.min_size = before.size * 0.95;
-            }
-        }
-        let on = drawn_with_mark(&song, &theme, Some(FLOOR));
-        let (mark, (_, laid, _)) = (on.end_mark.expect("the mark"), on.words[0]);
-        assert!((laid.size - 0.96 * before.size).abs() < 0.01, "one step smaller: {} from {}", laid.size, before.size);
-        assert!((mark.size - 0.8 * laid.size).abs() < 0.01, "at its own size, not a smaller one: {mark:?}");
-        assert!(!on.overflow && mark.top + mark.size <= FLOOR + 0.01);
-        // Words with room to spare move up by just what is wanting, to a hair: no step of
-        // sixteenths is taken where less does.
-        let theme = tall(Scaling::None);
-        let short = slide(&lines(4), None);
-        let (_, before, _) = drawn_with_mark(&short, &theme, None).words[0];
-        for wanting in [3.0, 17.0, 41.0, 90.0] {
-            let floor = before.bottom + 0.25 * before.size + 0.8 * before.size - wanting;
-            let on = drawn_with_mark(&short, &theme, Some(floor));
-            let (mark, (_, laid, _)) = (on.end_mark.expect("the mark"), on.words[0]);
-            let moved = before.bottom - laid.bottom;
-            assert!(
-                laid.size == before.size && moved >= wanting - 0.01 && moved < wanting + 1.0,
-                "{wanting}: moved {moved}"
-            );
-            assert!((mark.size - 0.8 * laid.size).abs() < 0.01 && mark.top + mark.size <= floor + 0.01, "{mark:?}");
-        }
-    }
-
-    #[test]
-    fn how_the_words_make_room_is_worked_out_once_and_never_stale() {
-        let theme = tall(Scaling::TextDown);
-        let song = Slide { end_mark: Some(FLOOR), ..slide(&lines(8), None) };
-        let mut fonts = Fonts::new();
-        let draw = |fonts: &mut Fonts, slide: &Slide, theme: &Theme| {
-            let painted = draw_objects(&mut Scene::new(), fonts, Affine::IDENTITY, slide, theme, 0.0);
-            (painted.words, painted.end_mark)
-        };
-        // Drawn again, it comes to the same, with nothing fitted anew (no trial is left
-        // switched on, and the answer is the remembered one).
-        let first = draw(&mut fonts, &song, &theme);
-        let rooms = fonts.mark_rooms_kept();
-        assert_eq!(rooms, 1);
-        for _ in 0..3 {
-            assert_eq!(draw(&mut fonts, &song, &theme), first);
-        }
-        assert!(!fonts.trying && fonts.mark_rooms_kept() == rooms, "looked up, not worked out again");
-        // Another floor, another size of mark, other words, another look: each its own answer,
-        // the same as fonts that never drew anything give.
-        let fresh = |slide: &Slide, theme: &Theme| draw(&mut Fonts::new(), slide, theme);
-        let lower = Slide { end_mark: Some(OVER_THE_COPYRIGHT_LINE), ..song.clone() };
-        let big = Theme { end_look: sp_model::EndLook { size: 160, ..Default::default() }, ..theme.clone() };
-        let other = Slide { end_mark: Some(FLOOR), ..slide(&lines(10), None) };
-        let fixed = tall(Scaling::None);
-        for (slide, theme) in [(&lower, &theme), (&song, &big), (&other, &theme), (&song, &fixed), (&song, &theme)] {
-            assert_eq!(draw(&mut fonts, slide, theme), fresh(slide, theme));
-        }
-        assert_ne!(draw(&mut fonts, &lower, &theme), first, "a lower floor is another answer");
-        // Many themes and slides: the oldest answers are let go, and what is drawn is right.
-        for n in 5..40 {
-            let slide = Slide { end_mark: Some(FLOOR), ..slide(&lines(8 + n % 5), None) };
-            let mut theme = tall(Scaling::TextDown);
-            for template in &mut theme.templates {
-                for look in &mut template.boxes {
-                    look.rect.y += n as f32;
-                }
-            }
-            assert_eq!(draw(&mut fonts, &slide, &theme), fresh(&slide, &theme), "theme {n}");
-        }
-        assert!(fonts.mark_rooms_kept() <= 16);
-        assert_eq!(draw(&mut fonts, &song, &theme), first, "worked out again after it was let go");
-    }
-
-    /// How long drawing a steady last slide takes with the mark and without, the same slide
-    /// drawn again and again as behind a playing video. Run by hand, with the optimiser:
-    /// `cargo test --release -p sp-render --lib the_marks_cost -- --ignored --nocapture`.
-    #[test]
-    #[ignore = "a measurement, not a check: it prints times"]
-    fn the_marks_cost_on_a_steady_slide() {
-        let two = "Light rises over the quiet hills\nAnd the morning sings again\nEvery field is bright with rain\nEvery road is new";
-        let cases = [
-            ("8 lines, tall box", slide(&lines(8), None), tall(Scaling::TextDown)),
-            ("two languages, built-in", slide(two, Some(two)), Theme::builtin()),
-            ("8 lines, built-in (room as it is)", slide(&lines(8), None), Theme::builtin()),
-        ];
-        for (name, song, theme) in cases {
-            let mut fonts = Fonts::new();
-            let mut time = |floor: Option<f32>| {
-                let slide = Slide { end_mark: floor, ..song.clone() };
-                for _ in 0..50 {
-                    draw_objects(&mut Scene::new(), &mut fonts, Affine::IDENTITY, &slide, &theme, 0.0);
-                }
-                let started = std::time::Instant::now();
-                for _ in 0..2000 {
-                    draw_objects(&mut Scene::new(), &mut fonts, Affine::IDENTITY, &slide, &theme, 0.0);
-                }
-                started.elapsed().as_secs_f64() * 1000.0 / 2000.0
-            };
-            let (without, with) = (time(None), time(Some(OVER_THE_COPYRIGHT_LINE)));
-            println!("{name}: {without:.3} ms without the mark, {with:.3} ms with it");
-        }
-    }
-
-    #[test]
-    fn the_built_in_theme_draws_every_last_slide_as_it_did() {
-        let theme = Theme::builtin();
-        for n in [2, 4, 6, 7, 8, 9, 10, 12] {
-            for floor in [FLOOR, OVER_THE_COPYRIGHT_LINE] {
-                let song = slide(&lines(n), None);
-                let (off, on) = (drawn_with_mark(&song, &theme, None), drawn_with_mark(&song, &theme, Some(floor)));
-                assert_eq!(on.words, off.words, "{n} lines: the words' size and place");
-                let (mark, (_, laid, _)) = (on.end_mark.unwrap_or_else(|| panic!("{n} lines")), on.words[0]);
-                assert!((mark.size - 0.8 * laid.size).abs() < 0.01, "{n} lines: {mark:?}");
-                assert!((mark.top - (laid.bottom + 0.5 * laid.size)).abs() < 0.01, "{n} lines: {mark:?}");
-            }
-        }
     }
 
     /// The built-in theme with a look of its own for the end of a song's mark.
@@ -3227,18 +2280,19 @@ mod tests {
         let bottom = drawn_with_mark(&song, &low, Some(FLOOR));
         assert_eq!(under.words, bottom.words, "the words keep their place");
         assert_eq!(under.end_mark.map(|mark| mark.centre), bottom.end_mark.map(|mark| mark.centre));
-        // One rule for both places: with too little room under the words even for a quarter
-        // line's gap, the words are made a little smaller, and the mark never lies over them.
+        // The no-room rule is one rule: where the mark wouldn't fit under the words it isn't
+        // drawn at the bottom either, so it never lies over them.
         let [(_, laid, _)] = under.words[..] else { panic!("one box of words") };
-        let tight = laid.bottom + 0.25 * laid.size + 0.8 * laid.size - 30.0;
+        let needed = laid.bottom + 0.5 * laid.size + 0.8 * laid.size;
         for theme in [&Theme::builtin(), &low] {
-            let on = drawn_with_mark(&song, theme, Some(tight));
-            let (mark, (_, smaller, _)) = (on.end_mark.expect("room made"), on.words[0]);
-            // (Two lines in a box with room to spare: they move up in it, at their size.)
-            assert!(smaller.size <= laid.size && smaller.bottom < laid.bottom, "{smaller:?} from {laid:?}");
-            assert!((mark.size - 0.8 * smaller.size).abs() < 0.01, "{mark:?}");
-            assert!(mark.top + mark.size <= tight + 0.01 && mark.top >= smaller.bottom + 0.25 * smaller.size - 0.01);
+            assert!(drawn_with_mark(&song, theme, Some(needed + 0.01)).end_mark.is_some());
+            assert!(drawn_with_mark(&song, theme, Some(needed - 0.01)).end_mark.is_none());
         }
+        // A bigger mark needs more room, a smaller one less.
+        let big = themed(sp_model::EndLook { size: 160, ..usual });
+        let small = themed(sp_model::EndLook { size: 40, ..usual });
+        assert!(drawn_with_mark(&song, &big, Some(needed + 0.01)).end_mark.is_none());
+        assert!(drawn_with_mark(&song, &small, Some(needed - 0.01)).end_mark.is_some());
     }
 
     #[test]
@@ -3274,500 +2328,6 @@ mod tests {
             build_scene(&mut Fonts::new(), Some(&Slide { end_mark: Some(FLOOR), ..song.clone() }), &theme, 1920, 1080);
         let runs = |built: &Built| built.scene.encoding().resources.patches.len();
         assert!(runs(&marked) > runs(&plain), "{} and {}", runs(&marked), runs(&plain));
-    }
-
-    /// The usual look for the end of a song's mark, under the last words only.
-    fn last_words_only() -> sp_model::EndLook {
-        sp_model::EndLook { under: sp_model::EndUnder::LastWords, ..Default::default() }
-    }
-
-    /// What a scene draws, to compare two scenes: its paths and draw data, and its glyphs.
-    fn drawn_scene(slide: &Slide, theme: &Theme) -> (Vec<u32>, Vec<u32>, String) {
-        let built = build_scene(&mut Fonts::new(), Some(slide), theme, 1920, 1080);
-        let encoding = built.scene.encoding();
-        (encoding.path_data.clone(), encoding.draw_data.clone(), format!("{:?}", encoding.resources.glyphs))
-    }
-
-    /// The built-in theme with its two languages' boxes where `main` and `translation` say, the
-    /// words fitted as `scaling` says and placed in their box as `valign` says.
-    fn two_boxes(main: SlideRect, translation: SlideRect, scaling: Scaling, valign: VAlign) -> Theme {
-        let mut theme = Theme::builtin();
-        for template in &mut theme.templates {
-            for look in &mut template.boxes {
-                if look.role == Role::primary() {
-                    look.rect = main;
-                } else if look.role == Role::translation() {
-                    look.rect = translation;
-                } else {
-                    continue;
-                }
-                look.scaling = scaling;
-                look.valign = valign;
-            }
-        }
-        theme
-    }
-
-    /// The main language's box right over the translation's, with no room between them.
-    fn stacked_close(scaling: Scaling) -> Theme {
-        two_boxes(
-            SlideRect { x: 120.0, y: 170.0, w: 1680.0, h: 400.0 },
-            SlideRect { x: 120.0, y: 575.0, w: 1680.0, h: 400.0 },
-            scaling,
-            VAlign::Top,
-        )
-    }
-
-    /// The main language at the left, the translation at the right.
-    fn side_by_side() -> Theme {
-        two_boxes(
-            SlideRect { x: 60.0, y: 140.0, w: 870.0, h: 760.0 },
-            SlideRect { x: 990.0, y: 140.0, w: 870.0, h: 760.0 },
-            Scaling::TextDown,
-            VAlign::Middle,
-        )
-    }
-
-    /// Where a drawn mark lies, in the look of the words of the object at `at` on `slide`:
-    /// left, top, right and bottom.
-    fn mark_rect(slide: &Slide, theme: &Theme, at: usize, mark: &EndMark) -> (f32, f32, f32, f32) {
-        let template = theme.template_for(slide).expect("a template");
-        let object = &slide.objects[at];
-        let ObjectKind::Text { style, .. } = &object.kind else { panic!("words") };
-        let look = template.text_style(object.role.as_ref(), style).expect("a look");
-        let half = end_mark_width(&mut Fonts::new(), &look, mark.size, theme.end_look.mark) / 2.0;
-        (mark.centre - half, mark.top, mark.centre + half, mark.top + mark.size)
-    }
-
-    #[test]
-    fn a_slide_in_one_language_is_drawn_the_same_under_each_language_and_the_last_words() {
-        // The last words only is the mark as it always was (one mark, under the lowest words):
-        // a slide with no translation draws exactly that under each language's too, its words,
-        // its mark and every part of the scene, whatever the theme, floor, place and size.
-        let usual = sp_model::EndLook::default();
-        let empty_translation = slide(&lines(3), Some("   "));
-        for theme in [Theme::builtin(), tall(Scaling::TextDown), tall(Scaling::None), stacked_close(Scaling::TextDown)]
-        {
-            for song in
-                [slide("One\nTwo", None), slide(&lines(8), None), slide(&lines(12), None), empty_translation.clone()]
-            {
-                for floor in [FLOOR, OVER_THE_COPYRIGHT_LINE, 700.0] {
-                    for place in [sp_model::EndPlace::Under, sp_model::EndPlace::Bottom] {
-                        for size in [40, 80, 160] {
-                            let look = sp_model::EndLook { size, place, ..usual };
-                            let each = Theme { end_look: look, ..theme.clone() };
-                            let last = Theme {
-                                end_look: sp_model::EndLook { under: sp_model::EndUnder::LastWords, ..look },
-                                ..theme.clone()
-                            };
-                            let said = format!("{look:?} at {floor}");
-                            let (a, b) = (
-                                drawn_with_mark(&song, &each, Some(floor)),
-                                drawn_with_mark(&song, &last, Some(floor)),
-                            );
-                            assert_eq!(
-                                (&a.words, a.end_mark, &a.end_marks),
-                                (&b.words, b.end_mark, &b.end_marks),
-                                "{said}"
-                            );
-                            assert!(a.end_marks.len() <= 1, "{said}: one mark");
-                            let marked = Slide { end_mark: Some(floor), ..song.clone() };
-                            assert!(drawn_scene(&marked, &each) == drawn_scene(&marked, &last), "{said}: the scene");
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn each_language_gets_a_mark_under_its_words_in_their_look_and_size() {
-        // The built-in theme: the main language over the translation, with room under each.
-        let theme = Theme::builtin();
-        let song = slide("One\nTwo", Some("Uno\nDos"));
-        let off = drawn_with_mark(&song, &theme, None);
-        let on = drawn_with_mark(&song, &theme, Some(FLOOR));
-        assert_eq!(on.words, off.words, "the words keep their size and place");
-        assert!(!on.overflow);
-        let [(lower_at, lower), (upper_at, upper)] = on.end_marks[..] else { panic!("two marks: {:?}", on.end_marks) };
-        assert_eq!((lower_at, upper_at), (1, 0), "the translation's (the lowest words') first");
-        assert_eq!(on.end_mark, Some(lower), "the one under the lowest words");
-        let laid = |at: usize| on.words.iter().find(|(have, _, _)| *have == at).expect("its words").1;
-        let template = theme.template_for(&song).expect("a template");
-        for (at, mark) in [(lower_at, lower), (upper_at, upper)] {
-            let words = laid(at);
-            // At 80% of its own words' size, half a line of them under their last line, centred
-            // on their box.
-            assert!((mark.size - 0.8 * words.size).abs() < 0.01, "{at}: {mark:?} under {words:?}");
-            assert!((mark.top - (words.bottom + 0.5 * words.size)).abs() < 0.01, "{at}: {mark:?} under {words:?}");
-            assert_eq!(mark.centre, words.centre);
-            // In its own words' look: the main language's white, the translation's warm grey.
-            let object = &song.objects[at];
-            let ObjectKind::Text { style, .. } = &object.kind else { panic!("words") };
-            let look = template.text_style(object.role.as_ref(), style).expect("a look");
-            assert_eq!(end_mark_style(&look, mark.size, None).fill, look.fill);
-        }
-        assert!(laid(0).size > laid(1).size, "two sizes of words, two sizes of mark");
-        let fills: Vec<Rgba> = [0, 1]
-            .map(|at| {
-                let object = &song.objects[at];
-                let ObjectKind::Text { style, .. } = &object.kind else { panic!("words") };
-                template.text_style(object.role.as_ref(), style).expect("a look").fill
-            })
-            .to_vec();
-        assert_eq!(fills, [Rgba::WHITE, Rgba::rgb(210, 206, 198)]);
-        // The upper mark lies between the two languages, touching neither.
-        let (_, top, _, bottom) = mark_rect(&song, &theme, 0, &upper);
-        assert!(top >= laid(0).bottom + 0.25 * laid(0).size && bottom < laid(1).top, "{upper:?} between");
-        // A colour of its own: both marks take it, in their own words' face and size.
-        let yellow = Rgba::rgb(0xff, 0xc4, 0x00);
-        let coloured = Theme { end_look: sp_model::EndLook { colour: Some(yellow), ..Default::default() }, ..theme };
-        let painted = drawn_with_mark(&song, &coloured, Some(FLOOR));
-        assert_eq!(painted.end_marks, on.end_marks, "the same marks in the same places");
-        assert!(take_end_mark_left_out().is_none());
-    }
-
-    #[test]
-    fn the_last_words_only_and_the_bottom_of_the_screen_have_one_mark_as_it_always_was() {
-        let song = slide("One\nTwo", Some("Uno\nDos"));
-        let largest_and_lowest = |painted: &Painted| {
-            let largest =
-                painted.words.iter().map(|(_, laid, _)| *laid).reduce(|a, b| if b.size > a.size { b } else { a });
-            let lowest =
-                painted.words.iter().map(|(_, laid, _)| *laid).reduce(|a, b| if b.bottom >= a.bottom { b } else { a });
-            (largest.expect("words"), lowest.expect("words"))
-        };
-        // Under the last words only: one mark, at 80% of the largest words, under the lowest.
-        let last = Theme { end_look: last_words_only(), ..Theme::builtin() };
-        let on = drawn_with_mark(&song, &last, Some(FLOOR));
-        let (largest, lowest) = largest_and_lowest(&on);
-        let [(at, mark)] = on.end_marks[..] else { panic!("one mark: {:?}", on.end_marks) };
-        assert_eq!((at, on.end_mark), (0, Some(mark)), "the main language's look, the largest");
-        assert!(
-            (mark.size - 0.8 * largest.size).abs() < 0.01
-                && (mark.top - (lowest.bottom + 0.5 * largest.size)).abs() < 0.01
-        );
-        assert_eq!(mark.centre, lowest.centre);
-        // At the bottom of the screen: one mark, whichever "under", the largest words' look.
-        for under in [sp_model::EndUnder::EachLanguage, sp_model::EndUnder::LastWords] {
-            let look = sp_model::EndLook { place: sp_model::EndPlace::Bottom, under, ..Default::default() };
-            let low = Theme { end_look: look, ..Theme::builtin() };
-            let on = drawn_with_mark(&song, &low, Some(FLOOR));
-            let [(at, mark)] = on.end_marks[..] else { panic!("{under:?}: one mark: {:?}", on.end_marks) };
-            assert_eq!(at, 0, "{under:?}");
-            assert!((mark.top + mark.size - FLOOR).abs() < 0.01, "{under:?}: {mark:?}");
-        }
-    }
-
-    #[test]
-    fn stacked_close_the_upper_words_make_room_for_their_mark_and_the_lower_never_move() {
-        // Four lines of the main language fill their box, which the translation's box is right
-        // under: no room between them for the main language's mark as things are.
-        let song = slide(&lines(4), Some("Uno\nDos"));
-        let theme = stacked_close(Scaling::TextDown);
-        let off = drawn_with_mark(&song, &theme, None);
-        let (upper_off, lower_off) = (off.words[0].1, off.words[1].1);
-        let wanted = upper_off.bottom + 0.25 * upper_off.size + 0.8 * upper_off.size;
-        assert!(wanted > lower_off.top - 0.25 * upper_off.size, "no room as things are: {upper_off:?} {lower_off:?}");
-        let on = drawn_with_mark(&song, &theme, Some(FLOOR));
-        let (upper, lower) = (on.words[0].1, on.words[1].1);
-        assert_eq!(lower, lower_off, "the translation never moves or shrinks for the mark over it");
-        // The main language's words come out smaller, inside their box, and leave room: by
-        // about a fifth, for the 1.3 lines of theirs the mark and its two gaps take.
-        assert!(upper.size < upper_off.size && upper.size > 0.7 * upper_off.size, "{upper:?} from {upper_off:?}");
-        assert!(upper.top >= 170.0 - 0.01 && upper.bottom <= upper_off.bottom && !on.overflow, "{upper:?}");
-        let [(1, low_mark), (0, high_mark)] = on.end_marks[..] else { panic!("two marks: {:?}", on.end_marks) };
-        assert!((high_mark.size - 0.8 * upper.size).abs() < 0.01, "at its own size: {high_mark:?}");
-        let (_, top, _, bottom) = mark_rect(&song, &theme, 0, &high_mark);
-        assert!(top >= upper.bottom + 0.25 * upper.size - 0.01, "{high_mark:?} under {upper:?}");
-        assert!(bottom <= lower.top - 0.25 * upper.size + 0.01, "{high_mark:?} over {lower:?}");
-        assert!((low_mark.top - (lower.bottom + 0.5 * lower.size)).abs() < 0.01, "{low_mark:?} under {lower:?}");
-        assert!(take_end_mark_left_out().is_none());
-        // Words that keep their size, in a box drawn close round them, with the translation's
-        // first line `gap` lines of them under their last: the mark between is drawn smaller,
-        // down to 40% of their size, against its floor a quarter line over the translation; with
-        // less room it is left out, and that is noted. The translation and its mark are as they
-        // were, and no words move.
-        let song = slide("One\nTwo", Some("Uno\nDos"));
-        let kept = stacked_close(Scaling::None);
-        let off = drawn_with_mark(&song, &kept, None);
-        let (main, translation) = (off.words[0].1, off.words[1].1);
-        let below_its_box = translation.top - 575.0;
-        for (gap, room) in [(1.1, Some(0.6)), (0.8, None)] {
-            let mut close = kept.clone();
-            for template in &mut close.templates {
-                for look in &mut template.boxes {
-                    if look.role == Role::primary() {
-                        look.rect = SlideRect { y: main.top, h: main.bottom - main.top + 0.5, ..look.rect };
-                    } else if look.role == Role::translation() {
-                        look.rect.y = main.bottom + gap * main.size - below_its_box;
-                    }
-                }
-            }
-            let song = Slide { id: sp_model::Uuid::new_v4(), ..song.clone() };
-            let off = drawn_with_mark(&song, &close, None);
-            let on = drawn_with_mark(&song, &close, Some(FLOOR));
-            let (upper, lower) = (on.words[0].1, on.words[1].1);
-            assert_eq!(on.words, off.words, "{gap}: no words move");
-            assert!((lower.top - (upper.bottom + gap * upper.size)).abs() < 0.01, "{gap}: {upper:?} {lower:?}");
-            assert_eq!(on.end_marks[0].0, 1, "{gap}: the translation's mark");
-            assert!((on.end_marks[0].1.top - (lower.bottom + 0.5 * lower.size)).abs() < 0.01, "{gap}");
-            match (room, &on.end_marks[1..]) {
-                (Some(room), [(0, mark)]) => {
-                    assert!((mark.size - room * upper.size).abs() < 0.01, "{gap}: {mark:?}");
-                    assert!((mark.top - (upper.bottom + 0.25 * upper.size)).abs() < 0.01, "{gap}: {mark:?}");
-                    let (_, _, _, bottom) = mark_rect(&song, &close, 0, mark);
-                    assert!(bottom <= lower.top - 0.25 * upper.size + 0.01, "{gap}: {mark:?}");
-                    assert!(take_end_mark_left_out().is_none(), "{gap}");
-                }
-                (None, []) => {
-                    assert_eq!(
-                        take_end_mark_left_out(),
-                        Some((song.id, MarkLeftOut::NoRoom)),
-                        "{gap}: noted, of this slide"
-                    );
-                }
-                (_, marks) => panic!("{gap}: {marks:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn side_by_side_each_column_has_its_mark_under_it_against_the_slides_floor() {
-        // Two lines of the main language at the left, six of the translation at the right: the
-        // short column's mark is under its own words, not held up by the long column beside it.
-        let song = slide("One\nTwo", Some(&lines(6)));
-        let theme = side_by_side();
-        let off = drawn_with_mark(&song, &theme, None);
-        let on = drawn_with_mark(&song, &theme, Some(FLOOR));
-        assert_eq!(on.words, off.words);
-        let (left, right) = (on.words[0].1, on.words[1].1);
-        assert!(left.bottom < right.bottom && left.right < right.left, "{left:?} beside {right:?}");
-        let [(1, right_mark), (0, left_mark)] = on.end_marks[..] else { panic!("two marks: {:?}", on.end_marks) };
-        for (at, mark, words) in [(0, left_mark, left), (1, right_mark, right)] {
-            assert_eq!(mark.centre, words.centre, "{at}: under its own column");
-            assert!((mark.size - 0.8 * words.size).abs() < 0.01, "{at}: {mark:?}");
-            assert!((mark.top - (words.bottom + 0.5 * words.size)).abs() < 0.01, "{at}: {mark:?} under {words:?}");
-        }
-        // Neither lies over the other column's words.
-        let (from, _, to, _) = mark_rect(&song, &theme, 0, &left_mark);
-        assert!(to < right.left && from > 60.0, "{left_mark:?} beside {right:?}");
-        let (from, _, _, _) = mark_rect(&song, &theme, 1, &right_mark);
-        assert!(from > left.right, "{right_mark:?}");
-    }
-
-    #[test]
-    fn words_with_the_other_languages_beside_them_and_reaching_lower_get_no_mark_over_those() {
-        // Both boxes across the slide: the main language's two lines at its top, the
-        // translation's eight down the middle of its own, beside them and reaching lower. A mark
-        // under the main language would lie over the translation: it is left out, and noted.
-        let theme = two_boxes(
-            SlideRect { x: 120.0, y: 200.0, w: 1680.0, h: 700.0 },
-            SlideRect { x: 120.0, y: 100.0, w: 1680.0, h: 860.0 },
-            Scaling::TextDown,
-            VAlign::Top,
-        );
-        let mut theme = theme;
-        for template in &mut theme.templates {
-            for look in &mut template.boxes {
-                if look.role == Role::translation() {
-                    look.valign = VAlign::Middle;
-                }
-            }
-        }
-        let song = slide("One\nTwo", Some(&lines(8)));
-        let off = drawn_with_mark(&song, &theme, None);
-        let (main, translation) = (off.words[0].1, off.words[1].1);
-        assert!(translation.top < main.bottom && translation.bottom > main.bottom, "{main:?} {translation:?}");
-        let on = drawn_with_mark(&song, &theme, Some(FLOOR));
-        assert_eq!(on.words, off.words, "nothing moves");
-        assert_eq!(on.end_marks.iter().map(|(at, _)| *at).collect::<Vec<_>>(), [1], "the translation's only");
-        assert_eq!(take_end_mark_left_out(), Some((song.id, MarkLeftOut::OverTheOtherLanguage)), "on purpose");
-    }
-
-    #[test]
-    fn no_mark_lies_over_words_past_its_floor_and_words_never_grow_or_move_down() {
-        let layouts = [
-            ("built-in", Theme::builtin()),
-            ("stacked close", stacked_close(Scaling::TextDown)),
-            ("stacked close, kept size", stacked_close(Scaling::None)),
-            ("side by side", side_by_side()),
-            ("tall over built-in translation", tall(Scaling::TextDown)),
-        ];
-        let usual = sp_model::EndLook::default();
-        for (name, theme) in layouts {
-            for (main_lines, translation_lines) in [(2, 2), (4, 2), (6, 4), (8, 3), (2, 8)] {
-                let song = slide(&lines(main_lines), Some(&lines(translation_lines)));
-                let off = drawn_with_mark(&song, &theme, None);
-                for floor in [FLOOR, OVER_THE_COPYRIGHT_LINE] {
-                    for mark in [sp_model::EndMark::Star, sp_model::EndMark::Square] {
-                        for size in [40, 80, 160] {
-                            let look = sp_model::EndLook { mark, size, ..usual };
-                            let themed = Theme { end_look: look, ..theme.clone() };
-                            let said =
-                                format!("{name}, {main_lines}+{translation_lines} lines, floor {floor}, {look:?}");
-                            let on = drawn_with_mark(&song, &themed, Some(floor));
-                            assert!(!on.overflow || off.overflow, "{said}: nothing new spills");
-                            for ((at, now, _), (_, was, _)) in on.words.iter().zip(&off.words) {
-                                assert!(now.size <= was.size + 0.01 && now.bottom <= was.bottom + 0.01, "{said}: {at}");
-                            }
-                            for (at, drawn) in &on.end_marks {
-                                let (left, top, right, bottom) = mark_rect(&song, &themed, *at, drawn);
-                                assert!(bottom <= floor + 0.01, "{said}: {drawn:?} passes the floor");
-                                for (other, words, _) in &on.words {
-                                    let clear = right <= words.left
-                                        || left >= words.right
-                                        || bottom <= words.top
-                                        || top >= words.bottom;
-                                    assert!(
-                                        clear,
-                                        "{said}: the mark of {at} {drawn:?} over the words of {other} {words:?}"
-                                    );
-                                }
-                            }
-                            let _ = take_end_mark_left_out();
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn where_the_marks_go_is_worked_out_once_and_never_stale() {
-        let theme = stacked_close(Scaling::TextDown);
-        let song = Slide { end_mark: Some(FLOOR), ..slide(&lines(4), Some("Uno\nDos")) };
-        let mut fonts = Fonts::new();
-        let draw = |fonts: &mut Fonts, slide: &Slide, theme: &Theme| {
-            let painted = draw_objects(&mut Scene::new(), fonts, Affine::IDENTITY, slide, theme, 0.0);
-            (painted.words, painted.end_marks)
-        };
-        let first = draw(&mut fonts, &song, &theme);
-        assert_eq!((first.1.len(), fonts.mark_rooms_kept()), (2, 1));
-        for _ in 0..3 {
-            assert_eq!(draw(&mut fonts, &song, &theme), first);
-        }
-        assert!(!fonts.trying && fonts.mark_rooms_kept() == 1, "looked up, not worked out again");
-        // The mark's colour moves nothing: the same plan serves it.
-        let yellow = Rgba::rgb(0xff, 0xc4, 0x00);
-        let coloured =
-            Theme { end_look: sp_model::EndLook { colour: Some(yellow), ..Default::default() }, ..theme.clone() };
-        assert_eq!(draw(&mut fonts, &song, &coloured), first);
-        assert_eq!(fonts.mark_rooms_kept(), 1);
-        // The setting, another mark, another place, a lower translation (another floor for the
-        // mark over it), other words: each its own answer, the same as new fonts give.
-        let fresh = |slide: &Slide, theme: &Theme| draw(&mut Fonts::new(), slide, theme);
-        let last = Theme { end_look: last_words_only(), ..theme.clone() };
-        let squares = Theme {
-            end_look: sp_model::EndLook { mark: sp_model::EndMark::Square, ..Default::default() },
-            ..theme.clone()
-        };
-        let bottom = Theme {
-            end_look: sp_model::EndLook { place: sp_model::EndPlace::Bottom, ..Default::default() },
-            ..theme.clone()
-        };
-        let mut lower = theme.clone();
-        for template in &mut lower.templates {
-            for look in &mut template.boxes {
-                if look.role == Role::translation() {
-                    look.rect.y += 30.0;
-                }
-            }
-        }
-        let other = Slide { end_mark: Some(FLOOR), ..slide(&lines(5), Some("Uno\nDos")) };
-        for (slide, theme) in
-            [(&song, &last), (&song, &squares), (&song, &bottom), (&song, &lower), (&other, &theme), (&song, &theme)]
-        {
-            assert_eq!(draw(&mut fonts, slide, theme), fresh(slide, theme));
-        }
-        assert_ne!(draw(&mut fonts, &song, &last).1, first.1, "the last words only is another answer");
-        // Two slides alike but for which language a box holds (a template with no box for the
-        // translation draws it in the main language's look): each its own answer.
-        let mut one = theme.clone();
-        for template in &mut one.templates {
-            template.boxes.retain(|look| look.role != Role::translation());
-        }
-        let mut two_languages = song.clone();
-        for (object, y) in two_languages.objects.iter_mut().zip([170.0, 600.0]) {
-            object.frame = Some(SlideRect { x: 120.0, y, w: 1680.0, h: 400.0 });
-        }
-        let mut one_language = two_languages.clone();
-        one_language.objects[1].role = Some(Role::primary());
-        let (two, single) = (draw(&mut fonts, &two_languages, &one), draw(&mut fonts, &one_language, &one));
-        assert_eq!((two.1.len(), single.1.len()), (2, 1), "{two:?} {single:?}");
-        assert_eq!(single, fresh(&one_language, &one));
-        assert_ne!(draw(&mut fonts, &song, &lower).0[0], first.0[0], "a lower translation: less room made");
-    }
-
-    /// The built-in theme with its main language's box in the translation's look (64 high,
-    /// warm grey), at the box 120, 560, 1680 by 450, its words at its bottom.
-    fn low_translation_look() -> Theme {
-        let mut theme = Theme::builtin();
-        let look = theme.templates[0].style_for(&Role::translation()).cloned().expect("the translation's look");
-        for template in &mut theme.templates {
-            for main in template.boxes.iter_mut().filter(|style| style.role == Role::primary()) {
-                *main = BoxStyle {
-                    role: Role::primary(),
-                    rect: SlideRect { x: 120.0, y: 560.0, w: 1680.0, h: 450.0 },
-                    valign: VAlign::Bottom,
-                    ..look.clone()
-                };
-            }
-        }
-        theme
-    }
-
-    #[test]
-    fn words_that_make_room_for_the_mark_always_get_it() {
-        // At 40%, whether the mark fitted and where it went were worked out by sums that round
-        // apart: the words moved up to make room for it, and then no mark was drawn (and it was
-        // logged as left out). Two lines at the foot of their box, the floor close under them.
-        let forty = sp_model::EndLook { size: 40, ..Default::default() };
-        let theme = Theme { end_look: forty, ..low_translation_look() };
-        let song = slide("Uno\nDos", None);
-        let (_, before, _) = drawn_with_mark(&song, &theme, None).words[0];
-        assert!((before.bottom - 1010.0).abs() < 0.5, "{before:?}");
-        for floor in [1047.6, 1020.0] {
-            let on = drawn_with_mark(&song, &theme, Some(floor));
-            let (_, laid, _) = on.words[0];
-            assert!(laid.bottom < before.bottom, "{floor}: the words make room: {laid:?}");
-            let mark = on.end_mark.unwrap_or_else(|| panic!("{floor}: the words moved up and no mark: {laid:?}"));
-            assert!((mark.size - 0.4 * laid.size).abs() < 0.01 && mark.top + mark.size <= floor + 0.01, "{mark:?}");
-            assert_eq!(take_end_mark_left_out(), None, "{floor}");
-        }
-        // The same over many floors and sizes, in one language and two: words that move for a
-        // mark, or come out smaller, always have it.
-        let mut cases: Vec<(Slide, Theme, f32)> = Vec::new();
-        for step in 0..48 {
-            let floor = 1000.0 + step as f32 * 1.03;
-            cases.push((song.clone(), low_translation_look(), floor));
-            cases.push((slide(&lines(8), Some(&lines(3))), tall(Scaling::TextDown), floor));
-            // The translation a little lower each time under a main language's full box: the
-            // floor of the mark between the two moves by as much.
-            let mut lower = stacked_close(Scaling::TextDown);
-            for template in &mut lower.templates {
-                for look in template.boxes.iter_mut().filter(|style| style.role == Role::translation()) {
-                    look.rect.y += step as f32 * 1.03;
-                }
-            }
-            cases.push((slide(&lines(4), Some("Uno\nDos")), lower, FLOOR));
-        }
-        for (song, theme, floor) in cases {
-            let off = drawn_with_mark(&song, &theme, None);
-            for size in [40, 50, 80] {
-                let themed = Theme { end_look: sp_model::EndLook { size, ..Default::default() }, ..theme.clone() };
-                let on = drawn_with_mark(&song, &themed, Some(floor));
-                for ((at, now, _), (_, was, _)) in on.words.iter().zip(&off.words) {
-                    if now == was {
-                        continue;
-                    }
-                    let theirs =
-                        on.end_marks.iter().any(|(under, _)| main_words(&song, *under) == main_words(&song, *at));
-                    assert!(theirs, "{size}% at {floor}: the words of {at} moved ({was:?} to {now:?}) and got no mark");
-                }
-                let _ = take_end_mark_left_out();
-            }
-        }
     }
 
     #[test]

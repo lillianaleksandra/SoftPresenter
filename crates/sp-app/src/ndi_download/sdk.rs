@@ -64,20 +64,8 @@ pub enum Problem {
     TooLarge,
     /// A file couldn't be written on this computer.
     Disk(String),
-    /// A file couldn't be written because the disk is full.
-    DiskFull,
-    /// NDI's server couldn't be reached: this computer isn't online.
-    Offline,
-    /// The secure connection was refused for its certificate, as on a network that looks into
-    /// secure connections with a certificate of its own.
-    Blocked,
-    /// NDI's server answered, but not with the download (or it took too long, or broke off);
-    /// the words are for the log.
+    /// The download couldn't be made; the words say why, plainly.
     Network(String),
-    /// The download isn't signed by NDI. The words are for the log.
-    Unsigned(String),
-    /// NDI's own installer ended before it had installed NDI.
-    Closed,
     /// The operator stopped it.
     Cancelled,
 }
@@ -90,21 +78,9 @@ impl std::fmt::Display for Problem {
             Problem::NoRuntime(processor) => write!(f, "no runtime for {processor}"),
             Problem::TooLarge => write!(f, "larger than NDI's SDK should be"),
             Problem::Disk(why) => write!(f, "could not be saved: {why}"),
-            Problem::DiskFull => write!(f, "could not be saved: the disk is full"),
-            Problem::Offline => write!(f, "could not be downloaded: NDI's server couldn't be reached"),
-            Problem::Blocked => write!(f, "could not be downloaded: the secure connection's certificate was refused"),
             Problem::Network(why) => write!(f, "could not be downloaded: {why}"),
-            Problem::Unsigned(why) => write!(f, "not signed by NDI: {why}"),
-            Problem::Closed => write!(f, "NDI's installer ended before it finished"),
             Problem::Cancelled => write!(f, "cancelled"),
         }
-    }
-}
-
-impl Problem {
-    /// Why a file couldn't be written: a full disk is said as one.
-    pub fn disk(e: io::Error) -> Problem {
-        if e.kind() == io::ErrorKind::StorageFull { Problem::DiskFull } else { Problem::Disk(e.to_string()) }
     }
 }
 
@@ -120,14 +96,6 @@ pub struct Contents {
     runtime_size: u64,
     /// The runtime's version, from its file's name ("6.3.2").
     pub version: String,
-}
-
-impl Contents {
-    /// Testing aid: contents with this licence and nothing to install, for a picture of the
-    /// Licence step (`NdiDownload::demo`).
-    pub fn sample(licence: String) -> Contents {
-        Contents { licence, notices: None, runtime: String::new(), runtime_size: 0, version: "6.1.1".to_owned() }
-    }
 }
 
 /// Reads NDI's download through and finds NDI's licence and the runtime for `processor`
@@ -205,7 +173,7 @@ pub fn install(
     cancel: &AtomicBool,
 ) -> Result<(), Problem> {
     let machine = machine(processor).ok_or_else(|| Problem::NoRuntime(processor.to_owned()))?;
-    let disk = Problem::disk;
+    let disk = |e: io::Error| Problem::Disk(e.to_string());
     std::fs::create_dir_all(into).map_err(disk)?;
     let part = into.join(format!(".{RUNTIME_FILE}.part"));
     let _ = std::fs::remove_file(&part);
@@ -260,7 +228,7 @@ pub fn install(
 
 /// Writes a file whole under its name in `folder`: into a hidden new file first, then renamed.
 pub fn write_whole(folder: &Path, name: &str, bytes: &[u8]) -> Result<(), Problem> {
-    let disk = Problem::disk;
+    let disk = |e: io::Error| Problem::Disk(e.to_string());
     let part = folder.join(format!(".{name}.part"));
     let _ = std::fs::remove_file(&part);
     let written = std::fs::OpenOptions::new()
@@ -533,11 +501,7 @@ fn each_entry(tar: &mut dyn Read, visit: &mut Visit<'_>) -> Result<(), Problem> 
             Some(size) => size,
             None => number(&header[124..136])?,
         };
-        // (A size so large its padding can't be worked out is no entry of NDI's.)
-        let padding = size
-            .checked_next_multiple_of(512)
-            .map(|padded| padded - size)
-            .ok_or_else(|| Problem::Damaged("a tar entry's size is beyond any file".to_owned()))?;
+        let padding = size.next_multiple_of(512) - size;
         let flag = header[156];
         match flag {
             b'L' => {
@@ -855,25 +819,6 @@ mod tests {
 
     fn read_bytes(name: &str, bytes: &[u8], processor: &str) -> Result<Contents, Problem> {
         read(&saved(name, bytes), processor, &AtomicBool::new(false))
-    }
-
-    #[test]
-    fn an_entry_whose_size_is_near_the_largest_number_is_refused_not_added_up() {
-        // A header in GNU's binary form saying the entry is 2^64 - 1 bytes long.
-        let mut header = [0u8; 512];
-        header[..4].copy_from_slice(b"huge");
-        header[100..108].copy_from_slice(b"0000644\0");
-        header[124] = 0x80;
-        header[128..136].copy_from_slice(&u64::MAX.to_be_bytes());
-        header[156] = b'0';
-        header[257..263].copy_from_slice(b"ustar\0");
-        header[148..156].copy_from_slice(b"        ");
-        let sum: u32 = header.iter().map(|b| u32::from(*b)).sum();
-        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-        let mut tar = header.to_vec();
-        tar.extend_from_slice(&[0u8; 1024]);
-        let visited = each_entry(&mut tar.as_slice(), &mut |_: &Entry, _: &mut dyn Read| Ok(true));
-        assert!(matches!(visited, Err(Problem::Damaged(_))), "{visited:?}");
     }
 
     #[test]

@@ -1009,73 +1009,6 @@ fn a_failed_save_is_tried_again_and_kept_in_not_saved_if_it_still_fails_at_quit(
     );
 }
 
-/// A settings file whose save fails (another program holds it for a moment; here a folder stands
-/// where its save is written, which fails on every system) is said once and tried again, made
-/// from what the app has then, until it is written, and that is said too; one still failing at
-/// quit is kept, as the app has it, in the library's "Not saved" folder.
-#[test]
-fn a_settings_file_whose_save_fails_is_tried_again_and_kept_in_not_saved_at_quit() {
-    let name = "a_settings_file_whose_save_fails_is_tried_again_and_kept_in_not_saved_at_quit";
-    let Some(run) = Run::new(name) else { return };
-    let copy = run.start(&[]);
-    let wait_until = |what: &str, within: Duration, ready: &dyn Fn() -> bool| {
-        let began = Instant::now();
-        while !ready() {
-            assert!(began.elapsed() < within, "{what} didn't happen within {within:?}{}", run.context());
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    };
-    let told = |words: &str| {
-        copy.ok(&["notices"])
-            .data
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|notice| notice["text"].as_str().is_some_and(|text| text.contains(words)))
-            .count()
-    };
-    let timers = run.data.join("timers.json");
-    let saving = run.data.join("timers.json.part");
-    let on_disk = || std::fs::read_to_string(&timers).unwrap_or_default();
-    // The save can't be written: said once, while it is tried again.
-    std::fs::create_dir_all(&saving).expect("a folder where the save is written");
-    copy.ok(&["timer", "new", "Walk-in", "countdown", "5:00"]);
-    wait_until("the failure said", Duration::from_secs(15), &|| {
-        told("Could not save the timers") == 1 && told("SoftPresenter tries again in a moment") == 1
-    });
-    std::thread::sleep(Duration::from_millis(2500));
-    assert_eq!(told("SoftPresenter tries again in a moment"), 1, "said once, not at every try{}", run.context());
-    assert!(!on_disk().contains("Walk-in"), "not written yet");
-    // The other program lets go: the next try writes it, and that is said.
-    std::fs::remove_dir(&saving).expect("the folder taken away");
-    wait_until("the timers written on a later try", Duration::from_secs(15), &|| on_disk().contains("Walk-in"));
-    wait_until("the save said", Duration::from_secs(5), &|| told("\u{201c}timers.json\u{201d} is saved now.") == 1);
-    // Failing again, and still failing at quit: kept in Not saved as the app has it.
-    let failures = || run.log().matches("[saving] could not write").count();
-    let before = failures();
-    std::fs::create_dir_all(&saving).expect("a folder where the save is written");
-    copy.ok(&["timer", "set", "Walk-in", "name", "Doors open"]);
-    wait_until("the second failure", Duration::from_secs(15), &|| failures() > before);
-    copy.quit().assert_clean(&run);
-    assert!(!on_disk().contains("Doors open"), "the file is as the last save written left it");
-    let kept: Vec<(String, String)> = std::fs::read_dir(run.data.join("Not saved"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| {
-            let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
-            (entry.file_name().to_string_lossy().into_owned(), text)
-        })
-        .collect();
-    assert!(
-        kept.iter()
-            .any(|(name, text)| name.starts_with("timers ") && name.ends_with(".json") && text.contains("Doors open")),
-        "the change is kept in Not saved: {:?}{}",
-        kept.iter().map(|(name, _)| name).collect::<Vec<_>>(),
-        run.context()
-    );
-}
-
 // ---------------------------------------------------------------------------------------------
 // One copy per data folder
 
@@ -1104,44 +1037,6 @@ fn turned_away(run: &Run, start: &mut Started, what: &str) -> ExitStatus {
     });
     say(&format!("{}: {what} ended after {:.1} s", run.name, began.elapsed().as_secs_f64()));
     status
-}
-
-/// A GPU whose compiler refuses one of the painter's shaders (an Intel Iris 5100 on macOS 11.6
-/// refused every compute shader, and the start stood for 13 seconds and ended saying only that no
-/// graphics device was found). Testing aid: SOFTPRESENTER_SHADER_FAILS has the painters ask for
-/// a pipeline the graphics must refuse.
-#[test]
-fn a_gpu_that_refuses_a_shader_ends_the_start_at_once_saying_which() {
-    let Some(run) = Run::new("a_gpu_that_refuses_a_shader_ends_the_start_at_once_saying_which") else { return };
-    let began = Instant::now();
-    let mut start = run.launch(&[("SOFTPRESENTER_SHADER_FAILS", "1")]);
-    let status = start
-        .ended_within(Duration::from_secs(30))
-        .unwrap_or_else(|| panic!("the start was still running 30 s later{}", run.context()));
-    say(&format!("{}: the start ended after {:.1} s", run.name, began.elapsed().as_secs_f64()));
-    assert!(!status.success(), "a start that couldn't draw ended with {status}{}", run.context());
-    let said = start.stderr();
-    // What happened, with the part refused by name; what may fix it on this system; where to
-    // tell us.
-    assert!(
-        said.contains(
-            "This computer's graphics can't run SoftPresenter. They refused a part it needs to draw: sp-render testing aid."
-        ),
-        "it said so: {said:?}"
-    );
-    assert!(said.contains(" may fix it"), "it said what may fix it: {said:?}");
-    assert!(
-        said.contains(
-            "tell us which computer this is: github.com/esraell/SoftPresenter/issues and include the name above."
-        ),
-        "it said where to tell us: {said:?}"
-    );
-    // Which pipeline, and what the graphics said of it, are in the log (and on the standard error).
-    let log = run.log();
-    let why = log.lines().find(|line| line.contains("[gpu] The graphics (")).unwrap_or_default();
-    assert!(why.contains("can't run the painter's shaders"), "the log says why{}", run.context());
-    assert!(why.contains("sp-render testing aid"), "the log names the pipeline: {why:?}");
-    assert!(!log.contains("panicked"), "nothing panicked{}", run.context());
 }
 
 #[test]
@@ -2147,86 +2042,6 @@ fn sp_settings_sets_end_mark() {
     copy.quit().assert_clean(&run);
 }
 
-/// Each audience screen's switch for VoxLive's captions: read from the screens' file (on for a
-/// screen saved before the switch), said by `sp screens`, and set by `sp screen SCREEN voxlive
-/// on|off` and `screen set SCREEN voxlive=on|off`; a stage screen has none.
-#[test]
-fn sp_switches_a_screens_voxlive_captions() {
-    let Some(run) = Run::new("sp_switches_a_screens_voxlive_captions") else { return };
-    // Saved before the switch (the room's and the stream's), and with it off (the lobby's).
-    let screens = r#"{"format":"softpresenter-screens","version":1,"screens":[
-        {"id":"6f0e1c52-8d1e-4d39-9f38-1a2b3c4d5e01","name":"Room","output":"window"},
-        {"id":"6f0e1c52-8d1e-4d39-9f38-1a2b3c4d5e02","name":"Stream","output":"off",
-         "look":{"slides":true,"media":false,"props":true,"messages":true,"announcements":true,
-                 "color":{"r":0,"g":0,"b":0,"a":255},"mask":[0.0,0.0,0.0,0.0]}},
-        {"id":"6f0e1c52-8d1e-4d39-9f38-1a2b3c4d5e03","name":"Lobby","output":"off","look":{"voxlive":false}},
-        {"id":"6f0e1c52-8d1e-4d39-9f38-1a2b3c4d5e04","name":"Stage","output":"off","kind":"stage"}]}"#;
-    std::fs::create_dir_all(&run.data).expect("the copy's data folder");
-    std::fs::write(run.data.join("screens.json"), screens).expect("the screens' file");
-    let copy = run.start(&[]);
-    let switches = |copy: &Copy<'_>| {
-        let reply = copy.ok(&["screens"]);
-        let list = reply.data.as_array().cloned().unwrap_or_default();
-        (list.iter().map(|screen| screen["voxlive"].clone()).collect::<Vec<Value>>(), reply.text)
-    };
-    let (now, text) = switches(&copy);
-    assert_eq!(now, [Value::Bool(true), Value::Bool(true), Value::Bool(false), Value::Null], "{text}");
-    assert!(text.lines().any(|line| line.contains("Lobby") && line.contains("no VoxLive captions")), "{text}");
-    assert!(!text.lines().any(|line| line.contains("Stream") && line.contains("VoxLive")), "{text}");
-    // The short way, by name and by number, and `screen set`.
-    let said = copy.ok(&["screen", "Stream", "voxlive", "off"]);
-    assert!(said.text.contains("shows nothing in place of VoxLive's captions"), "{}", said.text);
-    assert_eq!(switches(&copy).0[1], Value::Bool(false));
-    copy.ok(&["screen", "set", "Stream", "voxlive=on"]);
-    assert_eq!(switches(&copy).0[1], Value::Bool(true));
-    copy.ok(&["screen", "2", "voxlive", "off"]);
-    assert_eq!(switches(&copy).0, [Value::Bool(true), Value::Bool(false), Value::Bool(false), Value::Null]);
-    copy.ok(&["screen", "Lobby", "voxlive", "on"]);
-    assert_eq!(switches(&copy).0[2], Value::Bool(true));
-    // A stage screen never shows the captions; a word other than on or off isn't taken.
-    copy.refused(&["screen", "Stage", "voxlive", "off"], "stage screen");
-    copy.refused(&["screen", "set", "Stream", "voxlive=maybe"], "voxlive is on or off");
-    copy.refused(&["screen", "Stream", "voxlive", "maybe"], "screen SCREEN voxlive on|off");
-    assert_eq!(switches(&copy).0, [Value::Bool(true), Value::Bool(false), Value::Bool(true), Value::Null]);
-    copy.quit().assert_clean(&run);
-}
-
-/// `sp settings set interface_size=80|90` chooses the smaller interface sizes as Settings ›
-/// Slides › In your window does: said by `sp settings` as chosen, kept in the settings file by
-/// its percentage and between runs; a size it doesn't offer is refused with the ones it does.
-/// (The factor each choice draws at, and the window drawn at it, are `interface_size`'s and
-/// `home`'s tests.)
-#[test]
-fn sp_settings_sets_a_smaller_interface_size() {
-    let Some(run) = Run::new("sp_settings_sets_a_smaller_interface_size") else { return };
-    let copy = run.start(&[]);
-    let settings = copy.ok(&["settings"]);
-    assert!(settings.text.contains("interface size: automatic"), "Automatic until asked for: {}", settings.text);
-    let said = copy.ok(&["settings", "set", "interface_size=80"]);
-    assert!(said.text.contains("interface size 80%"), "{}", said.text);
-    let settings = copy.ok(&["settings"]);
-    assert!(settings.text.contains("interface size: 80%"), "{}", settings.text);
-    assert_eq!(settings.data["interface_size"], "80", "{}", settings.data);
-    copy.refused(&["settings", "set", "interface_size=70"], "interface_size is auto, 80, 90, 100, 125, 150 or 175");
-    assert_eq!(copy.ok(&["settings"]).data["interface_size"], "80", "a refusal changes nothing");
-    copy.quit().assert_clean(&run);
-    let file = std::fs::read_to_string(run.data.join("preferences.json")).expect("the preferences file");
-    let saved: serde_json::Value = serde_json::from_str(&file).expect("JSON");
-    assert_eq!(saved["interface_size"], "80", "{saved}");
-    // Kept between runs, and 90% (typed with its sign) too.
-    let copy = run.start(&[]);
-    let settings = copy.ok(&["settings"]);
-    assert_eq!(settings.data["interface_size"], "80", "kept between runs: {}", settings.data);
-    assert!(settings.text.contains("interface size: 80%"), "{}", settings.text);
-    copy.ok(&["settings", "set", "interface_size=90%"]);
-    let settings = copy.ok(&["settings"]);
-    assert!(settings.text.contains("interface size: 90%"), "{}", settings.text);
-    assert_eq!(settings.data["interface_size"], "90", "{}", settings.data);
-    copy.ok(&["settings", "set", "interface_size=auto"]);
-    assert_eq!(copy.ok(&["settings"]).data["interface_size"], "auto");
-    copy.quit().assert_clean(&run);
-}
-
 /// A setting changed by `sp` is kept when the copy quits straight after, its window hardly
 /// drawn (as with the window covered or minimised): the small choices are saved as the window
 /// is drawn, which a quiet copy's, behind everything, seldom is; quitting saves them too.
@@ -2609,41 +2424,6 @@ fn a_picture_from_the_media_bin_shows_behind_the_words_and_clears() {
     copy.quit().assert_clean(&run);
     let bin = std::fs::read_to_string(run.data.join("media.json")).unwrap_or_default();
     assert!(bin.contains("Blue.png") && bin.contains("Green.png"), "the media bin was saved: {bin}");
-}
-
-#[test]
-fn media_moved_in_the_bin_keeps_showing_and_its_order_survives_a_restart() {
-    let Some(run) = Run::new("media_moved_in_the_bin_keeps_showing_and_its_order_survives_a_restart") else { return };
-    let files: Vec<_> = ["Blue.png", "Green.png", "Red.png"].iter().map(|name| run.file(name)).collect();
-    for (file, colour) in files.iter().zip([[30, 90, 200], [40, 160, 60], [200, 40, 40]]) {
-        write_png(file, colour);
-    }
-    let copy = run.start(&[]);
-    let mut add = vec!["media".to_owned(), "add".to_owned()];
-    add.extend(files.iter().map(|file| file.to_string_lossy().into_owned()));
-    copy.ok(&add.iter().map(String::as_str).collect::<Vec<_>>());
-    copy.ok(&["media", "show", "green"]);
-    // One place at a time, as the tile's menu moves it: what is on screen stays on screen.
-    let moved = copy.ok(&["media", "move", "red", "left"]);
-    assert!(moved.text.contains("Red.png is now number 2"), "{}", moved.text);
-    assert_eq!(copy.ok(&["media"]).data, serde_json::json!(["Blue.png", "Red.png", "Green.png"]));
-    assert_eq!(copy.status()["media"], "Green.png", "the picture on screen is the one it was");
-    // The one on screen moved: still on screen.
-    copy.ok(&["media", "move", "green", "to", "1"]);
-    assert_eq!(copy.ok(&["media"]).data, serde_json::json!(["Green.png", "Blue.png", "Red.png"]));
-    assert_eq!(copy.status()["media"], "Green.png");
-    copy.refused(&["media", "move", "green", "left"], "already first");
-    copy.refused(&["media", "move", "red", "right"], "already last");
-    copy.refused(&["media", "move", "red", "to", "9"], "there is no place 9");
-    // Next goes on from where the one on screen is now.
-    copy.ok(&["media", "next"]);
-    assert_eq!(copy.status()["media"], "Blue.png");
-    copy.ok(&["media", "move", "blue", "right"]);
-    copy.quit().assert_clean(&run);
-    // The order is the bin's own, written by the library's writer: the next start has it.
-    let copy = run.start(&[]);
-    assert_eq!(copy.ok(&["media"]).data, serde_json::json!(["Green.png", "Red.png", "Blue.png"]));
-    copy.quit().assert_clean(&run);
 }
 
 #[test]
@@ -3233,14 +3013,7 @@ mod remote {
 fn remote_control_signs_in_takes_a_snapshot_runs_a_command_and_signs_out() {
     const PASSWORD: &str = "a password for this test";
     let Some(run) = Run::new("remote_control_signs_in_takes_a_snapshot_runs_a_command_and_signs_out") else { return };
-    let pictures: Vec<_> = ["Blue.png", "Green.png", "Red.png"].iter().map(|name| run.file(name)).collect();
-    for (file, colour) in pictures.iter().zip([[30, 90, 200], [40, 160, 60], [200, 40, 40]]) {
-        write_png(file, colour);
-    }
     let copy = run.start(&[]);
-    let mut add = vec!["media".to_owned(), "add".to_owned()];
-    add.extend(pictures.iter().map(|file| file.to_string_lossy().into_owned()));
-    copy.ok(&add.iter().map(String::as_str).collect::<Vec<_>>());
     copy.refused(&["remote", "on"], "password");
     let set = run.sp_with_input(&["remote", "password"], Some(PASSWORD));
     assert!(set.ok, "{}", set.text);
@@ -3318,61 +3091,6 @@ fn remote_control_signs_in_takes_a_snapshot_runs_a_command_and_signs_out() {
     let refused = page.receive_type(&mut socket, "reply");
     assert_eq!(refused["reply"]["ok"], false, "{refused}");
     assert_eq!(copy.ok(&["remote"]).data["on"], true);
-
-    // The media bin: the page is told it may name items by their ids, and does, so a tap acts on
-    // the picture it showed whatever the bin's order has become meanwhile.
-    let bin = &snapshot["parts"]["bin"];
-    assert_eq!(bin["by_id"], true, "{bin}");
-    let id_of = |name: &str| {
-        let items = bin["items"].as_array().expect("the bin's items");
-        let item = items.iter().find(|item| item["name"] == name).unwrap_or_else(|| panic!("{name} in {bin}"));
-        item["id"].as_str().expect("an id").to_owned()
-    };
-    let (green, red) = (id_of("Green.png"), id_of("Red.png"));
-    // The bin is put in another order behind the page's back: Red, which the page has as
-    // number 3, is first now.
-    copy.ok(&["media", "move", "red", "to", "1"]);
-    // Sends a command and gives its reply, with the `bin` part of any change that came by then.
-    let ask = |socket: &mut _, id: u64, args: &[&str]| {
-        page.send(socket, serde_json::json!({"type": "command", "id": id, "args": args}));
-        let mut bin = None;
-        for _ in 0..200 {
-            let message = page.receive(socket).unwrap_or_else(|code| panic!("closed ({code:?}) before the reply"));
-            match message["type"].as_str() {
-                Some("reply") if message["id"] == id => return (message, bin),
-                Some("change") if message["parts"].get("bin").is_some() => bin = Some(message["parts"]["bin"].clone()),
-                _ => {}
-            }
-        }
-        panic!("no reply to {args:?}");
-    };
-    let (shown, _) = ask(&mut socket, 9, &["media", "show", &green]);
-    assert_eq!(shown["reply"]["ok"], true, "{shown}");
-    assert_eq!(copy.status()["media"], "Green.png", "the picture named by its id, not the one at its old number");
-    // A move from the page, by id: the bin part with the new order comes to the page.
-    let (moved, mut bin_after) = ask(&mut socket, 10, &["media", "move", &green, "to", "1"]);
-    assert_eq!(moved["reply"]["ok"], true, "{moved}");
-    for _ in 0..200 {
-        if bin_after.is_some() {
-            break;
-        }
-        let message = page.receive(&mut socket).unwrap_or_else(|code| panic!("closed ({code:?}) before the bin came"));
-        if message["type"] == "change" && message["parts"].get("bin").is_some() {
-            bin_after = Some(message["parts"]["bin"].clone());
-        }
-    }
-    let bin_after = bin_after.expect("the bin part came after the move");
-    let names: Vec<&str> =
-        bin_after["items"].as_array().into_iter().flatten().filter_map(|item| item["name"].as_str()).collect();
-    assert_eq!(names, ["Green.png", "Red.png", "Blue.png"], "{bin_after}");
-    assert_eq!(copy.status()["media"], "Green.png", "and what is on screen stayed on screen");
-    // Deleting by id takes that picture out, wherever it is.
-    let (deleted, _) = ask(&mut socket, 11, &["media", "delete", &red, "--yes"]);
-    assert_eq!(deleted["reply"]["ok"], true, "{deleted}");
-    assert_eq!(copy.ok(&["media"]).data, serde_json::json!(["Green.png", "Blue.png"]));
-    // An id of something gone is refused, never taken for a number.
-    let (gone, _) = ask(&mut socket, 12, &["media", "show", &red]);
-    assert_eq!(gone["reply"]["ok"], false, "{gone}");
 
     // Signing out forgets the device, closes its pages, and clears the cookie.
     let out = page.http("POST", "/api/logout", &[("Origin", &origin), ("Cookie", &with_cookie)], "");
@@ -3648,19 +3366,19 @@ fn check_for_updates_asks_for_the_releases_and_says_what_it_found() {
         return;
     }
     assert!(newest.ok, "{}", newest.text);
-    assert_eq!(newest.text, format!("SoftPresenter {version} is the newest."));
+    assert_eq!(newest.text, format!("You have the newest version ({version})"));
     let newer = copy.ok(&["update", "check"]);
-    assert_eq!(newer.text, format!("SoftPresenter 99.0.0 is out. {PAGES}v99.0.0"));
+    assert_eq!(newer.text, format!("SoftPresenter 99.0.0 is available: {PAGES}v99.0.0"));
     let status = copy.ok(&["update"]).data;
     assert_eq!(
         (status["newer"].as_str(), status["page"].as_str()),
         (Some("99.0.0"), Some(&*format!("{PAGES}v99.0.0")))
     );
     let notices = copy.ok(&["notices"]).text;
-    assert!(notices.contains("SoftPresenter 99.0.0 is out."), "the answer is in the notices too: {notices}");
+    assert!(notices.contains("SoftPresenter 99.0.0 is available"), "the answer is in the notices too: {notices}");
     copy.refused(&["update", "check"], "list of releases");
     let elsewhere = copy.ok(&["update", "check"]);
-    assert_eq!(elsewhere.text, format!("SoftPresenter 99.1.0 is out. {PAGES}v99.1.0"));
+    assert_eq!(elsewhere.text, format!("SoftPresenter 99.1.0 is available: {PAGES}v99.1.0"));
     copy.refused(&["update", "check"], "fewer checks");
     let asked = stand_in.asked();
     assert_eq!(asked.len(), 5, "one request for each check: {asked:?}");
@@ -3717,144 +3435,4 @@ fn capture_home_saves_a_picture_of_the_window_and_quits() {
         assert!(!log.contains(bad) && !stderr.contains(bad), "the capture run said {bad:?}{}", run.context());
     }
     assert!(!run.data.join("running").exists(), "the capture run left its running note behind{}", run.context());
-}
-
-// ---------------------------------------------------------------------------------------------
-// VoxLive, against a stand-in on this computer
-
-/// A stand-in for VoxLive on this computer: its church API lists one screen (made up for the
-/// test) whose live display and test pattern are its own plain pages; it keeps the first line of
-/// every request (`GET /listen/… HTTP/1.1`), so a test can see which pages were opened.
-struct VoxLiveStandIn {
-    port: u16,
-    asked: std::sync::Arc<Mutex<Vec<String>>>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl VoxLiveStandIn {
-    const SCREEN: &str = "/listen/test-church/screen/sp1";
-
-    fn serve() -> VoxLiveStandIn {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port for the stand-in");
-        listener.set_nonblocking(true).expect("non-blocking");
-        let port = listener.local_addr().expect("its port").port();
-        let site = format!("http://127.0.0.1:{port}");
-        let screens = serde_json::json!({ "screens": [{
-            "id": "sp1", "name": "Spanish", "language": "es", "mode": "captions", "version": "1", "style": {},
-            "url": format!("{site}{}", Self::SCREEN), "demo_url": format!("{site}{}?demo=1", Self::SCREEN),
-        }]})
-        .to_string();
-        let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (kept, stopping) = (asked.clone(), stop.clone());
-        let thread = std::thread::spawn(move || {
-            while !stopping.load(Ordering::Relaxed) {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    std::thread::sleep(Duration::from_millis(10));
-                    continue;
-                };
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let mut head = Vec::new();
-                let mut byte = [0u8; 1];
-                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
-                    head.push(byte[0]);
-                }
-                let head = String::from_utf8_lossy(&head).into_owned();
-                let line = head.lines().next().unwrap_or_default().to_owned();
-                let path = line.split_whitespace().nth(1).unwrap_or_default().to_owned();
-                if let Ok(mut asked) = kept.lock() {
-                    asked.push(line);
-                }
-                let (status, kind, body) = if path.starts_with("/api/v1/screens") {
-                    (200, "application/json", screens.clone())
-                } else if path.starts_with("/api/v1/screen-style") {
-                    (200, "application/json", r#"{"fields":{}}"#.to_owned())
-                } else if path.starts_with("/listen/") {
-                    (
-                        200,
-                        "text/html",
-                        "<html><body style=\"background:#000;color:#fff\">Captions</body></html>".to_owned(),
-                    )
-                } else {
-                    (404, "text/plain", "not here".to_owned())
-                };
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status} Answer\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-            }
-        });
-        VoxLiveStandIn { port, asked, stop, thread: Some(thread) }
-    }
-
-    /// The API's address, for `SOFTPRESENTER_VOXLIVE_API`.
-    fn api(&self) -> String {
-        format!("http://127.0.0.1:{}/api/v1", self.port)
-    }
-
-    /// How many times the screen's live display (the page that joins the captions, and can
-    /// start a paid translation) was asked for; its test pattern (`demo=1`) costs nothing.
-    fn live_display_asked(&self) -> usize {
-        let live = format!("GET {} ", Self::SCREEN);
-        self.asked.lock().map(|asked| asked.iter().filter(|line| line.starts_with(&live)).count()).unwrap_or_default()
-    }
-}
-
-impl Drop for VoxLiveStandIn {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-/// VoxLive's captions put on screen while the only screen leaves them out: the screen's live
-/// display is never opened (it can start a paid translation), until the screen's switch is
-/// turned on, when it is opened at once. Web pages on slides are opened on macOS only.
-#[test]
-fn voxlives_live_display_is_never_opened_while_no_screen_shows_the_captions() {
-    let name = "voxlives_live_display_is_never_opened_while_no_screen_shows_the_captions";
-    if !cfg!(target_os = "macos") {
-        return say_skipped(name, "web pages on slides are opened on macOS only");
-    }
-    let Some(run) = Run::new(name) else { return };
-    let voxlive = VoxLiveStandIn::serve();
-    // The one screen: a stream, in a window, that leaves VoxLive's captions out.
-    let screens = r#"{"format":"softpresenter-screens","version":1,"screens":[
-        {"id":"6f0e1c52-8d1e-4d39-9f38-1a2b3c4d5e01","name":"Stream","output":"window","look":{"voxlive":false}}]}"#;
-    std::fs::create_dir_all(&run.data).expect("the copy's data folder");
-    std::fs::write(run.data.join("screens.json"), screens).expect("the screens' file");
-    let copy = run.start(&[("SOFTPRESENTER_VOXLIVE_API", &voxlive.api())]);
-    let said = run.sp_with_input(&["voxlive", "connect"], Some("vxk_test_0123456789abcdef"));
-    assert!(said.ok, "{}{}", said.text, run.context());
-    let began = Instant::now();
-    while copy.ok(&["voxlive"]).data["screens"] != 1 {
-        assert!(began.elapsed() < Duration::from_secs(20), "VoxLive's screen wasn't found{}", run.context());
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    // The captions on screen: the stream leaves them out, so nothing opens the live display.
-    copy.ok(&["voxlive", "show", "1"]);
-    std::thread::sleep(Duration::from_secs(3));
-    assert_eq!(voxlive.live_display_asked(), 0, "the live display was opened{}", run.context());
-    // The switch turned on with the captions up: opened at once. Not waited for on the computers
-    // the automatic checks run on, whose web view may not load a page in time, or at all.
-    if std::env::var_os("GITHUB_ACTIONS").is_some() || std::env::var_os("CI").is_some() {
-        say_skipped(
-            &format!("{name}: the live display opened once a screen shows the captions"),
-            "a web page isn't waited for on the computers of the automatic checks",
-        );
-        copy.quit().assert_clean(&run);
-        return;
-    }
-    copy.ok(&["screen", "Stream", "voxlive", "on"]);
-    let began = Instant::now();
-    while voxlive.live_display_asked() == 0 {
-        assert!(began.elapsed() < Duration::from_secs(15), "the live display wasn't opened{}", run.context());
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    copy.quit().assert_clean(&run);
 }
