@@ -5,7 +5,11 @@ Versions are numbered 0.x until version 1, and until then things may still chang
 
 ## Unreleased
 
-Nothing yet.
+How long each picture of a media playlist stays up.
+
+### New
+
+- **Seconds per picture.** A media playlist's menu, beside MEDIA, has Seconds per picture, from 1 to 3600, and 8 unless set. It is how long each picture of that playlist stays up when it plays on the media layer or on the Announcements layer; a video plays to its end, and one that can't play is passed over after the same time.
 
 ## 0.9.0-dev.32 — 30 November 2026 (development build)
 
