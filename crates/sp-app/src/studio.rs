@@ -153,7 +153,14 @@ fn spaced_in(ctx: &egui::Context, text: &str, font: FontId, ink: Color32, spacin
 /// [`spaced`] on one line at most `room` wide: words that are wider are cut short with "…"
 /// after the last letter that fits, never in the middle of one, and the galley says so
 /// (`elided`), so the whole of them can be shown on hover.
-fn spaced_within(ui: &egui::Ui, text: &str, font: FontId, ink: Color32, spacing: f32, room: f32) -> Arc<egui::Galley> {
+pub fn spaced_within(
+    ui: &egui::Ui,
+    text: &str,
+    font: FontId,
+    ink: Color32,
+    spacing: f32,
+    room: f32,
+) -> Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::default();
     let format = egui::TextFormat { font_id: font, color: ink, extra_letter_spacing: spacing, ..Default::default() };
     job.append(text, 0.0, format);
@@ -2749,68 +2756,83 @@ pub fn paint_rows_moving(
     slot: usize,
     ground: Color32,
 ) {
-    paint_moving(painter, rows, moving, slot, ground, false);
+    paint_moving(painter, rows, moving, slot, ground);
 }
 
-/// Where among tiles side by side (left to right) one dragged with the pointer at `x` would go:
-/// how many tiles are left of that place, by which half of a tile the pointer is over.
-pub fn drop_slot_across(tiles: &[Rect], x: f32) -> usize {
-    tiles.iter().filter(|tile| tile.center().x < x).count()
+/// Where among tiles laid in rows (left to right, row under row) one dragged with the pointer
+/// at `at` would go, and where the ink line stands for it. The row is the one the pointer is
+/// in (the nearest, above the first or below the last); the place in it is by which half of a
+/// tile the pointer is over. At a wrap the same place can be shown two ways, after the last
+/// tile of a row or before the first of the next: the line is on whichever the pointer is over.
+/// Returns how many tiles are before that place, and the line (none with no tiles).
+pub fn drop_slot_in_rows(tiles: &[Rect], at: egui::Pos2) -> (usize, Option<Rect>) {
+    let Some(first) = tiles.first() else { return (0, None) };
+    // Each row: where it starts among the tiles, and how many it has (rows share their tops).
+    let mut rows: Vec<(usize, usize)> = Vec::new();
+    for (place, tile) in tiles.iter().enumerate() {
+        match rows.last_mut() {
+            Some((start, count)) if (tiles[*start].min.y - tile.min.y).abs() < 0.5 => *count += 1,
+            _ => rows.push((place, 1)),
+        }
+    }
+    let middle = |row: &(usize, usize)| tiles[row.0].center().y;
+    let (start, count) = rows
+        .iter()
+        .copied()
+        .min_by(|a, b| (middle(a) - at.y).abs().total_cmp(&(middle(b) - at.y).abs()))
+        .unwrap_or((0, tiles.len()));
+    let row = &tiles[start..start + count];
+    let before = row.iter().filter(|tile| tile.center().x < at.x).count();
+    let x = match (before.checked_sub(1).and_then(|left| row.get(left)), row.get(before)) {
+        (Some(left), Some(right)) => (left.max.x + right.min.x) / 2.0,
+        (None, Some(right)) => right.min.x - MEDIA_TILE_APART / 2.0,
+        (Some(left), None) => left.max.x + MEDIA_TILE_APART / 2.0,
+        (None, None) => first.min.x,
+    };
+    let line =
+        Rect::from_min_max(pos2(x - TILE_INK_LINE / 2.0, row[0].min.y), pos2(x + TILE_INK_LINE / 2.0, row[0].max.y));
+    (start + before, Some(line))
 }
 
-/// As [`paint_rows_moving`], for tiles side by side (the media strip's): the ink line stands
-/// upright, midway between two tiles (`slot`, from [`drop_slot_across`]), 3 wide and as tall as
-/// the tiles, and the tiles being moved show at 35%.
-pub fn paint_tiles_moving(
+/// The tiles being moved in the media section show at 35%, and the ink line stands where they
+/// would go (`line`, from [`drop_slot_in_rows`]).
+pub fn paint_tiles_moving_in_rows(
     painter: &egui::Painter,
     tiles: &[Rect],
     moving: impl Fn(usize) -> bool,
-    slot: usize,
+    line: Option<Rect>,
     ground: Color32,
 ) {
-    paint_moving(painter, tiles, moving, slot, ground, true);
+    for (at, tile) in tiles.iter().enumerate() {
+        if moving(at) {
+            painter.rect_filled(tile.expand(3.0), RADIUS, ground.gamma_multiply(1.0 - TILE_MOVING_SHOWS));
+        }
+    }
+    if let Some(line) = line {
+        painter.rect_filled(line, 2.0, TEXT);
+    }
 }
 
-/// How wide the ink line between the media strip's tiles is, and how much of a tile being
+/// How wide the ink line between the media section's tiles is, and how much of a tile being
 /// moved still shows.
 pub const TILE_INK_LINE: f32 = 3.0;
 const TILE_MOVING_SHOWS: f32 = 0.35;
 
-/// The things being moved go faint, and the ink line goes between the two either side of `slot`:
-/// across a list, or (`across`) upright between tiles side by side.
-fn paint_moving(
-    painter: &egui::Painter,
-    rows: &[Rect],
-    moving: impl Fn(usize) -> bool,
-    slot: usize,
-    ground: Color32,
-    across: bool,
-) {
+/// The rows being moved go faint, and the ink line goes between the two either side of `slot`.
+fn paint_moving(painter: &egui::Painter, rows: &[Rect], moving: impl Fn(usize) -> bool, slot: usize, ground: Color32) {
     for (at, row) in rows.iter().enumerate() {
         if moving(at) {
-            let covered = if across { 1.0 - TILE_MOVING_SHOWS } else { 0.6 };
-            painter.rect_filled(row.expand(if across { 3.0 } else { 0.0 }), RADIUS, ground.gamma_multiply(covered));
+            painter.rect_filled(*row, RADIUS, ground.gamma_multiply(0.6));
         }
     }
-    let start = |row: &Rect| if across { row.min.x } else { row.min.y };
-    let end = |row: &Rect| if across { row.max.x } else { row.max.y };
     let at = match (slot.checked_sub(1).and_then(|before| rows.get(before)), rows.get(slot)) {
-        (Some(before), Some(after)) => (end(before) + start(after)) / 2.0,
-        (None, Some(after)) => start(after),
-        (Some(before), None) => end(before),
+        (Some(before), Some(after)) => (before.max.y + after.min.y) / 2.0,
+        (None, Some(after)) => after.min.y,
+        (Some(before), None) => before.max.y,
         (None, None) => return,
     };
-    let stroke = Stroke::new(2.0, TEXT);
     let Some(first) = rows.first() else { return };
-    if across {
-        let line = Rect::from_min_max(
-            pos2(at - TILE_INK_LINE / 2.0, first.min.y),
-            pos2(at + TILE_INK_LINE / 2.0, first.max.y),
-        );
-        painter.rect_filled(line, 2.0, TEXT);
-    } else {
-        painter.line_segment([pos2(first.min.x + 4.0, at), pos2(first.max.x - 4.0, at)], stroke);
-    }
+    painter.line_segment([pos2(first.min.x + 4.0, at), pos2(first.max.x - 4.0, at)], Stroke::new(2.0, TEXT));
 }
 
 /// The left column: a small label saying whether a playlist or a library is listed, the name
@@ -3516,10 +3538,11 @@ fn song_list(show: &Show, state: &HomeState, library: Option<&crate::libraries::
     });
     let mut total = 0;
     let mut shown = Vec::new();
+    let filter = crate::home::TitleFilter::new(&state.filter);
     for (index, song) in show.presentations().iter().enumerate() {
         if listed(index) && in_library.as_ref().is_none_or(|places| places.contains_key(&index)) {
             total += 1;
-            if matches_filter(&song.title, &state.filter) {
+            if filter.matches(&song.title) {
                 shown.push(index);
             }
         }
@@ -3679,6 +3702,42 @@ pub fn listed_songs(show: &Show, state: &mut HomeState) -> std::sync::Arc<crate:
     }
 }
 
+/// The library's song files that couldn't be read at start, after the songs of the list: those
+/// the library shown has (all of them in All Songs) that the filter lets through, each a faint
+/// row marked "can't be read". Pointing at one says why, always; a click says it in a cue under
+/// it. Nothing opens, nothing is dragged and nothing is on its menu: the song isn't in the show.
+/// How many were listed.
+fn unreadable_song_rows(ui: &mut egui::Ui, state: &mut HomeState) -> usize {
+    let keys: Option<&[String]> = state
+        .library_shown
+        .and_then(|id| state.libraries.iter().find(|library| library.id == id))
+        .map(|library| library.songs.as_slice());
+    let listed: Vec<(String, String)> = state
+        .unreadable_songs
+        .iter()
+        .filter(|song| keys.is_none_or(|keys| song.key().is_some_and(|key| keys.contains(&key))))
+        .filter(|song| matches_filter(&song.title, &state.filter))
+        .map(|song| (song.title.clone(), song.why()))
+        .collect();
+    for (title, why) in &listed {
+        let look = ListRow {
+            title,
+            tag: Some(t("left.unreadable", "can't be read")),
+            faint: true,
+            hint: t(
+                "quickhelp.left.unreadable",
+                "This song's file can't be read. It stays listed so it isn't lost, and its file is never written over.",
+            ),
+            ..ListRow::default()
+        };
+        let (response, _) = list_row(ui, &look);
+        if response.greyed(why.as_str()).clicked() {
+            state.notices.refuse(why.clone());
+        }
+    }
+    listed.len()
+}
+
 /// The songs of the library chosen (or every song): a click opens a song, its "more" button
 /// (or a right-click) opens its menu, and it can be dragged onto a playlist or a library in
 /// the chooser, which shows while songs are carried.
@@ -3833,11 +3892,12 @@ fn library_songs(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands
             response.context_menu(|ui| song_menu(ui, show, state, commands, index, &mut asks, None));
         }
         ui.add_space(tops[shown.len()] - tops[end]);
+        let unreadable_listed = unreadable_song_rows(ui, state);
         let ctx = ui.ctx().clone();
         sweep_rows(ui, state, crate::home::Picking::Songs, &rows, shown, list, pointer, down, |picked| {
             egui::DragAndDrop::set_payload(&ctx, SongDrag(picked));
         });
-        if total == 0 {
+        if total == 0 && unreadable_listed == 0 {
             let empty = if in_library {
                 t(
                     "left.empty.library",
@@ -3848,7 +3908,7 @@ fn library_songs(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands
             };
             ui.add_space(12.0);
             ui.label(egui::RichText::new(empty).size(12.5).color(TEXT_FAINT));
-        } else if shown.is_empty() {
+        } else if shown.is_empty() && unreadable_listed == 0 {
             ui.add_space(12.0);
             ui.label(egui::RichText::new(t("left.empty.filter", "No songs match.")).size(12.5).color(TEXT_FAINT));
         }
@@ -4414,7 +4474,7 @@ pub fn song_menu(
         commands.push(Command::Select(index));
         state.bible_open = false;
         state.editing = None;
-        state.reflow = Some((index, sp_model::to_song_text(song)));
+        state.open_words(index, || sp_model::to_song_text(song));
         ui.close();
     }
     // In a library, Delete deletes every song picked out, when this is one of them.
@@ -4476,13 +4536,14 @@ pub fn song_picker(ui: &mut egui::Ui, show: &Show, state: &HomeState) -> Option<
     ui.data_mut(|data| data.insert_temp(id, typed));
     let hidden = state.hidden_slots();
     let mut picked = None;
+    let filter = crate::home::TitleFilter::new(&wanted);
     egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
         let mut shown = 0;
         for (index, song) in show.presentations().iter().enumerate() {
             if hidden.contains(&index) || state.removed_songs.contains(&index) || state.song_keys.get(index).is_none() {
                 continue;
             }
-            if !wanted.is_empty() && !song.title.to_lowercase().contains(&wanted) {
+            if !wanted.is_empty() && !filter.matches(&song.title) {
                 continue;
             }
             // A song the playlist in front has already says so, at its right.
@@ -5364,12 +5425,17 @@ fn playlist_items(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, command
         if let [_, _, ..] = moving.as_slice() {
             // Still picked out where they have gone.
             if let Some(now) = state.services.move_items(&moving, slot) {
+                let count = state.services.front().items.len();
+                let to = now.get(moving[0]).copied().unwrap_or_default();
+                crate::applog::event("playlist", &crate::service::moved_words(&moving, to, count));
                 let picks = &mut state.item_picks;
                 picks.places = picks.places.iter().filter_map(|at| now.get(*at).copied()).collect();
                 picks.anchor = picks.anchor.and_then(|at| now.get(at).copied());
                 picks.made_in(&state.services);
             }
         } else if state.services.move_item(index, slot) {
+            let (count, to) = (state.services.front().items.len(), state.services.chosen.unwrap_or_default());
+            crate::applog::event("playlist", &crate::service::moved_words(&[index], to, count));
             state.item_picks.places = state.services.chosen.into_iter().collect();
             state.item_picks.anchor = state.services.chosen;
             state.item_picks.made_in(&state.services);
@@ -6078,7 +6144,55 @@ fn video_row(ui: &mut egui::Ui, video: &crate::home::VideoLive, row: Rect) -> Op
 
 /// How tall the open media strip is: its top margin, its head, the room under that, a picture
 /// with the room round it for its ring, its name, and the room under them.
-const MEDIA_STRIP_HEIGHT: f32 = 4.0 + 30.0 + 6.0 + 3.0 + 72.0 + 22.2 + 3.0 + 14.0;
+/// A media tile: its picture, with its name under it.
+pub const MEDIA_TILE: egui::Vec2 = vec2(128.0, 72.0 + 22.2);
+/// How far apart tiles are in a row, and from one row's top to the next row's.
+const MEDIA_TILE_APART: f32 = 10.0;
+pub const MEDIA_ROW: f32 = 104.0;
+/// How near the section's top or bottom edge a dragged tile is held for its rows to scroll.
+pub const MEDIA_SCROLL_EDGE: f32 = 14.0;
+/// The fewest and the most whole rows the media section shows (with half of the next).
+pub const MEDIA_ROWS: std::ops::RangeInclusive<u8> = 1..=3;
+
+/// How tall the part of the media section its tiles are in is, showing `rows` whole rows and
+/// some of the next, which says there is more: a row and a half is 148.
+pub fn media_bin_height(rows: u8) -> f32 {
+    f32::from(rows.clamp(*MEDIA_ROWS.start(), *MEDIA_ROWS.end())) * MEDIA_ROW + 44.0
+}
+
+/// How tall the media section is: its heading, then its tiles.
+fn media_strip_height(rows: u8) -> f32 {
+    4.0 + 30.0 + 6.0 + media_bin_height(rows) + 14.0
+}
+
+/// How tall the bar over the media section is (the transition, Continuous, the views).
+const DOCK_BAR: f32 = 49.0;
+/// The least room the slides keep over that bar, about two rows of them: the media section never
+/// shows more rows than leave it.
+pub const MEDIA_SLIDES_KEEP: f32 = 224.0;
+
+/// The most whole rows the media section can show in a middle column `column` high and leave
+/// the slides their room: three and a half where there is room, down to a row and a half, which
+/// it always has.
+pub fn media_rows_that_fit(column: f32) -> u8 {
+    MEDIA_ROWS
+        .rev()
+        .find(|rows| column - media_strip_height(*rows) - GAP - DOCK_BAR >= MEDIA_SLIDES_KEEP)
+        .unwrap_or(*MEDIA_ROWS.start())
+}
+
+/// How many tiles go in a row `width` wide (never none), each its own size, with the room
+/// round the row that keeps a ring from being cut off.
+pub fn media_columns(width: f32) -> usize {
+    (((width - 6.0 + MEDIA_TILE_APART) / (MEDIA_TILE.x + MEDIA_TILE_APART)).floor() as usize).max(1)
+}
+
+/// How many whole rows the media section shows once its top edge, at `rows` when the drag
+/// began, has been dragged `up` (down: less than nothing): a whole row for each row's height.
+pub fn media_rows_dragged(rows: u8, up: f32) -> u8 {
+    let now = i32::from(rows) + (up / MEDIA_ROW).round() as i32;
+    now.clamp(i32::from(*MEDIA_ROWS.start()), i32::from(*MEDIA_ROWS.end())) as u8
+}
 
 /// The ring round media items picked out to change several at once.
 const PICKED: Color32 = Color32::from_rgb(0x6a, 0xa5, 0xff);
@@ -6099,7 +6213,7 @@ pub fn dock_bar(ui: &mut egui::Ui, state: &mut HomeState) {
     let panel = egui::Panel::bottom("slide bar")
         .resizable(false)
         .show_separator_line(false)
-        .exact_size(49.0)
+        .exact_size(DOCK_BAR)
         .frame(Frame::new().fill(SHELF));
     panel.show(ui, |ui| {
         let bar = ui.max_rect();
@@ -6426,6 +6540,12 @@ pub fn length_chip(painter: &egui::Painter, picture: Rect, seconds: f64) {
 /// `announcements::for_media`), otherwise behind the words.
 pub fn show_media_item(show: &Show, state: &mut HomeState, index: usize, commands: &mut Vec<Command>) {
     let Some(item) = show.media().get(index) else { return };
+    // One missing, or that can't be read, goes nowhere (the media layer or the announcements):
+    // a cue says why, and the screens stay as they are.
+    if let Some(why) = state.media_unavailable.get(&item.id) {
+        state.notices.refuse(why.refusal(&item.name));
+        return;
+    }
     match crate::announcements::for_media(state, item) {
         Some(click) => state.announcement_click = Some(click),
         None => commands.push(Command::ShowMedia(index)),
@@ -6455,7 +6575,12 @@ pub fn media_strip(
     // opened by itself while a file is being dropped.
     let folded = state.media_hidden && !crate::file_drop::media_coming(state);
     let empty = show.media().is_empty();
-    let height = if folded { 30.0 } else { MEDIA_STRIP_HEIGHT } + GAP;
+    // As many rows as were chosen, but never more than leave the slides their room in this
+    // window: a choice the window can't afford is shown as what fits, and comes back in a taller
+    // window.
+    state.media_rows_fit = media_rows_that_fit(ui.available_height());
+    let rows = state.media_rows.min(state.media_rows_fit);
+    let height = if folded { 30.0 } else { media_strip_height(rows) } + GAP;
     let margin =
         if folded { egui::Margin::symmetric(20, 0) } else { egui::Margin { left: 20, right: 20, top: 4, bottom: 14 } };
     // The foot of the middle column: its lower corners are the column's.
@@ -6476,6 +6601,9 @@ pub fn media_strip(
                 state,
                 crate::file_drop::Place::onto(area, crate::file_drop::DropTarget::MediaStrip),
             );
+        }
+        if !folded {
+            media_grip(ui, state, area);
         }
         let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
         let middle = head.center().y;
@@ -6535,7 +6663,7 @@ pub fn media_strip(
             empty_media_place(ui, show, state);
         }
         if !empty {
-            let image_size = vec2(128.0, 72.0);
+            let image_size = vec2(MEDIA_TILE.x, 72.0);
             // The strip the items sit in: a drag that starts between them draws a box, and
             // picks out every item it touches, as in the Finder; a click there picks nothing.
             let bin = ui.available_rect_before_wrap();
@@ -6575,28 +6703,32 @@ pub fn media_strip(
             };
             let reorders = shown.as_ref().is_none_or(crate::media::Playlist::arranged_by_hand);
             state.picked_media.retain(|at| order.contains(at));
-            // A mouse's wheel turns only up and down, and the window has no scroll bars: the row
-            // scrolls only along, so the wheel scrolls it along (the toolkit's own switch for an
-            // area that scrolls one way), and every picture can be reached without a trackpad.
-            ui.style_mut().always_scroll_the_only_direction = true;
+            // Tiles keep their size and wrap into rows from the left (the right edge is ragged:
+            // none is stretched). The section shows whole rows and some of the next, and scrolls
+            // up and down by the wheel or a swipe; the window has no scroll bars.
             let scroll = egui::scroll_area::ScrollSource::MOUSE_WHEEL | egui::scroll_area::ScrollSource::SCROLL_BAR;
-            egui::ScrollArea::horizontal().id_salt("media row").scroll_source(scroll).auto_shrink([false, false]).show(
+            egui::ScrollArea::vertical().id_salt("media rows").scroll_source(scroll).auto_shrink([false, false]).show(
                 ui,
                 |ui| {
                     let mut placed: Vec<(usize, Rect)> = Vec::new();
-                    // Room round the row, so the ring of an item on screen or picked out is
+                    let columns = media_columns(ui.available_width());
+                    let rows = order.len().div_ceil(columns);
+                    // Room round the rows, so the ring of an item on screen or picked out is
                     // not cut off at the edges.
-                    ui.add_space(3.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(3.0);
-                        ui.spacing_mut().item_spacing.x = 10.0;
+                    let tall = 6.0 + rows as f32 * MEDIA_ROW - (MEDIA_ROW - MEDIA_TILE.y);
+                    let (whole, _) = ui.allocate_exact_size(vec2(ui.available_width(), tall), Sense::hover());
+                    {
                         let several = state.picked_media.len() > 1;
-                        for (index, item) in order.iter().map(|at| (*at, &show.media()[*at])) {
+                        for (place, (index, item)) in order.iter().map(|at| (*at, &show.media()[*at])).enumerate() {
                             // A tile, its ⋯ and the menus they open go by the item, not by its
                             // place: a menu open while the bin is put in another order from
                             // elsewhere (the phone, `sp`, a folder followed) stays with its
                             // picture, and closes if the picture leaves the bin.
-                            let (_, rect) = ui.allocate_space(image_size + vec2(0.0, 22.2));
+                            let at = vec2(
+                                3.0 + (place % columns) as f32 * (MEDIA_TILE.x + MEDIA_TILE_APART),
+                                3.0 + (place / columns) as f32 * MEDIA_ROW,
+                            );
+                            let rect = Rect::from_min_size(whole.min + at, MEDIA_TILE);
                             let response = ui.interact(rect, media_tile_id(ui, item.id), Sense::click_and_drag());
                             placed.push((index, rect));
                             // Its number, after Shift-modifier-M: the number shows it.
@@ -6647,13 +6779,39 @@ pub fn media_strip(
                             }
                             let image = Rect::from_min_size(rect.min, image_size);
                             ui.painter().rect_filled(image, RADIUS, Color32::BLACK);
-                            match thumb(ThumbOf::Media(index)) {
-                                Some((texture, _)) => {
+                            // One that can't be shown now (missing, or can't be read): what it is,
+                            // in place of its picture, in amber so a file gone before a service
+                            // stands out, and Locate… to find its file.
+                            let unavailable = state.media_unavailable.get(&item.id).copied();
+                            match (unavailable, thumb(ThumbOf::Media(index))) {
+                                (Some(why), _) => {
+                                    ui.painter().text(
+                                        pos2(image.center().x, image.min.y + 22.0),
+                                        Align2::CENTER_CENTER,
+                                        why.word(),
+                                        FontId::proportional(12.0),
+                                        CARE,
+                                    );
+                                    let key = Rect::from_center_size(
+                                        pos2(image.center().x, image.max.y - 19.0),
+                                        vec2(image.width() - 28.0, 24.0),
+                                    );
+                                    let id = ui.scope_id().with(("media locate", item.id));
+                                    let locate = labelled_button(ui, key, id, t("media.locate", "Locate\u{2026}"), None, false)
+                                        .hint(t(
+                                            "quickhelp.media.locate",
+                                            "Choose where this picture or video is now. The slides and playlists that show it go on showing it.",
+                                        ));
+                                    if locate.clicked() {
+                                        state.media_request = Some(crate::home::MediaRequest::Locate(item.id));
+                                    }
+                                }
+                                (None, Some((texture, _))) => {
                                     egui::Image::from_texture((texture, image_size))
                                         .corner_radius(RADIUS)
                                         .paint_at(ui, image);
                                 }
-                                None => ui.ctx().request_repaint(),
+                                (None, None) => ui.ctx().request_repaint(),
                             }
                             // A video says how long it is in its corner; a picture says nothing.
                             if let Some(seconds) = state.media_lengths.get(&item.id) {
@@ -6691,11 +6849,17 @@ pub fn media_strip(
                                 "quickhelp.media.tile",
                                 "Show this picture or video on the media layer, behind the words.",
                             );
-                            response.full_name_and_hint(hint, cut.then_some(item.name.as_str())).context_menu(|ui| {
+                            let response = response.full_name_and_hint(hint, cut.then_some(item.name.as_str()));
+                            // Why it can't be shown, always, on one that can't.
+                            let response = match unavailable {
+                                Some(why) => response.greyed(why.refusal(&item.name)),
+                                None => response,
+                            };
+                            response.context_menu(|ui| {
                                 media_item_menu(ui, show, state, index, item);
                             });
                         }
-                    });
+                    }
                     if crate::keys::Numbers::showing(&state.numbers, crate::keys::NumbersOf::Media) {
                         for (place, (_, rect)) in placed.iter().take(9).enumerate() {
                             crate::keys::number_badge(ui.painter(), *rect, place + 1);
@@ -6720,6 +6884,39 @@ pub fn media_strip(
         }
     });
 }
+/// The media section's top edge is a grip: a short bar shows while the pointer is on it, and
+/// dragging it up or down gives the section a row more or a row fewer, a whole row at a time,
+/// between a row and a half and three and a half, or as many as leave the slides their room in
+/// this window. `area` is the section.
+fn media_grip(ui: &egui::Ui, state: &mut HomeState, area: Rect) {
+    let grip = Rect::from_min_max(pos2(area.min.x, area.min.y - 3.0), pos2(area.max.x, area.min.y + 6.0));
+    let response = ui
+        .interact(grip, ui.scope_id().with("media grip"), Sense::drag())
+        .on_hover_cursor(egui::CursorIcon::ResizeVertical)
+        .hint(t("media.grip", "Drag to give the media more rows, or fewer"));
+    let at = ui.input(|input| input.pointer.interact_pos());
+    if response.drag_started()
+        && let Some(at) = at
+    {
+        state.media_grip = Some((at.y, state.media_rows.min(state.media_rows_fit)));
+    }
+    if response.dragged()
+        && let (Some((from, rows)), Some(at)) = (state.media_grip, at)
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        // (Rows the window can't afford aren't offered.)
+        state.media_rows = media_rows_dragged(rows, from - at.y).min(state.media_rows_fit);
+    }
+    if response.drag_stopped() {
+        state.media_grip = None;
+    }
+    state.media_grip_place = Some(grip);
+    if response.hovered() || response.dragged() {
+        let bar = Rect::from_center_size(pos2(grip.center().x, grip.min.y + 4.5), vec2(36.0, 3.0));
+        ui.painter().rect_filled(bar, 2.0, BUTTON_HOVER);
+    }
+}
+
 /// What a media strip tile's clicks, drags and right-click menu go by: the item itself, wherever
 /// it is in the bin.
 pub(crate) fn media_tile_id(ui: &egui::Ui, item: sp_model::Uuid) -> egui::Id {
@@ -6771,7 +6968,7 @@ fn sweep_media(
         if let (Some(moving), Some(at)) = (moving, pointer)
             && moved(at)
         {
-            let slot = drop_slot_across(&tiles, at.x);
+            let (slot, _) = drop_slot_in_rows(&tiles, at);
             move_in_strip(state, show, placed, &moving, slot);
         }
         state.sweep = None;
@@ -6791,8 +6988,8 @@ fn sweep_media(
     }
     if let Some(moving) = moving {
         if moved(at) {
-            let slot = drop_slot_across(&tiles, at.x);
-            paint_tiles_moving(ui.painter(), &tiles, |place| moving.contains(&placed[place].0), slot, SHELF);
+            let (_, line) = drop_slot_in_rows(&tiles, at);
+            paint_tiles_moving_in_rows(ui.painter(), &tiles, |place| moving.contains(&placed[place].0), line, SHELF);
             let words = match moving.as_slice() {
                 [one] => show.media().get(*one).map(|item| item.name.clone()).unwrap_or_default(),
                 many => tn("media.items", many.len() as u64, "{n} item", "{n} items", &[]),
@@ -6854,9 +7051,9 @@ fn media_shown(show: &Show, state: &HomeState) -> Vec<usize> {
     }
 }
 
-/// Where Move Left and Move Right in a tile's menu would put the bin's item `index`, as the
+/// Where Move Earlier and Move Later in a tile's menu would put the bin's item `index`, as the
 /// place among the strip's items [`move_shown_media`] takes: none for the one that can't be
-/// chosen (the first has no left, the last no right; a media playlist that follows a folder
+/// chosen (the first has nothing earlier, the last nothing later; a media playlist that follows a folder
 /// has neither).
 pub(crate) fn media_moves(show: &Show, state: &HomeState, index: usize) -> (Option<usize>, Option<usize>) {
     let by_hand = state
@@ -6869,14 +7066,14 @@ pub(crate) fn media_moves(show: &Show, state: &HomeState, index: usize) -> (Opti
 }
 
 /// Why nothing in the strip can be moved, when the media playlist shown follows a folder: what
-/// its greyed Move Left and Move Right say under the pointer. None when things can be moved.
+/// its greyed Move Earlier and Move Later say under the pointer. None when things can be moved.
 pub(crate) fn media_order_fixed(state: &HomeState) -> Option<&'static str> {
     let shown = state.media_playlist_shown.and_then(|id| state.media_playlists.iter().find(|p| p.id == id))?;
     (!shown.arranged_by_hand())
         .then(|| t("media.move.follows_a_folder", "This playlist follows a folder; its order is the folder\u{2019}s."))
 }
 
-/// Move Left (or, `right`, Move Right) for the bin's item `index`, as its menu does it; whether
+/// Move Earlier (or, `right`, Move Later) for the bin's item `index`, as its menu does it; whether
 /// there was a place to go.
 pub(crate) fn move_media_one(state: &mut HomeState, show: &Show, index: usize, right: bool) -> bool {
     let (left, to_right) = media_moves(show, state, index);
@@ -6885,14 +7082,16 @@ pub(crate) fn move_media_one(state: &mut HomeState, show: &Show, index: usize, r
     true
 }
 
-/// While something is dragged in the media strip, it scrolls when the pointer is near its ends.
+/// While something is dragged in the media section, its rows scroll when the pointer is near
+/// its top or bottom edge: a narrow band, and slowly, since the part of the next row that shows
+/// at the foot is itself a place to drop on, and is not much taller.
 fn scroll_strip_at_ends(ui: &mut egui::Ui, bin: Rect, at: egui::Pos2) {
-    let edge = 30.0;
-    if at.x < bin.min.x + edge {
-        ui.scroll_with_delta(vec2(10.0, 0.0));
+    let (edge, step) = (MEDIA_SCROLL_EDGE, 4.0);
+    if at.y < bin.min.y + edge {
+        ui.scroll_with_delta(vec2(0.0, step));
         ui.ctx().request_repaint();
-    } else if at.x > bin.max.x - edge {
-        ui.scroll_with_delta(vec2(-10.0, 0.0));
+    } else if at.y > bin.max.y - edge {
+        ui.scroll_with_delta(vec2(0.0, -step));
         ui.ctx().request_repaint();
     }
 }
@@ -7176,7 +7375,7 @@ fn media_playlist_picker(ui: &egui::Ui, show: &Show, state: &mut HomeState, left
     let place = picker.rect;
     // Testing aid: SOFTPRESENTER_CAPTURE_MEDIA_MENU=1 opens this menu once, for a capture.
     static MENU_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if std::env::var_os("SOFTPRESENTER_CAPTURE_MEDIA_MENU").is_some()
+    if crate::testing_aids::capture_set("SOFTPRESENTER_CAPTURE_MEDIA_MENU")
         && !MENU_OPENED.swap(true, std::sync::atomic::Ordering::Relaxed)
     {
         egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&picker));
@@ -7362,6 +7561,19 @@ fn media_playlist_menu(show: &Show, state: &mut HomeState, picker: &egui::Respon
 /// playlist's own view, Remove from that playlist instead, at once.
 fn media_item_menu(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, index: usize, item: &sp_model::MediaItem) {
     use crate::home::MediaRequest;
+    // One missing, or that can't be read: Locate… first.
+    if state.media_unavailable.contains_key(&item.id)
+        && ui
+            .button(t("media.locate", "Locate\u{2026}"))
+            .hint(t(
+                "quickhelp.media.locate",
+                "Choose where this picture or video is now. The slides and playlists that show it go on showing it.",
+            ))
+            .clicked()
+    {
+        state.media_request = Some(MediaRequest::Locate(item.id));
+        ui.close();
+    }
     ui.menu_button(t("media.scaling", "Scaling"), |ui| {
         for (fit, name, hint) in [
             (
@@ -7447,7 +7659,7 @@ fn media_item_menu(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, index:
     let (left, right) = media_moves(show, state, index);
     let why = media_order_fixed(state);
     for (to, right, words) in
-        [(left, false, t("media.move_left", "Move Left")), (right, true, t("media.move_right", "Move Right"))]
+        [(left, false, t("media.move_earlier", "Move Earlier")), (right, true, t("media.move_later", "Move Later"))]
     {
         let key = ui.add_enabled(to.is_some(), egui::Button::new(words));
         // Greyed because the folder keeps the order: it says so, as other greyed controls do.
@@ -7716,6 +7928,21 @@ pub mod tests {
         assert_eq!((list.total, list.shown.as_slice()), (3, &[1, 2, 0][..]), "every title has an n");
         state.filter = "noon".to_owned();
         assert_eq!(song_list(&show, &state, None).shown, [2]);
+        // A–Z follows the alphabets: Ґ after Г, Є after Е, І and Ї after И, Ё with Е, Ñ after N,
+        // Á with A, where code points put every one of them after the rest.
+        let titles = ["Їжак", "Ґанок", "Гора", "Іній", "Ирій", "Ёлка", "Ель", "Ñandú", "Nube", "Ángel", "Amor"];
+        let show = Show::new(titles.iter().map(|title| song(title, 1)).collect());
+        let mut state = HomeState { song_order: crate::kept::SongOrder::AZ, ..HomeState::default() };
+        let listed = |state: &HomeState| -> Vec<&str> {
+            song_list(&show, state, None).shown.iter().map(|at| titles[*at]).collect()
+        };
+        assert_eq!(
+            listed(&state),
+            ["Amor", "Ángel", "Nube", "Ñandú", "Гора", "Ґанок", "Ёлка", "Ель", "Ирій", "Іній", "Їжак"]
+        );
+        // And the filter folds as the search does.
+        state.filter = "елка".to_owned();
+        assert_eq!(listed(&state), ["Ёлка"]);
     }
 
     #[test]
@@ -8778,20 +9005,21 @@ pub mod tests {
             show.add_media(sp_model::MediaItem::new(name.into(), name.into()));
         }
         let mut state = HomeState::default();
-        // Pressed in the empty part of the strip, right of the items, then dragged left over
-        // the first two (each is 144 wide, 12 apart, from 16 in).
-        let start = pos2(1000.0, 740.0);
+        // Pressed in the empty part of the first row, right of the items, then dragged left over
+        // them (the section is a row and a half high: the first row is 48 higher than the one
+        // row was).
+        let start = pos2(1000.0, 692.0);
         let frames = vec![
             vec![Event::PointerMoved(start)],
             vec![press(start, true)],
-            vec![Event::PointerMoved(pos2(900.0, 738.0))],
-            vec![Event::PointerMoved(pos2(100.0, 730.0))],
-            vec![Event::PointerMoved(pos2(100.0, 730.0))],
+            vec![Event::PointerMoved(pos2(900.0, 690.0))],
+            vec![Event::PointerMoved(pos2(100.0, 682.0))],
+            vec![Event::PointerMoved(pos2(100.0, 682.0))],
         ];
         media_frames(&show, &mut state, &frames);
         assert_eq!(state.picked_media, vec![0, 1, 2], "the box from x 1000 to x 100 touches all three");
         assert_eq!(state.picking, Picking::Media, "Delete now deletes from the media bin");
-        let frames = vec![vec![press(pos2(100.0, 730.0), false)], vec![]];
+        let frames = vec![vec![press(pos2(100.0, 682.0), false)], vec![]];
         media_frames(&show, &mut state, &frames);
         assert!(state.sweep.is_none(), "letting go ends the box");
     }

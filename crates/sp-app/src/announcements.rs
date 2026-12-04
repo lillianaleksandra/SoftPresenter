@@ -55,6 +55,9 @@ pub struct Announcing {
     pub shown: Announcement,
     /// The video playing, when the item shown is one.
     pub video: Option<sp_video::Player>,
+    /// The wait for that video's first picture, while it is on (see `video_wait`): the layer
+    /// shows the video's still meanwhile, and past the limit the operator is told.
+    pub first_picture: Option<crate::video_wait::FirstPicture>,
     /// False once a slide has gone on screen (see the module's notes).
     pub on_slide_screens: bool,
 }
@@ -269,8 +272,16 @@ impl crate::App {
             },
             Announce::Media(id) => match self.show.media().iter().position(|item| item.id == id) {
                 Some(index) => {
-                    self.show_media_announcement(what, 0, index);
-                    None
+                    // One missing, or that can't be read, isn't shown: said, as a click on it is.
+                    let refused = self
+                        .running
+                        .as_ref()
+                        .and_then(|running| running.home_state.media_unavailable.get(&id))
+                        .map(|why| why.refusal(&self.show.media()[index].name));
+                    if refused.is_none() {
+                        self.show_media_announcement(what, 0, index);
+                    }
+                    refused
                 }
                 None => Some(
                     t("tools.announce.media_gone", "That picture or video isn't in the media bin any more.").to_owned(),
@@ -325,6 +336,7 @@ impl crate::App {
             since: Instant::now(),
             shown,
             video: None,
+            first_picture: None,
             on_slide_screens,
         });
         self.refresh_preview(false);
@@ -345,11 +357,22 @@ impl crate::App {
             Announce::Song(_) | Announce::Media(_) => false,
         };
         let mut video = None;
+        let asked = Instant::now();
         if crate::media::is_video(&item.path) {
-            // Its still stands in until the video's first picture comes.
-            if let Some(still) = self.bin_pictures.small(item.id) {
-                sp_render::show_picture(&name, still.clone());
+            // Its still stands in until the video's first picture comes. On a Mac, with none
+            // read yet, black does (the layer is drawn on black): otherwise the window, drawing
+            // its preview, would read the video's still itself, on its own thread, and the media
+            // bin's readers have none because reading the file is held up (as macOS holds it
+            // while its question about the Documents folder goes unanswered), which would hold
+            // the window too. Elsewhere the still is read for the screens as it was.
+            let still = self.bin_pictures.small(item.id).cloned().or_else(|| {
+                cfg!(target_os = "macos").then(|| sp_render::Picture::from_rgba(1, 1, vec![0, 0, 0, 255])).flatten()
+            });
+            if let Some(still) = still {
+                sp_render::show_picture(&name, still);
             }
+            // Never waited for here: the player opens it on a thread of its own (see
+            // `sp_video::Player::open`), and the layer shows the still until it has.
             match self.open_announcement_video(&item.path, !many, false) {
                 Ok(player) => video = Some(player),
                 Err(problem) => {
@@ -381,8 +404,23 @@ impl crate::App {
             crate::applog::event("announcements", &format!("playing {title}"));
         }
         self.send_announcement(what, &shown, title);
-        self.announcing =
-            Some(Announcing { what, at, item: Some(item.id), since: Instant::now(), shown, video, on_slide_screens });
+        // The wait for the video's first picture, counted from when it was asked for: on a
+        // Mac, where the system's player can be kept waiting on the file (elsewhere the layer
+        // shows its still until the first picture, with nothing said, as before).
+        let first_picture = video
+            .as_ref()
+            .filter(|player| cfg!(target_os = "macos") && !player.ready())
+            .map(|_| crate::video_wait::FirstPicture::new(asked, crate::video_wait::limit()));
+        self.announcing = Some(Announcing {
+            what,
+            at,
+            item: Some(item.id),
+            since: Instant::now(),
+            shown,
+            video,
+            first_picture,
+            on_slide_screens,
+        });
         self.refresh_preview(false);
         self.read_ahead_on_layer();
     }
@@ -532,8 +570,12 @@ impl crate::App {
                 self.announcing.as_ref().map(|_| Instant::now() + Duration::from_millis(50))
             }
             Announce::Media(id) => {
-                // A picture or video that has left the media bin leaves the layer.
-                if !self.show.media().iter().any(|have| have.id == id) {
+                // A picture or video that has left the media bin leaves the layer, as does one
+                // found missing or unreadable (put there by a macro at the start, before its file
+                // was found not to be there).
+                let unavailable =
+                    self.running.as_ref().is_some_and(|running| running.home_state.media_unavailable.contains_key(&id));
+                if unavailable || !self.show.media().iter().any(|have| have.id == id) {
                     self.apply(vec![sp_engine::Command::Clear(sp_engine::Layer::Announcements)]);
                     return None;
                 }
@@ -621,7 +663,8 @@ impl crate::App {
             None => {}
         }
         let Some(problem) = problem else {
-            return Some(Instant::now() + wait);
+            let first_picture = self.look_at_announcement_first_picture();
+            return [Some(Instant::now() + wait), first_picture].into_iter().flatten().min();
         };
         let on = self.announcing.as_mut()?;
         let player = on.video.as_mut()?;
@@ -654,6 +697,8 @@ impl crate::App {
             }
             Err(problem) => {
                 on.video = None;
+                // What was said of it not having started is over (`show_announcement_in_window`).
+                on.first_picture = None;
                 if let Some(running) = self.running.as_mut() {
                     running.home_state.notices.trouble(problem);
                 }
@@ -662,11 +707,84 @@ impl crate::App {
         }
     }
 
+    /// Looks again whether the video on the layer has given its first picture (see
+    /// `video_wait`). Nothing waits for it meanwhile: the layer shows its still. Past the limit
+    /// with none, the log says so and the operator is told once, naming the file; the video
+    /// goes on opening (a slow computer's FFmpeg has taken 15 s and more), and a picture that
+    /// comes after takes the notice back. Says when to look again.
+    fn look_at_announcement_first_picture(&mut self) -> Option<Instant> {
+        use crate::video_wait::Change;
+        let on = self.announcing.as_mut()?;
+        let player = on.video.as_ref()?;
+        let wait = on.first_picture.as_mut()?;
+        let now = Instant::now();
+        let change = wait.look(player.ready(), now);
+        let name = crate::file_name(player.path());
+        let waited = format!("{:.1} s", wait.waited(now).as_secs_f64());
+        match change {
+            Change::GaveUp => {
+                crate::applog::event(
+                    "announcements",
+                    &format!(
+                        "no picture of {name} came in {waited}, the most a video's first picture is waited for: the \
+                         layer goes on showing its still, and its pictures go on screen if they come"
+                    ),
+                );
+                let seconds = wait.limit().as_secs_f64().round().max(1.0) as u64;
+                let text = format!(
+                    "{name}: {}",
+                    crate::i18n::tn(
+                        "notices.media.video_not_started",
+                        seconds,
+                        "this video hasn\u{2019}t started after {n} second, so the screens went on without it. It \
+                         will show as soon as it starts.",
+                        "this video hasn\u{2019}t started after {n} seconds, so the screens went on without it. It \
+                         will show as soon as it starts.",
+                        &[],
+                    )
+                );
+                wait.notice = Some(text.clone());
+                self.announcement_not_started = Some(text.clone());
+                if let Some(running) = self.running.as_mut() {
+                    running.home_state.notices.trouble(text);
+                }
+            }
+            Change::CameLate => {
+                crate::applog::event(
+                    "announcements",
+                    &format!("the first picture of {name} came {waited} after it was asked for, after the limit"),
+                );
+                if let Some(text) = wait.notice.take() {
+                    self.announcement_not_started = None;
+                    if let Some(running) = self.running.as_mut() {
+                        running.home_state.notices.withdraw(&text);
+                    }
+                }
+            }
+            Change::Came | Change::Nothing => {}
+        }
+        self.announcing.as_ref()?.first_picture.as_ref()?.due(now)
+    }
+
     /// Tells the window which picture or video the layer shows and how its video plays. Run on
     /// every pass of the event loop, so the window follows the layer however it changed (cleared,
     /// taken off by a slide, on to a media playlist's next item, FFmpeg taking over a video); it
     /// is drawn again only when what it shows changes (the time left, by whole seconds).
     pub(crate) fn show_announcement_in_window(&mut self) {
+        // What was said of a video on the layer that hadn't started is taken back once it is no
+        // longer true: the layer has gone on to something else (another item, Clear, a slide).
+        if let Some(text) = self.announcement_not_started.as_ref() {
+            let said_of = self.announcing.as_ref().and_then(|on| on.first_picture.as_ref()?.notice.as_ref());
+            if said_of != Some(text) {
+                crate::applog::event(
+                    "announcements",
+                    "the video the notice said hadn't started is no longer on the layer: the notice is taken back",
+                );
+                if let (Some(text), Some(running)) = (self.announcement_not_started.take(), self.running.as_mut()) {
+                    running.home_state.notices.withdraw(&text);
+                }
+            }
+        }
         let Some(running) = self.running.as_mut() else { return };
         let was = running.home_state.announcement_media.take();
         let now = self.announcing.as_ref().and_then(|on| {

@@ -144,6 +144,18 @@ pub(super) fn bibles_ready_line(state: &HomeState) -> Line {
     Line { words, mark: Mark::Tick }
 }
 
+/// The Bibles line (`bibles`, naming `count` Bibles) once Skip on a first start gave the Bible
+/// page the recommended ones: "King James Version (the recommended)".
+pub(super) fn the_recommended(bibles: &str, count: usize) -> String {
+    tn(
+        "setup.ready.the_recommended",
+        count as u64,
+        "{bibles} (the recommended)",
+        "{bibles} (the recommended)",
+        &[("bibles", bibles)],
+    )
+}
+
 /// What a line of the list says, and how it is marked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Line {
@@ -160,35 +172,44 @@ pub(super) enum Mark {
     Care,
 }
 
-/// The Songs line: what came in from this computer, what the free songbooks bring, a download
-/// that failed (in amber), or that there are none yet.
+/// The Songs line: what came in from this computer, what the free songbooks bring, or that
+/// there are none yet. What went wrong takes the line, in amber, in the notices' words (a first
+/// start's backdrop hides them): songs from this computer that didn't all come in, after what
+/// did, and a free songbook that didn't download.
 pub(super) fn songs_line(state: &HomeState) -> Line {
-    if let Some(problem) = &state.free_songbooks.problem {
-        return Line { words: problem.clone(), mark: Mark::Care };
-    }
-    let mut parts: Vec<String> = Vec::new();
     let card = &state.find_songs;
-    if card.phase == Phase::Importing {
+    let computer = if card.phase == Phase::Importing {
         let percent = (card.progress.clamp(0.0, 1.0) * 100.0).floor() as u64;
         let percent = tf("settings.size.percent", "{n}%", &[("n", &crate::i18n::count(percent))]);
-        parts.push(tn(
+        Some(tn(
             "settings.find.bringing",
             card.bringing as u64,
             "Bringing in {n} song\u{2026} {percent}",
             "Bringing in {n} songs\u{2026} {percent}",
             &[("percent", &percent)],
-        ));
+        ))
     } else if let Some(brought) = card.brought.as_ref().filter(|brought| brought.came > 0) {
         let libraries = brought.from.iter().filter(|(_, songs)| *songs > 0).count().max(1);
         let libraries = tn("setup.ready.libraries", libraries as u64, "{n} library", "{n} libraries", &[]);
-        parts.push(tn(
+        Some(tn(
             "setup.ready.from_computer",
             brought.came as u64,
             "{n} song from this computer, in {libraries}",
             "{n} songs from this computer, in {libraries}",
             &[("libraries", &libraries)],
-        ));
+        ))
+    } else {
+        None
+    };
+    let import = card.problem.as_ref().map(|problem| match &computer {
+        Some(came) => format!("{came}. {problem}"),
+        None => problem.clone(),
+    });
+    let problems: Vec<String> = [import, state.free_songbooks.problem.clone()].into_iter().flatten().collect();
+    if !problems.is_empty() {
+        return Line { words: problems.join(" "), mark: Mark::Care };
     }
+    let mut parts: Vec<String> = computer.into_iter().collect();
     let free = &state.free_songbooks.known;
     let catalog = &state.songbooks.known;
     let coming: usize = free
@@ -273,20 +294,28 @@ pub(super) fn reports_line(standing: &crate::reports::Standing) -> Line {
     }
 }
 
-/// What the tips line says to a first-timer: a click shows a slide and Esc clears, or with
-/// SoftProjector's keys a double-click shows it and Esc hides the words; then how to switch on
-/// Quick Help, to find out what anything does.
-fn tips_words(softprojector: bool) -> String {
-    let keys = if softprojector {
-        t(
-            "setup.ready.tips_hide",
-            "Double-click a slide to put it on screen, Space for the next, Esc to hide the words. Later, in Settings: Phone remote, to run the slides from a phone.",
-        )
-    } else {
-        t(
+/// What the tips line says to a first-timer: a click or a double-click shows a slide, as Show a
+/// slide with will be (`click`); Esc clears, or with SoftProjector's keys hides the words
+/// (`hide`); then how to switch on Quick Help, to find out what anything does.
+pub(super) fn tips_words(click: crate::key_table::SlideClick, hide: bool) -> String {
+    use crate::key_table::SlideClick;
+    let keys = match (click, hide) {
+        (SlideClick::One, false) => t(
             "setup.ready.tips",
             "Click a slide to put it on screen, Space for the next, Esc to clear. Later, in Settings: Phone remote, to run the slides from a phone.",
-        )
+        ),
+        (SlideClick::One, true) => t(
+            "setup.ready.tips_click_hide",
+            "Click a slide to put it on screen, Space for the next, Esc to hide the words. Later, in Settings: Phone remote, to run the slides from a phone.",
+        ),
+        (SlideClick::Double, false) => t(
+            "setup.ready.tips_double",
+            "Double-click a slide to put it on screen, Space for the next, Esc to clear. Later, in Settings: Phone remote, to run the slides from a phone.",
+        ),
+        (SlideClick::Double, true) => t(
+            "setup.ready.tips_hide",
+            "Double-click a slide to put it on screen, Space for the next, Esc to hide the words. Later, in Settings: Phone remote, to run the slides from a phone.",
+        ),
     };
     format!("{keys} {}", t("setup.ready.quick_help", "Click ? at the top right for Quick Help."))
 }
@@ -309,7 +338,7 @@ pub(super) fn keys_line(style: crate::key_table::KeyStyle, mark: bool) -> String
 enum Key<'a> {
     /// Change (or Choose, for the line that warns), to a step.
     Go(&'a str, Step),
-    /// Try Again, for a songbook's download that failed.
+    /// Try Again, for the download of a songbook confirmed on the Songs step that failed.
     Retry,
     /// Try Again, for a Bible's download that failed.
     RetryBibles,
@@ -336,6 +365,10 @@ pub fn step(ui: &mut egui::Ui, setup: &mut Setup, state: &mut HomeState, env: &E
     let switch = parts::on_off_size(ui).x;
     let key_width =
         crate::studio::flat_button_width(ui, &[change, choose, retry], &font, 12.0).max(switch).max(70.0).ceil();
+    // Try Again asks again for the songbooks the person confirmed on the Songs step that didn't
+    // come; a failure with none of those to ask for (Songs skipped, or a songbook asked for
+    // outside the setup) has Change instead.
+    let retry_songbooks = crate::free_songbooks::setup_to_retry(&setup.songbooks_confirmed, &state.free_songbooks);
     let mut go = None;
     let mut retry_now = false;
     let mut retry_bibles = false;
@@ -346,7 +379,16 @@ pub fn step(ui: &mut egui::Ui, setup: &mut Setup, state: &mut HomeState, env: &E
             ui.set_width(left);
             let songs = songs_line(state);
             let screens = screens_line(state);
-            let bibles = bibles_ready_line(state);
+            let mut bibles = bibles_ready_line(state);
+            // Skipped on a first start, it took the recommended Bibles on this computer, for the
+            // church's first two languages as they still are.
+            let for_these = super::bibles::first_two(&setup.languages);
+            if setup.bibles.recommended.as_ref() == Some(&for_these)
+                && setup.skipped.contains(&Step::Bibles)
+                && bibles.mark == Mark::Tick
+            {
+                bibles.words = the_recommended(&bibles.words, super::bibles::names(state).len());
+            }
             let answered = !state.church_languages.is_empty() || !setup.skipped.contains(&Step::Languages);
             let mut lines: Vec<(&str, Line, Key)> = vec![
                 (
@@ -357,7 +399,13 @@ pub fn step(ui: &mut egui::Ui, setup: &mut Setup, state: &mut HomeState, env: &E
                 (
                     t("setup.step.songs", "Songs"),
                     songs.clone(),
-                    if songs.mark == Mark::Care { Key::Retry } else { Key::Go(change, Step::Songs) },
+                    // Only for a songbook that didn't download: songs from this computer that
+                    // didn't come in turn the line amber too, and have Change.
+                    if state.free_songbooks.problem.is_some() && !retry_songbooks.is_empty() {
+                        Key::Retry
+                    } else {
+                        Key::Go(change, Step::Songs)
+                    },
                 ),
                 (
                     t("setup.step.bibles", "Bibles"),
@@ -440,11 +488,8 @@ pub fn step(ui: &mut egui::Ui, setup: &mut Setup, state: &mut HomeState, env: &E
         super::bibles::retry(state, ui.ctx());
     }
     if retry_now {
-        // The songbooks ticked that aren't here are asked for again.
-        state.free_songbooks.problem = None;
-        setup.shared.confirmed = true;
-        crate::free_songbooks::setup_closed(&setup.shared, &mut state.free_songbooks);
-        setup.shared.confirmed = false;
+        // Only the songbooks confirmed that aren't here; asking clears the problem said.
+        crate::free_songbooks::setup_retry(&setup.songbooks_confirmed, &mut state.free_songbooks);
     }
     if let Some(on) = switched {
         // At once, as Settings' switch does; the line shows it before the reporter answers.
@@ -458,14 +503,18 @@ pub fn step(ui: &mut egui::Ui, setup: &mut Setup, state: &mut HomeState, env: &E
     // The first-timer's tips; run again from Settings, the sheet leaves them out.
     if !again {
         ui.add_space(8.0);
-        let softprojector = super::keys_will_be(setup, state).0 == crate::key_table::KeyStyle::SoftProjector;
-        super::words(ui, &tips_words(softprojector), FontId::proportional(12.5), TEXT_DIM, 18.0, 1);
+        // The click by Show a slide with as it will be, Esc by the key layout.
+        let hide = super::keys_will_be(setup, state).0 == crate::key_table::KeyStyle::SoftProjector;
+        let tips = tips_words(super::click_will_be(setup, state), hide);
+        super::words(ui, &tips, FontId::proportional(12.5), TEXT_DIM, 18.0, 1);
     }
     go
 }
 
 /// A line of the list: its mark, its name in small capitals, its words (three lines at the
-/// most) and its key at the right, drawn by `key` in the room it is given; what `key` says.
+/// most; one in amber takes as many as it needs, so what went wrong is said whole in every
+/// language and with every system's fonts, and its card grows with it) and its key at the
+/// right, drawn by `key` in the room it is given; what `key` says.
 fn list_line(
     ui: &mut egui::Ui,
     label: &str,
@@ -477,7 +526,8 @@ fn list_line(
     let label_width = 84.0;
     let room = width - 10.0 - 18.0 - 8.0 - label_width - 8.0 - 8.0 - key_width - 10.0;
     let ink = if line.mark == Mark::Care { TEXT } else { TEXT_DIM };
-    let galley = parts::lines_at_most(ui, &line.words, FontId::proportional(12.5), ink, (room, 17.0), 3);
+    let rows = if line.mark == Mark::Care { usize::MAX } else { 3 };
+    let galley = parts::lines_at_most(ui, &line.words, FontId::proportional(12.5), ink, (room, 17.0), rows);
     let height = (galley.size().y + 12.0).max(44.0);
     let (place, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     ui.painter().rect_filled(place, 6.0, CARD);

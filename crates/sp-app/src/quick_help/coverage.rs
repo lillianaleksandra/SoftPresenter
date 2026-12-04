@@ -86,12 +86,34 @@ fn cases() -> Vec<(String, Vec<Silent>)> {
         let mut state = HomeState { live_tab: tab, ..HomeState::default() };
         case(&format!("Show view, tool tab {tab}"), home(&show, &mut state));
     }
+    // A media item whose file is missing (its tile's Locate…), one that can't be read, and a song
+    // file that can't be read (its row after the songs).
+    let mut state = HomeState {
+        unreadable_songs: vec![crate::load::Unreadable {
+            path: "Songs/x.sppres".into(),
+            title: "A Song From A Newer Version".to_owned(),
+            id: None,
+            reason: "saved by a newer version".to_owned(),
+        }],
+        ..HomeState::default()
+    };
+    state.media_unavailable.insert(show.media()[0].id, crate::media::Unavailable::Missing);
+    state.media_unavailable.insert(show.media()[1].id, crate::media::Unavailable::Unreadable);
+    case("Show view, media missing and a song that can't be read", home(&show, &mut state));
     // The left column listing a playlist.
     let mut state = HomeState { playlist_open: true, ..HomeState::default() };
     case("Show view, a playlist", home(&show, &mut state));
     // The Bible view.
     let mut state = HomeState { bible_open: true, ..HomeState::default() };
     case("Bible view", home(&show, &mut state));
+    // The Bible view with verses found by their words: the page's list, and under Slides their slides.
+    for (name, view) in [("the list", crate::home::BibleView::Page), ("slides", crate::home::BibleView::Slides)] {
+        let mut state = HomeState { bible_open: true, ..HomeState::default() };
+        state.bible.view = view;
+        state.bible.found = state.bible.verses_with("the beginning").unwrap_or_default();
+        assert!(!state.bible.found.is_empty(), "verses to list");
+        case(&format!("Bible view, verses found as {name}"), home(&show, &mut state));
+    }
     // Edit: a song's slide.
     let editing = crate::editor::EditDraft::of(&show, SlideRef { presentation: 0, slide: 0 });
     let mut state = HomeState { editing, ..HomeState::default() };
@@ -152,10 +174,13 @@ fn cases() -> Vec<(String, Vec<Silent>)> {
         let mut state = HomeState::default();
         case(&format!("Settings, {pane:?}"), settings(&show, &mut state, pane));
     }
-    // Settings' window asking for an integration.
+    // Settings' window for a report or a request: the form, and See What's Sent in its place.
     let mut state = HomeState::default();
-    state.integration_request.open();
-    case("Settings, Request an Integration", settings(&show, &mut state, Pane::Integrations));
+    state.report_request.open(None);
+    case("Settings, Report a Problem or Ask for Something", settings(&show, &mut state, Pane::About));
+    let mut state = HomeState::default();
+    state.report_request.demo("see");
+    case("Settings, Report a Problem, See What's Sent", settings(&show, &mut state, Pane::About));
     // The Screens window.
     let mut state = HomeState::default();
     case("Screens window", screens(&mut state));

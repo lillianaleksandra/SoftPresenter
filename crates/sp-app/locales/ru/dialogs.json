@@ -8,7 +8,7 @@
   "dialogs.delete_song.live": "Она сейчас на экранах и будет убрана.",
   "dialogs.delete_songs.live": "Одна из них сейчас на экранах и будет убрана.",
   "dialogs.delete_media": "Удалить {name} из медиатеки?",
-  "dialogs.delete_media.many": "Удалить пункты из медиатеки ({n})?",
+  "dialogs.delete_media.many": "Удалить выбранные файлы из медиатеки ({n})?",
   "dialogs.delete_media.note": "Файл останется там, где лежит на вашем Mac.",
   "dialogs.delete_media.many.note": "Файлы останутся там, где лежат на вашем Mac.",
   "dialogs.delete_theme": "Удалить тему «{name}»?",
@@ -47,5 +47,8 @@
   "dialogs.no_graphics.tell": "Если вы считаете, что должно работать, сообщите нам, какой это компьютер: {address}",
   "dialogs.no_graphics.tell_name": "Если вы считаете, что должно работать, сообщите нам, какой это компьютер: {address} и укажите название выше.",
   "dialogs.no_graphics.quit": "Выйти",
-  "dialogs.no_graphics.report": "Сообщить…"
+  "dialogs.no_graphics.report": "Сообщить…",
+  "dialogs.cant_start.other": "SoftPresenter не смог запуститься. Что пошло не так: {reason}",
+  "dialogs.cant_start.again": "Повторный запуск может помочь. Если нет, может помочь перезагрузка компьютера.",
+  "dialogs.cant_start.tell": "Если это повторяется, сообщите нам, какой это компьютер: {address} и приложите текст выше."
 }

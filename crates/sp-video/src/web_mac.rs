@@ -195,7 +195,7 @@ impl Page {
             .ok_or_else(|| format!("{address} isn't a web address."))?;
         // The window: borderless, see-through, far off every screen, never in the window
         // cycle, Mission Control or the Window menu, and never taking a click.
-        let place = CGRect::new(CGPoint::new(-40000.0, -40000.0), CGSize::new(f64::from(width), f64::from(height)));
+        let place = CGRect::new(off_screen(), CGSize::new(f64::from(width), f64::from(height)));
         // SAFETY: a plain initialiser on the main thread.
         let window = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
@@ -284,6 +284,18 @@ impl Page {
         self.view.setHidden(!shown);
     }
 
+    /// Puts the window back where it is kept, far off every screen, when it is found on a
+    /// display (the system has moved it: it is see-through, kept in front and as big as a
+    /// screen, so a page there would show over whatever is on that display); true then. A
+    /// window on no display is left where it is.
+    pub fn keep_off_screen(&self) -> bool {
+        let found = self.window.screen().is_some();
+        if found {
+            self.window.setFrameOrigin(off_screen());
+        }
+        found
+    }
+
     pub fn loading(&self) -> Loading {
         match self.guard.ivars().loading.get() {
             1 => Loading::Loaded,
@@ -347,6 +359,11 @@ impl Drop for Page {
         self.window.setContentView(None);
         self.window.close();
     }
+}
+
+/// Where a page's window is kept: far off every screen.
+fn off_screen() -> CGPoint {
+    CGPoint::new(-40000.0, -40000.0)
 }
 
 /// Runs the main thread's run loop for a while.

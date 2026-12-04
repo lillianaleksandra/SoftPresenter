@@ -98,6 +98,10 @@ pub enum Panel {
     BoxOutline,
     /// The shadow under a box: its throw, opacity and colour (the Box tab).
     BoxShadow,
+    /// How an object comes on: from where, when it starts, how long it lasts (the Animation tab).
+    BuildIn,
+    /// How an object goes off: to where, how long it lasts (the Animation tab).
+    BuildOut,
 }
 
 /// A web page box's address field, as the Edit view's Delete and Undo need it.
@@ -1247,7 +1251,9 @@ pub fn inspector(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) -> boo
         // Testing aid: SOFTPRESENTER_INSPECTOR_SCROLL=<points> opens the inspector scrolled down
         // that far, to take a picture of rows below the fold.
         let mut body = egui::ScrollArea::vertical().id_salt("inspector body").auto_shrink([false, false]);
-        if let Some(down) = std::env::var("SOFTPRESENTER_INSPECTOR_SCROLL").ok().and_then(|v| v.parse::<f32>().ok()) {
+        if let Some(down) =
+            crate::testing_aids::var("SOFTPRESENTER_INSPECTOR_SCROLL").and_then(|v| v.parse::<f32>().ok())
+        {
             body = body.vertical_scroll_offset(down);
         }
         body.show(ui, |ui| {
@@ -1306,6 +1312,8 @@ pub fn inspector(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) -> boo
 /// The panel for a theme as a whole, shown in the Theme Editor when no box is selected.
 fn theme_slide_panel(ui: &mut egui::Ui, state: &mut HomeState) {
     let mut end_look_asked = None;
+    let mut box_asked = None;
+    let left_out = state.template_left_out.clone();
     let end_looks = state.theme_end_looks.clone();
     let picture_request = &mut state.theme_picture_request;
     let Some(edit) = state.theme_edit.as_mut() else { return };
@@ -1388,6 +1396,12 @@ fn theme_slide_panel(ui: &mut egui::Ui, state: &mut HomeState) {
         }
         rule(ui);
     }
+    // What this template leaves off the screens drawn with the theme: the words in use that
+    // it has no box for, each with the key that adds one. Nothing when it leaves nothing out.
+    if !left_out.is_empty() {
+        box_asked = left_out_rows(ui, &left_out);
+        rule(ui);
+    }
     let about = t(
         "inspector.theme.about",
         "A song's slide uses, of the templates marked Songs, the one that suits what is on it: with the main language and a translation, the first with a box for both; with one language, the first with no translation box. Bible slides use the template marked Bible. Right-click a template to change what it is for. Songs and Bible slides are drawn with the main theme; right-click a theme to make it the main one.",
@@ -1403,6 +1417,52 @@ fn theme_slide_panel(ui: &mut egui::Ui, state: &mut HomeState) {
     if let Some(theme) = end_look_asked {
         crate::end_look::open(state, theme, crate::end_look::Door::Editor);
     }
+    // The box is added as the Add toolbar's A Box for Words adds one: in the middle, picked.
+    if let (Some(words), Some(draft)) = (box_asked, state.editing.as_mut()) {
+        crate::add_bar::add_words_box(draft, words.role, words.box_name);
+    }
+}
+
+/// The rows saying what the open template leaves off the screens: a heading, then each kind of
+/// words by name with Add a Box at the row's right end. A name too long for its room is cut
+/// short, and said whole under the pointer. Returns the words a box was asked for.
+fn left_out_rows(ui: &mut egui::Ui, left_out: &[crate::left_out::LeftOut]) -> Option<crate::left_out::LeftOut> {
+    let mut asked = None;
+    ui.label(
+        egui::RichText::new(t("inspector.theme.left_out", "Not shown with this template"))
+            .size(13.0)
+            .strong()
+            .color(INK),
+    )
+    .hint(t(
+        "inspector.theme.left_out.hint",
+        "Words in use that this template has no box for: screens drawn with this theme leave them out",
+    ));
+    for words in left_out {
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let hint = tf(
+                    "inspector.theme.left_out.add.hint",
+                    "Add a box for {name} to this template, so screens with this theme show those words",
+                    &[("name", &crate::i18n::quoted(&words.name))],
+                );
+                if ui.button(t("inspector.theme.left_out.add", "Add a Box")).hint(hint).clicked() {
+                    asked = Some(words.clone());
+                }
+                let (place, over) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+                let mut job =
+                    egui::text::LayoutJob::simple_singleline(words.name.clone(), FontId::proportional(12.5), INK);
+                job.wrap = egui::text::TextWrapping::truncate_at_width(place.width());
+                let name = ui.ctx().fonts_mut(|fonts| fonts.layout_job(job));
+                let cut = name.elided;
+                ui.painter().galley(pos2(place.min.x, place.center().y - name.size().y / 2.0), name, INK);
+                if cut {
+                    over.full_name(words.name.as_str());
+                }
+            });
+        });
+    }
+    asked
 }
 
 /// A bold label on the left, in a column `column` wide, and a control filling the rest of the row.
@@ -2845,7 +2905,7 @@ fn text_look(
             .hint(t("quickhelp.inspector.font", "Choose the font. Type in its list to find one."));
         // Testing aid: SOFTPRESENTER_CAPTURE_FONT_MENU=1 opens the font list once, for a capture.
         static MENU_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if std::env::var_os("SOFTPRESENTER_CAPTURE_FONT_MENU").is_some()
+        if crate::testing_aids::capture_set("SOFTPRESENTER_CAPTURE_FONT_MENU")
             && !MENU_OPENED.swap(true, std::sync::atomic::Ordering::Relaxed)
         {
             egui::Popup::open_id(ui.ctx(), font_menu.response.id.with("popup"));
@@ -3272,10 +3332,56 @@ fn behind_row(
     });
 }
 
-/// The Animation tab: how the object comes on and goes off, and the order clicks set the
-/// slide's builds going in. Each build's own rows stay while it has none, greyed.
+/// A number's unit, in faint words after its box and centred on it: the row's controls stand on
+/// its foot, where a plain label would sit low against the box.
+fn unit_beside(ui: &mut egui::Ui, unit: &str) {
+    let font = FontId::proportional(12.0);
+    let words = ui.painter().layout_no_wrap(unit.to_owned(), font, crate::studio::TEXT_FAINT);
+    let (cell, _) = ui.allocate_exact_size(vec2(words.size().x, KEY), Sense::hover());
+    let at = pos2(cell.min.x, cell.center().y - words.size().y / 2.0);
+    ui.painter().galley(at, words, crate::studio::TEXT_FAINT);
+}
+
+/// How tall the line under a build's row is: room for two lines, whatever it says.
+const SAYS_TALL: f32 = 32.0;
+
+/// What a build does, in one sentence, for the line under its row. Without a build: that the
+/// object shows with the slide (coming in), or stays until the slide changes (going off).
+fn build_says(build: Option<sp_model::Build>, coming_in: bool) -> String {
+    let Some(build) = build else {
+        return if coming_in {
+            t("inspector.build.says.none.in", "Shows with the slide, at once.").to_owned()
+        } else {
+            t("inspector.build.says.none.out", "Stays until the slide changes.").to_owned()
+        };
+    };
+    let mut parts = vec![
+        match (coming_in, build.on_click) {
+            (true, true) => t("inspector.build.says.click", "On a click of Next"),
+            (true, false) => t("inspector.build.says.slide", "With the slide"),
+            (false, _) => t("inspector.build.says.out", "When Next is clicked"),
+        }
+        .to_owned(),
+    ];
+    if coming_in && build.by_paragraph {
+        parts.push(t("inspector.build.says.paragraphs", "a paragraph at a time").to_owned());
+    }
+    let time = crate::i18n::seconds(f64::from(build.seconds));
+    parts.push(tf("inspector.build.says.over", "over {time}", &[("time", &time)]));
+    if build.delay > 0.0 {
+        let time = crate::i18n::seconds(f64::from(build.delay));
+        parts.push(tf("inspector.build.says.after", "after {time}", &[("time", &time)]));
+    }
+    format!("{}.", parts.join(", "))
+}
+
+/// The Animation tab: two rows that are always the same, Comes on and Goes off, each an effect
+/// and the dots that open the rest of it in a panel over the rows ([`Panel`]), with a line
+/// under it saying what will happen; then the order clicks set the slide's builds going in.
+/// Nothing is greyed but the dots of a build that isn't there, and no row moves.
 fn build_tab(ui: &mut egui::Ui, state: &mut HomeState) {
     use sp_model::{Build, BuildEffect, Direction};
+    let panel = &mut state.inspector.panel;
     let Some(draft) = state.editing.as_mut() else { return };
     let order: Vec<String> = draft
         .slide
@@ -3298,129 +3404,134 @@ fn build_tab(ui: &mut egui::Ui, state: &mut HomeState) {
         return nothing_selected(ui);
     };
     let is_text = object.as_text().is_some();
-    let captions = [
-        t("inspector.build.in", "Comes on"),
-        t("inspector.build.starts", "When"),
-        t("inspector.build.timing", "Timing"),
-        t("inspector.build.delivery", "Text"),
-        t("inspector.build.out", "Goes off"),
-    ];
+    let captions = [t("inspector.build.in", "Comes on"), t("inspector.build.out", "Goes off")];
     let column = caption_column(ui, &captions);
     let room = control_room(column);
-    let [comes_on, when, timing, delivery, goes_off] = captions;
     for coming_in in [true, false] {
         let slot = if coming_in { &mut object.build_in } else { &mut object.build_out };
-        let on = slot.is_some();
-        // The rows show a build's usual settings while there is none.
-        let mut build = slot.unwrap_or(Build { on_click: !coming_in, ..Build::of(BuildEffect::Dissolve) });
-        let before = build;
+        let which = if coming_in { Panel::BuildIn } else { Panel::BuildOut };
+        let caption = captions[usize::from(!coming_in)];
         let mut effect = slot.map(|build| build.effect);
-        if !coming_in {
-            let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-            ui.painter().rect_filled(line, 0.0, crate::studio::LINE);
-        }
-        row(ui, column, if coming_in { comes_on } else { goes_off }, |ui| {
-            let half = ((room - BETWEEN) / 2.0).floor();
+        let drawn = row(ui, column, caption, |ui| {
             let mut options: Vec<(Option<BuildEffect>, &str)> = vec![(None, t("inspector.build.none", "None"))];
             options.extend(BuildEffect::ALL.iter().map(|effect| (Some(*effect), effect_name(*effect, coming_in))));
-            choice(
-                ui,
-                (
-                    if coming_in { "build in" } else { "build out" },
-                    t("quickhelp.inspector.build_effect", "How the box comes onto the slide, or leaves it."),
-                ),
-                half,
-                &mut effect,
-                &options,
-            );
-            // The side it flies from, or to: only a build that flies has one.
-            ui.add_enabled_ui(effect == Some(BuildEffect::Fly), |ui| {
-                let sides = [
-                    (Direction::FromLeft, t("inspector.build.side.left", "Left")),
-                    (Direction::FromRight, t("inspector.build.side.right", "Right")),
-                    (Direction::FromTop, t("inspector.build.side.top", "Top")),
-                    (Direction::FromBottom, t("inspector.build.side.bottom", "Bottom")),
-                ];
-                choice(
-                    ui,
-                    (
-                        if coming_in { "build in side" } else { "build out side" },
-                        t("quickhelp.inspector.build_side", "The side it flies in from, or out to."),
-                    ),
-                    half,
-                    &mut build.direction,
-                    &sides,
-                );
+            let salt = if coming_in { "build in" } else { "build out" };
+            let what = t("quickhelp.inspector.build_effect", "How the box comes onto the slide, or leaves it.");
+            choice(ui, (salt, what), room - KEY - BETWEEN, &mut effect, &options);
+            // The rest of it is behind the dots, which have nothing to open without an effect.
+            ui.add_enabled_ui(slot.is_some(), |ui| {
+                let hint = if coming_in {
+                    t("inspector.build.more.in", "Comes on: where from, when, how long")
+                } else {
+                    t("inspector.build.more.out", "Goes off: where to, how long")
+                };
+                more_key(ui, panel, which, hint, false)
+                    .reason(t("inspector.build.more.none", "Choose an effect first"));
             });
         });
-        if coming_in {
-            row(ui, column, when, |ui| {
-                ui.add_enabled_ui(on, |ui| {
+        // An effect chosen: a build with its usual settings, or the one there with the new
+        // effect. A build out always waits for a click; a build in keeps when it starts.
+        if effect != slot.map(|build| build.effect) {
+            *slot = effect.map(|effect| {
+                let was = slot.unwrap_or(Build::of(effect));
+                Build { effect, on_click: !coming_in || (slot.is_some() && was.on_click), ..was }
+            });
+        }
+        if slot.is_none() && *panel == Some(which) {
+            *panel = None;
+        }
+        // What will happen, in a place two lines high whatever it says.
+        let (place, _) = ui.allocate_exact_size(vec2(ui.available_width(), SAYS_TALL), Sense::hover());
+        let mut job = egui::text::LayoutJob::simple(
+            build_says(*slot, coming_in),
+            FontId::proportional(12.0),
+            crate::studio::TEXT_FAINT,
+            place.width(),
+        );
+        job.wrap.max_rows = 2;
+        let says = ui.ctx().fonts_mut(|fonts| fonts.layout_job(job));
+        ui.painter().galley(place.min, says, crate::studio::TEXT_FAINT);
+
+        panel_over(ui, panel, (which, false), drawn, caption, |ui| {
+            let Some(mut build) = *slot else { return };
+            let before = build;
+            let captions = [
+                if coming_in { t("inspector.build.from", "From") } else { t("inspector.build.to", "To") },
+                t("inspector.build.row.starts", "Starts"),
+                t("inspector.build.lasts", "Lasts"),
+                t("inspector.build.delay", "Delay"),
+                t("inspector.build.delivery", "Text"),
+            ];
+            let column = caption_column(ui, &captions);
+            let room = panel_room(column);
+            // The side it flies from, or to: only a build that flies has one.
+            if build.effect == BuildEffect::Fly {
+                row(ui, column, captions[0], |ui| {
+                    let sides = [
+                        (Direction::FromLeft, t("inspector.build.side.left", "Left")),
+                        (Direction::FromRight, t("inspector.build.side.right", "Right")),
+                        (Direction::FromTop, t("inspector.build.side.top", "Top")),
+                        (Direction::FromBottom, t("inspector.build.side.bottom", "Bottom")),
+                    ];
+                    let salt = if coming_in { "build in side" } else { "build out side" };
+                    let what = t("quickhelp.inspector.build_side", "The side it flies in from, or out to.");
+                    choice(ui, (salt, what), room, &mut build.direction, &sides);
+                });
+            }
+            if coming_in {
+                row(ui, column, captions[1], |ui| {
                     let starts = [
                         (false, t("inspector.build.with_slide", "With the slide")),
                         (true, t("inspector.build.on_click", "On a click of Next")),
                     ];
-                    choice(
-                        ui,
-                        (
-                            "build in start",
-                            t(
-                                "quickhelp.inspector.build_start",
-                                "Whether it comes with the slide or waits for the next click.",
-                            ),
-                        ),
-                        room,
-                        &mut build.on_click,
-                        &starts,
+                    let what = t(
+                        "quickhelp.inspector.build_start",
+                        "Whether it comes with the slide or waits for the next click.",
                     );
+                    choice(ui, ("build in start", what), room, &mut build.on_click, &starts);
                 });
+            }
+            let unit = t("inspector.build.unit", "seconds");
+            row(ui, column, captions[2], |ui| {
+                let what = t("quickhelp.inspector.build_seconds", "How long the build takes, in seconds.");
+                number(ui, &mut build.seconds, (NUMBER, what), |d| d.speed(0.05).range(0.0..=10.0).max_decimals(2));
+                unit_beside(ui, unit);
             });
-        }
-        row_tall(ui, column, timing, MINI, |ui| {
-            ui.add_enabled_ui(on, |ui| {
-                let each = mini_width(room, 4);
-                mini(
-                    ui,
-                    (each, t("quickhelp.inspector.build_seconds", "How long the build takes, in seconds.")),
-                    tk("inspector.build.seconds", "Seconds"),
-                    &mut build.seconds,
-                    |d| d.speed(0.05).range(0.0..=10.0).max_decimals(2),
-                );
-                mini(
-                    ui,
-                    (each, t("quickhelp.inspector.build_delay", "How long it waits before it starts, in seconds.")),
-                    tk("inspector.build.delay", "Delay"),
-                    &mut build.delay,
-                    |d| d.speed(0.05).range(0.0..=30.0).max_decimals(2),
-                );
+            row(ui, column, captions[3], |ui| {
+                let what = t("quickhelp.inspector.build_delay", "How long it waits before it starts, in seconds.");
+                number(ui, &mut build.delay, (NUMBER, what), |d| d.speed(0.05).range(0.0..=30.0).max_decimals(2));
+                unit_beside(ui, unit);
             });
-        });
-        if coming_in && is_text {
-            row(ui, column, delivery, |ui| {
-                ui.add_enabled_ui(on, |ui| {
-                    let key = word_key(ui, t("inspector.build.by_paragraph", "By paragraph"), build.by_paragraph, true);
-                    let hint = if build.on_click {
+            if coming_in && is_text {
+                row(ui, column, captions[4], |ui| {
+                    let words = t("inspector.build.by_paragraph", "By paragraph");
+                    let what = if build.on_click {
                         t("inspector.build.by_click", "Each click shows the next paragraph.")
                     } else {
                         t("inspector.build.by_time", "Each paragraph follows the last after its time in seconds.")
                     };
-                    if key.hint(hint).clicked() {
+                    if word_key(ui, words, build.by_paragraph, true).hint(what).clicked() {
                         build.by_paragraph = !build.by_paragraph;
                     }
                 });
-            });
-        }
-        if !coming_in {
-            ui.add_enabled_ui(on, |ui| {
-                let leaves = t("inspector.build.leaves", "Leaves when Next is clicked.");
-                line_of_words(ui, leaves, crate::studio::TEXT_FAINT);
-            });
-        }
-        if effect != slot.map(|build| build.effect) {
-            *slot = effect.map(|effect| Build { effect, on_click: !coming_in, ..slot.unwrap_or(Build::of(effect)) });
-        } else if on && build != before {
-            *slot = Some(build);
-        }
+                if build.by_paragraph {
+                    panel_note(
+                        ui,
+                        if build.on_click {
+                            t("inspector.build.by_click", "Each click shows the next paragraph.")
+                        } else {
+                            t("inspector.build.by_time", "Each paragraph follows the last after its time in seconds.")
+                        },
+                    );
+                }
+            }
+            if !coming_in {
+                panel_note(ui, t("inspector.build.leaves", "It leaves when Next is clicked."));
+            }
+            if build != before {
+                *slot = Some(build);
+            }
+        });
     }
     // The order clicks set the slide's builds going in: builds in first, then builds out.
     scope_line(ui, false, t("inspector.build.order", "Click order"), "");
@@ -3647,12 +3758,8 @@ mod tests {
         }
     }
 
-    const LANGUAGES: [crate::i18n::Language; 4] = [
-        crate::i18n::Language::English,
-        crate::i18n::Language::Spanish,
-        crate::i18n::Language::Russian,
-        crate::i18n::Language::Ukrainian,
-    ];
+    /// Every language the app speaks: the layout tests hold in each.
+    const LANGUAGES: [crate::i18n::Language; 5] = crate::i18n::Language::ALL;
 
     /// A slide being edited with a star added to it, picked alone or with the first text box.
     fn editing_shape(tab: InspectorTab, with_text: bool) -> HomeState {
@@ -3874,23 +3981,155 @@ mod tests {
         assert_eq!(state.editing.as_ref().and_then(|draft| draft.selected_object().cloned()), before);
     }
 
+    /// A text box on the Animation tab, with builds or without.
+    fn with_builds(built: bool) -> HomeState {
+        let mut state = editing_text(InspectorTab::Animation, false, false);
+        if let Some(object) = state.editing.as_mut().and_then(|draft| draft.selected_object_mut()) {
+            let fly = sp_model::Build {
+                on_click: true,
+                by_paragraph: true,
+                ..sp_model::Build::of(sp_model::BuildEffect::Fly)
+            };
+            object.build_in = built.then_some(fly);
+            object.build_out = built.then_some(sp_model::Build::of(sp_model::BuildEffect::Dissolve));
+        }
+        state
+    }
+
     #[test]
-    fn a_build_switched_on_moves_no_row() {
+    fn the_animation_tab_is_two_rows_that_never_move_in_any_language() {
         let theme = Theme::builtin();
-        let places = |built: bool| {
-            let mut state = editing_text(InspectorTab::Animation, false, false);
-            if let Some(object) = state.editing.as_mut().and_then(|draft| draft.selected_object_mut()) {
-                let dissolve = sp_model::Build::of(sp_model::BuildEffect::Dissolve);
-                object.build_in = built.then_some(dissolve);
+        for language in LANGUAGES {
+            crate::i18n::with_language(language, || {
+                // Comes on, Goes off and Click order, in the same places with builds or without.
+                let caption_places = |state: &mut HomeState| -> Vec<(String, i32, i32)> {
+                    let caption = |words: &str| words.chars().any(char::is_alphabetic) && words == words.to_uppercase();
+                    words_placed(state, &theme)
+                        .into_iter()
+                        .filter(|(words, across, _)| *across == 0 && caption(words))
+                        .collect()
+                };
+                let plain = caption_places(&mut with_builds(false));
+                let names: Vec<String> = plain.iter().map(|(words, ..)| words.clone()).collect();
+                let wanted = [
+                    t("inspector.build.in", "Comes on").to_uppercase(),
+                    t("inspector.build.out", "Goes off").to_uppercase(),
+                    t("inspector.build.order", "Click order").to_uppercase(),
+                ];
+                assert_eq!(names, wanted, "{language:?}");
+                assert_eq!(
+                    plain,
+                    caption_places(&mut with_builds(true)),
+                    "{language:?}: an effect chosen moves no row"
+                );
+                // Each panel opens over the rows and moves none; all of it is inside the column.
+                let closed = words_placed(&mut with_builds(true), &theme);
+                for panel in [Panel::BuildIn, Panel::BuildOut] {
+                    let mut state = with_panel(with_builds(true), panel);
+                    let open = words_placed(&mut state, &theme);
+                    for placed in &closed {
+                        assert!(open.contains(placed), "{language:?} {panel:?}: {placed:?} moved");
+                    }
+                    assert!(open.len() > closed.len(), "{language:?} {panel:?}: the panel has rows of its own");
+                    assert_eq!(state.inspector.panel, Some(panel), "{language:?}");
+                    for key in keys_drawn(&mut state, &theme) {
+                        assert!(key.max.x <= PANEL_WIDTH + 0.5, "{language:?} {panel:?}: {key:?} is past the column");
+                    }
+                }
+                // Without an effect the dots open nothing: a panel asked for is put away.
+                let mut state = with_panel(with_builds(false), Panel::BuildIn);
+                words_placed(&mut state, &theme);
+                assert_eq!(state.inspector.panel, None, "{language:?}");
+                // No words run past the column, with builds or without.
+                for built in [false, true] {
+                    for (said, place) in word_rects(&mut with_builds(built), &theme) {
+                        assert!(place.max.x <= PANEL_WIDTH + 0.5, "{language:?}: {said:?} ends at {place:?}");
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn the_unit_beside_lasts_and_delay_is_centred_on_the_numbers_box_in_every_language() {
+        let theme = Theme::builtin();
+        for language in LANGUAGES {
+            crate::i18n::with_language(language, || {
+                let mut state = with_panel(with_builds(true), Panel::BuildIn);
+                let words = word_rects(&mut state, &theme);
+                let unit = t("inspector.build.unit", "seconds");
+                let units: Vec<Rect> = words.iter().filter(|(said, _)| said == unit).map(|(_, place)| *place).collect();
+                assert_eq!(units.len(), 2, "{language:?}: beside Lasts and beside Delay: {words:?}");
+                // Each is level with the caption of its row, which is centred on the row's key.
+                for (caption, place) in
+                    [(t("inspector.build.lasts", "Lasts"), units[0]), (t("inspector.build.delay", "Delay"), units[1])]
+                {
+                    let row = words.iter().find(|(said, _)| *said == caption.to_uppercase()).map(|(_, place)| *place);
+                    let row = row.unwrap_or_else(|| panic!("{language:?}: {caption}"));
+                    let apart = (place.center().y - row.center().y).abs();
+                    assert!(apart <= 1.5, "{language:?} {caption}: the unit is {apart} off the row's middle");
+                    assert!(place.max.x <= PANEL_WIDTH + 0.5, "{language:?}: {place:?}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_builds_line_says_what_will_happen_and_its_panel_changes_the_same_fields() {
+        use sp_model::{Build, BuildEffect};
+        let theme = Theme::builtin();
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            assert_eq!(build_says(None, true), "Shows with the slide, at once.");
+            assert_eq!(build_says(None, false), "Stays until the slide changes.");
+            let dissolve = Build { seconds: 0.5, ..Build::of(BuildEffect::Dissolve) };
+            assert_eq!(
+                build_says(Some(Build { delay: 2.0, ..dissolve }), true),
+                "With the slide, over 0.5 s, after 2 s."
+            );
+            let by_click = Build { on_click: true, by_paragraph: true, ..dissolve };
+            assert_eq!(build_says(Some(by_click), true), "On a click of Next, a paragraph at a time, over 0.5 s.");
+            assert_eq!(
+                build_says(Some(Build { on_click: true, ..dissolve }), false),
+                "When Next is clicked, over 0.5 s."
+            );
+            // The tab draws those lines, and drawing changes nothing saved.
+            let mut state = with_builds(true);
+            let before = state.editing.as_ref().and_then(|draft| draft.selected_object().cloned());
+            let words = words_drawn(&mut state, &theme);
+            for line in ["On a click of Next, a paragraph at a time, over 0.6 s.", "When Next is clicked, over 0.6 s."]
+            {
+                assert!(words.iter().any(|said| said == line), "{line} in {words:?}");
             }
-            // The menu says which effect, and the click order lists it: every other word stays.
-            let mut words = words_placed(&mut state, &theme);
-            let order = words.iter().position(|(said, ..)| said.eq_ignore_ascii_case("Click order")).expect("order");
-            words.truncate(order + 1);
-            words.retain(|(said, ..)| said != "None" && said != "Dissolve");
-            words
-        };
-        crate::i18n::with_language(crate::i18n::Language::English, || assert_eq!(places(false), places(true)));
+            assert_eq!(state.editing.as_ref().and_then(|draft| draft.selected_object().cloned()), before);
+            // An effect chosen from Goes off's menu (the lower of the two that say None) makes a
+            // build that waits for a click; another effect keeps its settings; None takes it away.
+            let (ctx, mut time) = (crate::studio::tests::styled(), 0.0);
+            let mut state = with_builds(false);
+            let build_out = |state: &HomeState| {
+                state.editing.as_ref().and_then(|draft| draft.selected_object()).and_then(|object| object.build_out)
+            };
+            click_in(&ctx, &mut time, &mut state, &theme, "None");
+            click_in(&ctx, &mut time, &mut state, &theme, "Zoom");
+            assert_eq!(build_out(&state), Some(Build { on_click: true, ..Build::of(BuildEffect::Zoom) }));
+            if let Some(object) = state.editing.as_mut().and_then(|draft| draft.selected_object_mut()) {
+                object.build_out = object.build_out.map(|build| Build { seconds: 1.5, delay: 2.0, ..build });
+            }
+            click_in(&ctx, &mut time, &mut state, &theme, "Zoom");
+            click_in(&ctx, &mut time, &mut state, &theme, "Dissolve");
+            let kept = Build { on_click: true, seconds: 1.5, delay: 2.0, ..Build::of(BuildEffect::Dissolve) };
+            assert_eq!(build_out(&state), Some(kept), "another effect keeps how long it lasts and its delay");
+            click_in(&ctx, &mut time, &mut state, &theme, "Dissolve");
+            click_in(&ctx, &mut time, &mut state, &theme, "None");
+            assert_eq!(build_out(&state), None);
+        });
+        // What is saved is as it was: the same fields by the same names, read back the same.
+        let build = Build { on_click: true, by_paragraph: true, delay: 1.5, ..Build::of(BuildEffect::Fly) };
+        let written = serde_json::to_value(build).expect("written");
+        let mut fields: Vec<&str> = written.as_object().expect("an object").keys().map(String::as_str).collect();
+        fields.sort_unstable();
+        assert_eq!(fields, ["by_paragraph", "delay", "direction", "effect", "on_click", "seconds"]);
+        let read: Build = serde_json::from_value(written).expect("read");
+        assert_eq!(read, build);
     }
 
     /// One frame of the inspector for `state` in `ctx` with `events`, and where it drew `words`
@@ -4001,6 +4240,69 @@ mod tests {
             assert!(state.editing.as_mut().is_some_and(EditDraft::undo), "Undo");
             assert_eq!(advance(&state), None);
         });
+    }
+
+    #[test]
+    fn what_a_template_leaves_out_fits_the_column_in_every_language() {
+        use crate::i18n::Language;
+        fn walk(shape: &egui::Shape, into: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => into.push((text.galley.text().to_owned(), text.visual_bounding_rect())),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, into)),
+                _ => {}
+            }
+        }
+        let theme = Theme::builtin();
+        let words = |name: &str| crate::left_out::LeftOut {
+            role: sp_model::Role(name.to_owned()),
+            name: name.to_owned(),
+            box_name: name.to_owned(),
+        };
+        let long = "The verse in the third language of the three the passage is read in";
+        for language in [Language::English, Language::Spanish, Language::Russian, Language::Ukrainian, Language::German]
+        {
+            crate::i18n::with_language(language, || {
+                let draft = EditDraft::of_template(&theme.templates[0], 0);
+                let theme_edit = Some(crate::home::ThemeEdit::of(0, theme.clone()));
+                let mut state = HomeState { editing: Some(draft), theme_edit, ..HomeState::default() };
+                state.template_left_out = vec![words("Spanish verse"), words(long)];
+                let ctx = crate::studio::tests::styled();
+                let mut texts = Vec::new();
+                for _ in 0..2 {
+                    let raw = RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(PANEL_WIDTH, 900.0))),
+                        ..RawInput::default()
+                    };
+                    let output = ctx.run_ui(raw, |ui| {
+                        egui::CentralPanel::default()
+                            .frame(Frame::NONE)
+                            .show(ui, |ui| inspector(ui, &mut state, &theme));
+                    });
+                    texts.clear();
+                    output.shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut texts));
+                    output.drop_without_applying_deltas();
+                }
+                let add = t("inspector.theme.left_out.add", "Add a Box");
+                let keys: Vec<Rect> = texts.iter().filter(|(said, _)| said == add).map(|(_, rect)| *rect).collect();
+                assert_eq!(keys.len(), 2, "{language:?}: a key for each, its words whole: {texts:?}");
+                // The keys stand one under the other at the column's right, clear of each other.
+                assert!((keys[0].max.x - keys[1].max.x).abs() < 0.5, "{language:?}: {keys:?}");
+                assert!(keys[1].min.y > keys[0].max.y + 4.0, "{language:?}: {keys:?}");
+                // The heading and a name that fits are whole; a name too long is cut short of its key.
+                let heading = t("inspector.theme.left_out", "Not shown with this template");
+                assert!(texts.iter().any(|(said, _)| said == heading), "{language:?}: {heading}");
+                assert!(texts.iter().any(|(said, _)| said == "Spanish verse"), "{language:?}");
+                let (_, cut) = texts.iter().find(|(said, _)| said == long).expect("the long name");
+                assert!(cut.max.x < keys[1].min.x, "{language:?}: {cut:?} and {:?}", keys[1]);
+                for (said, rect) in texts.iter().filter(|(said, _)| !said.is_empty()) {
+                    assert!(
+                        rect.max.x <= PANEL_WIDTH + 0.5,
+                        "{language:?}: \u{201c}{said}\u{201d} ends at {}",
+                        rect.max.x
+                    );
+                }
+            });
+        }
     }
 
     #[test]

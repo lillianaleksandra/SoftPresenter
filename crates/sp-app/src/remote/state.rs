@@ -110,6 +110,39 @@ pub enum Publish {
     At(Instant),
 }
 
+/// When the state for pages is looked at.
+///
+/// The loop comes round to it once it has done what it came for (`about_to_wait`), but only
+/// after drawing every window that asked to be drawn meanwhile, and a command asks the
+/// operator's window to be drawn for what it changed. A drawing takes a few milliseconds with a
+/// graphics card, and a second or more on a computer that draws with its processor (GitHub's
+/// Windows runners), which pages would wait for. So the state is also published right after
+/// each command that may have changed something.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pass {
+    /// Once the loop has done what it came for: what happened is published, at most every
+    /// [`PUBLISH_EVERY`], and nothing is left to look at until something happens again.
+    Loop,
+    /// Right after a command (from `sp`, a page, an AI assistant) that may have changed
+    /// something: published now, whatever the pace. Commands are few, and someone waits for each
+    /// one's change: a page may send twenty a second (forty in a burst) and all pages together
+    /// forty a second (eighty in a burst), and `sp`'s and an assistant's come one at a time over
+    /// the command socket, each answered before the next is read. The seldom-changing parts go
+    /// only when they are due, and what the loop does after it (the clocks it runs, what follows
+    /// from the change) is still the loop's to publish.
+    Command,
+    /// For a page just connected: now, every part.
+    Connected,
+}
+
+impl Pass {
+    /// Whether a publish on this pass leaves nothing for the loop to look at until something
+    /// happens again. One right after a command doesn't: what follows from it is still to come.
+    pub fn settles(self) -> bool {
+        matches!(self, Pass::Loop | Pass::Connected)
+    }
+}
+
 /// When the state was last published (all of it, and its seldom-changing parts), and whether
 /// anything has happened since that may have changed it ([`super::Remote::stir`]).
 #[derive(Clone, Copy, Debug, Default)]
@@ -120,21 +153,22 @@ pub struct Cadence {
 }
 
 impl Cadence {
-    /// Whether the state is published now (`force`: for a page just connected; with the app's
-    /// language changed, every part goes at once, in the new one), or when to look again.
+    /// Whether the state is published now (on this `pass`; with the app's language changed,
+    /// every part goes at once, in the new one), or when to look again.
     ///
     /// What happened is published as soon as the loop has done it, at most every
-    /// [`PUBLISH_EVERY`]: something that comes sooner is published when that time comes. The
+    /// [`PUBLISH_EVERY`]: something that comes sooner is published when that time comes. A
+    /// command's change goes at once, whatever the pace ([`Pass::Command`]). The
     /// seldom-changing parts go with any publish from a little before their time, so the drawing
     /// of the window each second for its clock carries them, with no wake of their own. When
     /// nothing happens, the loop wakes for the state only a little after their time, a backstop
     /// for anything changed without stirring the loop, never at the rate of [`PUBLISH_EVERY`]: a
     /// loop that woke for nothing once kept publishing twenty times a second, and woke more than
     /// thirty times a second, with a page connected and nothing happening.
-    pub fn next(&self, now: Instant, force: bool, language_changed: bool) -> Publish {
+    pub fn next(&self, now: Instant, pass: Pass, language_changed: bool) -> Publish {
         let slow_due = self.published_slow.map_or(now, |at| at + SLOW_EVERY);
-        let slow = slow_now(force, slow_due, now + PUBLISH_EVERY, language_changed);
-        if force {
+        let slow = slow_now(pass == Pass::Connected, slow_due, now + PUBLISH_EVERY, language_changed);
+        if matches!(pass, Pass::Connected | Pass::Command) {
             return Publish::Now { slow };
         }
         if self.stirred || language_changed {
@@ -576,25 +610,37 @@ impl crate::App {
 
     /// Publishes the state for pages, if any are connected and something happened since it was
     /// last published (`force`: now, for a page just connected); says when to look again (see
-    /// [`Cadence::next`]). Draws a few slides pages asked for, too.
+    /// [`Cadence::next`]). Draws a few slides pages asked for, too, after the state: a slide can
+    /// take a while to draw, and what happened shouldn't wait for it.
     pub(crate) fn tick_remote_state(&mut self, force: bool) -> Option<Instant> {
-        let now = Instant::now();
-        let mut wake = None;
+        let state_at = self.publish_remote_state(if force { Pass::Connected } else { Pass::Loop });
         // Slides waiting to be drawn: a few each time round, so the window never waits long.
         for _ in 0..super::DRAW_AT_ONCE {
             let Some((slide, version, look, reply)) = self.remote.thumbs_waiting.pop_front() else { break };
             let _ = reply.send(self.remote_draw(slide, version, &look));
         }
-        if !self.remote.thumbs_waiting.is_empty() {
-            wake = Some(now + Duration::from_millis(5));
-        }
-        let Some(shared) = self.remote.shared().cloned() else { return wake };
+        let thumbs_at = (!self.remote.thumbs_waiting.is_empty()).then(|| Instant::now() + Duration::from_millis(5));
+        [state_at, thumbs_at].into_iter().flatten().min()
+    }
+
+    /// Right after a command that may have changed something (from `sp`, a page, an AI
+    /// assistant): its change goes to the pages now, not once the windows it asked to be drawn
+    /// have been ([`Pass::Command`]).
+    pub(crate) fn publish_remote_after_command(&mut self) {
+        self.publish_remote_state(Pass::Command);
+    }
+
+    /// Publishes the state for pages on this `pass`, if any are connected and [`Cadence::next`]
+    /// says so; says when to look again.
+    fn publish_remote_state(&mut self, pass: Pass) -> Option<Instant> {
+        let now = Instant::now();
+        let shared = self.remote.shared().cloned()?;
         // What the server says (the sign-in page, refusals) follows the app's language, signed
         // in or not.
         let language = crate::i18n::current();
         shared.set_language(language);
-        if shared.page_count() == 0 && !force {
-            return wake;
+        if shared.page_count() == 0 && pass != Pass::Connected {
+            return None;
         }
         let language_changed = self.remote.published_language != Some(language);
         let cadence = Cadence {
@@ -602,15 +648,17 @@ impl crate::App {
             published_slow: self.remote.published_slow,
             stirred: self.remote.stirred,
         };
-        let slow = match cadence.next(now, force, language_changed) {
+        let slow = match cadence.next(now, pass, language_changed) {
             Publish::Now { slow } => slow,
-            Publish::At(at) => return [wake, Some(at)].into_iter().flatten().min(),
+            Publish::At(at) => return Some(at),
         };
         let parts = self.remote_parts(slow);
         shared.publish(parts);
         self.remote.published = Some(now);
         self.remote.published_language = Some(language);
-        self.remote.stirred = false;
+        if pass.settles() {
+            self.remote.stirred = false;
+        }
         if slow {
             self.remote.published_slow = Some(now);
             // The versions a picture may be asked for in (any other is drawn as usual).
@@ -620,10 +668,11 @@ impl crate::App {
         }
         // Nothing more until something happens, but for the seldom-changing parts' backstop
         // (sooner when they didn't go with this publish, in case whatever happened changed them).
-        let after = Cadence { published: Some(now), published_slow: self.remote.published_slow, stirred: false };
-        match after.next(now, false, false) {
-            Publish::At(at) => [wake, Some(at)].into_iter().flatten().min(),
-            Publish::Now { .. } => wake,
+        let after =
+            Cadence { published: Some(now), published_slow: self.remote.published_slow, stirred: self.remote.stirred };
+        match after.next(now, Pass::Loop, false) {
+            Publish::At(at) => Some(at),
+            Publish::Now { .. } => None,
         }
     }
 }
@@ -792,20 +841,53 @@ mod tests {
         assert_eq!(sent[0]["actions"][1]["label"], "Mantener la mía");
     }
 
+    /// What came to the loop at a moment, in the model of its passes below.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    enum Came {
+        /// A wake that nothing stirred (the system's own).
+        #[default]
+        Nothing,
+        /// An event, or a clock's time.
+        Stir,
+        /// A command: it stirs, and is published at once ([`Pass::Command`]).
+        Command,
+    }
+
     /// The loop's passes over a stretch of time with a page connected, as the event loop makes
-    /// them: one at each of `stirs` (milliseconds in; true for a pass that something stirred: an
-    /// event, a clock), and one at each time the state's own clock asks for. What was published
-    /// (when, and whether with the seldom-changing parts), and how many passes the state's own
-    /// clock made (those that nothing else made).
-    fn passes(stirs: &[(u64, bool)], length: Duration) -> (Vec<(Duration, bool)>, usize) {
+    /// them: one at each of `came` (milliseconds in), and one at each time the state's own clock
+    /// asks for. What was published (when, and whether with the seldom-changing parts), and how
+    /// many passes the state's own clock made (those that nothing else made).
+    fn passes(came: &[(u64, Came)], length: Duration) -> (Vec<(Duration, bool)>, usize) {
         let start = Instant::now();
         let mut cadence = Cadence::default();
         let (mut published, mut own) = (Vec::new(), 0);
-        let mut ahead: std::collections::VecDeque<(Duration, bool)> =
-            stirs.iter().map(|(ms, stirred)| (Duration::from_millis(*ms), *stirred)).collect();
+        let mut ahead: std::collections::VecDeque<(Duration, Came)> =
+            came.iter().map(|(ms, came)| (Duration::from_millis(*ms), *came)).collect();
         let mut asked: Option<Duration> = None;
+        // The state looked at on a pass, as `App::publish_remote_state` does: when to look again.
+        let mut look = |cadence: &mut Cadence, at: Duration, pass: Pass| {
+            let now = start + at;
+            match cadence.next(now, pass, false) {
+                Publish::At(when) => when - start,
+                Publish::Now { slow } => {
+                    published.push((at, slow));
+                    cadence.published = Some(now);
+                    if pass.settles() {
+                        cadence.stirred = false;
+                    }
+                    if slow {
+                        cadence.published_slow = Some(now);
+                    }
+                    match cadence.next(now, Pass::Loop, false) {
+                        Publish::At(when) => when - start,
+                        Publish::Now { .. } => panic!("published again at once at {at:?}"),
+                    }
+                }
+            }
+        };
         loop {
-            // The next pass: the next stir's, or the state's own clock's when that is sooner.
+            // The next pass: the next thing that comes, or the state's own clock's when that is
+            // sooner.
             let next = ahead.front().map(|(at, _)| *at);
             let theirs = match (next, asked) {
                 (Some(at), Some(own_at)) => at <= own_at,
@@ -813,8 +895,11 @@ mod tests {
                 (None, Some(_)) => false,
                 (None, None) => break,
             };
-            let (at, stirred) =
-                if theirs { ahead.front().copied().unwrap_or_default() } else { (asked.unwrap_or_default(), false) };
+            let (at, came) = if theirs {
+                ahead.front().copied().unwrap_or_default()
+            } else {
+                (asked.unwrap_or_default(), Came::Nothing)
+            };
             if at > length {
                 break;
             }
@@ -823,25 +908,21 @@ mod tests {
             } else {
                 own += 1;
             }
-            let now = start + at;
-            cadence.stirred |= stirred;
-            asked = match cadence.next(now, false, false) {
-                Publish::At(when) => Some(when - start),
-                Publish::Now { slow } => {
-                    published.push((at, slow));
-                    cadence.published = Some(now);
-                    cadence.stirred = false;
-                    if slow {
-                        cadence.published_slow = Some(now);
-                    }
-                    match cadence.next(now, false, false) {
-                        Publish::At(when) => Some(when - start),
-                        Publish::Now { .. } => panic!("published again at once at {at:?}"),
-                    }
+            match came {
+                Came::Nothing => {}
+                Came::Stir => cadence.stirred = true,
+                Came::Command => {
+                    cadence.stirred = true;
+                    look(&mut cadence, at, Pass::Command);
                 }
-            };
+            }
+            asked = Some(look(&mut cadence, at, Pass::Loop));
         }
         (published, own)
+    }
+
+    fn ms(ms: u64) -> Duration {
+        Duration::from_millis(ms)
     }
 
     #[test]
@@ -851,19 +932,19 @@ mod tests {
         // later (macOS adds a couple of wakes of its own after each, which nothing stirs): two
         // publishes a second, the second 50 ms after the first, by the state's own clock (one
         // wake a second), and the seldom-changing parts go with one of them.
-        let mut stirs = Vec::new();
+        let mut came = Vec::new();
         for second in 0..60u64 {
             let at = second * 1000 + 4 + second % 3;
-            stirs.extend([(at, true), (at + 2, false), (at + 20, true), (at + 29, false)]);
+            came.extend([(at, Came::Stir), (at + 2, Came::Nothing), (at + 20, Came::Stir), (at + 29, Came::Nothing)]);
         }
-        let (published, own) = passes(&stirs, MINUTE);
+        let (published, own) = passes(&came, MINUTE);
         assert!((115..=122).contains(&published.len()), "{} publishes: {published:?}", published.len());
         assert!((55..=62).contains(&own), "{own} wakes of its own: {published:?}");
         let slow = published.iter().filter(|(_, slow)| *slow).count();
         assert!((55..=62).contains(&slow), "{slow} slow publishes: {published:?}");
         // A covered window isn't drawn: wakes that nothing stirred, five a second. Only the
         // backstop publishes, about once a second.
-        let quiet: Vec<(u64, bool)> = (0..300).map(|n| (n * 200 + 7, false)).collect();
+        let quiet: Vec<(u64, Came)> = (0..300).map(|n| (n * 200 + 7, Came::Nothing)).collect();
         let (published, own) = passes(&quiet, MINUTE);
         assert!((55..=60).contains(&published.len()), "{} publishes: {published:?}", published.len());
         assert!(own <= published.len(), "{own} wakes of its own");
@@ -875,24 +956,49 @@ mod tests {
     fn a_change_after_a_quiet_spell_goes_at_once_and_a_burst_at_most_every_50_ms() {
         // A page connects, then nothing happens for three seconds (the backstop's publishes), then
         // a press at 3 s 500 ms: published in that same pass.
-        let (published, _) = passes(&[(0, true), (3_500, true)], Duration::from_secs(4));
-        assert!(published.contains(&(Duration::from_millis(3_500), false)), "{published:?}");
+        let (published, _) = passes(&[(0, Came::Stir), (3_500, Came::Stir)], Duration::from_secs(4));
+        assert!(published.contains(&(ms(3_500), false)), "{published:?}");
         // A drag stirring the loop every 5 ms for a second: published 50 ms apart, never sooner,
         // and the last change within 50 ms of it.
-        let drag: Vec<(u64, bool)> = (0..200).map(|n| (5_000 + n * 5, true)).collect();
+        let drag: Vec<(u64, Came)> = (0..200).map(|n| (5_000 + n * 5, Came::Stir)).collect();
         let (published, _) = passes(&drag, Duration::from_secs(7));
         let during: Vec<Duration> = published.iter().map(|(at, _)| *at).filter(|at| at.as_millis() >= 5_000).collect();
         assert!(during.windows(2).all(|two| two[1] - two[0] >= PUBLISH_EVERY), "{during:?}");
         assert!((19..=22).contains(&during.iter().filter(|at| at.as_millis() < 6_000).count()), "{during:?}");
-        let last = Duration::from_millis(5_000 + 199 * 5);
+        let last = ms(5_000 + 199 * 5);
         assert!(during.iter().any(|at| *at >= last && *at <= last + PUBLISH_EVERY), "{during:?}");
         // A page just connected, and a change of language, go at once with every part.
         let now = Instant::now();
         let just = Cadence { published: Some(now), published_slow: Some(now), stirred: false };
-        assert_eq!(just.next(now, true, false), Publish::Now { slow: true });
+        assert_eq!(just.next(now, Pass::Connected, false), Publish::Now { slow: true });
         let later = now + PUBLISH_EVERY;
-        assert_eq!(just.next(later, false, true), Publish::Now { slow: true });
-        assert_eq!(just.next(later, false, false), Publish::At(now + SLOW_EVERY + PUBLISH_EVERY));
+        assert_eq!(just.next(later, Pass::Loop, true), Publish::Now { slow: true });
+        assert_eq!(just.next(later, Pass::Loop, false), Publish::At(now + SLOW_EVERY + PUBLISH_EVERY));
+    }
+
+    /// The loop draws the windows that asked before it comes round to the state, and a drawing
+    /// takes a second or more on a computer that draws with its processor: a command's change
+    /// goes at once, whatever the pace.
+    #[test]
+    fn a_commands_change_goes_at_once_whatever_the_pace() {
+        let now = Instant::now();
+        let stirred = Cadence { published: Some(now), published_slow: Some(now), stirred: true };
+        // The loop's own pass, 10 ms after a publish: paced, at most every 50 ms.
+        assert_eq!(stirred.next(now + ms(10), Pass::Loop, false), Publish::At(now + PUBLISH_EVERY));
+        // A command, 10 ms after a publish: now, whatever the pace; with the seldom-changing
+        // parts only when they are due.
+        assert_eq!(stirred.next(now + ms(10), Pass::Command, false), Publish::Now { slow: false });
+        assert_eq!(stirred.next(now + SLOW_EVERY, Pass::Command, false), Publish::Now { slow: true });
+        // Only the loop's own pass, and a new page's, leave nothing to look at.
+        assert!(Pass::Loop.settles() && Pass::Connected.settles());
+        assert!(!Pass::Command.settles());
+
+        // Over time: the clock's publish at 1 s, then a command 10 ms later goes in its own pass,
+        // and the loop looks again 50 ms after it, for what followed from the command.
+        let came = [(0, Came::Stir), (1_000, Came::Stir), (1_010, Came::Command)];
+        let (published, _) = passes(&came, ms(1_500));
+        let at: Vec<Duration> = published.iter().map(|(at, _)| *at).collect();
+        assert!(at.contains(&ms(1_000)) && at.contains(&ms(1_010)) && at.contains(&ms(1_060)), "{published:?}");
     }
 
     /// The body of the function `fn name` in some source: up to the next function of the same
@@ -933,6 +1039,12 @@ mod tests {
         // The NDI notice shows at once.
         let ndi = body_of(main, "fn sync_ndi(");
         assert!(ndi.contains("report.stopped_now.is_empty()") && ndi.contains("request_redraw()"), "NDI notice");
+        // And what doesn't wait for the windows' drawing, which comes before the loop's own
+        // pass: a command's change (from `sp` or a page, and from an AI assistant).
+        let command = body_of(main, "fn run_control(");
+        assert!(command.contains("self.publish_remote_after_command()"), "run_control no longer publishes at once");
+        let assistant = body_of(include_str!("../mcp.rs"), "fn mcp_control(");
+        assert!(assistant.contains("self.publish_remote_after_command()"), "mcp_control no longer publishes at once");
     }
 
     #[test]

@@ -34,7 +34,7 @@ const LARGEST_REPLY: u64 = 2 * 1024 * 1024;
 /// The API's address. Testing aid: `SOFTPRESENTER_VOXLIVE_API` points at a stand-in for it on
 /// this computer (plain http to 127.0.0.1 or localhost only, so a key can't be sent elsewhere).
 pub fn api_base() -> String {
-    if let Ok(base) = std::env::var("SOFTPRESENTER_VOXLIVE_API") {
+    if let Some(base) = crate::testing_aids::var("SOFTPRESENTER_VOXLIVE_API") {
         let base = base.trim().trim_end_matches('/');
         let on_this_computer = ["http://127.0.0.1:", "http://localhost:", "http://127.0.0.1/", "http://localhost/"]
             .iter()
@@ -259,6 +259,27 @@ pub fn item(screens: &[Screen]) -> sp_model::Presentation {
         loops: false,
         transition: None,
         catalog: None,
+    }
+}
+
+/// What put a VoxLive screen's captions on screen, for the log (`[voxlive] on screen: …, by …`):
+/// a pointer's click on its card in the VoxLive tab (never Return or Space on a card or button
+/// that has the keyboard), its card's number, or `sp voxlive show`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PutOnBy {
+    Click,
+    Number,
+    Sp,
+}
+
+impl PutOnBy {
+    /// How the log says it.
+    pub fn words(self) -> &'static str {
+        match self {
+            PutOnBy::Click => "a click",
+            PutOnBy::Number => "its number",
+            PutOnBy::Sp => "sp",
+        }
     }
 }
 

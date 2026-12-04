@@ -7,7 +7,8 @@
 //! offered, `songbooks`), VoxLive, Canva Sync, TimelyChurch (where it is offered,
 //! `timelychurch`) and NDI (installing it, its updates and removing it, `ndi_download`); a
 //! service not offered yet is greyed as coming soon. The last card asks which other app or
-//! device a church uses, and opens the Request an Integration window (`integration_request`).
+//! device a church uses, and opens the Report a Problem or Ask for Something window at Connect an
+//! App or Device (`report_request`).
 
 use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, pos2, vec2};
 
@@ -60,7 +61,7 @@ pub fn pane(
     mut songbooks: Option<&mut crate::songbooks::View>,
     timelychurch: &mut crate::timelychurch::View,
     ndi: Ndi<'_>,
-    ask: &mut crate::integration_request::IntegrationRequest,
+    ask: &mut crate::report_request::ReportRequest,
 ) -> bool {
     let songbooks_open = songbooks.as_ref().is_some_and(|songbooks| songbooks.open);
     if *ndi.open {
@@ -131,7 +132,8 @@ fn ndi_page(ui: &mut egui::Ui, mut ndi: Ndi<'_>) -> bool {
 /// `timelychurch-end`) opens that service's page scrolled to its end, to see its last cards in a
 /// capture.
 fn scrolled_to_end(ui: &mut egui::Ui) {
-    if std::env::var("SOFTPRESENTER_CAPTURE_PREFERENCES").is_ok_and(|page| page.ends_with("-end")) {
+    if crate::testing_aids::capture_var("SOFTPRESENTER_CAPTURE_PREFERENCES").is_some_and(|page| page.ends_with("-end"))
+    {
         ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
     }
 }
@@ -165,7 +167,7 @@ struct Service<'a> {
 
 /// The list: a line saying what it is, then a card for each service, the same for all of them,
 /// and a last card that asks for another. A card opens that service's page; the last opens the
-/// Request an Integration window.
+/// Report a Problem or Ask for Something window at Connect an App or Device.
 fn list(
     ui: &mut egui::Ui,
     view: &mut View,
@@ -173,7 +175,7 @@ fn list(
     songbooks: Option<&mut crate::songbooks::View>,
     timelychurch: &mut crate::timelychurch::View,
     mut ndi: Ndi<'_>,
-    ask: &mut crate::integration_request::IntegrationRequest,
+    ask: &mut crate::report_request::ReportRequest,
 ) {
     let about = t("integrations.list.about", "Other services SoftPresenter works with. Every one opens the same way.");
     let width = ui.available_width();
@@ -268,7 +270,7 @@ fn list(
     let corner =
         grid.min + vec2((index % across) as f32 * (each + BETWEEN), (index / across) as f32 * (tallest + BETWEEN));
     if request_card(ui, Rect::from_min_size(corner, vec2(each, tallest))) {
-        ask.open();
+        ask.open(Some(crate::report_request::Kind::Integration));
     }
     match opened {
         Some(0) => {
@@ -822,6 +824,7 @@ fn timelychurch_state(view: &crate::timelychurch::View) -> (Color32, String) {
             (Color32::from_rgb(230, 170, 60), t("integrations.timelychurch.state.trouble", "Can't reach it").to_owned())
         }
         S::Connected => (GOOD, t("integrations.state.connected", "Connected").to_owned()),
+        S::Refused => (CARE, t("integrations.timelychurch.state.refused", "Paused").to_owned()),
     }
 }
 
@@ -872,7 +875,7 @@ fn timelychurch_page(ui: &mut egui::Ui, view: &mut crate::timelychurch::View) {
             parts::note(ui, t("integrations.timelychurch.reading", "Reading the connection kept on this computer…"));
         }
         S::NotConnected | S::Pairing | S::Disconnected => timelychurch_connect(ui, view, &mut request),
-        S::Connected => timelychurch_connected(ui, view, &mut request),
+        S::Connected | S::Refused => timelychurch_connected(ui, view, &mut request),
     }
     let note = t(
         "integrations.timelychurch.disconnect.note",
@@ -948,7 +951,8 @@ fn timelychurch_connect(
 
 /// Connected: the playlists made from TimelyChurch's upcoming services, each with how it stands
 /// against its service; then the church and when it was last checked, its address, Check Now and
-/// Disconnect, and the songs shown that are still to be told.
+/// Disconnect, and the songs shown that are still to be told. Refused for now (403), the same,
+/// with TimelyChurch's words (plain text, already cleaned) and that the connection is kept.
 fn timelychurch_connected(
     ui: &mut egui::Ui,
     view: &crate::timelychurch::View,
@@ -995,7 +999,10 @@ fn timelychurch_connected(
             });
         }
     });
-    let about = if view.trouble.is_some() {
+    let refused = view.status == crate::timelychurch::Status::Refused;
+    let about = if refused {
+        t("integrations.timelychurch.state.refused", "Paused")
+    } else if view.trouble.is_some() {
         t("integrations.timelychurch.state.trouble", "Can't reach it")
     } else {
         t("integrations.state.connected", "Connected")
@@ -1003,6 +1010,15 @@ fn timelychurch_connected(
     parts::card(ui, t("integrations.connection.title", "Connection"), about, None, |ui| {
         if let Some(trouble) = &view.trouble {
             warn(ui, trouble);
+        }
+        if refused {
+            parts::note(
+                ui,
+                t(
+                    "integrations.timelychurch.refused.kept",
+                    "The connection is kept: nothing more is asked of TimelyChurch until you press Check Now or SoftPresenter starts again.",
+                ),
+            );
         }
         let when = if view.checking {
             t("integrations.timelychurch.checking", "checking now").to_owned()
@@ -1749,7 +1765,7 @@ mod tests {
             let mut download =
                 crate::ndi_download::NdiDownload::in_folder(std::env::temp_dir().join("softpresenter-no-ndi"));
             let ndi = Ndi { download: &mut download, found: false, open: &mut false };
-            let mut ask = crate::integration_request::IntegrationRequest::default();
+            let mut ask = crate::report_request::ReportRequest::default();
             pane(ui, &mut voxlive, &mut canva, songbooks.as_deref_mut(), timelychurch, ndi, &mut ask);
         });
         drawn.textures_delta.clear();
@@ -1840,7 +1856,7 @@ mod tests {
                     let mut download =
                         crate::ndi_download::NdiDownload::in_folder(std::env::temp_dir().join("softpresenter-no-ndi"));
                     let ndi = Ndi { download: &mut download, found: false, open: &mut false };
-                    let mut ask = crate::integration_request::IntegrationRequest::default();
+                    let mut ask = crate::report_request::ReportRequest::default();
                     pane(ui, voxlive, canva, None, timelychurch, ndi, &mut ask);
                 });
             });
@@ -2249,6 +2265,39 @@ mod tests {
         });
     }
 
+    /// TimelyChurch connected, and refused for now (403) in its own words, as long as they may be.
+    fn timelychurch_refused() -> Services {
+        let mut services = timelychurch_connected();
+        services.timelychurch.status = crate::timelychurch::Status::Refused;
+        let words = format!("TimelyChurch says: {}\u{2026}", "Your church's subscription is inactive. ".repeat(5));
+        services.timelychurch.trouble = Some(words.chars().take(219).collect());
+        services
+    }
+
+    #[test]
+    fn timelychurch_refused_for_now_says_so_keeps_its_services_and_tries_again() {
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let ctx = crate::studio::tests::styled();
+            let mut services = timelychurch_refused();
+            services.timelychurch.trouble = Some("TimelyChurch says: Subscription inactive.".to_owned());
+            let words = drawn(&ctx, &mut services, 740.0, vec![]);
+            for wanted in [
+                "Upcoming services",
+                "Sunday Morning",
+                "PAUSED",
+                "TimelyChurch says: Subscription inactive.",
+                "The connection is kept: nothing more is asked of TimelyChurch until you press Check Now or SoftPresenter starts again.",
+                "Check Now",
+                "Disconnect",
+            ] {
+                assert!(has(&words, wanted), "{wanted}: {:?}", words.iter().map(|(w, _)| w).collect::<Vec<_>>());
+            }
+            assert!(!has(&words, "Pairing code"), "the token is kept: no pairing again");
+            click(&ctx, &mut services, "Check Now");
+            assert_eq!(services.timelychurch.request.take(), Some(crate::timelychurch::Request::CheckNow));
+        });
+    }
+
     #[test]
     fn timelychurch_connects_with_the_address_and_the_pairing_code() {
         use crate::timelychurch::Request as R;
@@ -2297,6 +2346,17 @@ mod tests {
         signing_in.canva.phase = crate::canva::Phase::SigningIn;
         let mut trouble = timelychurch_connected();
         trouble.timelychurch.trouble = Some(crate::notices::unreachable("TimelyChurch"));
+        // The longest a message can be with no space in it (cleaned to 200 letters at most).
+        let mut refused_unbroken = timelychurch_refused();
+        refused_unbroken.timelychurch.trouble = Some(format!("TimelyChurch says: {}\u{2026}", "x".repeat(199)));
+        let mut refused_ours = timelychurch_refused();
+        refused_ours.timelychurch.trouble = Some(
+            crate::i18n::t(
+                "integrations.timelychurch.refused.subscription",
+                "Your church's TimelyChurch subscription isn't active, so its services can't come in for now.",
+            )
+            .to_owned(),
+        );
         vec![
             ("voxlive", voxlive_connected()),
             ("voxlive refused", refused),
@@ -2309,6 +2369,9 @@ mod tests {
             ("canva signing in", signing_in),
             ("timelychurch", timelychurch_connected()),
             ("timelychurch trouble", trouble),
+            ("timelychurch refused", timelychurch_refused()),
+            ("timelychurch refused, one long word", refused_unbroken),
+            ("timelychurch refused, our words", refused_ours),
             ("timelychurch signed out", timelychurch_signed_out()),
         ]
     }

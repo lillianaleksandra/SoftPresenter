@@ -35,7 +35,8 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   button, a click elsewhere, or Escape, which then clears nothing and closes nothing else)
   marks everything seen. Clear All keeps a question that waits for its answer; the list keeps
   the last 40. Only trouble (a file that couldn't be read or saved, an output or a player that
-  stopped, VoxLive refusing its key, VoxLive or TimelyChurch out of reach for two minutes), questions, and what happened out of sight (added to another playlist, a file read,
+  stopped, VoxLive refusing its key, VoxLive or TimelyChurch out of reach for two minutes,
+  TimelyChurch disconnecting the computer or refusing for now), questions, and what happened out of sight (added to another playlist, a file read,
   a Bible installed, written files) earn an entry, and every one goes in the log too; what the
   operator just did and can see is never said. The show keys (← → Space Enter) still run the
   show while the list is open. `sp notices` lists it, `sp notices answer N ANSWER` answers a
@@ -227,7 +228,10 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   Fly In, Zoom In, Door, Flip, Swap, Wipe, Split, Blinds, Iris, Clock and Checkerboard, with
   their direction and time (0 to 5 seconds), from Cut, Dissolve or Advanced. One is chosen for all slides from the bar under the slides; a song
   (its right-click menu) and a slide can each have their own, and the media bin has its own for
-  changing from one picture or video to the next. Dissolve, Fade, Fade Black, Fade White, Wipe,
+  changing from one picture or video to the next. Whatever has none of its own goes on by the one
+  chosen for all: a Bible passage, VoxLive's captions, a clear, an announcement, and a message, a
+  prop or the copyright line put over a slide (not by the song's own, then). Hiding the words and
+  showing them again, and the end of a song's mark, dissolve whatever is chosen. Dissolve, Fade, Fade Black, Fade White, Wipe,
   Split, Blinds, Iris, Clock and Checkerboard on an ordinary screen draw each slide once and then only
   blend the two (far less work for the graphics card, so a slow one keeps up); the others, and any fade
   over a playing video, redraw both slides at each step. A slide over a playing video is drawn once and the
@@ -599,11 +603,25 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   does Escape, which then clears nothing on the screens. A library lists its songs, each with
   how many slides it has (and, in All Songs, the library it is in); at the foot are the order they
   are listed in (**As listed, A–Z, Longest**, kept between runs; As listed is the library's own
-  order, a songbook's by number), **New song** and a filter. A
+  order, a songbook's by number; A–Z goes by each alphabet's own order, Ё with Е, Ґ after Г, Є
+  after Е, І and Ї after И, Ñ after N, a letter with an accent with the same letter without),
+  **New song** and a filter. The filter, the find box and `sp search` compare words folded:
+  case, ё and е, accents and punctuation make no difference (jesus finds Jesús, еще finds ещё),
+  while й, ї, є, і and ґ stay letters of their own. A
   song's ⋯, or a right-click, opens its menu. While songs from the list are dragged the chooser
   shows above it, so they can be dropped on a playlist or a library (a result dragged from the
   find box goes only into the list shown, with no chooser); a new song made while a library
   is shown goes into it. Which of the two the column was left listing is kept between runs.
+  A song file of the library that can't be read at start (cut short, from a newer version, a
+  cloud file not on the computer, or with no slides) is never left out: it is listed after the
+  songs (in All Songs, and in a library that has it), faint and marked **can't be read**, with
+  its title when its file still says one; pointing at it says why, and so does a click, in a
+  cue. It can't be opened or dragged. A notice at start names the first five with why, and the
+  log names each file. Its id (from its file's name) is kept: a song file with the same id
+  brought in again is refused as being in the library already (a song pack's is skipped as here
+  already), and nothing is ever written over its file (a save that would, the built-in sample's
+  say, is refused with a notice). A song of the same title from another kind of file (words, a document) still
+  comes in, as a song of its own.
 - A playlist lists its items in running order: each with its number, its title, a small mark
   for a Bible passage, a picture or video, a media playlist or a placeholder, an orange number on
   the one on screen (whose row is brought into view when it goes on screen), and ⋯ for its
@@ -650,14 +668,43 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   while it is also picked out). A tile drags to a new place in the strip, in All Media as in a
   media playlist put together by hand: the tile goes faint, an ink line shows the side of the
   tile it will land beside, no tile moves until it is let go, and what is on screen stays on
-  screen with its ring, and the strip scrolls while a tile is held near either end (and at any time by a trackpad or a mouse's wheel, turned up or down, since the row scrolls only along); the ⋯
-  menu's Move Left and Move Right move it one place (greyed at either end, and in a media
+  screen with its ring. The tiles are in rows: each keeps its size (128 by 72 and its name, 10
+  apart) and they wrap from the left, the right edge ragged, never stretched. The section shows
+  one whole row and part of the next, which says there is more, and scrolls up and down by the
+  wheel or a swipe, with no scroll bar; its top edge is a grip (a short bar shows under the
+  pointer) that gives it a row more or a row fewer when dragged, a whole row at a time, up to
+  three rows and a half, remembered on this computer; it never shows more rows than leave the
+  slides about two rows' room (224) over the bar, so in a small window the grip offers fewer and
+  a taller choice is shown as what fits (at 1100 by 700, two and a half). At a row's end the same place can be
+  shown after the last tile of one row or before the first of the next: the ink line is on
+  whichever tile the pointer is over, and the section scrolls while a tile is held near its
+  top or bottom edge; the ⋯
+  menu's Move Earlier and Move Later move it one place (greyed at either end, and in a media
   playlist that follows a folder, where they say under the pointer "This playlist follows a
   folder; its order is the folder's."), and `sp media move` does the same. All Media's order is the bin's own, kept for the next start, and the one `sp media` and
   the phone list. The slides fade into the panel
   just above it. In a narrow window the bar leaves out Undo and Redo, then Continuous, then
   the size, rather than squeeze them (each is in the menu bar too). Add Slide is in a song's ⋯
   menu on its bar, and in the File menu.
+- **Media whose file isn't there.** An item the media bin had when SoftPresenter last closed
+  whose file can't be read at the start is never taken out of the bin (nor out of its file, at
+  the next save): its tile shows, in place of its picture and in amber, **Missing** (the file isn't there:
+  on a drive not plugged in, a share not reachable, a cloud file not on the computer, a library
+  carried to another computer) or **Can't be read** (there, but no picture or video any more, or
+  a video while FFmpeg isn't on the computer), and a **Locate…** key, also first in its ⋯ menu,
+  which chooses where its file is now: the item keeps its id, so every slide and playlist that
+  shows it goes on showing it, and the media playlists that named the old file name the new
+  one (a file already in the bin, or one that is no picture or video, is refused). Pointing at
+  it says why it can't be shown. It never goes on screen meanwhile: a click, a slide's media,
+  `sp media show` (refused, saying why), the phone, a macro or an assistant leave the screens as
+  they are, with a cue saying why, and a media playlist plays past it. The Announcements layer
+  refuses it the same way (`sp announce media` says why), and one put there before its file was
+  found missing (a macro at the start) leaves the layer. One notice says how many
+  items can't be shown, and is changed or taken back as that changes. A missing file is looked
+  for every five seconds, on a thread of its own, and the item comes back by itself once the
+  file is there again (a drive plugged back in); one that can't be read is read again when
+  FFmpeg is ready. A video added this run whose picture can't be read still leaves the bin,
+  saying so, as such a file was never let in.
 - While the left column lists a playlist, the middle shows **the whole playlist as one scroll**,
   item after item, each under a bar with its name that stays at the top while its slides
   scroll under it. Under the last item there is room, as tall as the view less that item, so
@@ -1105,7 +1152,15 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   tick, and one click switches the screens chosen to it. A note says so when those screens are
   off. Under them the **Stage Message** for the people on stage: what is typed waits until Show
   on stage (or Return) sends it, Change it sends a change while one shows, and Clear takes it
-  off.
+  off. With no stage screen set up the tab is not empty: its heading has Add a Stage
+  Screen… at its right (where the other tabs have their +), which adds a stage screen that goes
+  nowhere yet and opens it in the Screens window to choose where it goes; under it one line
+  says there is no stage screen yet, and the layouts are shown as the same picture of what a
+  stage screen would show now. Only the rows of pictures that fit the column whole are shown,
+  so the tab never scrolls and no row is cut off; where none fits (the smallest window), the
+  line says what a stage screen shows instead. Those tiles are pictures only (nothing to
+  switch), and the stage message and Edit layouts… come with the first stage screen
+  (`live_tabs::no_stage_screen`).
 - A slide can carry the same actions as a macro, done when it goes on screen (its menu's
   Actions › Add Action offers them in the same groups as a macro's + Add a step).
 - **The window** is three round panels on a dark window: the left column, the middle, and a
@@ -1269,7 +1324,9 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   of the library it lists, and the song open), the open one lighter; a long list scrolls in
   its own room.
 - **Looking at one screen**: with more than two screens, a small arrow in the preview block's
-  head opens a menu of them (What the room sees, each audience screen, the stage screens). The
+  head opens a menu of them (What the room sees, each audience screen, the stage screens). What
+  the room sees shows VoxLive's captions only when the room's screen (the first audience screen
+  going out) shows them, whatever another screen, a stream, shows (`screens::room_look`). The
   preview then shows what that one screen shows, drawn as it draws it (its own theme, layers and
   colour, or a stage screen's own layout), and the readout's second line says "Looking at"
   its name; a screen switched off or whose display is not connected says so over the picture.
@@ -1342,14 +1399,20 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   translations line, the passage's title with the Bibles read, then the passage. The right
   column is the same as in every view. Hide puts the left column away (the middle takes its
   room) and Books, beside the reference field, brings it back; the choice is kept.
-- The reference field takes a reference in English, Russian, Ukrainian and German (`John 3:16-18`,
+- The reference field takes a reference in English, Russian, Ukrainian, German and Spanish (`John 3:16-18`,
   `jn 3:16`, `Psalm 23`, `Пс 22:1-3`, `Ів 3:16`, and as German writes it, `Joh 3,16-18`,
   `1. Mose 1,1`, `Joh 3,16.18` for verses listed (read from the first to the last, as `3:16,18` is),
   `Joh 3,16f` for a verse and the next and
-  `Joh 3,16ff` for the rest of the chapter) or words to find. A short form is read in the
+  `Joh 3,16ff` for the rest of the chapter, and as Spanish writes it, `Juan 3:16`, `1 Corintios 13`,
+  `Sal 23`, an accent typed or not) or words to find. A short form is read in the
   language of the first translation first ("1 Цар" is 1 Samuel to a Russian Bible, 1 Kings to a
   Ukrainian one), a Ukrainian Bible shows its books' Ukrainian names, and a German Bible its
-  books' German names with a comma between chapter and verse (`Johannes 3,16`).
+  books' German names with a comma between chapter and verse (`Johannes 3,16`), a Spanish Bible
+  its books' Spanish names (`Juan 3:16`). A Spanish name typed only in part (`Ecles 3`) is read
+  when the first translation is Spanish, so words searched for (`can`) aren't taken for a book
+  otherwise. With nothing typed to go by, the page reads in the
+  language last typed, else SoftPresenter's own when it is set to German or Spanish, else the
+  computer's. The Spanish and German names haven't been checked by native speakers yet.
 - **The passage is what was asked for**, however it was looked up (the reference field, the
   find box, a verse key or row, History): John 3:16 is John 3:16. The title names it (a whole
   chapter by its number alone, `John 3`), + Add keeps exactly it, and only its verses are lit on
@@ -1360,8 +1423,8 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   has only its own slides.
 - **A psalm reads as one psalm.** The title, the reference field, History, the find box's Bible
   rows, the verses found and the reference on the slides name one psalm `Psalm 23` (`Psalm 23:1-6`;
-  in Russian and in Ukrainian `Псалом 22`, in German `Psalm 23`), and a run across psalms
-  `Psalms 23–24` (Ukrainian `Псалми`, German `Psalmen`; Russian keeps the book's own name,
+  in Russian and in Ukrainian `Псалом 22`, in German `Psalm 23`, in Spanish `Salmo 23`), and a run
+  across psalms `Psalms 23–24` (Ukrainian `Псалми`, German `Psalmen`, Spanish `Salmos`; Russian keeps the book's own name,
   `Псалтирь`). What a playlist keeps and each
   slide's name stay as the Bible names the book (`Psalms 23:1-6`, `Псалтирь 22:1-6`); every one
   of these names reads back as the same psalm.
@@ -1430,11 +1493,21 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   for in the Bibles in use written in their alphabet (Cyrillic words in the Russian and the
   Ukrainian Bibles, the session's language first; Latin letters in the English ones), or in the
   first translation when none is; each verse found is named in its Bible's language and, when
-  they come from more than one Bible, says which. The verses are listed in place of the page as
-  the words are typed (from three letters, found on a thread of their own so typing never
-  waits, only the newest words answered), with no need for Return; a click opens a verse, Whole
-  chapter its chapter with the verse picked, and emptying the words brings the page back. (The
-  page's separate Search field is gone; `sp bible search` still lists verses for words.)
+  they come from more than one Bible, says which. Words are compared as the library's search
+  compares them: case, ё and е, accents (`cancion` finds canción), stress marks and punctuation
+  make no difference; so too in the find box's verses and `sp bible search`. The verses are
+  listed in place of the passage as the words are typed (from three letters, found on a thread
+  of their own so typing never waits, only the newest words answered), with no need for Return,
+  in the view chosen. On the page (and under Slides while the slides are shown as words only or
+  as a table) they are a list to read: a click opens a verse, Whole chapter its chapter with the
+  verse picked. Under Slides each verse found is its slide, as the Bible theme draws it in the
+  translations chosen, in tiles the size the slides are, with its name under its picture and one
+  line of its words under that; a click opens the verse among its chapter's slides, picked for
+  Enter. In both, the words searched for are a little lighter than the rest of their verse, and a
+  line too short for its verse starts a word or two before them (after an ellipsis) rather than
+  cut them off. A verse read in another language than it was found in (the Аа button) has no
+  words lit unless it has them too. Emptying the words brings the passage back. (The page's
+  separate Search field is gone; `sp bible search` still lists verses for words.)
 - The page follows what is typed in the reference field a moment after typing stops, without
   waiting for Return (nothing goes on screen until a verse or slide is clicked, or picked and
   Enter pressed). While a book's name is being typed, the books it could be are offered under
@@ -1648,8 +1721,8 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   loaded and drawn by the time its slide goes on screen; nothing shows on the screens until it
   has, and a page shown again isn't loaded again. Once loaded and drawn for the thumbnails, a
   page off the screens rests (no animation, next to no work) until its slide goes on screen,
-  when it runs again at once; it keeps running while a slide is being edited, and a VoxLive
-  display kept warm after leaving the screens keeps running too. On the screens, a page is
+  when it runs again at once; it keeps running while a slide is being edited. (A VoxLive
+  screen's live display isn't kept: it closes as it leaves every screen.) On the screens, a page is
   copied as often as the screens show a picture while it moves, ten times a second once it has
   looked the same for a second (a caption page between lines), and a copy the same as the last
   doesn't make the screens draw again. The editor and the slide thumbnails show it
@@ -1720,7 +1793,13 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   any side, or Zoom, with the slide (after its transition and a delay) or on a click of Next,
   and leave with a Dissolve, Fly Out or Zoom on a click. Next sets a slide's click builds going
   in order before it moves on; Previous takes them back. Text can be delivered By Paragraph:
-  one paragraph each click, or one after another with the slide.
+  one paragraph each click, or one after another with the slide. The tab is two rows that
+  never move, Comes on and Goes off: each an effect (None, Dissolve, Fly, Zoom) and dots, with a
+  line under it, two lines high, saying what will happen. The dots (greyed, saying Choose an
+  effect first, while the effect is None) open the rest in a small panel over the rows: From
+  or To for a fly, Starts (coming on), Lasts and Delay in seconds, and for text By paragraph.
+  Click order is listed below. A picked box's white outline on the slide has a thin dark edge
+  outside it, so it shows on a light backdrop or slide.
 - A plus tile after the last slide adds a slide laid out like the one before it.
 - Text can have a band of colour behind its lines (under each line's words, or across the
   box), bullets or numbers before its lines, and can scroll through its box like a ticker
@@ -1821,6 +1900,26 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   main theme (or a song's own). Under the main theme, the screens that draw with it are ticked
   and greyed, "Follows the main theme", since unticking one would leave it on the main theme;
   one on another theme can be ticked, which puts it back on the main theme.
+- **A screen shows only the boxes its theme has.** Words go in the box made for them, by its
+  name (Main, Translation, Reference, or one of your own, as a Bible row chooses): words a
+  screen's template has no box for are left off that screen, on every kind of slide and every
+  screen, rather than drawn in the Main box over its words (a third Bible translation on a
+  lower third made for two; a song's translation under a template with only a Main box). A
+  text box added to a slide (one with no role) and a box moved to a place of its own show as
+  ever, in the Main box's look; so does everything under a template with a box for none of the
+  slide's words (a plain one whose only box has a name of its own), which goes where it always
+  went. Under a template whose Main box was deleted and replaced by one of your own, words with
+  no box of their own go in that box, the main words first, if no other words have it; never
+  over the translation or the reference. Nothing is saved for it: it works on every theme as it is (`ThemeTemplate::shown`,
+  drawn by `sp-render`'s `draw_objects`). The Theme Editor says what a template leaves out: with
+  nothing picked, the theme's own rows have Not shown with this template, naming each kind of
+  words in use that the template has no box for (as the main theme calls its box: "Spanish
+  verse", or Translation), each with Add a Box, which adds a box for them as the Add toolbar's
+  A Box for Words does. In use are the boxes the Bible page's translations go in, for the
+  template a Bible slide would be drawn with, and a song's two languages when a song has both,
+  for the template such a slide would be drawn with (so One language says nothing while Two
+  languages is there). A template that leaves nothing out has no such rows, and a version's
+  templates are not asked (`left_out.rs`).
 - **SoftPresenter Sans** is the default typeface for slides: Regular, Bold, Italic and Bold Italic
   are built into the program (an open licence, [docs/licences/softpresenter-sans.md](licences/softpresenter-sans.md)),
   with Latin, Cyrillic (Russian, Ukrainian) and Greek, so slides wrap the same on a Mac, Windows
@@ -1935,21 +2034,35 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   Elberfelder 1905 next under More Bibles) under For your languages, every
   other under More Bibles, by language, the church's first, then Other languages; with two
   languages each row has On top and Below (the two swap; Below again leaves one), with one
-  language a plain choice of one; John 3:16 shows beside them; one not on the computer says
+  language a plain choice of one; John 3:16 shows beside them (each Bible read for it away from
+  the window, the picture waiting, empty, until it is); one not on the computer says
   Downloads with Continue, starts downloading then and takes its row on the Bible page once it
   is here. **4 Screens:** which display the congregation sees (by name, never the main
   display; the screen goes there at once, and Identify shows each screen's name) and an
   optional stage display; with one display, which is where the operator works and is never
   offered, the audience screen shows in a window until a TV or projector is plugged in (it
   then fills it at once), or goes over NDI. **5 Ready:** what is set, a line each with Change
-  (Languages, Songs, Bibles, Screens; no screen chosen is said in amber, with Choose), anonymous
+  (Languages, Songs, Bibles, Screens; no screen chosen is said in amber, with Choose; a free
+  songbook that didn't download is said in amber, with Try Again, which asks again only for the
+  songbooks chosen with the Songs step's key, or Change when none of those is missing; songs found
+  on this computer that didn't all come in are said there too, in amber, after how many did and
+  in the notices' words, with Change), anonymous
   reports as the last line, and two folds, one open at a time: What macOS will ask (the local
   network, the Documents folder and the app that draws a presentation as pictures) or What
   Windows will ask (the firewall, the first time a screen is sent over NDI or Remote Control is
   switched on: choose Allow for private networks), and What the reports send. Linux asks
   nothing, so it has only the second fold. Its words fit the system: no Mac names or menus
-  off a Mac. A step left with Skip or Back changes nothing, and Skip Setup (or Escape) says
-  where the setup lives. Settings › Set up SoftPresenter… opens it again, as a sheet over the
+  off a Mac. A step left with Skip or Back changes nothing, except Skip on Bibles on a first
+  start with the Bible page as a new install leaves it (none saved before, and the Synodal on
+  top, the King James below; a computer set up before there was a setup keeps its own): the
+  Bible page then takes
+  the recommended Bibles already on the computer (those of the
+  church's first two languages, the first on top; one whose Bible is still to download is left
+  out; nothing is downloaded, and nothing changes once the step was passed with Continue or when
+  none is on the computer, as for a church showing only Spanish, Ukrainian or German, which
+  keeps the Synodal and the King James), and Ready's Bibles line ends "(the recommended)". Skip Setup (or
+  Escape) says where the setup lives. Settings › About › Set up SoftPresenter… (and Help › Set Up SoftPresenter… on a
+  Mac) opens it again, as a sheet over the
   window with the answers as they stand (the languages, where they were never asked, are those of
   the Bibles the Bible page shows; the recommended songbooks are marked but none is ticked);
   closing it, or going through it with Continue and no answer changed, leaves the languages, the
@@ -2076,6 +2189,17 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   the system and the first line filled in. A test's copy shows no window and says the same on
   the standard error. The program ends when a key is pressed. The window has not been tried
   on a screen.
+- **Any other start that fails.** A start stopped by anything else (a display asked for that
+  isn't there, a home window that couldn't be made, the window system refusing) shows the same
+  window, saying what went wrong in the system's words, that starting again (or restarting the
+  computer) may fix it, and where to tell us. Every failed start, the graphics' too, is said in
+  the log (`[start] The start failed: …`) and, on a Mac or Linux (not yet on Windows), where
+  anonymous reports are on and the person was told in an earlier run, sent at once in a report: an event (`start_failed`,
+  `start_failed_no_gpu`, `start_failed_shader`), and for the graphics' failures the line (the
+  others' words are the system's, which may name a display or a file, so only the event goes).
+  The program waits up to three
+  seconds for it to go. Shown in a test with a stand-in for the reports server; the window
+  for the other failures has not been tried on a screen.
 - **Installing NDI.** NDI's runtime is NDI's own software, which SoftPresenter never carries.
   Settings › Integrations has an **NDI** card with NDI's logo: not installed, installed with
   its version (asked of the runtime itself), or, in amber, that an update may be out. Its page
@@ -2179,7 +2303,8 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   the fade. A device that stops, is taken away or has its profile
   changed in Desktop Video Setup is opened again every two seconds until it plays; the operator
   is told when one stops, the Screens window and `sp screens` say what each is doing, and the
-  log has a line each minute for each output: frames played, late and dropped. A quiet run (a
+  log has a line each minute for each output: frames played, late and dropped, and the new
+  pictures it was given. A quiet run (a
   test) never opens a card. Windows has no DeckLink outputs yet.
 - **Keying with a DeckLink card.** Where the card can key (a DeckLink Duo 2 can once Desktop
   Video Setup pairs its connectors: one sub-device, full duplex), keying is one choice, the
@@ -2300,7 +2425,8 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   as for each DeckLink output: the pictures sent (and how many a second, against the rate it
   says it sends), sent again, late, skipped, the longest gap between them while a video plays, not
   drawn, lost on the way back from the GPU (and how long they took to come back), the
-  receivers, and the longest send; or that nobody watched. When a picture comes more than two
+  receivers, and the longest send; or that nobody watched. A minute with no new picture sent
+  though some were wanted says that first. When a picture comes more than two
   pictures late while a video plays or a fade runs, which somebody watching could see as a
   stutter (the rest on a slide between two fades is not one, however soon the next fade
   comes), one line
@@ -2551,7 +2677,8 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   end_mark=on|off`; off until switched on): three stars, `*    *    *`, under the words of a
   song's last slide. The card shows a small slide with the first
   song's last words (and the last line of their translation, when it has one) and the mark
-  under them, beside Mark the end of a song, On or Off.
+  under them (under each language, as the main theme's look has it), beside Mark the end of a
+  song, On or Off.
   - **Its look is the theme's.** Which mark (one of seven: `* * *`, `- - -`, `° ° °`,
     `• • •`, `● ● ●`, `▪ ▪ ▪`, `■ ■ ■`), its size (40% to 160% of the words' size in steps of 10,
     80% as it comes), its colour (the words' own, or one of eight), its place (under the
@@ -2566,8 +2693,13 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
     it will be, and Mark, Size, Colour, Place and Under at its right; a change applies at once
     and Done closes it. Under is greyed while Place is Bottom of the screen (its hint: "At the
     bottom of the screen there is one mark"); its choices' hints say what each does with a
-    translation on screen. The small slide still draws one mark, under its last line,
-    whichever is chosen. It opens from Settings › Slides' **Change how it looks…** (the main
+    translation on screen. For a song with a translation, the small slide draws a mark under
+    each language while Under is Each language and Place is under the last line: the main
+    words' mark in the room kept between the two languages (drawn smaller where it doesn't fit
+    there, from about 100% up), in their size and colour, and the translation's under it, in
+    its own; otherwise one mark, in the main words' look. A mark with no room for its size at
+    the foot of the small slide is drawn smaller too. The words stay where they are whichever
+    is chosen. It opens from Settings › Slides' **Change how it looks…** (the main
     theme's) and from **Song end** › Change… among a theme's own rows in Edit › Themes (a song
     template open, nothing picked). Nothing in it moves as choices change. Each mark's chip
     shows three of it, in chips of one width; the window writes the marks in SoftPresenter
@@ -2722,8 +2854,8 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   across where there is room: its logo (VoxLive's and TimelyChurch's, the owner's own; Canva's
   icon for Canva Sync; Worship Leader App's initials), its name and one line, then a light with
   how it stands in the fixed-width face and one key (Connect, Open, or Soon), and a last, dashed
-  card asking which other app or device the church uses, with **Request an Integration…**
-  (below). Worship Leader App's card shows only where the song catalog is offered,
+  card asking which other app or device the church uses, with **Request an Integration…**,
+  which opens Report a Problem or Ask for Something (below) at Connect an App or Device. Worship Leader App's card shows only where the song catalog is offered,
   as before; TimelyChurch's is greyed as Coming soon, taking no clicks, unless it is offered. A card opens
   that service's page in place, every one the same way and in the cards and rows of the rest of
   Settings: the way back to Integrations, its logo, name and how it stands with what it brings,
@@ -2770,22 +2902,39 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   `SOFTPRESENTER_DATA`) is the one exception, for trying the app only: it keeps its own in
   files in its own data folder that only its user may read (mode 600 on a Mac and on Linux),
   and never reads, changes or asks for anything in the owner's store.
-- **Request an Integration** (the last card of Settings › Integrations, "Don't see what your
-  church uses?"): a window, the same size in every state, asks which app, service or device the
-  church uses and what it should do in SoftPresenter (both needed: Send with either empty is
-  refused, said under Send) and, if wanted, how the church uses it. No name or email is asked
-  for, and nobody writes back: a request that is built shows in What's new. The line under the
-  fields says what is sent, and it is all that is sent: what was typed, the version and the
-  system (macOS, Windows or Linux). Send makes one HTTPS request to the project's own
-  server (`reports.softpresenter.com`, the anonymous reports' server, with no redirects), on a
-  thread of its own; the window says Sending…, then "Sent. Thank you." with what happens next,
-  or in amber why it couldn't be sent (no internet connection, the server didn't answer, or
-  it didn't take it, with "Try again in a minute" when too many came from that network just
-  now) with Try Again. What is typed stays until it is sent (or SoftPresenter quits), however
-  the window is left (Cancel, ✕, Esc, a failure); once sent, the window opens empty. **Open an
-  Issue on GitHub ↗** opens
-  GitHub's idea form in the browser with nothing typed in it, and the window stays. A test copy
-  sends nothing and says so. What the server keeps is in [PRIVACY.md](../PRIVACY.md).
+- **Report a Problem or Ask for Something**: one window, 520 × 530 in every state, opened by
+  **Report or Request…** under Settings' list and in Settings › About ("Something wrong, or an
+  idea?"), both at Something Isn't Working unless words are typed under another kind, and by the
+  last card of Settings › Integrations at Connect an App or Device. Three kinds across the top
+  (Something Isn't Working, An Idea, Connect an App or Device, each on two lines where a
+  language's name needs it) change only the three fields' questions: a few words (needed), what
+  happens or what it should do (needed, with an example in it) and what was being done just
+  before or how the church uses it (optional); what is typed stays. Send with a needed field
+  empty is refused, said under Send. **Include this computer's details and its recent log** is
+  ticked unless unticked: then the request also carries the computer as the anonymous reports
+  describe it (SoftPresenter's version, commit and channel; the system, its version and
+  architecture; the processor and its cores; the memory; the graphics card, its driver, the
+  graphics library and its kind; each display's size, scale, refresh rate and which is the
+  main one; how many screens are set up, on, and going to a display, a window, NDI and DeckLink;
+  whether NDI, DeckLink and FFmpeg are there; the app's language; how long it has been running;
+  no name of anything, no install id) and up to the last 200 lines of the app's log that pass
+  the anonymous reports' cleaning (only the graphics, the screens' drawing, the window and video
+  playing; a line that could hold a name, a quotation, a path, a file's name or a time of day is
+  left out whole), each with the seconds since SoftPresenter started instead of the clock.
+  **See What's Sent** shows all of that in words, in the fields' place, and Send sends exactly
+  what it showed: it is gathered on a thread of its own each time the window opens. Unticked,
+  only what was typed goes, with the version and the system, as the line under the tick says. No
+  name or email is asked for, and nobody writes back: fixes and new things show in What's new.
+  Send makes one HTTPS request (gzip JSON) to the project's own server (`reports.softpresenter.com`,
+  the anonymous reports' server, with no redirects), on a thread of its own; the window says
+  Sending…, then "Sent. Thank you." with what happens next for the kind, or in amber why it
+  couldn't be sent (no internet connection, the server didn't answer, or it didn't take it, with
+  "Try again in a minute" when too many came from that network just now) with Try Again. What is
+  typed stays until it is sent (or SoftPresenter quits), however the window is left (Cancel, ✕,
+  Esc, a failure); once sent, the window opens empty and ticked. **Open an Issue on GitHub ↗**
+  opens GitHub's bug form (for a problem) or idea form in the browser with nothing typed in it,
+  and the window stays. A test copy sends nothing and says so. What the server keeps is in
+  [PRIVACY.md](../PRIVACY.md).
 - **Canva Sync** (Settings › Integrations): keeps the announcements video fresh from the
   church's Canva presentation. It connects with an integration of the church's own, made in
   Canva's developer portal (an open-source app can't carry a secret of its own): the client ID
@@ -2855,8 +3004,18 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   `keep-mine`); a service removed in TimelyChurch leaves its playlist, noted as removed; changes
   wait while anything is on screen. A TimelyChurch song put on screen from its service's
   playlist on the service's day is told to TimelyChurch once per service, queued on disk with
-  its own idempotency key until sent. A disconnected computer says "This computer was
-  disconnected from TimelyChurch" and stops asking. A check that can't reach it is said in the
+  its own idempotency key until sent. A computer disconnected in TimelyChurch (a 401, or a 403
+  that says `device_revoked` in any place a code may be) forgets the token, says "This computer was disconnected from
+  TimelyChurch" and stops asking. Any other 403 (the church's subscription isn't active, its plan
+  doesn't include this) keeps the token: the card says Paused with TimelyChurch's own message
+  ("TimelyChurch says: …", plain text on one line, at most 200 letters, control and
+  right-to-left characters taken out, no link made live) or, without one, a sentence of ours for
+  its code, and that the connection is kept; the notices and the log say it once, and nothing
+  more is asked (songs shown are still counted, to send later) until Check Now or the next
+  start. A song use sends `song_id` and `arrangement_id` as JSON numbers when they are whole
+  numbers up to 2^53 − 1 (the largest a server reading JSON as JavaScript does keeps exactly),
+  as strings otherwise. The church's name from pairing is shown cleaned the same way, 100
+  letters at most. A check that can't reach it is said in the
   card at once ("TimelyChurch can't be reached. …", why in the log only), and in the notices,
   as VoxLive's is, only when a check two minutes or more after the first still can't (so the
   next check, five minutes later), once until a check reaches it or the computer is
@@ -2889,14 +3048,25 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   to show it by itself). Clicking one of its slides puts that screen's live captions on the
   screens in place of what was there (a verse, a song); clicking the verse brings it back. The
   **VoxLive tab** beside Timers, Messages and the rest (in the right column, so on the Bible page
-  too) has the same screens as cards, each with Show (On screen while it shows). A screen's live display, which can start a paid
+  too) has the same screens as cards: a click on a card, or on its Show, puts that screen's
+  captions on, and a second click on the card leaves them on (it is no switch); only a click
+  does, or the card's number, never Return or Space on a card or Show that has the keyboard, and
+  the log says what put them on (`[voxlive] on screen: NAME, by a click`, `its number` or `sp`). The card on screen
+  has Off Screen instead of Show, the only key there that takes them off (the slide layer
+  cleared, as Clear does; a verse clicked puts the verse on in their place). Nothing is written
+  under the cards. A screen's live display, which can start a paid
   translation, is opened only on the real screens, and only while a screen going out shows the
   captions (an audience screen whose VoxLive captions are on, or one a stage screen going out
   shows a picture of): with every screen's switch off, it isn't opened at all, and it opens at once
   when one is switched on while the captions are up. Thumbnails and the editor show its free test
-  pattern. Once shown, it keeps running for 15 minutes after it leaves the screens (a screen's
-  switch turned off counts as leaving them), so going back to the captions from a verse is at
-  once, with no reload. A slide of your own with a web page box showing a VoxLive screen's live
+  pattern. It is closed, its window with it, as soon as the captions leave every screen (Off
+  Screen, a clear, another slide, or a screen's switch or the screen itself turned off), and
+  opened anew each time they go back on, so they start again with none of the earlier captions.
+  Put on, the screens keep what they showed until its page has drawn, for at most the 10 seconds
+  a video's first picture is waited for, so the transition goes to the captions themselves rather
+  than to an empty slide they then jump into. A web page's window (a box's page, the free test
+  pattern, a look's preview) is kept far off every display; one the system has moved onto a
+  display is put back at once, and the log says so. A slide of your own with a web page box showing a VoxLive screen's live
   display, or one whose theme layout has such a box, counts as VoxLive's captions too.
 
 ## Remote Control
@@ -2907,8 +3077,8 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   folded under **Port and certificate**, the port with Use, the key fingerprint in two lines and
   Make a New Certificate); **Password** (Set or Not set yet: once set, one row with Change
   Password…, which opens the two fields with Cancel and Change Password; with none, the two
-  fields and Set Password; a saved password too short to be safe, in amber, and wrong ones tried
-  in the last hour, amber from three); **Connected now**; and **Devices remembered**.
+  fields and Set Password; a saved password too short to be safe, in amber, and wrong passwords
+  or pairing codes tried in the last hour, amber from three); **Connected now**; and **Devices remembered**.
 - **Run the show from another device** on the church's network: a computer, tablet or phone
   opens the address Settings › Phone remote shows (`https://` the computer's address and the
   port, 4316 unless changed; 1024 up) and signs in with a password of at least ten characters.
@@ -2916,6 +3086,37 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   on, it stays on the next time the app opens. Off, nothing listens; switching it off closes
   every page's connection at once. While on, the top bar's status line (when no timer runs and
   Canva Sync has nothing to say) reads REMOTE ON · N CONNECTED, and a click opens its pane.
+- **Pair a program with a code**: `sp remote pair` opens a one-time code of six figures, for
+  two minutes, that a program (a button panel's module or plugin) types in to run the show
+  without the password, and says the key fingerprint for the program to pin
+  ([remote-api.md](remote-api.md#programs-pairing-and-the-buttons-role)). The program is
+  remembered as a device of its own, which runs the show: none of the commands it may send
+  makes, deletes, renames, moves, edits or sets anything kept, though a macro it runs does the
+  steps the operator gave it (a Canva sync, say); `sp remote pair --editing` lets it edit too.
+  The code works once; five wrong codes close the pairing, as do `sp remote pair off`,
+  switching Remote Control off, a change of where it listens, a new password and Forget All.
+  `sp remote` lists a paired program with what it may do, and it is forgotten as any device is.
+  Settings has no Pair a Device window yet: it lists a paired program among the devices
+  remembered.
+- **This computer only**: `sp remote listen this-computer` keeps Remote Control listening on
+  this computer alone (127.0.0.1), for a remote that runs on it, such as a button panel's
+  plugin: no other device can connect. Kept through off and on and the next time the app opens;
+  `sp remote` and Settings then give the address as `https://127.0.0.1:4316`, the figures it
+  listens on (never `localhost`, which a browser may look up as `::1` first), and none for other
+  devices, and `sp remote` says where it listens. `sp remote listen network` goes back to every
+  network the computer is on, as it comes. Changing it while on starts it again on the new
+  address, which closes every connection, a page's or a paired program's (`sp` says how many),
+  and a pairing open.
+  Settings has no switch for it yet.
+- **Found on the network** (off for now: only in a copy started with `SOFTPRESENTER_REMOTE_ANNOUNCE=1`,
+  until it has been tried on real networks, so a copy with the phone remote on asks the Mac or
+  the Windows firewall nothing new): while Remote Control is on and listens on the network, it
+  announces itself (Bonjour, `_softpresenter._tcp`) under the computer's own name, with its port and the
+  key's fingerprint, so a program can list this computer instead of someone typing its address
+  ([remote-api.md](remote-api.md#finding-the-computer)). Never on this computer only, nor in a
+  quiet test copy; switching off, or to this computer only, takes it back at once, and a new
+  port or certificate announces the new one. When it can't be announced, Remote Control stays
+  on and the log says so. Not yet tried with a program on a real network.
 - **The page** is the design work's: one page for a computer, a tablet and a phone (the left
   playlist and the right column fold away on narrow screens, with Audience and Stage staying
   in the top bar). It shows whether it is connected, what is on screen with a live picture of
@@ -2946,9 +3147,14 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
 - **The page keeps its own open item and picks**, so two computers never fight over the
   window's: it names the item each time (`next --aim ITEM`, `go --aim ITEM SLIDE`), and the
   window's open item, picks and chosen song stay as they are.
-- **What it is sent**: the whole state when it connects, then only what changed, at most twenty
-  times a second and nothing while nothing changes, each change with a version number, so a
-  page that reconnects is sent exactly what it missed. Times are sent as times of day (when a
+- **What it is sent**: the whole state when it connects, then only what changed, about twenty
+  times a second at most (and once more for each command) and nothing while nothing changes,
+  each change with a version number, so a page that reconnects is sent exactly what it missed.
+  A command's change (the page's own, or one from `sp`) goes as soon as the command is done,
+  without waiting for the window to be drawn again; the seldom-changing parts (the playlists,
+  the library, the theme versions) go when they are next due. A key or a click in the window, a
+  clock, and what follows from a command go once the app has done what it was doing, drawing
+  the window among it. Times are sent as times of day (when a
   timer started, when a video would have been at its start), never as a ticking count.
   Pictures of slides are drawn by the window's own painter when a page asks for one, and kept
   while the slide looks the same; the live preview is the window's own Program preview, read
@@ -3122,13 +3328,14 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   Colour bars, Grid, White: everyone watching sees them), and its cards open the Screens window;
   Settings › Song files has Find songs on this computer, then Read them
   again (Reload songs) and says what happens when a song was changed elsewhere; Settings › Keys
-  has Show keys on buttons; Settings has Set up SoftPresenter… under its list (Settings steps
-  aside so the setup opens over the home window); Settings › Command line has the sp command's
+  has Show keys on buttons; Settings has Report or Request… under its list (the Report a Problem
+  or Ask for Something window, over Settings); Settings › Command line has the sp command's
   row, saying where it stands, with Install, Use This Copy and Remove (quiet while sp is where it
   should be), and what a click did under it; Settings › About has a card with the version and a
   row each for Updates (Check for Updates, below; in a pre-release a row under it says so, as
   the setup does), What's new, Help (Open the guide), Something
-  wrong? (Report an issue…, a new issue with the version filled in) and Licences…; a click on the
+  wrong, or an idea? (Report or Request…), First-time setup (Set up SoftPresenter…, Settings
+  stepping aside so the setup opens over the home window) and Licences…; a click on the
   readout under the preview goes to the slide on screen (opens its item and brings the slide
   into view), and a group and song too long for it end in …, and show whole on hover. The media strip has its fold button (a chevron at the right of its heading).
 - **What's new.** Settings › About › What's new (and Help › What's New in SoftPresenter on a Mac,

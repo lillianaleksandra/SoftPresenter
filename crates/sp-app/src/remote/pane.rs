@@ -101,7 +101,7 @@ fn remote_card(ui: &mut egui::Ui, view: &mut View) {
 /// Testing aid: `SOFTPRESENTER_CAPTURE_PREFERENCES=remote-more` opens the page with Port and
 /// certificate folded out.
 fn folded_open() -> bool {
-    std::env::var("SOFTPRESENTER_CAPTURE_PREFERENCES").is_ok_and(|page| page == "remote-more")
+    crate::testing_aids::capture_var("SOFTPRESENTER_CAPTURE_PREFERENCES").is_some_and(|page| page == "remote-more")
 }
 
 /// Open: the address in the fixed-width face with Copy; the address by figures as its line.
@@ -230,17 +230,22 @@ fn password_card(ui: &mut egui::Ui, view: &mut View) {
             password_fields(ui, view, forgets);
         }
         if view.wrong > 0 {
-            let words = match view.wrong {
-                1 => t("remote.wrong.one", "A wrong password was tried in the last hour.").to_owned(),
-                n => tf(
-                    "remote.wrong.many",
-                    "{n} wrong passwords were tried in the last hour.",
-                    &[("n", &crate::i18n::count(n as u64))],
-                ),
-            };
-            parts::coloured_note(ui, &words, if view.wrong >= 3 { CARE } else { TEXT_FAINT });
+            parts::coloured_note(ui, &wrong_words(view.wrong), if view.wrong >= 3 { CARE } else { TEXT_FAINT });
         }
     });
+}
+
+/// How many wrong tries came in the last hour, under the password: wrong pairing codes are
+/// counted with wrong passwords, by the same guard, so the words name both.
+pub(super) fn wrong_words(wrong: usize) -> String {
+    match wrong {
+        1 => t("remote.wrong.one", "A wrong password or pairing code was tried in the last hour.").to_owned(),
+        n => tf(
+            "remote.wrong.many",
+            "{n} wrong passwords or pairing codes were tried in the last hour.",
+            &[("n", &crate::i18n::count(n as u64))],
+        ),
+    }
 }
 
 /// "The saved password is shorter than…", in amber, above the password's rows.
@@ -459,6 +464,7 @@ mod tests {
             first_seen: now,
             last_seen: now,
             ip: ip.to_owned(),
+            role: super::super::policy::Role::Control,
         }
     }
 
@@ -524,7 +530,7 @@ mod tests {
         assert!(words.iter().any(|(said, _)| said.starts_with("By address: https://192.168.1.20:4316.")));
         assert!(has(&words, "SET") && has(&words, "Change Password\u{2026}"));
         assert!(words.iter().any(|(said, _)| said.starts_with("The saved password is shorter than 10 characters")));
-        assert!(has(&words, "3 wrong passwords were tried in the last hour."));
+        assert!(has(&words, "3 wrong passwords or pairing codes were tried in the last hour."));
         assert!(has(&words, "DISCONNECT CLOSES A PAGE; THE DEVICE STAYS REMEMBERED"));
         assert!(has(&words, "A DEVICE FORGOTTEN SIGNS IN AGAIN WITH THE PASSWORD"));
         assert!(has(&words, "Disconnect") && has(&words, "Forget") && has(&words, "Forget All"));

@@ -56,10 +56,14 @@ pub struct Frame {
     pub version: Option<Uuid>,
     /// When false the output is black whatever the slide is.
     pub enabled: bool,
-    /// How the picture before gives way to this one.
+    /// How a new slide goes on: its own transition, else its song's, else [`Frame::usual`]
+    /// (`slide_transition`).
     pub transition: sp_model::Transition,
     /// How the media before gives way to this, when only the media changed.
     pub media_transition: sp_model::Transition,
+    /// The transition set for everything: how whatever has none of its own goes on (a message,
+    /// a prop or the copyright line over the same slide, an announcement).
+    pub usual: sp_model::Transition,
     /// The slide after the one on screen, for stage screens.
     pub next: Option<Arc<Slide>>,
     /// The song on screen's title and the slide's group, for stage screens.
@@ -81,6 +85,25 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// The frame the screens are sent while they wait for a page that has just gone on them to
+    /// draw (VoxLive's captions, opened anew each time): the slide they showed (`held`, the
+    /// frame last sent), with its pages, pictures and VoxLive's flag, so they go from it to the
+    /// page as from one slide to another once it has drawn; but the screens switched on or off,
+    /// the words hidden or shown, and the media, as they are now (`self`), so what the operator
+    /// does meanwhile reaches the room at once.
+    pub fn held_for_page(self, held: &Frame) -> Frame {
+        Frame {
+            media: self.media,
+            video: self.video,
+            media_fit: self.media_fit,
+            enabled: self.enabled,
+            media_transition: self.media_transition,
+            usual: self.usual,
+            words_hidden: self.words_hidden,
+            ..held.clone()
+        }
+    }
+
     /// True while a video plays, as the media or in a box on the slide.
     fn plays_video(&self) -> bool {
         self.video.is_some() || !self.slide_video.is_empty() || !self.ndi.is_empty()
@@ -128,17 +151,37 @@ fn going_on(was: &Frame, now: &Frame) -> GoingOn {
         (None, None) => false,
         _ => true,
     };
+    // The one place the way on is chosen: what has a transition of its own goes on by it, and
+    // everything else by the one set for everything.
     let look = if words {
-        // Only the words go, or come back: they dissolve, in the usual time, whatever the
-        // slide's own transition, so the background behind them never moves.
-        sp_model::Transition::default()
-    } else if !new_slide && new_media {
+        words_look()
+    } else if new_slide {
+        // Another slide (a clear, a Bible passage, VoxLive's captions): its own, its song's, or
+        // the one set.
+        now.transition
+    } else if new_media {
         // Only the media changed: it gives way by the media's own transition.
         now.media_transition
     } else {
-        now.transition
+        // The same slide and media: what is over them changed (a message, a prop, the copyright
+        // line), which has no transition of its own, so the slide's own isn't played again.
+        now.usual
     };
     GoingOn { new_slide, words, new_media, look }
+}
+
+/// How the words go, or come back (Hide the Words, Show Again), and the end of a song's mark
+/// comes, goes or takes another look: they dissolve, in the usual time, whatever is set, so the
+/// background behind them never moves. Kept so on purpose: whether these follow the transition
+/// set too is the design session's call.
+fn words_look() -> sp_model::Transition {
+    sp_model::Transition::default()
+}
+
+/// How a new announcement goes on over what is there: by the transition set for everything,
+/// as everything with none of its own does.
+fn announcement_look(frame: &Frame) -> sp_model::Transition {
+    frame.usual
 }
 
 /// The slide as an audience screen draws it, and the Program preview's picture of one: as far
@@ -230,8 +273,12 @@ pub enum OutputMsg {
     Resized(Uuid, u32, u32),
     /// The textures the live preview is drawn into, for the window to show while a video plays.
     PreviewTargets(Vec<wgpu::Texture>),
-    /// Draw the current frame again: a window was uncovered or asked to be redrawn.
+    /// Draw the current frame again, at once (a fade under way ends): something the screens
+    /// show has changed, or a window asked to be redrawn.
     Redraw,
+    /// A screen's window was uncovered: a picture it was given while covered may not have
+    /// reached it. Drawn as `Output::uncovered` says, which never cuts a fade short.
+    Uncovered,
     /// Send a screen over NDI under this name, at this many pictures a second, or stop with
     /// `None`. Sent again with another name or rate, the source starts again with them.
     SetNdi {
@@ -349,6 +396,84 @@ struct NdiReadback {
     /// When the copy was asked for (after the drawing it copies), for the NDI sources'
     /// per-minute line: how long it took to come back.
     asked: Instant,
+}
+
+/// How long an NDI picture copied back from the GPU is waited for with nothing said of it,
+/// before it is looked for in its buffer: sent if it is there, and waited for on if it is not
+/// (`after_unanswered`). While one is waited for, no newer picture is drawn for NDI or
+/// DeckLink, so a copy done but never said to be held both still until the app was started
+/// again.
+///
+/// One comes back in 9 ms on an M4 Pro Mac, and the slowest in a Sunday's 131 minutes took 27 ms.
+/// A computer drawing in software takes up to a second and a half over one drawing of the
+/// operator's window, and a copy handed to the GPU behind that waits for it: given up sooner,
+/// a slow computer's pictures would count as lost when they were only late. Two seconds is
+/// past that, and short enough that pictures standing still are moving again before anyone
+/// has gone looking for why. The one way an answer is known to go missing (see
+/// `readback_unanswered`) is found at once, and never waits this long.
+const READBACK_GIVEN_UP_AFTER: Duration = Duration::from_secs(2);
+
+/// How often at most the log says that a copy back from the GPU was no longer waited for.
+const UNANSWERED_SAID_EVERY: Duration = Duration::from_secs(1);
+
+/// Why an NDI picture's copy back from the GPU is no longer waited for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unanswered {
+    /// Its answer was let go without being given, so none can come. The graphics library does
+    /// that (wgpu-core 30.0.2, `Device::configure_surface`): setting a window's surface up
+    /// waits for the GPU, which finishes the copies asked for and takes their answers to give;
+    /// if another thread handed the GPU work meanwhile the set-up fails ("Failed to wait for
+    /// GPU to come idle") and the answers it took are dropped, not given. The copy itself is
+    /// done, and in its buffer. A window resized while a video played over NDI met it.
+    Dropped,
+    /// Nothing was said of it within `READBACK_GIVEN_UP_AFTER`.
+    TooLong,
+}
+
+/// Whether to stop waiting for the answer to a copy back from the GPU that has said nothing
+/// yet, and why. `coming` is whether anything still holds the answer to give (looked at
+/// before the answer itself, so one given between the two looks is never taken for one that
+/// went unsaid); `waited` is how long ago the copy was asked for.
+fn readback_unanswered(coming: bool, waited: Duration) -> Option<Unanswered> {
+    if !coming {
+        Some(Unanswered::Dropped)
+    } else if waited >= READBACK_GIVEN_UP_AFTER {
+        Some(Unanswered::TooLong)
+    } else {
+        None
+    }
+}
+
+/// What becomes of a copy back from the GPU whose answer is no longer waited for, by why and
+/// by whether the picture is in its buffer all the same (`there`): handed over as one that came
+/// back (`Some(true)`), counted lost (`Some(false)`), or waited for on (`None`). One whose answer
+/// was dropped and isn't there can never come. One nothing was said of for two seconds that
+/// isn't there is still being copied, by a GPU only slow with it: given up, every copy would be
+/// given up the same way on a computer that slow, and NDI would never show a new picture.
+fn after_unanswered(why: Unanswered, there: bool) -> Option<bool> {
+    match (why, there) {
+        (_, true) => Some(true),
+        (Unanswered::Dropped, false) => Some(false),
+        (Unanswered::TooLong, false) => None,
+    }
+}
+
+/// The log's line for a copy back from the GPU whose answer was no longer waited for: why, how
+/// long after it was asked for, whether the picture was in its buffer after all (`there`), and
+/// how many more went the same way since the line was last written.
+fn unanswered_words(why: Unanswered, waited: Duration, there: bool, more: u32) -> String {
+    let ms = waited.as_millis();
+    let what = match why {
+        Unanswered::Dropped => format!("The answer to an NDI picture's copy back from the GPU was dropped, {ms} ms on"),
+        Unanswered::TooLong => format!("Nothing was said of an NDI picture's copy back from the GPU in {ms} ms"),
+    };
+    let then = match after_unanswered(why, there) {
+        Some(true) => "the picture was there, and was sent",
+        Some(false) => "the picture was not there: given up, and drawn again",
+        None => "the picture was not there yet: still waited for",
+    };
+    let again = if more > 0 { format!(" ({more} more since the last such line)") } else { String::new() };
+    format!("{what}; {then}{again}")
 }
 
 /// How soon the idle output thread looks at the GPU again while it still holds memory the
@@ -820,6 +945,51 @@ impl PretendLost {
     }
 }
 
+/// Testing aid: SOFTPRESENTER_NDI_NEVER_BACK=N (or N:held) has nothing ever said of the next N
+/// NDI pictures copied back from the GPU for a source somebody is watching, though the copies
+/// are made. With a count alone the answer is taken and let go without being given, as the
+/// graphics library does when a surface's set-up loses its race (see `Unanswered::Dropped`);
+/// with `:held` it is kept, never given, for good, as nothing known does, to see the limit
+/// (`READBACK_GIVEN_UP_AFTER`). Pictures drawn while nobody is known to be watching do not
+/// use the count up.
+#[derive(Debug, PartialEq)]
+struct PretendNeverBack {
+    left: u32,
+    held: bool,
+}
+
+/// What becomes of the answer to one copy back from the GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    Given,
+    /// Testing aid: SOFTPRESENTER_NDI_NEVER_BACK (see `PretendNeverBack`).
+    Dropped,
+    /// Testing aid: SOFTPRESENTER_NDI_NEVER_BACK (see `PretendNeverBack`).
+    Held,
+}
+
+impl PretendNeverBack {
+    /// What the switch asks for; `None` for anything but a count, or a count and `held`.
+    fn parse(asked: &str) -> Option<PretendNeverBack> {
+        let (count, held) = match asked.split_once(':') {
+            Some((count, how)) if how.trim() == "held" => (count, true),
+            Some(_) => return None,
+            None => (asked, false),
+        };
+        Some(PretendNeverBack { left: count.trim().parse().ok()?, held })
+    }
+
+    /// What becomes of the answer to the next copy for a source somebody is watching, which
+    /// uses one of the count up.
+    fn takes(&mut self) -> Answer {
+        if self.left == 0 {
+            return Answer::Given;
+        }
+        self.left -= 1;
+        if self.held { Answer::Held } else { Answer::Dropped }
+    }
+}
+
 /// Whether the NDI pictures are to be drawn because receivers came or went. Only when
 /// receivers have come to a source since it was last drawn for (`drawn_for` has each source
 /// with its count of arrivals then: a source whose receivers left and came back between two
@@ -1004,6 +1174,27 @@ impl OutputHandle {
         let wake = tx.clone();
         // The NDI sources tell the thread when their receivers come and go, on the same channel.
         let from_ndi = tx.clone();
+        // Testing aid: SOFTPRESENTER_UNCOVER_EVERY=MS tells the screens every MS milliseconds that
+        // a screen's window was uncovered, as when other windows come and go over it (over a quiet
+        // run's, behind everything, on a computer running other tests), so what that does to a
+        // fade under way can be seen without moving a window.
+        let uncover_every =
+            crate::testing_aids::var("SOFTPRESENTER_UNCOVER_EVERY").and_then(|ms| ms.trim().parse().ok());
+        if let Some(every) = uncover_every.filter(|ms: &u64| *ms > 0).map(Duration::from_millis) {
+            crate::applog::event(
+                "output",
+                &format!("Testing aid: a screen's window is said to be uncovered every {} ms.", every.as_millis()),
+            );
+            let uncover = tx.clone();
+            let _ = std::thread::Builder::new().name("uncover aid".to_owned()).spawn(move || {
+                loop {
+                    std::thread::sleep(every);
+                    if uncover.send(OutputMsg::Uncovered).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
         let thread = std::thread::Builder::new()
             .name("output".to_owned())
             .spawn(move || {
@@ -1222,6 +1413,9 @@ struct Target {
     close_mark: Arc<sp_render::CloseMark>,
     /// How many times the X as it is now couldn't be shown (see `CLOSE_TRIES`).
     close_tries: u8,
+    /// The window was uncovered while a fade was under way: it is shown again the picture it
+    /// has (see `Output::uncovered`).
+    uncovered: bool,
 }
 
 impl Target {
@@ -1392,7 +1586,7 @@ fn hold_next_texture_once() {
     static ASKED: std::sync::OnceLock<Option<(Duration, Instant)>> = std::sync::OnceLock::new();
     static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let asked = ASKED.get_or_init(|| {
-        let asked = std::env::var("SOFTPRESENTER_HOLD_WINDOW_PICTURE").ok()?;
+        let asked = crate::testing_aids::var("SOFTPRESENTER_HOLD_WINDOW_PICTURE")?;
         held_picture(&asked).map(|(hold, after)| (hold, Instant::now() + after))
     });
     if let Some((hold, at)) = asked
@@ -1451,23 +1645,60 @@ pub(crate) fn configure(
     for attempt in 1..=TRIES {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         surface.configure(device, config);
-        let Some(error) = pollster::block_on(scope.pop()) else { return true };
+        let Some(error) = pollster::block_on(scope.pop()) else {
+            if attempt > 1 {
+                set_up_raced(attempt - 1, true, (config.width, config.height));
+            }
+            return true;
+        };
         let raced = error.to_string().contains("come idle");
         if raced && attempt < TRIES {
             std::thread::sleep(Duration::from_millis(2));
             continue;
         }
         if raced {
-            crate::applog::event(
-                "output",
-                "A window's surface met other work on the GPU as it was set up; trying again",
-            );
+            set_up_raced(attempt, false, (config.width, config.height));
         } else {
             set_up_problem(&error.to_string());
         }
         return false;
     }
     false
+}
+
+/// Says that tries at setting a window's surface up met other work on the GPU (see
+/// `configure`): how many, at what size, and whether a later try worked. Every try that meets
+/// it is a moment at which the graphics library drops the answers to the copies back from the
+/// GPU that finished meanwhile (see `Unanswered::Dropped`), so each is in the log, where a
+/// set-up that worked at its second try used to leave no trace. A window being dragged meets
+/// it many times a second: each kind (worked, or not) is written at most once a second, the
+/// next line saying how many tries there were since.
+fn set_up_raced(tries: u32, worked: bool, size: (u32, u32)) {
+    const EVERY: Duration = Duration::from_secs(1);
+    // What was said of the set-ups that worked and of those that did not, each with the tries
+    // not yet written.
+    static SAID: Mutex<[(crate::applog::Sparing, u32); 2]> =
+        Mutex::new([(crate::applog::Sparing::new(EVERY), 0), (crate::applog::Sparing::new(EVERY), 0)]);
+    let Ok(mut said) = SAID.lock() else { return };
+    let (said, unsaid) = &mut said[usize::from(worked)];
+    if said.told(Instant::now()).is_some() {
+        crate::applog::event("output", &set_up_raced_words(tries, worked, size, std::mem::take(unsaid)));
+    } else {
+        *unsaid = unsaid.saturating_add(tries);
+    }
+}
+
+/// The log's line for `set_up_raced`: `earlier` is how many more tries met other work since
+/// the line was last written.
+fn set_up_raced_words(tries: u32, worked: bool, size: (u32, u32), earlier: u32) -> String {
+    let times = if tries == 1 { "1 try".to_owned() } else { format!("{tries} tries") };
+    let then = if worked { "the next try worked" } else { "trying again" };
+    let more =
+        if earlier > 0 { format!(" ({earlier} more such tries since the last such line)") } else { String::new() };
+    format!(
+        "A window's surface ({}x{}) met other work on the GPU as it was set up, {times} over; {then}{more}",
+        size.0, size.1
+    )
 }
 
 /// Says that a window's surface could not be set up, and why. A set-up that keeps failing the
@@ -1522,6 +1753,9 @@ struct Output {
     steady: Vec<Steady>,
     /// What the fade under way has drawn so far, for the log line each fade ends with.
     fade_drawn: Option<FadeDrawn>,
+    /// A screen's window was uncovered while a fade was under way: every screen is drawn again
+    /// once it has ended (see `uncovered`).
+    draw_when_faded: bool,
     /// Blends the textures of a cached fade (see `Draw`).
     blend: sp_render::FadeBlend,
     /// The NDI sources that are switched on, and the texture their picture is drawn into.
@@ -1568,6 +1802,11 @@ struct Output {
     ndi_lost_trouble: crate::applog::Lasting,
     /// Testing aid: SOFTPRESENTER_NDI_LOSE (see `PretendLost`).
     pretend_lost: Option<PretendLost>,
+    /// Testing aid: SOFTPRESENTER_NDI_NEVER_BACK (see `PretendNeverBack`).
+    pretend_never_back: Option<PretendNeverBack>,
+    /// What the log was told of the copies back from the GPU no longer waited for: those whose
+    /// picture was not there, and those whose picture was (see `ndi_unanswered`).
+    ndi_unanswered_said: [crate::applog::Sparing; 2],
     ndi_status: NdiStatuses,
     /// The screens played out of DeckLink cards, which are given the NDI pictures as if always
     /// watched (see `output/decklink.rs`), and what each is doing, for the window.
@@ -1699,7 +1938,7 @@ fn run(
         Err(e) => crate::applog::problem("output", &format!("The screens' painter couldn't be readied for video: {e}")),
     }
     // Testing aid: SOFTPRESENTER_OUTPUT_ROOM (see `output_room`).
-    if let Some(room) = std::env::var("SOFTPRESENTER_OUTPUT_ROOM").ok().as_deref().and_then(output_room) {
+    if let Some(room) = crate::testing_aids::var("SOFTPRESENTER_OUTPUT_ROOM").as_deref().and_then(output_room) {
         painter.keep_scratch_at(Some(room));
     }
     let mut output = Output {
@@ -1717,6 +1956,7 @@ fn run(
             enabled: true,
             transition: sp_model::Transition::of(sp_model::TransitionKind::Cut),
             media_transition: sp_model::Transition::of(sp_model::TransitionKind::Cut),
+            usual: sp_model::Transition::default(),
             next: None,
             about: crate::stage::About::default(),
             build_step: 0,
@@ -1745,7 +1985,12 @@ fn run(
         ndi_lost: Lost::default(),
         ndi_lost_trouble: crate::applog::Lasting::default(),
         // Testing aid: SOFTPRESENTER_NDI_LOSE (see `PretendLost`).
-        pretend_lost: std::env::var("SOFTPRESENTER_NDI_LOSE").ok().as_deref().and_then(PretendLost::parse),
+        pretend_lost: crate::testing_aids::var("SOFTPRESENTER_NDI_LOSE").as_deref().and_then(PretendLost::parse),
+        // Testing aid: SOFTPRESENTER_NDI_NEVER_BACK (see `PretendNeverBack`).
+        pretend_never_back: crate::testing_aids::var("SOFTPRESENTER_NDI_NEVER_BACK")
+            .as_deref()
+            .and_then(PretendNeverBack::parse),
+        ndi_unanswered_said: [UNANSWERED_SAID_EVERY; 2].map(crate::applog::Sparing::new),
         ndi_status,
         decklink: Vec::new(),
         decklink_status,
@@ -1772,10 +2017,12 @@ fn run(
         ndi_state: Shown::default(),
         preview_state: Shown::default(),
         round: Round::default(),
-        pretend_slow: std::env::var("SOFTPRESENTER_GPU_TOO_SLOW").ok().as_deref().and_then(PretendSlow::parse),
+        // Testing aid: SOFTPRESENTER_GPU_TOO_SLOW (see `PretendSlow`).
+        pretend_slow: crate::testing_aids::var("SOFTPRESENTER_GPU_TOO_SLOW").as_deref().and_then(PretendSlow::parse),
         fade_cache: fade_cache_wanted(),
         steady: Vec::new(),
         fade_drawn: None,
+        draw_when_faded: false,
         blend: sp_render::FadeBlend::new(&device),
         started: Instant::now(),
         timing: crate::applog::Timing::new("screen drawings"),
@@ -1956,6 +2203,11 @@ fn run(
             // Drawing waits for the screen's next refresh, which paces the fade and the builds.
             if output.fading.is_some() {
                 output.step_fade();
+                // A window was uncovered during the fade: now that it has ended, every screen
+                // is drawn again (see `Output::uncovered`).
+                if output.fading.is_none() && std::mem::take(&mut output.draw_when_faded) {
+                    output.draw(false);
+                }
                 // With no window to wait for (only NDI or DeckLink fade), a pause paces the
                 // steps, as a covered window's does.
                 if output.targets.is_empty() {
@@ -1987,6 +2239,8 @@ fn run(
         // Whether a window passed over has been given its next picture: it is shown what it
         // is owed, and nothing is drawn for that.
         let mut window_came = false;
+        // Whether a screen's window was uncovered (see `Output::uncovered`).
+        let mut uncovered = false;
         while let Some(msg) = next {
             // The live preview's textures made again at another size (the operator's window
             // draws at another scale) ask for the preview alone, as another screen to look at
@@ -2005,6 +2259,7 @@ fn run(
                         | OutputMsg::PreviewScreen(_)
                         | OutputMsg::CloseButton { .. }
                         | OutputMsg::NextPictureCame
+                        | OutputMsg::Uncovered
                 );
             ndi_or_preview |= matches!(msg, OutputMsg::NdiReceivers | OutputMsg::PreviewScreen(_));
             match msg {
@@ -2083,6 +2338,7 @@ fn run(
                     output.held.since(Part::Setup, For::Window(id), setting_up);
                 }
                 OutputMsg::Redraw => {}
+                OutputMsg::Uncovered => uncovered = true,
                 OutputMsg::SetNdi { id, name, rate } => output.set_ndi(id, name, rate),
                 OutputMsg::NdiSilent(silent) => {
                     output.ndi_silent = silent;
@@ -2113,10 +2369,11 @@ fn run(
                         _ => false,
                     };
                     output.announcement = announcement;
-                    // A new announcement dissolves in over what is there, and gets all its tries.
+                    // A new announcement goes on over what is there by the transition set, and
+                    // gets all its tries.
                     if !same {
                         output.round.new_picture();
-                        output.look = sp_model::Transition::default();
+                        output.look = announcement_look(&output.frame);
                         new_picture = true;
                     }
                 }
@@ -2132,7 +2389,7 @@ fn run(
                     output.themes = themes;
                     if mark_looks_new {
                         output.round.new_picture();
-                        output.look = sp_model::Transition::default();
+                        output.look = words_look();
                         new_picture = true;
                     }
                 }
@@ -2225,6 +2482,9 @@ fn run(
             let owed = output.ndi_state != Shown::default() || output.ndi_lost.owed();
             if ndi_or_preview && ndi_count_needs_drawing(&output.ndi_seen(), &output.ndi_drawn_for, owed) {
                 output.draw_ndi();
+            }
+            if uncovered {
+                output.uncovered();
             }
         } else {
             output.draw(new_picture);
@@ -2434,7 +2694,7 @@ impl Output {
         };
         let configured = configure(&self.device, &surface, &config);
         // Testing aid: SOFTPRESENTER_SLOW_PRESENT (see `slow_present`).
-        let slow = std::env::var("SOFTPRESENTER_SLOW_PRESENT").ok().and_then(|asked| slow_present(&asked, &name));
+        let slow = crate::testing_aids::var("SOFTPRESENTER_SLOW_PRESENT").and_then(|asked| slow_present(&asked, &name));
         if let Some(slow) = slow {
             crate::applog::event(
                 "output",
@@ -2492,6 +2752,7 @@ impl Output {
             state: Shown::default(),
             passed_over: None,
             passed_over_said: false,
+            uncovered: false,
             close: None,
             close_shown: None,
             close_mark,
@@ -3110,10 +3371,25 @@ impl Output {
             self.queue.submit([encoder.finish()]);
             let done: Arc<Mutex<Option<bool>>> = Arc::default();
             let flag = done.clone();
-            buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-                if let Ok(mut flag) = flag.lock() {
-                    *flag = Some(result.is_ok());
+            // Testing aid: SOFTPRESENTER_NDI_NEVER_BACK (see `PretendNeverBack`).
+            let watched = |id: &Uuid| self.ndi.iter().any(|(have, ndi)| have == id && ndi.receivers() > Some(0));
+            let answer = match self.pretend_never_back.as_mut() {
+                Some(never) if group.fills.iter().chain(&group.keys).any(watched) => never.takes(),
+                _ => Answer::Given,
+            };
+            if answer != Answer::Given {
+                crate::applog::event("output", "Testing aid: nothing will be said of this NDI picture's copy back");
+            }
+            // The answer holds `flag` until it is given, or let go: nothing else does, which is
+            // how an answer dropped without being given is told (see `readback_unanswered`).
+            buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| match answer {
+                Answer::Given => {
+                    if let Ok(mut flag) = flag.lock() {
+                        *flag = Some(result.is_ok());
+                    }
                 }
+                Answer::Dropped => {}
+                Answer::Held => std::mem::forget(flag),
             });
             let asked = self.held.since(Part::Readback, For::Ndi(group.of), reading_back);
             let ids = group.fills.into_iter().chain(group.keys.iter().copied()).collect();
@@ -3193,6 +3469,29 @@ impl Output {
         }
     }
 
+    /// An NDI picture's copy back from the GPU whose answer is no longer waited for (see
+    /// `readback_unanswered`), looked for in its buffer (`after_unanswered`): `Some(true)` when
+    /// the picture is there all the same, to be handed over as one that came back;
+    /// `Some(false)` when its answer was dropped and it is not, and counts as lost, its buffer
+    /// not used again; `None` when it is still being copied, and is waited for on, its answer
+    /// with it. Said in the log with how long it had been waited for, at most once a second for
+    /// each of there and not there, the next line saying how many more there were.
+    fn ndi_unanswered(&mut self, readback: &NdiReadback, why: Unanswered) -> Option<bool> {
+        let waited = readback.asked.elapsed();
+        // The buffer itself says whether the copy is in it, whatever became of the answer.
+        let there = readback.buffer.slice(..).get_mapped_range().is_ok();
+        if let Some(more) = self.ndi_unanswered_said[usize::from(there)].told(Instant::now()) {
+            let words = unanswered_words(why, waited, there, more);
+            // Nobody saw anything of an answer dropped whose picture was sent at once.
+            if there && why == Unanswered::Dropped {
+                crate::applog::event("output", &words);
+            } else {
+                crate::applog::problem("output", &words);
+            }
+        }
+        after_unanswered(why, there)
+    }
+
     /// Tells the NDI sources among `ids` that somebody is watching (or whose count isn't known)
     /// what became of a picture meant for them, for their per-minute line. Never waits.
     fn ndi_note(&self, ids: &[Uuid], what: sp_ndi::Before) {
@@ -3239,8 +3538,18 @@ impl Output {
         let mut lost: Vec<Uuid> = Vec::new();
         for readback in std::mem::take(&mut self.ndi_pending) {
             let locking = Instant::now();
+            // Whether its answer can still come, looked at before the answer itself.
+            let coming = Arc::strong_count(&readback.done) > 1;
             let mut done = readback.done.lock().ok().and_then(|done| *done);
             self.held.since(Part::Locks, For::Nothing, locking);
+            // One nothing will be said of, or nothing was said of for too long, is looked for
+            // in its buffer: sent if it is there; lost if its answer was dropped; waited for on
+            // if it is only still being copied.
+            if done.is_none()
+                && let Some(why) = readback_unanswered(coming, readback.asked.elapsed())
+            {
+                done = self.ndi_unanswered(&readback, why);
+            }
             // Testing aid: SOFTPRESENTER_NDI_LOSE (see `PretendLost`).
             let watched = |id: &Uuid| self.ndi.iter().any(|(have, ndi)| have == id && ndi.receivers() > Some(0));
             if done == Some(true)
@@ -3344,8 +3653,9 @@ impl Output {
     }
 
     /// Draws the current frame everywhere. A new picture fades in over the one on screen when
-    /// the frame asks for a dissolve; anything else (a resize, an uncovered window) is drawn
-    /// at once.
+    /// the frame asks for a dissolve; anything else (a resize, a screen's look changed) is drawn
+    /// at once, ending a fade under way. (An uncovered window is drawn this way only while no
+    /// fade is under way: see `uncovered`.)
     fn draw(&mut self, new_picture: bool) {
         self.draw_with(new_picture, Which::All);
     }
@@ -3511,9 +3821,11 @@ impl Output {
         let frame = self.frame.clone();
         self.windows_behind = true;
         // A whole drawing is made for anything that could change a slide: the slides kept over
-        // a video are made again from what is shown now.
+        // a video are made again from what is shown now. It is the drawing a window uncovered
+        // during a fade was owed, too.
         if which == Which::All {
             self.steady.clear();
+            self.draw_when_faded = false;
         }
         // How far a fade already under way has got, before the clock is started again.
         let amount = self.fading.map(|(started, look)| fade_amount(started, look.duration()));
@@ -3753,8 +4065,8 @@ impl Output {
     /// (SOFTPRESENTER_CAPTURE_OUTPUT_AFTER seconds, 3 if not given).
     fn capture(&mut self, frame: &Frame) {
         static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-        let Some(path) = std::env::var_os("SOFTPRESENTER_CAPTURE_OUTPUT") else { return };
-        let after = std::env::var("SOFTPRESENTER_CAPTURE_OUTPUT_AFTER").ok().and_then(|s| s.parse().ok());
+        let Some(path) = crate::testing_aids::capture_var("SOFTPRESENTER_CAPTURE_OUTPUT") else { return };
+        let after = crate::testing_aids::capture_var("SOFTPRESENTER_CAPTURE_OUTPUT_AFTER").and_then(|s| s.parse().ok());
         let started = *STARTED.get_or_init(Instant::now);
         // Taken once something is on screen.
         let showing = frame.slide.is_some() || frame.media.is_some() || self.announcement.is_some();
@@ -3768,7 +4080,7 @@ impl Output {
         // The first screen's picture, as its window shows it (its look, its identify marks).
         // Testing aid: SOFTPRESENTER_CAPTURE_OUTPUT_STAGE=1 takes the first stage screen's, with
         // its pictures of other screens as their windows hold them.
-        let stage = std::env::var_os("SOFTPRESENTER_CAPTURE_OUTPUT_STAGE").is_some();
+        let stage = crate::testing_aids::capture_set("SOFTPRESENTER_CAPTURE_OUTPUT_STAGE");
         let first = self.targets.iter().find(|target| !stage || self.is_stage(target.id));
         let id = first.map_or(Uuid::nil(), |target| target.id);
         let behind = self.windows_behind;
@@ -4485,6 +4797,25 @@ impl Output {
         true
     }
 
+    /// A screen's window was uncovered (`OutputMsg::Uncovered`): a picture it was given while it
+    /// was covered may never have reached it (macOS shows none of a covered window's pictures).
+    /// With no fade under way every screen is drawn again, as for any change. While one is under
+    /// way that would cut it short, in every window and on NDI, for something nobody watching has
+    /// any part in: it was cut so whenever another window came or went over a screen's. Instead
+    /// the windows it runs in are shown its next step anyway, every other window is shown again
+    /// the picture it has (`show_windows_again`), and every screen is drawn again once it ends.
+    fn uncovered(&mut self) {
+        if self.fading.is_none() {
+            self.draw(false);
+            return;
+        }
+        for target in &mut self.targets {
+            target.uncovered = true;
+        }
+        self.show_windows_again();
+        self.draw_when_faded = true;
+    }
+
     /// Shows again, in each window that is owed it, the picture it already has: one copy into
     /// the window, nothing painted. A window is owed it when its X is to look different from
     /// the X it shows (see `close_button`), or when it was passed over, its next picture not
@@ -4494,14 +4825,16 @@ impl Output {
     /// cut the slide before, until something else was drawn. Not in a window that is fading,
     /// whose steps show it; nor in one with no picture painted yet, which shows it with its
     /// first. An X that couldn't be shown is tried again a few times, a moment apart; a window
-    /// still waiting for its next picture is shown when that comes (its thread says so).
+    /// still waiting for its next picture is shown when that comes (its thread says so). A
+    /// window uncovered during a fade is owed it too (see `uncovered`).
     fn show_windows_again(&mut self) {
         self.close_again_at = None;
         let until = self.windows_until();
         for index in 0..self.targets.len() {
+            let uncovered = std::mem::take(&mut self.targets[index].uncovered);
             let target = &self.targets[index];
             let close_due = target.close != target.close_shown && target.close_tries < CLOSE_TRIES;
-            if !(close_due || target.passed_over.is_some()) || target.fade.is_some() {
+            if !(close_due || uncovered || target.passed_over.is_some()) || target.fade.is_some() {
                 continue;
             }
             // A key shows its fill's picture as a key; any other window its own picture, solid
@@ -4874,7 +5207,7 @@ fn screen_theme(themes: &[(Uuid, Arc<Theme>)], screen: Uuid, slide_theme: &Arc<T
 static CAPTURE_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn capture_wanted() -> bool {
-    std::env::var_os("SOFTPRESENTER_CAPTURE_OUTPUT").is_some()
+    crate::testing_aids::capture_set("SOFTPRESENTER_CAPTURE_OUTPUT")
         && !CAPTURE_DONE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -4897,6 +5230,7 @@ mod tests {
             enabled: true,
             transition,
             media_transition: sp_model::Transition::of(sp_model::TransitionKind::Cut),
+            usual: sp_model::Transition::default(),
             next: None,
             about: crate::stage::About::default(),
             build_step: show.build_step(),
@@ -4937,26 +5271,64 @@ mod tests {
         assert_eq!(next.look, push);
     }
 
-    /// A show of a song and the VoxLive item made from a fake VoxLive screen (its address is
-    /// never opened here), and the frame the app sends for it as it stands: with VoxLive's
-    /// flag as `App::voxlive_on_screen` sets it, and the transition `refresh_output` gives.
-    fn voxlive_show() -> (sp_engine::Show, impl Fn(&sp_engine::Show) -> Frame) {
-        let fake = crate::voxlive::Screen {
+    /// A made-up VoxLive screen (its address is never opened here).
+    fn fake_voxlive_screen() -> crate::voxlive::Screen {
+        crate::voxlive::Screen {
             id: "abc2345".to_owned(),
             name: "Spanish".to_owned(),
             language: "es".to_owned(),
             mode: "captions".to_owned(),
             url: "https://voxlive.app/listen/grace/screen/abc2345".to_owned(),
             ..Default::default()
-        };
+        }
+    }
+
+    /// A show of a song and the VoxLive item made from a fake VoxLive screen (its address is
+    /// never opened here), and the frame the app sends for it as it stands: with VoxLive's
+    /// flag as `App::voxlive_on_screen` sets it, and the transition `refresh_output` gives.
+    fn voxlive_show() -> (sp_engine::Show, impl Fn(&sp_engine::Show) -> Frame) {
         let song = sp_model::parse_song_text("Psalm", "The first verse\n\nThe second verse\n");
-        let show = sp_engine::Show::new(vec![Arc::new(song), Arc::new(crate::voxlive::item(&[fake]))]);
+        let show = sp_engine::Show::new(vec![Arc::new(song), Arc::new(crate::voxlive::item(&[fake_voxlive_screen()]))]);
         let usual = sp_model::Transition::of(sp_model::TransitionKind::Dissolve);
         let frame = move |show: &sp_engine::Show| Frame {
             voxlive: crate::voxlive_captions(show, 1, None),
             ..frame_of(show, crate::slide_transition(show, usual))
         };
         (show, frame)
+    }
+
+    #[test]
+    fn while_voxlives_page_loads_the_room_still_goes_dark_hides_the_words_and_drops_the_media() {
+        use sp_engine::{Command, SlideRef};
+        let (mut show, frame) = voxlive_show();
+        let media = Picture::from_rgba(1, 1, vec![9, 9, 9, 255]);
+        assert!(media.is_some());
+        show.apply(Command::GoTo(SlideRef { presentation: 0, slide: 0 }));
+        let verse = Frame { media: media.clone(), ..frame(&show) };
+        // VoxLive's card clicked, its new page still to draw: the screens keep the verse.
+        show.apply(Command::GoTo(SlideRef { presentation: 1, slide: 0 }));
+        let captions = Frame { media: media.clone(), ..frame(&show) };
+        assert!(captions.voxlive);
+        let held = captions.clone().held_for_page(&verse);
+        assert!(held.slide == verse.slide && !held.voxlive, "the verse, as it was");
+        let going = going_on(&verse, &held);
+        assert!(!going.new_slide && !going.words && !going.new_media, "nothing changes yet: {going:?}");
+        // The audience output switched off meanwhile: the room goes dark at once.
+        let off = Frame { enabled: false, ..captions.clone() }.held_for_page(&held);
+        assert!(!off.enabled && off.slide == verse.slide);
+        assert!(going_on(&held, &off).new_slide, "dark now, not when the page has drawn");
+        // The words hidden meanwhile: they go at once.
+        let hidden = Frame { words_hidden: true, ..captions.clone() }.held_for_page(&held);
+        let going = going_on(&held, &hidden);
+        assert!(going.words && !going.new_slide && hidden.slide == verse.slide, "{going:?}");
+        // The media cleared meanwhile: it goes at once.
+        let cleared = Frame { media: None, ..captions.clone() }.held_for_page(&held);
+        let going = going_on(&held, &cleared);
+        assert!(going.new_media && !going.new_slide, "{going:?}");
+        // The page drawn: the captions take the verse's place, as another slide.
+        let drawn = Frame { media: None, ..captions };
+        let going = going_on(&cleared, &drawn);
+        assert!(going.new_slide && drawn.voxlive, "{going:?}");
     }
 
     #[test]
@@ -4998,6 +5370,95 @@ mod tests {
         // A screen that leaves the slide layer out shows neither, whatever its switch.
         let lobby = Look { slides: false, ..Look::default() };
         assert!(!slide_shown(&lobby, &verse) && !slide_shown(&lobby, &captions));
+    }
+
+    /// Whatever goes on screen with no transition of its own goes on by the one set (here a
+    /// slow Push, not the Dissolve once fixed in places): a Bible passage, VoxLive's captions, a
+    /// clear, a message over a song whose own transition is another kind, and an announcement.
+    /// A song with a transition of its own keeps it for its slides.
+    #[test]
+    fn every_kind_goes_on_by_the_transition_set() {
+        use sp_engine::{Command, Layer, SlideRef};
+        use sp_model::{Transition, TransitionKind};
+        let usual = Transition { seconds: 1.5, ..Transition::of(TransitionKind::Push) };
+        let own = Transition::of(TransitionKind::Reveal);
+        let mut song = sp_model::parse_song_text("Song", "One\n\nTwo\n");
+        song.transition = Some(own);
+        // A passage has no transition of its own, as `bible::build_passage` makes it.
+        let passage = sp_model::parse_song_text("Passage", "Words written for this test\n");
+        assert_eq!(passage.transition, None);
+        let item = crate::voxlive::item(&[fake_voxlive_screen()]);
+        let mut show = sp_engine::Show::new(vec![Arc::new(song), Arc::new(passage), Arc::new(item)]);
+        // As `App::refresh_output` sends it.
+        let sent = |show: &sp_engine::Show| Frame {
+            usual,
+            voxlive: crate::voxlive_captions(show, 2, None),
+            ..frame_of(show, crate::slide_transition(show, usual))
+        };
+        show.apply(Command::GoTo(SlideRef { presentation: 0, slide: 0 }));
+        let song = sent(&show);
+        show.apply(Command::GoTo(SlideRef { presentation: 1, slide: 0 }));
+        let passage = sent(&show);
+        let going = going_on(&song, &passage);
+        assert!(going.new_slide && going.look == usual, "a passage: {going:?}");
+        show.apply(Command::GoTo(SlideRef { presentation: 2, slide: 0 }));
+        let captions = sent(&show);
+        assert!(captions.voxlive);
+        let going = going_on(&passage, &captions);
+        assert!(going.new_slide && going.look == usual, "VoxLive's captions: {going:?}");
+        show.apply(Command::Clear(Layer::Slides));
+        let cleared = sent(&show);
+        assert!(cleared.slide.is_none());
+        let going = going_on(&captions, &cleared);
+        assert!(going.new_slide && going.look == usual, "a clear: {going:?}");
+        // The song's slides keep its own transition.
+        show.apply(Command::GoTo(SlideRef { presentation: 0, slide: 1 }));
+        let song_again = sent(&show);
+        assert_eq!(going_on(&cleared, &song_again).look, own, "the song's own");
+        // A message (or a prop) put over it: the app sends the same frame again with the
+        // overlay, and it goes on by the one set, not by the song's own Reveal.
+        let going = going_on(&song_again, &song_again.clone());
+        assert!(!going.new_slide && !going.words && !going.new_media, "{going:?}");
+        assert_eq!(going.look, usual, "a message over the song");
+        // An announcement, too.
+        assert_eq!(announcement_look(&song_again), usual);
+        // The words hidden still dissolve, as they did (the design session's call).
+        show.apply(Command::HideWords);
+        assert_eq!(going_on(&song_again, &sent(&show)).look, words_look());
+        assert_eq!(words_look(), Transition::default());
+    }
+
+    /// "What the room sees" (the Program preview, looking at no one screen) shows VoxLive's
+    /// captions only as the room's screen does (the first audience screen going out): with the
+    /// room's screen switched to leave them out, a stream that shows them (and has the live
+    /// page opened) doesn't put them in the operator's window.
+    #[test]
+    fn the_program_preview_leaves_voxlive_out_when_no_room_screen_shows_it() {
+        use crate::screens::{Look, Output, Screen, room_look, voxlive_wanted};
+        use sp_engine::{Command, SlideRef};
+        let (mut show, frame) = voxlive_show();
+        show.apply(Command::GoTo(SlideRef { presentation: 0, slide: 0 }));
+        let verse = frame(&show);
+        show.apply(Command::GoTo(SlideRef { presentation: 1, slide: 0 }));
+        let captions = frame(&show);
+        let main = Screen::new("Main".to_owned(), Output::Display("HDMI".to_owned()));
+        let stream = Screen::new("Stream".to_owned(), Output::Ndi("Stream".to_owned()));
+        let main_off = Screen { look: Look { voxlive: false, ..Look::default() }, ..main.clone() };
+        let screens = [main_off.clone(), stream.clone()];
+        assert!(voxlive_wanted(&screens, &[]), "the live page runs, for the stream");
+        assert!(!slide_shown(&room_look(&screens), &captions), "but the room's preview leaves it out");
+        assert!(slide_shown(&room_look(&screens), &verse), "and shows a verse as ever");
+        // The room's screen shows them: so does the preview, and its look is the usual one
+        // (nothing is sent for it).
+        assert!(slide_shown(&room_look(&[main.clone(), stream.clone()]), &captions));
+        assert!(room_look(&[main.clone(), stream.clone()]).is_default());
+        // No audience screen going out: none in the preview either.
+        let switched_off = Screen { on: false, ..main.clone() };
+        assert!(!slide_shown(&room_look(&[switched_off]), &captions));
+        assert!(!slide_shown(&room_look(&[]), &captions));
+        // A key shows its fill's picture: the room is the next screen going out.
+        let key = Screen { look: Look { key_of: Some(main_off.id), ..Look::default() }, ..main.clone() };
+        assert!(!slide_shown(&room_look(&[key, main_off]), &captions));
     }
 
     #[test]
@@ -5652,6 +6113,126 @@ mod tests {
         // Only the first picture of each drawing, twice: the second always comes back.
         let mut first = PretendLost::parse("2@1").unwrap();
         assert_eq!([0, 1, 0, 1, 0, 1].map(|place| first.takes(place)), [true, false, true, false, false, false]);
+    }
+
+    /// As it was, a copy nothing was ever said of was waited for until the app was started
+    /// again, and no newer picture was drawn for NDI or DeckLink meanwhile.
+    #[test]
+    fn a_copy_back_nothing_is_said_of_is_not_waited_for_without_end() {
+        // Asked for a moment ago, its answer still to come: waited for, as long as a slow
+        // computer may take over it.
+        assert_eq!(readback_unanswered(true, Duration::from_millis(15)), None);
+        assert_eq!(readback_unanswered(true, Duration::from_millis(1500)), None);
+        // Its answer let go without being given: none can come, however lately it was asked for.
+        assert_eq!(readback_unanswered(false, Duration::ZERO), Some(Unanswered::Dropped));
+        assert_eq!(readback_unanswered(false, Duration::from_secs(9)), Some(Unanswered::Dropped));
+        // Nothing said for too long, though something still holds the answer.
+        assert_eq!(readback_unanswered(true, READBACK_GIVEN_UP_AFTER), Some(Unanswered::TooLong));
+        assert_eq!(readback_unanswered(true, Duration::from_secs(60)), Some(Unanswered::TooLong));
+        // Given up before the pictures would be drawn again anyway after a loss.
+        assert!(READBACK_GIVEN_UP_AFTER < GIVEN_UP_AGAIN_AFTER);
+    }
+
+    /// How `finish_ndi` tells an answer that was dropped from one still to come: the answer
+    /// alone holds the other end of the flag it sets.
+    #[test]
+    fn an_answer_let_go_without_being_given_leaves_nothing_holding_its_flag() {
+        let answer_for = |done: &Arc<Mutex<Option<bool>>>| -> Box<dyn FnOnce(bool)> {
+            let flag = done.clone();
+            Box::new(move |worked| {
+                if let Ok(mut flag) = flag.lock() {
+                    *flag = Some(worked);
+                }
+            })
+        };
+        let look = |done: &Arc<Mutex<Option<bool>>>| {
+            let coming = Arc::strong_count(done) > 1;
+            (coming, done.lock().ok().and_then(|done| *done))
+        };
+        // Still to come.
+        let done: Arc<Mutex<Option<bool>>> = Arc::default();
+        let answer = answer_for(&done);
+        assert_eq!(look(&done), (true, None));
+        // Given: said, and the flag is the read-back's alone.
+        answer(true);
+        assert_eq!(look(&done), (false, Some(true)));
+        // Dropped: nothing said, and nothing left to say it.
+        let done: Arc<Mutex<Option<bool>>> = Arc::default();
+        drop(answer_for(&done));
+        assert_eq!(look(&done), (false, None));
+        assert_eq!(readback_unanswered(false, Duration::from_millis(9)), Some(Unanswered::Dropped));
+    }
+
+    #[test]
+    fn the_log_says_how_long_a_copy_back_was_waited_for_and_what_became_of_it() {
+        let ms = Duration::from_millis;
+        assert_eq!(
+            unanswered_words(Unanswered::Dropped, ms(12), true, 0),
+            "The answer to an NDI picture's copy back from the GPU was dropped, 12 ms on; the picture was there, \
+             and was sent"
+        );
+        assert_eq!(
+            unanswered_words(Unanswered::TooLong, ms(2003), true, 0),
+            "Nothing was said of an NDI picture's copy back from the GPU in 2003 ms; the picture was there, and \
+             was sent"
+        );
+        assert_eq!(
+            unanswered_words(Unanswered::TooLong, ms(2003), false, 4),
+            "Nothing was said of an NDI picture's copy back from the GPU in 2003 ms; the picture was not there \
+             yet: still waited for (4 more since the last such line)"
+        );
+        assert_eq!(
+            unanswered_words(Unanswered::Dropped, ms(40), false, 0),
+            "The answer to an NDI picture's copy back from the GPU was dropped, 40 ms on; the picture was not \
+             there: given up, and drawn again"
+        );
+    }
+
+    /// A copy still being copied after two seconds was taken back and its picture lost: on a
+    /// computer whose copies take that long, every one went the same way and NDI never showed
+    /// a new picture.
+    #[test]
+    fn a_copy_back_only_slow_is_waited_for_and_one_whose_answer_was_dropped_is_not() {
+        // In its buffer: sent, whatever became of the answer.
+        assert_eq!(after_unanswered(Unanswered::Dropped, true), Some(true));
+        assert_eq!(after_unanswered(Unanswered::TooLong, true), Some(true));
+        // Its answer dropped, and not there: none can come, so it is lost and drawn again.
+        assert_eq!(after_unanswered(Unanswered::Dropped, false), Some(false));
+        // Nothing said for two seconds, not there, and its answer still to come: still being
+        // copied, so waited for on.
+        assert_eq!(after_unanswered(Unanswered::TooLong, false), None);
+    }
+
+    /// A set-up that met other work on the GPU and worked at its next try left no trace in
+    /// the log, and each such try is when the graphics library drops answers.
+    #[test]
+    fn the_log_says_each_set_up_of_a_surface_that_met_other_work_on_the_gpu() {
+        assert_eq!(
+            set_up_raced_words(1, true, (2560, 1440), 0),
+            "A window's surface (2560x1440) met other work on the GPU as it was set up, 1 try over; the next try \
+             worked"
+        );
+        assert_eq!(
+            set_up_raced_words(4, false, (1920, 1080), 0),
+            "A window's surface (1920x1080) met other work on the GPU as it was set up, 4 tries over; trying again"
+        );
+        assert!(
+            set_up_raced_words(2, true, (800, 600), 57)
+                .ends_with(", 2 tries over; the next try worked (57 more such tries since the last such line)")
+        );
+    }
+
+    #[test]
+    fn the_switch_for_ndi_pictures_never_said_to_be_back_takes_a_count_and_held() {
+        assert_eq!(PretendNeverBack::parse("1"), Some(PretendNeverBack { left: 1, held: false }));
+        assert_eq!(PretendNeverBack::parse(" 2 : held "), Some(PretendNeverBack { left: 2, held: true }));
+        for bad in ["", "x", "-1", "1:", "1:kept", ":held", "held", "1:held:held"] {
+            assert_eq!(PretendNeverBack::parse(bad), None, "{bad:?}");
+        }
+        let mut dropped = PretendNeverBack::parse("2").unwrap();
+        assert_eq!([(); 3].map(|()| dropped.takes()), [Answer::Dropped, Answer::Dropped, Answer::Given]);
+        let mut held = PretendNeverBack::parse("1:held").unwrap();
+        assert_eq!([(); 2].map(|()| held.takes()), [Answer::Held, Answer::Given]);
     }
 
     #[test]

@@ -37,8 +37,7 @@ pub fn limit() -> Duration {
     // Testing aid: SOFTPRESENTER_VIDEO_WAIT=<ms> makes the screens keep what they showed for at
     // most that many milliseconds while a new video's first picture is still to come, instead
     // of LIMIT, so a test sees what happens at the limit without waiting ten seconds.
-    std::env::var("SOFTPRESENTER_VIDEO_WAIT")
-        .ok()
+    crate::testing_aids::var("SOFTPRESENTER_VIDEO_WAIT")
         .and_then(|ms| ms.trim().parse::<u64>().ok())
         .map_or(LIMIT, Duration::from_millis)
 }
@@ -134,6 +133,22 @@ impl FirstPicture {
     }
 }
 
+/// The wait for a web page box's first picture as it goes on the screens: VoxLive's captions,
+/// whose live page (it can start a paid translation) is opened anew each time they go on (it is
+/// closed as they leave every screen). Until the page has drawn, the screens keep what they
+/// showed, so the transition goes from it to the captions themselves, rather than to an empty
+/// slide the captions then jump into; for at most the same limit as a video's first picture.
+/// `None`, no wait, for a page that has drawn already.
+pub fn web_page_going_on(has_picture: bool, now: Instant, limit: Duration) -> Option<FirstPicture> {
+    (!has_picture).then(|| FirstPicture::new(now, limit))
+}
+
+/// Whether a web page box's wait is over before the limit: it has drawn, or it couldn't be
+/// loaded (no network, a refused address), so it never will.
+pub fn web_page_ready(has_picture: bool, failed: bool) -> bool {
+    has_picture || failed
+}
+
 /// The wait for a file lined up to follow the video on a layer (a followed folder's new file,
 /// or a file written over in it) to give its first picture. Nothing is held for it on the
 /// screens: the video playing goes on, and the file takes over at the end of a pass once its
@@ -225,6 +240,31 @@ mod tests {
         assert_eq!(wait.due(began + 5 * SECOND), None, "nothing more to look for");
     }
 
+    /// VoxLive's captions put on screen, their live page just opened: the screens keep what they
+    /// showed until the page has drawn (then go to it: the fade goes to the captions), for at
+    /// most a video's limit; a page that has drawn already isn't waited for, and one that
+    /// couldn't be loaded ends the wait at once.
+    #[test]
+    fn a_web_page_box_going_on_waits_for_its_first_picture() {
+        let began = Instant::now();
+        let mut wait = web_page_going_on(false, began, LIMIT).expect("a page with no picture is waited for");
+        assert!(wait.keeps(), "the screens keep what they showed");
+        let at = |ms| began + Duration::from_millis(ms);
+        assert_eq!(wait.look(web_page_ready(false, false), at(800)), Change::Nothing);
+        assert!(wait.keeps());
+        assert_eq!(wait.look(web_page_ready(true, false), at(1200)), Change::Came, "its first picture");
+        assert!(!wait.keeps());
+        // One kept running, which has drawn: on at once.
+        assert!(web_page_going_on(true, began, LIMIT).is_none());
+        // One that couldn't be loaded: the screens go on without it at once.
+        let mut failed = web_page_going_on(false, began, LIMIT).expect("waited for");
+        assert_eq!(failed.look(web_page_ready(false, true), at(300)), Change::Came);
+        // One that never draws: the same limit as a video's, then on without it.
+        let mut never = web_page_going_on(false, began, limit()).expect("waited for");
+        assert_eq!(never.look(false, began + limit()), Change::GaveUp);
+        assert!(!never.keeps());
+    }
+
     /// The slow first open seen on the PC (about 15 s) with the limit at ten: the screens keep
     /// what they showed for ten seconds, then go on without it; when its picture comes after
     /// all, it is shown (the wait says so, once), and nothing more changes after.
@@ -286,7 +326,7 @@ mod tests {
     #[test]
     fn the_limit_is_ten_seconds() {
         assert_eq!(LIMIT, Duration::from_secs(10));
-        if std::env::var_os("SOFTPRESENTER_VIDEO_WAIT").is_none() {
+        if !crate::testing_aids::set("SOFTPRESENTER_VIDEO_WAIT") {
             assert_eq!(limit(), LIMIT);
         }
     }

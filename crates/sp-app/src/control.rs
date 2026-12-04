@@ -452,11 +452,8 @@ fn write_reply(stream: &UnixStream, mut reply: Reply) {
     // end before its reply to `menu Quit` is written. Only for a copy with its own data folder.
     static SLOW: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     let slow = SLOW.get_or_init(|| {
-        let own_folder = std::env::var_os("SOFTPRESENTER_DATA").is_some_and(|folder| !folder.is_empty());
-        std::env::var("SOFTPRESENTER_SLOW_REPLIES")
-            .ok()
+        crate::testing_aids::var("SOFTPRESENTER_SLOW_REPLIES")
             .and_then(|ms| ms.trim().parse::<u64>().ok())
-            .filter(|_| own_folder)
             .map(|ms| Duration::from_millis(ms.min(10_000)))
     });
     if let Some(slow) = slow {
@@ -1114,7 +1111,7 @@ Running the show
 
 Layers and controls
   media show ITEM | media add FILE… | media samples | media delete ITEM --yes
-  media move ITEM left|right | media move ITEM to N
+  media move ITEM earlier|later | media move ITEM to N
   media-playlist play NAME | media-playlist stop
   message show NAME | message hide
   prop show NAME | prop hide NAME
@@ -1172,7 +1169,7 @@ Layers and controls
   bible history                the passages looked up
   bible view [page|slides]     the chapter as a page to read, or the passage's slides
   bible books [keypad|lists]   the books as a keypad, or as lists
-  bible language [auto|en|ru|uk|de] the language the operator reads the page in (never the slides)
+  bible language [auto|en|ru|uk|de|es] the language the operator reads the page in (never the slides)
   bibles | bible install NAME|FILE | bible remove NAME --yes
 
 Songs, libraries and playlists
@@ -1363,14 +1360,21 @@ Anonymous reports (Settings › About)
   reports reset-id             a new random anonymous id
 
 Remote Control (a web page on the church's network that runs the show)
-  remote [status]              on or off, the address to open, the certificate's fingerprint,
-                               the pages connected and the devices remembered
+  remote [status]              on or off, the address to open, where it listens, the
+                               certificate's fingerprint, a pairing open, the pages connected
+                               and the devices remembered (a paired one with its role)
   remote on | remote off       listen, or stop (every page's connection closes)
   remote password              set the password, read from the standard input (unshown when
                                typed); every device remembered is forgotten
   remote port N                the port (1024 up; 4316 unless changed)
+  remote listen this-computer  listen on this computer only, for a remote that runs on it: no
+                               other device can connect (kept; the pages connected are closed)
+  remote listen network        listen on every network this computer is on (as it comes)
   remote forget ID|all         forget a device: it signs in again, and its pages close now
   remote disconnect N          close page N's connection (its device stays remembered)
+  remote pair [--editing]      a one-time code, for two minutes, a program types in to run the
+                               show without the password (--editing: and edit, as a page may)
+  remote pair off              close the pairing open
 
 AirPlay (an iPhone, iPad or Mac shows its screen in a box on a slide; unofficial)
   mirror [status]              on or off, the name devices see, who is showing a screen, who
@@ -3005,7 +3009,9 @@ impl crate::App {
                 }
                 // Its slide: the screens before it that have a page.
                 let slide = screens[..at].iter().filter(|screen| !screen.url.is_empty()).count();
-                self.apply(vec![Command::GoTo(SlideRef { presentation: self.voxlive_slot, slide })]);
+                if !self.put_voxlive_on(slide, crate::voxlive::PutOnBy::Sp) {
+                    return Err(format!("{} isn't in the VoxLive item yet; try again in a moment.", names[at]));
+                }
                 Ok(Reply::done(format!("On screen: VoxLive, {}.", names[at])))
             }
             // `voxlive look N|NAME [setting=value …]`: a screen's look, or settings of it saved
@@ -3096,6 +3102,11 @@ impl crate::App {
         match args.get(1).map(|w| w.to_lowercase()).as_deref() {
             Some("show") => {
                 let at = crate::control::find_media(self.show.media(), &rest(args, 2))?;
+                // One missing, or that can't be read, isn't shown: said, and the screens stay.
+                let item = &self.show.media()[at];
+                if let Some(why) = self.running.as_ref().and_then(|r| r.home_state.media_unavailable.get(&item.id)) {
+                    return Err(why.refusal(&item.name));
+                }
                 self.apply(vec![Command::ShowMedia(at)]);
                 Ok(Reply::done(format!("Showing {}.", self.show.media()[at].name)))
             }
@@ -3174,7 +3185,7 @@ impl crate::App {
             Some("move") => {
                 // The bin's own order, which All Media shows: one place left or right, as the
                 // tile's menu moves it, or to a place by its number.
-                const USAGE: &str = "media move ITEM left|right | media move ITEM to N";
+                const USAGE: &str = "media move ITEM earlier|later | media move ITEM to N";
                 let names = self.media_names();
                 let (item, slot) = match &args[2..] {
                     [item @ .., to, place] if to.eq_ignore_ascii_case("to") && !item.is_empty() => {
@@ -3189,8 +3200,8 @@ impl crate::App {
                     [item @ .., way] if !item.is_empty() => {
                         let at = crate::control::find_media(self.show.media(), &item.join(" "))?;
                         let right = match way.to_lowercase().as_str() {
-                            "left" => false,
-                            "right" => true,
+                            "left" | "earlier" => false,
+                            "right" | "later" => true,
                             _ => return Err(USAGE.to_owned()),
                         };
                         match (right, at) {

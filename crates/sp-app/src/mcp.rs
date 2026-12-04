@@ -26,6 +26,7 @@ mod tools;
 
 pub use policy::Switches;
 pub use protocol::serve;
+pub(crate) use tools::plain_line;
 
 use crate::control::{Incoming, McpCall, Reply};
 
@@ -134,10 +135,15 @@ impl crate::App {
                     };
                     crate::applog::event("mcp", &line);
                 }
+                let changed = answer.ok && kind != policy::Kind::Reads;
                 let _ = reply.send(answer);
-                // A change reaches the screens now, not at the window's next redraw.
+                // A change reaches the screens now, not at the window's next redraw, and the
+                // remote pages now, not once the window has been drawn for it (`run_control`).
                 self.sync_screens(el);
                 self.sync_panels(el);
+                if changed {
+                    self.publish_remote_after_command();
+                }
             }
         }
     }
