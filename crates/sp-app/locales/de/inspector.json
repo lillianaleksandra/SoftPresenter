@@ -17,6 +17,8 @@
   "inspector.fit.fill": "Füllen",
   "inspector.fit.stretch": "Strecken",
   "inspector.link.clock": "Uhr",
+  "inspector.link.main": "Haupttext",
+  "inspector.link.translation": "Übersetzung",
   "inspector.link.date": "Datum",
   "inspector.link.timer_kind": "Timer",
   "inspector.link.song_title": "Liedtitel",

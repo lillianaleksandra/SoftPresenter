@@ -32,6 +32,8 @@
   "media.follows": "Folgt dem Ordner {folder}",
   "media.unfollow": "Dem Ordner nicht mehr folgen",
   "media.follow": "Einem Ordner folgen…",
+  "media.picture_seconds": "Sekunden pro Bild",
+  "media.picture_seconds.hint": "Wie lange jedes Bild steht, wenn diese Medienliste abspielt, hier oder auf der Ebene Ankündigungen. Ein Video läuft bis zu seinem Ende.",
   "media.follow.hint": "Bilder und Videos aus einem Ordner kommen in diese Medienliste, sobald sie dazukommen oder sich ändern",
   "media.name": "Name",
   "media.delete_playlist": "Medienliste löschen",

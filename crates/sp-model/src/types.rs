@@ -217,6 +217,43 @@ pub struct StageShows {
     /// How many lines of the slide's notes show, from the top; 0 shows them all.
     #[serde(default, skip_serializing_if = "is_zero_lines")]
     pub lines: u8,
+    /// Which of the slide's text boxes a Current Slide or Next Slide item shows: all of them,
+    /// or only the main words or only the translation.
+    #[serde(default, skip_serializing_if = "StageWords::is_all")]
+    pub words: StageWords,
+}
+
+/// Which text boxes of a slide a stage item shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageWords {
+    /// Every box's words, each on its own lines.
+    #[default]
+    All,
+    /// Only the main language's box.
+    Main,
+    /// Only the translation's box.
+    Translation,
+}
+
+impl StageWords {
+    pub fn is_all(&self) -> bool {
+        *self == StageWords::All
+    }
+
+    /// True when a text box with this role is shown.
+    pub fn includes(self, role: Option<&Role>) -> bool {
+        match self {
+            StageWords::All => true,
+            StageWords::Main => !is_translation(role),
+            StageWords::Translation => is_translation(role),
+        }
+    }
+}
+
+/// True for the translation's words and the line that says where they are from.
+fn is_translation(role: Option<&Role>) -> bool {
+    role.is_some_and(|role| *role == Role::translation() || *role == Role::translation_reference())
 }
 
 impl StageShows {
