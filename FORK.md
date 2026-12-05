@@ -7,28 +7,30 @@ sharing the fork.
 
 ## What it adds
 
+- **What words a screen shows:** Settings › Screens › Look has Song translation, Bible 1 and
+  Bible 2 ticks, so a lower third on NDI can leave out the translation of songs and still show two
+  Bibles, whatever its theme has boxes for.
 - **Seconds per picture:** in a media playlist's menu, beside MEDIA. How long each picture stays
   up on the media layer or the Announcements layer.
 - **Stage items:** a Current Slide or Next Slide object can show All, Main or Translation
   (Edit › Stage).
 - **Shows: Main and Translation:** on the Text tab, a text box can show only the slide's main
   words or only its translation.
+- **Songs found by number:** a number typed in the find box lists that song first, then the
+  songs whose numbers begin with it, in number order.
 
-Two things this fork once added are now done by the original, so they are not here any more:
-the media bin in rows you can pull up (his dev.31), and each screen showing only the boxes its
-theme has (his dev.32, which is how a lower third for NDI leaves out a translation).
+The media bin in rows you can pull up is now done by the original (his dev.31), so this fork no
+longer carries its own.
 
 ## A stream (NDI) screen with two Bibles and no song translation
 
-This uses his dev.32 way of doing it:
-
-1. Edit › Themes: make a theme for the stream. In its song templates, keep only the Main box.
-2. In its Bible template, keep a box for each Bible the stream shows, each with its reference
-   (give each box its job with Holds in the Text tab).
-3. Settings › Screens: open the NDI screen's card. Under Theme, pick the stream's theme. Set
+1. Settings › Screens: open the NDI screen's card. Under Theme, pick the stream's theme. Set
    Background to See-through.
+2. Under Look, untick **Song translation**. Tick **Bible 1** and **Bible 2** (or only Bible 1
+   for one Bible).
 
-Songs then go out in the main language only, and Bible slides with both.
+The original's dev.32 way also works: give the stream a theme whose song templates keep only the
+Main box and whose Bible template has a box for each Bible (with its reference).
 
 ## Build the Windows program
 

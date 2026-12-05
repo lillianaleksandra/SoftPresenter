@@ -98,8 +98,11 @@ pub fn search_indexes(
     }
     let total = matched.len();
     // The best few only: a partial sort, then the few put in order.
+    // A number typed puts its song first and the rest in number order (see `number_order`); other
+    // words leave every song the same key there.
     let order = |a: &(Rank, usize, &Entry, &str), b: &(Rank, usize, &Entry, &str)| {
-        (a.0, a.1, &a.2.title, &a.2.key).cmp(&(b.0, b.1, &b.2.title, &b.2.key))
+        let (num_a, num_b) = (super::number_order(&a.2.title, &query), super::number_order(&b.2.title, &query));
+        (a.0, a.1, num_a, &a.2.title, &a.2.key).cmp(&(b.0, b.1, num_b, &b.2.title, &b.2.key))
     };
     if matched.len() > limit {
         if limit > 0 {

@@ -11,6 +11,34 @@
 
 use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
 
+/// Where a song comes in a list when a number is typed to find it: the song with that number
+/// first, then the songs whose numbers begin with it, then the others that hold it, then the ones
+/// with no number in front, each part in number order, so that `1` lists 1, 10, 11 and 100, and `60`
+/// does not leave 60 behind 160, 260 and 600. A song's number is the digits its title starts with
+/// ("123. Title", "123 - Title"). What is typed that is not a number leaves the order as it was
+/// (the same key for every song).
+pub fn number_order(title: &str, typed: &str) -> (u8, u64) {
+    let typed = typed.trim();
+    if typed.is_empty() || !typed.bytes().all(|byte| byte.is_ascii_digit()) {
+        return (0, 0);
+    }
+    let rest = title.trim_start();
+    let end = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let digits = rest[..end].trim_start_matches('0');
+    let typed = typed.trim_start_matches('0');
+    if digits.is_empty() {
+        return (3, 0);
+    }
+    let value = digits.parse::<u64>().unwrap_or(u64::MAX);
+    if digits == typed {
+        (0, value)
+    } else if digits.starts_with(typed) {
+        (1, value)
+    } else {
+        (2, value)
+    }
+}
+
 /// The text in lower case with ё written е, every run of anything but letters and digits made
 /// one space, combining marks (stress marks) dropped, and no space at either end.
 pub fn fold(text: &str) -> String {

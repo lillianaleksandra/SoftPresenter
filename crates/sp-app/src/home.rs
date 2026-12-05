@@ -6195,6 +6195,10 @@ fn search_songs(show: &Show, listed: impl Fn(usize) -> bool, query: &str) -> Vec
             }
         }
     }
+    // A number typed looks for a place in a songbook: that song first, then those whose numbers
+    // begin with it, in number order (1, 10, 11 … 100), where the library's own order would put
+    // 60 behind 160, 260 and 600. Other words leave the order as it was.
+    by_title.sort_by_key(|&(index, _, _)| crate::catalog::number_order(&show.presentations()[index].title, &typed));
     by_title.extend(by_words);
     by_title
 }
@@ -7492,6 +7496,26 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
                 ui.add_space(4.0);
                 voxlive_row(ui, &mut look.voxlive, index);
             }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(t("screens.look.words", "Words")).color(TEXT_DIM));
+                ui.add_space(8.0);
+                ui.checkbox(&mut look.translation, t("screens.look.translation", "Song translation")).hint(t(
+                    "screens.look.translation.hover",
+                    "Untick to show only the main words of songs on this screen, for a lower third",
+                ));
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(t("screens.look.bible", "Bible")).color(TEXT_DIM));
+                ui.add_space(8.0);
+                let hint = t(
+                    "screens.look.bible.hover",
+                    "Which Bibles this screen shows, each with its reference: the first (Main) and the second (Translation)",
+                );
+                ui.checkbox(&mut look.bible_first, t("screens.look.bible1", "Bible 1")).hint(hint);
+                ui.checkbox(&mut look.bible_second, t("screens.look.bible2", "Bible 2")).hint(hint);
+            });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(t("screens.look.colour", "Colour")).color(TEXT_DIM)).hint(t(
@@ -19741,6 +19765,20 @@ mod tests {
         worded.name = "Texto final".to_owned();
         assert_eq!(listed_name(&worded), "Texto final");
         drop(show);
+    }
+
+    #[test]
+    fn a_number_typed_lists_that_song_first_and_the_rest_in_number_order() {
+        let titles = ["100 Great", "160 Hymn", "60 Sixty", "600 Six hundred", "10 Ten", "1 One", "21 Twenty-one", "Psalm 60"];
+        let show = Show::new(
+            titles.iter().map(|title| std::sync::Arc::new(sp_model::parse_song_text(title, "Words\n"))).collect(),
+        );
+        let found = |typed: &str| {
+            search_songs(&show, |_| true, typed).iter().map(|(at, _, _)| titles[*at]).collect::<Vec<_>>()
+        };
+        assert_eq!(found("1"), ["1 One", "10 Ten", "100 Great", "160 Hymn", "21 Twenty-one"]);
+        assert_eq!(found("60"), ["60 Sixty", "600 Six hundred", "160 Hymn", "Psalm 60"]);
+        assert_eq!(found("hymn"), ["160 Hymn"], "words keep the order they had");
     }
 
     #[test]

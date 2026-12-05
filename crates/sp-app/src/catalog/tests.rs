@@ -253,6 +253,23 @@ fn search_finds_words_in_titles_and_first_lines_whatever_the_case_or_yo() {
 }
 
 #[test]
+fn a_number_typed_finds_that_song_first_and_the_rest_in_number_order() {
+    let catalog = catalog("numbers");
+    let titles = ["100. Great", "160. Hymn", "60. Sixty", "600. Six hundred", "10. Ten", "1. One", "21. Twenty-one", "Psalm 60"];
+    let files: Vec<(String, String)> = titles
+        .iter()
+        .enumerate()
+        .map(|(at, title)| (format!("{at}.xml"), xml(title, &[("Verse 1", "la la la")], &[])))
+        .collect();
+    catalog.install("ru", &pack(&files), None, None, 0).expect("install");
+    let find = |typed: &str| {
+        catalog.search(typed, 10, &[], &HashSet::new()).hits.into_iter().map(|hit| hit.title).collect::<Vec<_>>()
+    };
+    assert_eq!(find("1"), ["1. One", "10. Ten", "100. Great", "160. Hymn", "21. Twenty-one"]);
+    assert_eq!(find("60"), ["60. Sixty", "600. Six hundred", "160. Hymn", "Psalm 60"]);
+}
+
+#[test]
 fn languages_asked_for_come_first_and_each_hit_says_its_language() {
     let catalog = catalog("languages");
     for lang in ["uk", "ru"] {

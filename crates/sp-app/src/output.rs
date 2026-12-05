@@ -213,6 +213,33 @@ pub(crate) fn drawn_slide(
     Arc::new(drawn)
 }
 
+/// The slide without the words a screen leaves out. A song loses its translation when the
+/// screen's `translation` is off. A Bible slide loses its first Bible (the Main box and its
+/// reference) or its second (the Translation box and its reference) when `bible_first` or
+/// `bible_second` is off; any other box of it stays. Shapes, pictures and the rest stay.
+pub(crate) fn without_hidden_words(slide: &Slide, look: &crate::screens::Look) -> Slide {
+    use sp_model::Role;
+    let bible = slide.template == Some(sp_model::BIBLE_TEMPLATE);
+    let second = |role: Option<&Role>| {
+        role.is_some_and(|role| *role == Role::translation() || *role == Role::translation_reference())
+    };
+    let first =
+        |role: Option<&Role>| role.is_none_or(|role| *role == Role::primary() || *role == Role::reference());
+    let mut kept = slide.clone();
+    kept.objects.retain(|object| {
+        if object.as_text().is_none() {
+            return true;
+        }
+        let role = object.role.as_ref();
+        if bible {
+            !(second(role) && !look.bible_second) && !(first(role) && !look.bible_first)
+        } else {
+            look.translation || !second(role)
+        }
+    });
+    kept
+}
+
 /// Whether every build on a slide has been set going: each click it waits for has come, and
 /// the slide is fully on, which is when the builds that start with it do. (Whether one is still
 /// under way is `Slide::built`'s to say.)
@@ -2907,7 +2934,16 @@ impl Output {
         // screen never gets here: no mark, as no copyright line.)
         let slide = frame.slide.as_ref().filter(|_| slide_shown).map(|slide| {
             let clock = self.build_clock();
-            drawn_slide(slide, &theme, frame.version, clock, &values, frame.words_hidden, frame.end_mark)
+            // A screen that leaves the translation, or one of the Bibles, out draws the slide
+            // without those words.
+            let trimmed;
+            let shown: &Slide = if look.translation && look.bible_first && look.bible_second {
+                &**slide
+            } else {
+                trimmed = without_hidden_words(slide, &look);
+                &trimmed
+            };
+            drawn_slide(shown, &theme, frame.version, clock, &values, frame.words_hidden, frame.end_mark)
         });
         let media = self.video_picture.clone().or_else(|| frame.media.clone());
         let announcement =
@@ -5238,6 +5274,41 @@ mod tests {
             end_mark: None,
             voxlive: false,
         }
+    }
+
+    #[test]
+    fn a_screen_leaves_out_a_songs_translation_or_a_bible_by_its_own_choices() {
+        use crate::screens::Look;
+        use sp_model::{Object, Role};
+        let words = |slide: &Slide| -> Vec<String> {
+            slide.objects.iter().filter_map(|object| object.as_text().map(str::to_owned)).collect()
+        };
+        let song = sp_model::parse_song_text("S", "One\n--\nОдин\n");
+        let song = song.slide(0).unwrap().1;
+        let no_translation = Look { translation: false, ..Look::default() };
+        assert_eq!(words(&without_hidden_words(song, &no_translation)), ["One"]);
+        let only_bibles_off = Look { bible_first: false, bible_second: false, ..Look::default() };
+        let kept = without_hidden_words(song, &only_bibles_off);
+        assert_eq!(words(&kept), ["One", "Один"], "songs ignore the Bible ticks");
+
+        // A Bible slide of two Bibles, each with its reference.
+        let text = |role: Role, words: &str| Object::text(role, words);
+        let bible = Slide {
+            template: Some(sp_model::BIBLE_TEMPLATE),
+            ..Slide::new(vec![
+                text(Role::primary(), "verse one"),
+                text(Role::reference(), "ref one"),
+                text(Role::translation(), "verse two"),
+                text(Role::translation_reference(), "ref two"),
+            ])
+        };
+        let kept = without_hidden_words(&bible, &no_translation);
+        assert_eq!(words(&kept), words(&bible), "Bibles ignore the song tick");
+        let first_only = Look { bible_second: false, ..Look::default() };
+        assert_eq!(words(&without_hidden_words(&bible, &first_only)), ["verse one", "ref one"]);
+        let second_only = Look { bible_first: false, ..Look::default() };
+        assert_eq!(words(&without_hidden_words(&bible, &second_only)), ["verse two", "ref two"]);
+        assert!(Look::default().translation && Look::default().bible_first && Look::default().bible_second);
     }
 
     fn no_values() -> crate::links::Values<'static> {
