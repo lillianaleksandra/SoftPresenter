@@ -10,6 +10,10 @@ sharing the fork.
 - **What words a screen shows:** Settings › Screens › Look has Song translation, Bible 1 and
   Bible 2 ticks, so a lower third on NDI can leave out the translation of songs and still show two
   Bibles, whatever its theme has boxes for.
+- **Repeat a countdown on chosen days:** Counts › Down to a time, on chosen days, with Days. It counts
+  to the next of them, even a day or more away; the time can be typed as 9:55am.
+- **Clear a timer after zero:** a countdown can clear itself some seconds after it gets to
+  zero, taking its message off the screens.
 - **Seconds per picture:** in a media playlist's menu, beside MEDIA. How long each picture stays
   up on the media layer or the Announcements layer.
 - **Stage items:** a Current Slide or Next Slide object can show All, Main or Translation

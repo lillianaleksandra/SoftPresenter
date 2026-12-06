@@ -4737,6 +4737,7 @@ pub fn announce_button(
     let button = ui.add_enabled(can, egui::Button::new(label)).hint(hint);
     if button.reason(nothing.unwrap_or_default()).clicked() {
         state.announcement_request = Some((!announcing).then_some(what));
+        state.announce_mode = !announcing;
         ui.close();
     }
 }
@@ -5714,11 +5715,43 @@ fn preview_block(
     // The head.
     let head = block.min.y + 24.0;
     let light = pos2(inner.min.x + 6.5, head);
-    if on_screen {
-        ui.painter().circle_filled(light, 6.5, TALLY.gamma_multiply(0.3));
+    // The light is also a key, Announce: on (green), what is live goes on the Announcements
+    // layer and so does every slide put on screen after it, until it is clicked again (off).
+    let light_key = ui.interact(
+        Rect::from_center_size(light, vec2(24.0, 24.0)),
+        ui.scope_id().with("announce what shows"),
+        Sense::click(),
+    );
+    let hovered = light_key.hovered();
+    let announcing = state.announce_mode || state.announcement_live.is_some();
+    if announcing {
+        // Announce is on, or something plays on the layer: green, ringed, whatever shows.
+        ui.painter().circle_filled(light, if hovered { 8.5 } else { 7.0 }, READY.gamma_multiply(0.3));
+        ui.painter().circle_filled(light, 3.5, READY);
+        ui.painter().circle_stroke(light, 7.0, Stroke::new(1.0, READY));
+    } else if on_screen {
+        let grown = if hovered { 8.0 } else { 6.5 };
+        ui.painter().circle_filled(light, grown, TALLY.gamma_multiply(0.3));
         ui.painter().circle_filled(light, 3.5, TALLY);
     } else {
         ui.painter().circle_filled(light, 3.5, Color32::from_rgb(0x3a, 0x3a, 0x3a));
+        if hovered {
+            ui.painter().circle_stroke(light, 7.0, Stroke::new(1.0, Color32::from_rgb(0x3a, 0x3a, 0x3a)));
+        }
+    }
+    let light_hint = light_key.hint(if announcing {
+        t(
+            "right.preview.announce.on",
+            "Announce is on: slides you put on screen go on the Announcements layer. Click to stop",
+        )
+    } else {
+        t(
+            "right.preview.announce.hint",
+            "Announce: put what is on screen on the Announcements layer, and keep new slides there until clicked again",
+        )
+    });
+    if light_hint.clicked() {
+        state.announce_live_request = true;
     }
     let (switch, picked) = pill_switch(
         ui,

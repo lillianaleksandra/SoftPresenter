@@ -60,6 +60,10 @@ pub struct Announcing {
     pub first_picture: Option<crate::video_wait::FirstPicture>,
     /// False once a slide has gone on screen (see the module's notes).
     pub on_slide_screens: bool,
+    /// A song's slide handed over from the slide layer (the light beside the preview's
+    /// Audience and Stage keys): it stays up as it is, and the song's other slides don't
+    /// follow it round.
+    pub held: bool,
 }
 
 /// The picture or video the layer shows, as the window shows it.
@@ -143,13 +147,21 @@ fn of_media(
 /// What a click on a picture or video of the media bin (in the media strip or a playlist) plays
 /// on the Announcements layer, when it belongs to the announcements; `None` for the media layer.
 pub fn for_media(state: &crate::home::HomeState, item: &sp_model::MediaItem) -> Option<(Announce, Option<Uuid>)> {
+    if !(state.announce_mode || state.announcement_live.is_some()) {
+        return None;
+    }
     of_media(item, state.announced_last, &state.macros, &state.media_playlists, &canva_folder())
+        .or_else(|| state.announce_mode.then_some((Announce::Media(item.id), Some(item.id))))
 }
 
 /// The same for a media playlist clicked in a playlist, or started by the keys: it plays round on
 /// the Announcements layer when it belongs to the announcements; `None` for the media layer.
 pub fn for_media_playlist(state: &crate::home::HomeState, id: Uuid) -> Option<(Announce, Option<Uuid>)> {
+    if !(state.announce_mode || state.announcement_live.is_some()) {
+        return None;
+    }
     of_playlist(id, state.announced_last, &state.macros, &state.media_playlists, &canva_folder())
+        .or_else(|| state.announce_mode.then_some((Announce::MediaPlaylist(id), None)))
 }
 
 /// What a click on a media playlist plays on the Announcements layer, when it belongs to the
@@ -219,10 +231,96 @@ fn shown_name(path: &std::path::Path) -> String {
 }
 
 impl crate::App {
+    /// The light beside the preview's Audience and Stage keys was clicked: Announce goes on or
+    /// off. On, what is live goes on the Announcements layer (see `announce_what_shows`) and
+    /// slides put on screen from now on go there too; off, the layer is cleared.
+    pub(crate) fn toggle_announce_mode(&mut self) {
+        // (nothing to hand over: Announce just waits for a slide)
+        let Some(running) = self.running.as_mut() else { return };
+        let on = !(running.home_state.announce_mode || self.announcing.is_some());
+        running.home_state.announce_mode = on;
+        running.home_window.request_redraw();
+        if on {
+            self.announce_what_shows();
+        } else {
+            self.apply(vec![sp_engine::Command::Clear(sp_engine::Layer::Announcements)]);
+        }
+    }
+
+    /// Puts a slide on the Announcements layer for Announce: over the picture or video playing
+    /// there, if one is, else held on its own.
+    fn announce_slide(&mut self, song: usize, slide: usize) {
+        if let Some(running) = self.running.as_mut() {
+            running.home_state.announce_overlay = Some((song, slide));
+        }
+        if self.announcing.as_ref().is_some_and(|on| on.song().is_none()) {
+            self.refresh_overlay();
+        } else {
+            self.announcing = None;
+            self.show_announcement_slide(song, slide);
+            if let Some(on) = self.announcing.as_mut() {
+                on.held = true;
+            }
+        }
+    }
+
+    /// The picture or video on the layer, drawn again with Announce's slide over it.
+    fn refresh_overlay(&mut self) {
+        let Some(on) = self.announcing.as_ref() else { return };
+        let (what, video, on_slide_screens) = (on.what, on.shown.video.clone(), on.on_slide_screens);
+        let Some(item) = on.item.and_then(|id| self.show.media().iter().find(|have| have.id == id)).cloned() else {
+            return;
+        };
+        let base = Arc::new(media_slide(&shown_name(&item.path), &item.name, item.fit));
+        let (slide, theme) = self.with_overlay(base);
+        let shown = Announcement { slide, theme, video, on_slide_screens };
+        let title = self.media_announcement_title(what, &item.name);
+        self.send_announcement(what, &shown, title);
+        if let Some(on) = self.announcing.as_mut() {
+            on.shown = shown;
+        }
+    }
+
+    /// A media slide for the layer with Announce's slide drawn over it (its words over the
+    /// picture or video), and the theme to draw it with; the media slide alone, on black, when
+    /// Announce holds no slide.
+    fn with_overlay(&self, media: Arc<Slide>) -> (Arc<Slide>, Arc<Theme>) {
+        let held = self.running.as_ref().filter(|running| running.home_state.announce_mode);
+        let Some((song, at)) = held.and_then(|running| running.home_state.announce_overlay) else {
+            return (media, media_theme());
+        };
+        let Some((_, over)) = self.show.presentations().get(song).and_then(|presentation| presentation.slide(at)) else {
+            return (media, media_theme());
+        };
+        let mut slide = over.clone();
+        slide.objects.splice(0..0, media.objects.iter().cloned());
+        (Arc::new(slide), self.theme_of(song).clone())
+    }
+
+    /// While Announce is on, a slide that has just gone on screen (a click, Next, a key, `sp`, a
+    /// macro) goes on the Announcements layer instead, held, and comes off the slide layer; the
+    /// song's place is kept, so Next goes on from it. Nothing takes the layer off but the
+    /// light being switched off, or Clear on the layer. `live_before` is the slide live before
+    /// the commands that were just applied.
+    pub(crate) fn send_slide_to_announcements(&mut self, live_before: Option<sp_engine::SlideRef>) {
+        if !self.running.as_ref().is_some_and(|running| running.home_state.announce_mode) {
+            return;
+        }
+        let Some(at) = self.show.live() else { return };
+        if Some(at) == live_before {
+            return;
+        }
+        self.announce_slide(at.presentation, at.slide);
+        self.show.apply(sp_engine::Command::Clear(sp_engine::Layer::Slides));
+    }
+}
+
+impl crate::App {
     /// Starts something on the Announcements layer, or stops it, as the window or a macro asked.
     pub(crate) fn handle_announcement(&mut self) {
         let Some(state) = self.running.as_mut().map(|r| &mut r.home_state) else { return };
         let (asked, clicked) = (state.announcement_request.take(), state.announcement_click.take());
+        let what_shows = std::mem::take(&mut state.announce_live_request);
         match asked {
             Some(Some(what)) => self.start_announcement(what),
             Some(None) => self.apply(vec![sp_engine::Command::Clear(sp_engine::Layer::Announcements)]),
@@ -230,6 +328,27 @@ impl crate::App {
         }
         if let Some((what, from)) = clicked {
             self.announce_clicked(what, from);
+        }
+        if what_shows {
+            self.toggle_announce_mode();
+        }
+    }
+
+    /// Puts what is on screen on the Announcements layer (the light beside the preview's
+    /// Audience and Stage keys): the slide that is live, held as it is, else the picture or
+    /// video on the media layer. What it was taken from stays where it is, so a layer cleared
+    /// afterwards (the media, say) leaves the rest on the Announcements layer. Both a slide and
+    /// a picture on screen: the slide goes, since the layer holds one thing, and the picture
+    /// is still on the media layer.
+    pub(crate) fn announce_what_shows(&mut self) {
+        if let Some(at) = self.show.live() {
+            self.announce_slide(at.presentation, at.slide);
+            return;
+        }
+        if let Some(item) = self.show.live_media().and_then(|index| self.show.media().get(index)) {
+            let id = item.id;
+            self.start_announcement(Announce::Media(id));
+            return;
         }
     }
 
@@ -338,6 +457,7 @@ impl crate::App {
             video: None,
             first_picture: None,
             on_slide_screens,
+            held: false,
         });
         self.refresh_preview(false);
     }
@@ -393,9 +513,10 @@ impl crate::App {
             sp_render::read_ahead(&slide);
         }
         let on_slide_screens = self.still_on_slide_screens(what);
+        let (slide, theme) = self.with_overlay(slide);
         let shown = Announcement {
             slide,
-            theme: media_theme(),
+            theme,
             video: video.as_ref().map(|player: &sp_video::Player| (name.clone(), player.frames())),
             on_slide_screens,
         };
@@ -420,6 +541,7 @@ impl crate::App {
             video,
             first_picture,
             on_slide_screens,
+            held: false,
         });
         self.refresh_preview(false);
         self.read_ahead_on_layer();
@@ -549,6 +671,7 @@ impl crate::App {
     pub(crate) fn tick_announcements(&mut self) -> Option<Instant> {
         let (what, at, item, since) = self.announcing.as_ref().map(|on| (on.what, on.at, on.item, on.since))?;
         match what {
+            Announce::Song(_) if self.announcing.as_ref().is_some_and(|on| on.held) => None,
             Announce::Song(song) => {
                 let seconds = self
                     .show

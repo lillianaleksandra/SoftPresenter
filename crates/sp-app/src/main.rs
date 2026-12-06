@@ -3500,6 +3500,14 @@ impl App {
             if matches!(command, Command::ClearAll | Command::Clear(sp_engine::Layer::Audio)) {
                 self.player.stop();
             }
+            // Clear All, and Clear Announcements, also forget the slide Announce held; Clear All
+            // switches Announce off.
+            if matches!(command, Command::ClearAll | Command::Clear(sp_engine::Layer::Announcements)) {
+                running.home_state.announce_overlay = None;
+                if matches!(command, Command::ClearAll) {
+                    running.home_state.announce_mode = false;
+                }
+            }
             // Clear All, and Clear Announcements, take the Announcements layer off.
             if matches!(command, Command::ClearAll | Command::Clear(sp_engine::Layer::Announcements))
                 && self.announcing.take().is_some()
@@ -3520,6 +3528,8 @@ impl App {
 
             any |= changes.slides || changes.media || changes.output_enabled || changes.selection || changes.builds;
         }
+        // With Announce on, a slide that went on screen goes on the Announcements layer instead.
+        self.send_slide_to_announcements(live_before);
         // A slide going on screen takes the announcements off every screen that shows slides, until
         // they are started again (told to the screens before the slide, so it comes with the
         // slide's own transition).
@@ -3685,7 +3695,12 @@ impl App {
         let unavailable = &running.home_state.media_unavailable;
         media::playlist_places(&playlist.files, self.show.media())
             .into_iter()
-            .filter(|at| self.show.media().get(*at).is_none_or(|item| !unavailable.contains_key(&item.id)))
+            .filter(|at| {
+                self.show
+                    .media()
+                    .get(*at)
+                    .is_none_or(|item| !unavailable.contains_key(&item.id) && !playlist.is_skipped(&item.path))
+            })
             .collect()
     }
 

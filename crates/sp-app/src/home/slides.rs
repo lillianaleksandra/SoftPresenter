@@ -477,9 +477,20 @@ pub enum Deck {
     Slides(SlideDeck),
     /// A picture or video from the media bin: `at` is its place there, while it is there.
     Media { item: usize, at: Option<usize>, name: String },
-    /// A media playlist: the first few of its pictures and videos in the bin, how many are
-    /// there, and whether the playlist itself has gone.
-    MediaPlaylist { item: usize, id: Uuid, name: String, shown: Vec<usize>, count: usize, gone: bool },
+    /// A media playlist: the first few of its pictures and videos in the bin that play, how many
+    /// play and how many are switched off, and whether the playlist itself has gone. Opened, it
+    /// also holds every picture and video of it, with whether each is switched off.
+    MediaPlaylist {
+        item: usize,
+        id: Uuid,
+        name: String,
+        shown: Vec<usize>,
+        count: usize,
+        skipped: usize,
+        gone: bool,
+        open: bool,
+        all: Vec<(usize, bool)>,
+    },
     /// A place kept for something to come.
     Placeholder { item: usize, name: String },
     /// Something with nothing to show but a line of words: a song the library doesn't have, a
@@ -664,17 +675,34 @@ pub fn decks(show: &Show, state: &mut HomeState, commands: &mut Vec<Command>) ->
             }
             (Item::MediaPlaylist { id, name }, _) => {
                 let playlist = state.media_playlists.iter().find(|playlist| playlist.id == id);
-                let places: Vec<usize> = playlist
+                // Each of its files in the bin, with whether it is switched off.
+                let places: Vec<(usize, bool)> = playlist
                     .map(|playlist| {
                         playlist
                             .files
                             .iter()
-                            .filter_map(|file| show.media().iter().position(|media| &media.path == file))
+                            .filter_map(|file| {
+                                let at = show.media().iter().position(|media| &media.path == file)?;
+                                Some((at, playlist.is_skipped(file)))
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
-                let (count, gone) = (places.len(), playlist.is_none());
-                Deck::MediaPlaylist { item, id, name, shown: places.into_iter().take(3).collect(), count, gone }
+                let skipped = places.iter().filter(|(_, off)| *off).count();
+                let playing: Vec<usize> = places.iter().filter(|(_, off)| !*off).map(|(at, _)| *at).collect();
+                let (count, gone) = (playing.len(), playlist.is_none());
+                let open = !gone && state.open_playlists.contains(&id);
+                Deck::MediaPlaylist {
+                    item,
+                    id,
+                    name,
+                    shown: playing.into_iter().take(3).collect(),
+                    count,
+                    skipped,
+                    gone,
+                    open,
+                    all: if open { places } else { Vec::new() },
+                }
             }
             (Item::Placeholder { name }, _) => Deck::Placeholder { item, name },
             (Item::Passage(saved), _) => {
@@ -921,6 +949,10 @@ fn shape_of(ui: &egui::Ui, state: &mut HomeState, deck: &Deck, sheet_grid: &Grid
                 Body::Rows(state.rows.get(ui, &slides.deck, sheet_grid.view, columns))
             };
             Shape { bar, strip, body }
+        }
+        // Opened, a media playlist has a tile for each of its pictures and videos.
+        Deck::MediaPlaylist { open: true, all, .. } if !all.is_empty() => {
+            Shape { bar: ITEM_BAR, strip: 0.0, body: Body::Tiles(all.len()) }
         }
         Deck::Media { .. } | Deck::MediaPlaylist { .. } => Shape { bar: ITEM_BAR, strip: 0.0, body: Body::Tiles(1) },
         Deck::Placeholder { .. } => Shape { bar: ITEM_BAR, strip: 0.0, body: Body::Box },
@@ -1186,13 +1218,63 @@ pub fn slide_scroll(
                         crate::studio::show_media_item(show, state, *at, commands);
                     }
                 }
-                Deck::MediaPlaylist { item, id, shown, count, gone, .. } => {
+                // Opened: a tile for each picture or video, and a click on one switches it off or
+                // on in the loop, which then goes round without it.
+                Deck::MediaPlaylist { item, id, open: true, all, .. } if !all.is_empty() => {
+                    for (n, (at, off)) in all.iter().enumerate() {
+                        let tile = sheet.tile(place, n);
+                        if !ui.is_rect_visible(tile) {
+                            continue;
+                        }
+                        let name = show
+                            .media()
+                            .get(*at)
+                            .map(|media| crate::media::label(&media.name, show.media()))
+                            .unwrap_or_default();
+                        let words =
+                            if *off { format!("{} \u{b7} {name}", t("slides.playlist.off", "Switched off")) } else { name };
+                        let picture = thumb(ThumbOf::Media(*at)).map(|(texture, _)| texture);
+                        let id_of = ("playlist picture", (*item << 16) | n);
+                        let response = item_tile(ui, &sheet, tile, id_of, &[picture], &words, false, None);
+                        let face = Rect::from_min_size(tile.min, sheet.grid.picture);
+                        if *off {
+                            ui.painter().rect_filled(face, ROUND, Color32::from_black_alpha(160));
+                        }
+                        let badge = Rect::from_center_size(pos2(face.max.x - 14.0, face.min.y + 14.0), vec2(20.0, 20.0));
+                        ui.painter().circle_filled(badge.center(), 11.0, Color32::from_black_alpha(170));
+                        let (mark, ink) = if *off { (Icon::Close, TEXT_DIM) } else { (Icon::Check, TEXT) };
+                        crate::icons::paint(ui.painter(), mark, badge.shrink(4.0), ink);
+                        let hint = if *off {
+                            t("slides.playlist.switch_on", "Switch it on: the loop plays it again")
+                        } else {
+                            t("slides.playlist.switch_off", "Switch it off: the loop goes round without it")
+                        };
+                        if response.hint(hint).clicked() {
+                            state.services.chosen = Some(*item);
+                            if let Some(file) = show.media().get(*at).map(|media| media.path.clone())
+                                && let Some(playlist) = state.media_playlists.iter_mut().find(|p| p.id == *id)
+                            {
+                                playlist.set_skipped(&file, !*off);
+                                state.media_playlists_changed = true;
+                            }
+                        }
+                    }
+                }
+                Deck::MediaPlaylist { item, id, shown, count, skipped, gone, .. } => {
                     let tile = sheet.tile(place, 0);
                     let live = state.media_playing == Some(*id) || crate::announcements::plays_playlist(state, *id);
                     let words = if *gone {
                         t("slides.playlist.gone", "Gone").to_owned()
+                    } else if *count == 0 && *skipped > 0 {
+                        t("slides.playlist.all_off", "All switched off").to_owned()
                     } else if *count == 0 {
                         t("slides.playlist.empty", "Nothing in it yet").to_owned()
+                    } else if *skipped > 0 && !live {
+                        tf(
+                            "slides.playlist.click_off",
+                            "{n} playing, {off} switched off \u{b7} click to play them round",
+                            &[("n", &count.to_string()), ("off", &skipped.to_string())],
+                        )
                     } else if live {
                         let (key, english) = tk("slides.playlist.playing", "Playing round and round");
                         crate::studio::within(ui, key, english, fixed_semibold(12.0), 0.5, tile.width() - 6.0, true)
@@ -2225,6 +2307,41 @@ fn item_bar(
         let rect = Rect::from_center_size(pos2(x + 10.0 + ICON_BUTTON / 2.0, middle), egui::Vec2::splat(ICON_BUTTON));
         x = rect.max.x;
         version_button(ui, show, state, rect.intersect(bar), id.with("version"), item, if near { 1.0 } else { 0.6 });
+    }
+    // A media playlist's bar: Play, round and round, and a chevron that opens it to see every
+    // picture and video, each of which a click switches off or on in the loop.
+    if let Deck::MediaPlaylist { id: playlist, gone: false, count, open: is_open, .. } = deck {
+        let strength = if near { 1.0 } else { 0.6 };
+        x += 10.0;
+        let mut place = || {
+            let rect = Rect::from_center_size(pos2(x + ICON_BUTTON / 2.0, middle), egui::Vec2::splat(ICON_BUTTON));
+            x += ICON_BUTTON + 1.0;
+            rect.intersect(bar)
+        };
+        if *count > 0
+            && icon_button(ui, place(), id.with("play loop"), Icon::Play, strength, false)
+                .hint(t("slides.playlist.play", "Play its pictures and videos in turn, round and round"))
+                .clicked()
+        {
+            state.services.chosen = item;
+            crate::studio::play_media_playlist(state, *playlist);
+        }
+        let (chevron, hint) = if *is_open {
+            (Icon::ChevronUp, t("slides.playlist.close", "Close it: its pictures and videos go back to one tile"))
+        } else {
+            (
+                Icon::ChevronDown,
+                t("slides.playlist.open", "Open it to see every picture and video, and switch each off or on"),
+            )
+        };
+        if icon_button(ui, place(), id.with("open loop"), chevron, strength, *is_open).hint(hint).clicked() {
+            match state.open_playlists.iter().position(|open| open == playlist) {
+                Some(at) => {
+                    state.open_playlists.remove(at);
+                }
+                None => state.open_playlists.push(*playlist),
+            }
+        }
     }
     // What the "more" button and a right-click on the bar open: a playlist item's one menu, as
     // its row has it; for a song shown by itself (from a library), Add Slide and its menu.

@@ -329,6 +329,15 @@ pub struct HomeState {
     /// plays there, with its name.
     pub announcement_request: Option<Option<crate::announcements::Announce>>,
     pub announcement_live: Option<(crate::announcements::Announce, String)>,
+    /// The on-screen light beside the preview's Audience/Stage switch was clicked: whatever is
+    /// on screen goes on the Announcements layer (see `App::announce_what_shows`).
+    pub announce_live_request: bool,
+    /// Announce is on (the green light): slides put on screen go on the Announcements layer
+    /// instead, until it is switched off.
+    pub announce_mode: bool,
+    /// The slide (presentation, slide) Announce holds on the Announcements layer, drawn over
+    /// any picture or video playing there.
+    pub announce_overlay: Option<(usize, usize)>,
     /// What last played on the Announcements layer this run, kept after it stops, so that a
     /// click on it plays it there again (see `announcements::for_media`).
     pub announced_last: Option<crate::announcements::Announce>,
@@ -684,6 +693,9 @@ pub struct HomeState {
     pub message_selected: Option<sp_model::Uuid>,
     /// True when the media bin is folded away (View > Media Bin).
     pub media_hidden: bool,
+    /// The media playlists opened in the slide area, to see every picture and switch each off or
+    /// on. Not kept between runs.
+    pub open_playlists: Vec<sp_model::Uuid>,
     /// How large the Edit view shows the slide: 0 fits it to the window, otherwise how many
     /// screen pixels each of the slide's pixels takes. How far it has been moved when it is
     /// larger than the window, and whether the grid shows.
@@ -2178,6 +2190,9 @@ impl Default for HomeState {
             song_transition_request: None,
             announcement_request: None,
             announcement_live: None,
+            announce_live_request: false,
+            announce_mode: false,
+            announce_overlay: None,
             announced_last: None,
             announcement_click: None,
             announcement_media: None,
@@ -2309,6 +2324,7 @@ impl Default for HomeState {
             messages_changed: false,
             message_selected: None,
             media_hidden: false,
+            open_playlists: Vec::new(),
             edit_zoom: 0.0,
             edit_pan: egui::Vec2::ZERO,
             edit_grid: false,

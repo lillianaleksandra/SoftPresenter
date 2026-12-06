@@ -114,6 +114,10 @@ pub struct Playlist {
     /// Announcements layer. A video plays to its end.
     #[serde(default = "eight_seconds", skip_serializing_if = "is_eight_seconds")]
     pub picture_seconds: u32,
+    /// Files of the playlist that are switched off: it plays round without them, and keeps them
+    /// in its list to be switched on again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<PathBuf>,
 }
 
 /// How long a picture of a playing media playlist stays up, until the playlist is told otherwise.
@@ -136,6 +140,20 @@ impl Playlist {
             folder: None,
             sample: false,
             picture_seconds: PICTURE_SECONDS,
+            skipped: Vec::new(),
+        }
+    }
+
+    /// Whether a file is switched off in this playlist.
+    pub fn is_skipped(&self, file: &Path) -> bool {
+        self.skipped.iter().any(|skipped| skipped == file)
+    }
+
+    /// Switches a file off (`off`) or on again: a loop goes round without those that are off.
+    pub fn set_skipped(&mut self, file: &Path, off: bool) {
+        self.skipped.retain(|skipped| skipped != file);
+        if off {
+            self.skipped.push(file.to_path_buf());
         }
     }
 
@@ -725,6 +743,23 @@ mod tests {
 
     /// A playlist keeps its picture time in its file only when it is not the usual 8 seconds, a
     /// file from before has none and reads as 8, and a time out of range is held to 1 to 3600.
+    #[test]
+    fn a_playlist_keeps_the_files_switched_off_in_it() {
+        let mut list = Playlist::new("Loop".to_owned());
+        let (one, two) = (Path::new("/a/one.jpg"), Path::new("/a/two.jpg"));
+        assert!(!serde_json::to_string(&list).unwrap().contains("skipped"), "nothing off is not written");
+        list.set_skipped(one, true);
+        list.set_skipped(one, true);
+        assert!(list.is_skipped(one) && !list.is_skipped(two));
+        assert_eq!(list.skipped.len(), 1, "switching off twice keeps it once");
+        let read: Playlist = serde_json::from_str(&serde_json::to_string(&list).unwrap()).unwrap();
+        assert!(read.is_skipped(one));
+        list.set_skipped(one, false);
+        assert!(!list.is_skipped(one));
+        let older = r#"{"id":"00000000-0000-0000-0000-000000000000","name":"Old","files":[]}"#;
+        assert!(serde_json::from_str::<Playlist>(older).unwrap().skipped.is_empty());
+    }
+
     #[test]
     fn a_playlist_keeps_its_seconds_per_picture() {
         let mut list = Playlist::new("Loop".to_owned());

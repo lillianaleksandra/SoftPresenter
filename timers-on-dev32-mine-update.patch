@@ -1,0 +1,815 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index acc4b723..26682e27 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -5,10 +5,12 @@ Versions are numbered 0.x until version 1, and until then things may still chang
+ 
+ ## Unreleased
+ 
+-Which words a screen or a stage item shows, how long each picture of a media playlist stays up, and songs found by number in number order.
++Which words a screen or a stage item shows, a countdown that repeats on chosen days and clears itself after zero, how long each picture of a media playlist stays up, and songs found by number in number order.
+ 
+ ### New
+ 
++- **Repeat a countdown to a time on chosen days.** A timer's Edit… has Counts: Down to a time, on chosen days. It has the Time, which can be typed as 9:55am or 09:55, and Days, Mon to Sun (Sunday to begin with; one stays on). With days chosen it counts to the next of those times however far away, so on Saturday at 9:59 it reads 24:01:00 for Sunday at ten, and when it gets there it goes on to the next one by itself, whenever SoftPresenter was opened and whether or not it was started. It stays at zero for as many seconds as Clear after zero says, or just that second. With no day chosen it is the one time today, as before.
++- **Clear a timer after zero.** A countdown that stops at zero, with Runs over left off, has Clear after zero in its settings, with a number of seconds, 10 to begin with. Once it has been at zero that long, it is put back to its start and the message showing it comes off the screens, which also takes it off a stage screen that shows whichever timer is running. It is off until you tick it, a timer that runs over never clears itself, and a count up has no zero to clear at.
+ - **Choose what words a screen shows.** Settings › Screens › Look has a Words row with a Song translation tick and a Bible row with Bible 1 and Bible 2 ticks, so a lower third for a stream can leave out the translation of songs and still show both Bibles with their references, or only the first, whatever its theme has boxes for. Bible 1 is the Main box and its reference, Bible 2 the Translation box and its reference; a third or fourth Bible on the Bible page is not controlled by these ticks. Everything is ticked for every screen to begin with, so nothing changes until you untick one.
+ - **Seconds per picture.** A media playlist's menu, beside MEDIA, has Seconds per picture, from 1 to 3600, and 8 unless set. It is how long each picture of that playlist stays up when it plays on the media layer or on the Announcements layer; a video plays to its end, and one that can't play is passed over after the same time.
+ - **Choose which words a stage item shows.** In the stage layout editor (Edit › Stage), a Current Slide or Next Slide object has Words: All, Main or Translation. Set Current Slide to Main for a stage screen that shows only the main language while the audience screen shows both; a slide with no such box leaves the object empty. Layouts saved before keep showing every box.
+diff --git a/FORK.md b/FORK.md
+index 0adf6d4f..1c4ce90c 100644
+--- a/FORK.md
++++ b/FORK.md
+@@ -10,6 +10,10 @@ sharing the fork.
+ - **What words a screen shows:** Settings › Screens › Look has Song translation, Bible 1 and
+   Bible 2 ticks, so a lower third on NDI can leave out the translation of songs and still show two
+   Bibles, whatever its theme has boxes for.
++- **Repeat a countdown on chosen days:** Counts › Down to a time, on chosen days, with Days. It counts
++  to the next of them, even a day or more away; the time can be typed as 9:55am.
++- **Clear a timer after zero:** a countdown can clear itself some seconds after it gets to
++  zero, taking its message off the screens.
+ - **Seconds per picture:** in a media playlist's menu, beside MEDIA. How long each picture stays
+   up on the media layer or the Announcements layer.
+ - **Stage items:** a Current Slide or Next Slide object can show All, Main or Translation
+diff --git a/crates/sp-app/locales/de/quickhelp.json b/crates/sp-app/locales/de/quickhelp.json
+index 733a7222..9faf959a 100644
+--- a/crates/sp-app/locales/de/quickhelp.json
++++ b/crates/sp-app/locales/de/quickhelp.json
+@@ -204,6 +204,8 @@
+   "quickhelp.tools.timer.kind": "Wie dieser Timer zählt: Countdown einer Dauer, Countdown bis zu einer Uhrzeit oder Hochzählen.",
+   "quickhelp.tools.timer.name": "Der Name dieses Timers, wie Nachrichten und die Bühne ihn verwenden.",
+   "quickhelp.tools.timer.overrun": "Nach dem Ende weiterzählen, damit man sieht, um wie viel überzogen wurde.",
++  "quickhelp.tools.timer.clears": "Hat der Timer so lange bei null gestanden, wird er zurückgesetzt, und die Nachricht, die ihn zeigt, verschwindet von den Bildschirmen.",
++  "quickhelp.tools.timer.clears_after": "Wie viele Sekunden nach null der Timer gelöscht wird.",
+   "quickhelp.tools.timer.time": "Die Zeit in Minuten und Sekunden oder eine Uhrzeit.",
+   "quickhelp.transition.pick": "Folien auf diese Weise wechseln.",
+   "quickhelp.transition.sheet": "Alle Arten von Folienwechseln, mit Dauer und Richtung."
+diff --git a/crates/sp-app/locales/de/tools.json b/crates/sp-app/locales/de/tools.json
+index bb4aabb6..f446b860 100644
+--- a/crates/sp-app/locales/de/tools.json
++++ b/crates/sp-app/locales/de/tools.json
+@@ -116,6 +116,16 @@
+   "tools.timer.stops_at": "Stoppt bei",
+   "tools.timer.never": "Nie",
+   "tools.timer.runs_over": "Überziehen (zählt nach dem Ende weiter)",
++  "tools.timer.clears": "Nach Null löschen",
++  "tools.timer.days": "Tage",
++  "tools.timer.kind.down_to_days": "Bis zu einer Uhrzeit, an gewählten Tagen",
++  "tools.timer.day.mon": "Mo",
++  "tools.timer.day.tue": "Di",
++  "tools.timer.day.wed": "Mi",
++  "tools.timer.day.thu": "Do",
++  "tools.timer.day.fri": "Fr",
++  "tools.timer.day.sat": "Sa",
++  "tools.timer.day.sun": "So",
+   "tools.message.paste_first": "Kopiere oder schneide zuerst eine Nachricht aus",
+   "tools.message.no_words": "Noch kein Text",
+   "tools.message.summary.leaves": "bleibt {seconds}\u00a0s",
+diff --git a/crates/sp-app/locales/es/quickhelp.json b/crates/sp-app/locales/es/quickhelp.json
+index 7c025248..0899ac40 100644
+--- a/crates/sp-app/locales/es/quickhelp.json
++++ b/crates/sp-app/locales/es/quickhelp.json
+@@ -204,6 +204,8 @@
+   "quickhelp.tools.timer.kind": "Cómo cuenta este temporizador: atrás desde un tiempo, atrás hasta una hora del día o hacia arriba.",
+   "quickhelp.tools.timer.name": "El nombre de este temporizador, tal como lo usan los mensajes y el escenario.",
+   "quickhelp.tools.timer.overrun": "Seguir contando después del final, para que se vea cuánto se ha pasado del tiempo.",
++  "quickhelp.tools.timer.clears": "Cuando el temporizador lleva tanto tiempo en cero, vuelve al inicio y el mensaje que lo muestra sale de las pantallas.",
++  "quickhelp.tools.timer.clears_after": "Cuántos segundos después de llegar a cero se borra el temporizador.",
+   "quickhelp.tools.timer.time": "El tiempo, en minutos y segundos, o una hora del día.",
+   "quickhelp.transition.pick": "Cambiar las diapositivas de esta forma.",
+   "quickhelp.transition.sheet": "Todos los tipos de cambio entre diapositivas, con su duración y su dirección."
+diff --git a/crates/sp-app/locales/es/tools.json b/crates/sp-app/locales/es/tools.json
+index 503c3a49..e83729af 100644
+--- a/crates/sp-app/locales/es/tools.json
++++ b/crates/sp-app/locales/es/tools.json
+@@ -116,6 +116,16 @@
+   "tools.timer.stops_at": "Se para en",
+   "tools.timer.never": "Nunca",
+   "tools.timer.runs_over": "Se pasa (sigue contando tras el final)",
++  "tools.timer.clears": "Borrar tras llegar a cero",
++  "tools.timer.days": "Días",
++  "tools.timer.kind.down_to_days": "Hasta una hora, en días elegidos",
++  "tools.timer.day.mon": "Lun",
++  "tools.timer.day.tue": "Mar",
++  "tools.timer.day.wed": "Mié",
++  "tools.timer.day.thu": "Jue",
++  "tools.timer.day.fri": "Vie",
++  "tools.timer.day.sat": "Sáb",
++  "tools.timer.day.sun": "Dom",
+   "tools.message.paste_first": "Copia o corta primero un mensaje",
+   "tools.message.no_words": "Aún sin texto",
+   "tools.message.summary.leaves": "se quita a los {seconds} s",
+diff --git a/crates/sp-app/locales/ru/quickhelp.json b/crates/sp-app/locales/ru/quickhelp.json
+index 16e11232..0635a260 100644
+--- a/crates/sp-app/locales/ru/quickhelp.json
++++ b/crates/sp-app/locales/ru/quickhelp.json
+@@ -204,6 +204,8 @@
+   "quickhelp.tools.timer.kind": "Как идёт отсчёт: обратный от заданного времени, обратный до времени суток или прямой.",
+   "quickhelp.tools.timer.name": "Название этого таймера — по нему его выбирают в сообщениях и на сцене.",
+   "quickhelp.tools.timer.overrun": "Считать дальше после конца, чтобы было видно, на сколько превышено время.",
++  "quickhelp.tools.timer.clears": "Когда таймер простоит на нуле столько времени, он возвращается в начало, а сообщение с ним исчезает с экранов.",
++  "quickhelp.tools.timer.clears_after": "Через сколько секунд после нуля таймер очищается.",
+   "quickhelp.tools.timer.time": "Время: минуты и секунды или время суток.",
+   "quickhelp.transition.pick": "Менять слайды так.",
+   "quickhelp.transition.sheet": "Все виды смены слайдов, с длительностью и направлением."
+diff --git a/crates/sp-app/locales/ru/tools.json b/crates/sp-app/locales/ru/tools.json
+index 5fc003c1..7eb2ae20 100644
+--- a/crates/sp-app/locales/ru/tools.json
++++ b/crates/sp-app/locales/ru/tools.json
+@@ -116,6 +116,16 @@
+   "tools.timer.stops_at": "Остановка на",
+   "tools.timer.never": "Никогда",
+   "tools.timer.runs_over": "Идёт дальше (считает после конца)",
++  "tools.timer.clears": "Очистить после нуля",
++  "tools.timer.days": "Дни",
++  "tools.timer.kind.down_to_days": "До времени, в выбранные дни",
++  "tools.timer.day.mon": "Пн",
++  "tools.timer.day.tue": "Вт",
++  "tools.timer.day.wed": "Ср",
++  "tools.timer.day.thu": "Чт",
++  "tools.timer.day.fri": "Пт",
++  "tools.timer.day.sat": "Сб",
++  "tools.timer.day.sun": "Вс",
+   "tools.message.paste_first": "Сначала скопируйте или вырежьте сообщение",
+   "tools.message.no_words": "Слов пока нет",
+   "tools.message.summary.leaves": "уходит через {seconds} с",
+diff --git a/crates/sp-app/locales/uk/quickhelp.json b/crates/sp-app/locales/uk/quickhelp.json
+index a2ad2630..e8eed348 100644
+--- a/crates/sp-app/locales/uk/quickhelp.json
++++ b/crates/sp-app/locales/uk/quickhelp.json
+@@ -204,6 +204,8 @@
+   "quickhelp.tools.timer.kind": "Як іде відлік: зворотний від заданого часу, зворотний до часу доби або прямий.",
+   "quickhelp.tools.timer.name": "Назва цього таймера — за нею його вибирають у повідомленнях і на сцені.",
+   "quickhelp.tools.timer.overrun": "Рахувати далі після кінця, щоб було видно, на скільки перевищено час.",
++  "quickhelp.tools.timer.clears": "Коли таймер простоїть на нулі стільки часу, він повертається на початок, а повідомлення з ним зникає з екранів.",
++  "quickhelp.tools.timer.clears_after": "Через скільки секунд після нуля таймер очищається.",
+   "quickhelp.tools.timer.time": "Час: хвилини й секунди або час доби.",
+   "quickhelp.transition.pick": "Змінювати слайди так.",
+   "quickhelp.transition.sheet": "Усі види зміни слайдів, із тривалістю й напрямом."
+diff --git a/crates/sp-app/locales/uk/tools.json b/crates/sp-app/locales/uk/tools.json
+index ce53fc04..6644e26d 100644
+--- a/crates/sp-app/locales/uk/tools.json
++++ b/crates/sp-app/locales/uk/tools.json
+@@ -116,6 +116,16 @@
+   "tools.timer.stops_at": "Зупиняється на",
+   "tools.timer.never": "Ніколи",
+   "tools.timer.runs_over": "Іти понад час (рахувати далі після кінця)",
++  "tools.timer.clears": "Очистити після нуля",
++  "tools.timer.days": "Дні",
++  "tools.timer.kind.down_to_days": "До часу, у вибрані дні",
++  "tools.timer.day.mon": "Пн",
++  "tools.timer.day.tue": "Вт",
++  "tools.timer.day.wed": "Ср",
++  "tools.timer.day.thu": "Чт",
++  "tools.timer.day.fri": "Пт",
++  "tools.timer.day.sat": "Сб",
++  "tools.timer.day.sun": "Нд",
+   "tools.message.paste_first": "Спершу скопіюйте або виріжте повідомлення",
+   "tools.message.no_words": "Тексту ще немає",
+   "tools.message.summary.leaves": "зникає через {seconds} с",
+diff --git a/crates/sp-app/src/control.rs b/crates/sp-app/src/control.rs
+index 5e4c5350..e11dc868 100644
+--- a/crates/sp-app/src/control.rs
++++ b/crates/sp-app/src/control.rs
+@@ -2155,7 +2155,7 @@ impl crate::App {
+     /// Each timer: its name, kind, whether it runs, and what it shows now.
+     fn timer_states(&self) -> Vec<serde_json::Value> {
+         let Some(state) = self.running.as_ref().map(|r| &r.home_state) else { return Vec::new() };
+-        let (now, day) = (std::time::Instant::now(), crate::timers::seconds_into_day());
++        let (now, day) = (std::time::Instant::now(), crate::timers::seconds_into_week());
+         state
+             .timers
+             .iter()
+diff --git a/crates/sp-app/src/links.rs b/crates/sp-app/src/links.rs
+index 1261bcd1..170eee77 100644
+--- a/crates/sp-app/src/links.rs
++++ b/crates/sp-app/src/links.rs
+@@ -53,7 +53,7 @@ pub fn value(link: TextLink, slide: &Slide, values: &Values) -> String {
+             .timers
+             .iter()
+             .find(|timer| timer.id == id)
+-            .map_or_else(String::new, |timer| timer.text(Instant::now(), crate::timers::seconds_into_day())),
++            .map_or_else(String::new, |timer| timer.text(Instant::now(), crate::timers::seconds_into_week())),
+         TextLink::SongTitle => owned(values.title),
+         TextLink::Group => owned(values.group),
+         TextLink::SlideLabel => owned(slide.label.as_deref()),
+diff --git a/crates/sp-app/src/live_tabs.rs b/crates/sp-app/src/live_tabs.rs
+index d66ac001..aab91386 100644
+--- a/crates/sp-app/src/live_tabs.rs
++++ b/crates/sp-app/src/live_tabs.rs
+@@ -241,7 +241,13 @@ fn more_key(ui: &egui::Ui, rect: Rect, id: egui::Id) -> egui::Response {
+ /// A field for a length of time or a time of day as `HH:MM:SS`. What is typed is kept while the
+ /// field has the keyboard and read when it is left. Returns `Some` once it is left with
+ /// something that reads (`Some(None)` when it was emptied).
+-fn clock_field(ui: &mut egui::Ui, id: egui::Id, current: Option<u32>, empty: &str) -> Option<Option<u32>> {
++fn clock_field_with(
++    ui: &mut egui::Ui,
++    id: egui::Id,
++    current: Option<u32>,
++    empty: &str,
++    parse: fn(&str) -> Option<u32>,
++) -> Option<Option<u32>> {
+     let shown = current.map(|seconds| timers::clock_text(i64::from(seconds))).unwrap_or_default();
+     let mut text = ui.data_mut(|data| data.get_temp::<String>(id)).unwrap_or(shown);
+     let response = ui
+@@ -252,11 +258,41 @@ fn clock_field(ui: &mut egui::Ui, id: egui::Id, current: Option<u32>, empty: &st
+     }
+     if response.lost_focus() {
+         ui.data_mut(|data| data.remove::<String>(id));
+-        return if text.trim().is_empty() { Some(None) } else { timers::parse_clock(&text).map(Some) };
++        return if text.trim().is_empty() { Some(None) } else { parse(&text).map(Some) };
+     }
+     None
+ }
+ 
++fn clock_field(ui: &mut egui::Ui, id: egui::Id, current: Option<u32>, empty: &str) -> Option<Option<u32>> {
++    clock_field_with(ui, id, current, empty, timers::parse_clock)
++}
++
++/// Seven keys for the days of the week, Monday first: a timer that counts to a time on chosen
++/// days repeats on the ones that are on. Returns whether one was pressed.
++fn day_picker(ui: &mut egui::Ui, days: &mut u8) -> bool {
++    let names = [
++        t("tools.timer.day.mon", "Mon"),
++        t("tools.timer.day.tue", "Tue"),
++        t("tools.timer.day.wed", "Wed"),
++        t("tools.timer.day.thu", "Thu"),
++        t("tools.timer.day.fri", "Fri"),
++        t("tools.timer.day.sat", "Sat"),
++        t("tools.timer.day.sun", "Sun"),
++    ];
++    let mut pressed = false;
++    ui.horizontal(|ui| {
++        for (bit, name) in names.into_iter().enumerate() {
++            let on = *days >> bit & 1 == 1;
++            // One day always stays on: with none on it would be the one time today.
++            if ui.add(egui::Button::selectable(on, name)).clicked() && *days ^ (1 << bit) != 0 {
++                *days ^= 1 << bit;
++                pressed = true;
++            }
++        }
++    });
++    pressed
++}
++
+ /// How long until the clock's next whole second, when a running timer's readout is drawn again.
+ /// Every timer, and the clock in the top bar, are drawn at the same moment, so the window is
+ /// drawn once a second however many run; a timer started part way through a second shows its
+@@ -307,7 +343,7 @@ fn timers_tab(ui: &mut egui::Ui, state: &mut HomeState) {
+         return;
+     }
+     let now = Instant::now();
+-    let day = timers::seconds_into_day();
++    let day = timers::seconds_into_week();
+     let mut asked: Option<(usize, TimerAsk)> = None;
+     let next_tick = state.timers.iter().any(Timer::running).then(until_next_second);
+     for index in 0..state.timers.len() {
+@@ -320,11 +356,19 @@ fn timers_tab(ui: &mut egui::Ui, state: &mut HomeState) {
+             // The time, in the fixed-width face: room is kept for its longest (with a minus sign
+             // when the timer may run over), so the name beside it never moves.
+             let time_font = fixed(17.0);
+-            let longest = if timer.allow_overrun { "-00:00:00" } else { "00:00:00" };
++            // One that repeats on chosen days can have days to go: room for three figures of hours.
++            let repeats = matches!(timer.kind, timers::Kind::CountdownTo { .. }) && timer.days != 0;
++            let longest = if repeats {
++                "000:00:00"
++            } else if timer.allow_overrun {
++                "-00:00:00"
++            } else {
++                "00:00:00"
++            };
+             // A countdown to a time of day says when it ends until it is started, rather than
+             // counting while it is stopped; room is kept for that too.
+             let ends = match timer.kind {
+-                timers::Kind::CountdownTo { hour, minute, .. } => {
++                timers::Kind::CountdownTo { hour, minute, .. } if !repeats => {
+                     Some(tf("tools.timer.to", "to {time}", &[("time", &format!("{hour:02}:{minute:02}"))]))
+                 }
+                 _ => None,
+@@ -468,32 +512,40 @@ fn timer_settings(ui: &mut egui::Ui, timer: &mut Timer) -> (bool, Option<String>
+         }
+         ui.end_row();
+         ui.label(egui::RichText::new(t("tools.timer.counts", "Counts")).color(TEXT_DIM));
+-        let (down_from, down_to, up) = (
++        let (down_from, down_to, down_days, up) = (
+             t("tools.timer.kind.down_from", "Down from a length"),
+             t("tools.timer.kind.down_to", "Down to a time of day"),
++            t("tools.timer.kind.down_to_days", "Down to a time, on chosen days"),
+             t("tools.timer.kind.up", "Up"),
+         );
+         let kind_name = match timer.kind {
+             timers::Kind::Countdown { .. } => down_from,
++            timers::Kind::CountdownTo { .. } if timer.days != 0 => down_days,
+             timers::Kind::CountdownTo { .. } => down_to,
+             timers::Kind::Elapsed { .. } => up,
+         };
+         // Wide enough for the longest choice in the language set, beside the arrow.
+         let font = egui::TextStyle::Button.resolve(ui.style());
+-        let wide = (crate::studio::widest(ui, &[down_from, down_to, up], &font) + 40.0).max(160.0);
++        let wide = (crate::studio::widest(ui, &[down_from, down_to, down_days, up], &font) + 40.0).max(160.0);
+         egui::ComboBox::from_id_salt(("timer type", timer.id))
+             .selected_text(kind_name)
+             .width(wide)
+             .show_ui(ui, |ui| {
++                // The days a choice starts with: none for the one time today, Sunday for the one that
++                // repeats (its keys then turn others on).
++                let sunday = 1 << 6;
+                 let choices = [
+-                    (down_from, timers::Kind::Countdown { seconds: 300 }),
+-                    (down_to, timers::Kind::CountdownTo { hour: 11, minute: 0, second: 0 }),
+-                    (up, timers::Kind::Elapsed { start: 0, end: None }),
++                    (down_from, timers::Kind::Countdown { seconds: 300 }, 0),
++                    (down_to, timers::Kind::CountdownTo { hour: 11, minute: 0, second: 0 }, 0),
++                    (down_days, timers::Kind::CountdownTo { hour: 10, minute: 0, second: 0 }, sunday),
++                    (up, timers::Kind::Elapsed { start: 0, end: None }, 0),
+                 ];
+-                for (name, kind) in choices {
+-                    let same = std::mem::discriminant(&kind) == std::mem::discriminant(&timer.kind);
++                for (name, kind, days) in choices {
++                    let same = std::mem::discriminant(&kind) == std::mem::discriminant(&timer.kind)
++                        && (days != 0) == (timer.days != 0);
+                     if ui.add(egui::Button::selectable(same, name)).clicked() && !same {
+                         timer.kind = kind;
++                        timer.days = days;
+                         timer.reset();
+                         changed = true;
+                     }
+@@ -521,7 +573,13 @@ fn timer_settings(ui: &mut egui::Ui, timer: &mut Timer) -> (bool, Option<String>
+                 let current = u32::from(hour) * 3600 + u32::from(minute) * 60 + u32::from(second);
+                 ui.horizontal(|ui| {
+                     if let Some(Some(at)) =
+-                        clock_field(ui, ui.scope_id().with(("time", timer.id)), Some(current), "11:00:00")
++                        clock_field_with(
++                            ui,
++                            ui.scope_id().with(("time", timer.id)),
++                            Some(current),
++                            "11:00:00",
++                            timers::parse_time_of_day,
++                        )
+                     {
+                         let at = at % (24 * 3600);
+                         timer.kind = timers::Kind::CountdownTo {
+@@ -531,9 +589,15 @@ fn timer_settings(ui: &mut egui::Ui, timer: &mut Timer) -> (bool, Option<String>
+                         };
+                         changed = true;
+                     }
+-                    ui.label(egui::RichText::new(t("tools.timer.24_hour", "24-hour")).size(11.0).color(TEXT_FAINT));
++                    ui.label(egui::RichText::new(t("tools.timer.24_hour", "24-hour, or type 9:55am")).size(11.0).color(TEXT_FAINT));
+                 });
+                 ui.end_row();
++                // Only the choice that repeats has days.
++                if timer.days != 0 {
++                    ui.label(egui::RichText::new(t("tools.timer.days", "Days")).color(TEXT_DIM));
++                    changed |= day_picker(ui, &mut timer.days);
++                    ui.end_row();
++                }
+             }
+             timers::Kind::Elapsed { start, end } => {
+                 ui.label(egui::RichText::new(t("tools.timer.from", "From")).color(TEXT_DIM));
+@@ -554,10 +618,39 @@ fn timer_settings(ui: &mut egui::Ui, timer: &mut Timer) -> (bool, Option<String>
+             }
+         }
+     });
+-    changed |= ui
+-        .checkbox(&mut timer.allow_overrun, t("tools.timer.runs_over", "Runs over (counts on past the end)"))
+-        .hint(t("quickhelp.tools.timer.overrun", "Go on counting past the end, so a running-over shows."))
+-        .changed();
++    // One that repeats on chosen days goes on to the next time, so it has no running over.
++    let repeats = matches!(timer.kind, timers::Kind::CountdownTo { .. }) && timer.days != 0;
++    if !repeats {
++        changed |= ui
++            .checkbox(&mut timer.allow_overrun, t("tools.timer.runs_over", "Runs over (counts on past the end)"))
++            .hint(t("quickhelp.tools.timer.overrun", "Go on counting past the end, so a running-over shows."))
++            .changed();
++    }
++    // A countdown that stops at zero can clear itself some seconds after it gets there.
++    if (repeats || !timer.allow_overrun)
++        && matches!(timer.kind, timers::Kind::Countdown { .. } | timers::Kind::CountdownTo { .. })
++    {
++        ui.horizontal(|ui| {
++            let mut clears = timer.clear_after.is_some();
++            let tick = ui
++                .checkbox(&mut clears, t("tools.timer.clears", "Clear after zero"))
++                .hint(t(
++                    "quickhelp.tools.timer.clears",
++                    "Once the timer has been at zero this long, it is put back and the message showing it comes off the screens.",
++                ))
++                .changed();
++            if tick {
++                timer.clear_after = clears.then_some(timer.clear_after.unwrap_or(10));
++                changed = true;
++            }
++            if let Some(after) = timer.clear_after.as_mut() {
++                changed |= ui
++                    .add(egui::DragValue::new(after).range(0..=3600).suffix(" s"))
++                    .hint(t("quickhelp.tools.timer.clears_after", "How many seconds after getting to zero the timer clears."))
++                    .changed();
++            }
++        });
++    }
+     (changed, renamed)
+ }
+ 
+diff --git a/crates/sp-app/src/main.rs b/crates/sp-app/src/main.rs
+index fd82ba94..2443f4fb 100644
+--- a/crates/sp-app/src/main.rs
++++ b/crates/sp-app/src/main.rs
+@@ -6103,7 +6103,7 @@ impl App {
+         // sees them.
+         let message = state.message_live.and_then(|(id, _)| {
+             let message = state.messages.iter().find(|message| message.id == id)?;
+-            let words = messages::fill_in(&message.text, &state.timers, Instant::now(), timers::seconds_into_day());
++            let words = messages::fill_in(&message.text, &state.timers, Instant::now(), timers::seconds_into_week());
+             Some(messages::slide(&words, message.look))
+         });
+         let mut live_props: Vec<Slide> = state
+@@ -12789,6 +12789,21 @@ impl App {
+             props.iter().any(|prop| prop.id == *id)
+                 && after.is_none_or(|after| since.elapsed().as_secs() < u64::from(after))
+         });
++        // A countdown that was told to clear once it has been at zero long enough is put back, and
++        // the message showing it comes off the screens.
++        let (moment, day) = (Instant::now(), timers::seconds_into_week());
++        let mut cleared = Vec::new();
++        for timer in state.timers.iter_mut().filter(|timer| timer.due_to_clear(moment, day)) {
++            timer.reset();
++            cleared.push(messages::timer_token(&timer.name));
++        }
++        if !cleared.is_empty()
++            && let Some((id, _)) = state.message_live
++            && let Some(message) = state.messages.iter().find(|message| message.id == id)
++            && cleared.iter().any(|token| message.text.contains(token))
++        {
++            state.message_live = None;
++        }
+         // A message that leaves by itself, once its time is up.
+         if let Some((id, since)) = state.message_live
+             && let Some(after) = state.messages.iter().find(|message| message.id == id).and_then(|m| m.dismiss_after)
+diff --git a/crates/sp-app/src/messages.rs b/crates/sp-app/src/messages.rs
+index 90529c64..cb7dc227 100644
+--- a/crates/sp-app/src/messages.rs
++++ b/crates/sp-app/src/messages.rs
+@@ -143,12 +143,12 @@ pub fn has_tokens(text: &str) -> bool {
+ }
+ 
+ /// The words with each token replaced by its value now.
+-pub fn fill_in(text: &str, timers: &[Timer], now: Instant, seconds_into_day: u32) -> String {
++pub fn fill_in(text: &str, timers: &[Timer], now: Instant, seconds_into_week: u32) -> String {
+     let mut out = text.replace(CLOCK_TOKEN, &chrono::Local::now().format("%-I:%M").to_string());
+     for timer in timers {
+         let token = timer_token(&timer.name);
+         if out.contains(&token) {
+-            out = out.replace(&token, &timer.text(now, seconds_into_day));
++            out = out.replace(&token, &timer.text(now, seconds_into_week));
+         }
+     }
+     out
+diff --git a/crates/sp-app/src/output.rs b/crates/sp-app/src/output.rs
+index be4ecd0e..c60378a6 100644
+--- a/crates/sp-app/src/output.rs
++++ b/crates/sp-app/src/output.rs
+@@ -2906,7 +2906,7 @@ impl Output {
+         // A message shows over whatever is on the audience screens.
+         let message = self.overlay.message.as_ref().filter(|_| look.messages).map(|(text, look)| {
+             let words =
+-                crate::messages::fill_in(text, &self.overlay.timers, Instant::now(), crate::timers::seconds_into_day());
++                crate::messages::fill_in(text, &self.overlay.timers, Instant::now(), crate::timers::seconds_into_week());
+             crate::messages::slide(&words, *look)
+         });
+         // Props and the message share the layer over the slide.
+diff --git a/crates/sp-app/src/stage.rs b/crates/sp-app/src/stage.rs
+index cc9a19fe..3c1538c2 100644
+--- a/crates/sp-app/src/stage.rs
++++ b/crates/sp-app/src/stage.rs
+@@ -620,7 +620,7 @@ fn item_value(
+                 Some(id) => overlay.timers.iter().find(|timer| timer.id == id),
+                 None => overlay.timers.iter().find(|timer| timer.running()),
+             }?;
+-            let value = timer.text(std::time::Instant::now(), crate::timers::seconds_into_day());
++            let value = timer.text(std::time::Instant::now(), crate::timers::seconds_into_week());
+             Some(format!("{}  {value}", timer.name))
+         }
+         NOW => now.map(|now| words(now, shows.words)),
+diff --git a/crates/sp-app/src/studio.rs b/crates/sp-app/src/studio.rs
+index eef97301..bf74e4ec 100644
+--- a/crates/sp-app/src/studio.rs
++++ b/crates/sp-app/src/studio.rs
+@@ -1305,7 +1305,7 @@ pub fn toolbar(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands:
+         // nothing moves when one starts or stops, and none is kept for it while none runs.
+         if let Some(timer) = state.timers.iter().find(|timer| timer.running()) {
+             let words =
+-                format!("{} {}", timer.name, timer.text(std::time::Instant::now(), crate::timers::seconds_into_day()));
++                format!("{} {}", timer.name, timer.text(std::time::Instant::now(), crate::timers::seconds_into_week()));
+             let right = clock.min.x - 10.0;
+             let wide = (right - free_from).min(150.0);
+             if wide >= 48.0 {
+diff --git a/crates/sp-app/src/timers.rs b/crates/sp-app/src/timers.rs
+index 68cae6c9..f27a5228 100644
+--- a/crates/sp-app/src/timers.rs
++++ b/crates/sp-app/src/timers.rs
+@@ -28,6 +28,16 @@ pub struct Timer {
+     /// Keep counting past the end (shown with a minus sign), rather than stopping there.
+     #[serde(default)]
+     pub allow_overrun: bool,
++    /// For a countdown that stops at zero: how many seconds after it gets there it clears, being
++    /// put back to its start and taken off the screens (the message that shows it comes down).
++    /// `None` leaves it at zero until it is cleared. A timer that runs over never clears itself.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub clear_after: Option<u32>,
++    /// For a countdown to a time of day: the days of the week it repeats on, a bit for each with
++    /// Monday the lowest. None chosen is the one time today, as it always was. With some chosen it
++    /// counts to the next of those times, however many hours away, and then to the one after.
++    #[serde(default, skip_serializing_if = "is_no_days")]
++    pub days: u8,
+     /// Running or not, and the time counted so far. Not kept between runs.
+     #[serde(skip)]
+     pub run: Run,
+@@ -50,6 +60,8 @@ impl Timer {
+             name,
+             kind: Kind::Countdown { seconds: 5 * 60 },
+             allow_overrun: false,
++            clear_after: None,
++            days: 0,
+             run: Run::default(),
+         }
+     }
+@@ -79,16 +91,64 @@ impl Timer {
+         self.run = Run::default();
+     }
+ 
++    /// How many whole seconds a running countdown that stops at zero has been at zero: `None`
++    /// before it gets there, while it is not running, for one that runs over and for a count up.
++    /// One that repeats on chosen days is at zero for as long as it was told to clear after, and
++    /// that needs no start: it is always counting to the next time.
++    pub fn seconds_at_zero(&self, now: Instant, seconds_into_week: u32) -> Option<u64> {
++        if let Some((_, since)) = self.repeat_distances(seconds_into_week) {
++            return (since <= self.hold()).then(|| u64::try_from(since).unwrap_or(0));
++        }
++        if !self.running() || self.allow_overrun {
++            return None;
++        }
++        match self.kind {
++            Kind::Countdown { seconds } => self.counted(now).as_secs().checked_sub(u64::from(seconds)),
++            Kind::CountdownTo { hour, minute, second } => {
++                let target = u32::from(hour) * 3600 + u32::from(minute) * 60 + u32::from(second);
++                (seconds_into_week % DAY_SECONDS).checked_sub(target).map(u64::from)
++            }
++            Kind::Elapsed { .. } => None,
++        }
++    }
++
++    /// How long a repeating countdown stays at zero once it gets there: as long as it clears
++    /// after, or just that second.
++    fn hold(&self) -> i64 {
++        i64::from(self.clear_after.unwrap_or(0))
++    }
++
++    /// For a countdown to a time of day that repeats: the seconds to its next time and the
++    /// seconds since its last. `None` for any other timer.
++    fn repeat_distances(&self, seconds_into_week: u32) -> Option<(i64, i64)> {
++        let Kind::CountdownTo { hour, minute, second } = self.kind else {
++            return None;
++        };
++        let target = i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second);
++        distances(self.days, target, i64::from(seconds_into_week))
++    }
++
++    /// True when it was told to clear after it gets to zero and has been at zero that long.
++    pub fn due_to_clear(&self, now: Instant, seconds_into_week: u32) -> bool {
++        self.clear_after
++            .is_some_and(|after| self.seconds_at_zero(now, seconds_into_week).is_some_and(|at| at >= u64::from(after)))
++    }
++
+     /// The timer's value in seconds at `now`: what is left for a countdown (below zero once it
+-    /// has run over, if it may), or what has passed for a count up. `seconds_into_day` is the
++    /// has run over, if it may), or what has passed for a count up. `seconds_into_week` is the
+     /// wall clock, for counting down to a time of day.
+-    pub fn value(&self, now: Instant, seconds_into_day: u32) -> i64 {
++    pub fn value(&self, now: Instant, seconds_into_week: u32) -> i64 {
+         let counted = i64::try_from(self.counted(now).as_secs()).unwrap_or(i64::MAX);
+         let value = match self.kind {
+             Kind::Countdown { seconds } => i64::from(seconds) - counted,
+             Kind::CountdownTo { hour, minute, second } => {
+-                let target = i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second);
+-                target - i64::from(seconds_into_day)
++                if let Some((to, since)) = self.repeat_distances(seconds_into_week) {
++                    // At zero for its hold, then on to the next time, which may be days away.
++                    if since <= self.hold() { 0 } else { to }
++                } else {
++                    let target = i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second);
++                    target - i64::from(seconds_into_week % DAY_SECONDS)
++                }
+             }
+             Kind::Elapsed { start, end } => {
+                 let value = i64::from(start) + counted;
+@@ -102,8 +162,8 @@ impl Timer {
+     }
+ 
+     /// The value as the timer shows it: `00:05:00`, or `-00:00:12` once run over.
+-    pub fn text(&self, now: Instant, seconds_into_day: u32) -> String {
+-        clock_text(self.value(now, seconds_into_day))
++    pub fn text(&self, now: Instant, seconds_into_week: u32) -> String {
++        clock_text(self.value(now, seconds_into_week))
+     }
+ 
+     /// What the timer counts, in words, as the tooltip on its card says it: "Counts down from
+@@ -128,10 +188,15 @@ impl Timer {
+                 };
+                 let time = format!("{twelve}:{minute:02} {half}");
+                 // One o'clock has a word of its own in some languages ("la 1:00", "las 11:00").
+-                if twelve == 1 {
++                let said = if twelve == 1 {
+                     tf("tools.timer.down_to.one", "Counts down to {time}", &[("time", &time)])
+                 } else {
+                     tf("tools.timer.down_to", "Counts down to {time}", &[("time", &time)])
++                };
++                if self.days == 0 {
++                    said
++                } else {
++                    format!("{said}{}", tf("tools.timer.on_days", " ({days})", &[("days", &day_names(self.days))]))
+                 }
+             }
+             Kind::Elapsed { start: 0, end: None } => t("tools.timer.up", "Counts up").to_owned(),
+@@ -165,10 +230,62 @@ pub fn parse_clock(text: &str) -> Option<u32> {
+     }
+ }
+ 
+-/// The seconds since midnight on the computer's clock.
+-pub fn seconds_into_day() -> u32 {
+-    use chrono::Timelike;
+-    chrono::Local::now().num_seconds_from_midnight()
++/// The seconds since Monday began on the computer's clock, for counting to a time of day.
++pub fn seconds_into_week() -> u32 {
++    use chrono::{Datelike, Timelike};
++    let now = chrono::Local::now();
++    now.weekday().num_days_from_monday() * DAY_SECONDS + now.num_seconds_from_midnight()
++}
++
++const DAY_SECONDS: u32 = 86_400;
++const WEEK: i64 = 7 * 86_400;
++
++fn is_no_days(days: &u8) -> bool {
++    *days == 0
++}
++
++/// The days, Monday first, as the short names the cards and the tooltip give them.
++pub fn day_names(days: u8) -> String {
++    let names = [
++        t("tools.timer.day.mon", "Mon"),
++        t("tools.timer.day.tue", "Tue"),
++        t("tools.timer.day.wed", "Wed"),
++        t("tools.timer.day.thu", "Thu"),
++        t("tools.timer.day.fri", "Fri"),
++        t("tools.timer.day.sat", "Sat"),
++        t("tools.timer.day.sun", "Sun"),
++    ];
++    names
++        .iter()
++        .enumerate()
++        .filter(|&(bit, _)| days >> bit & 1 == 1)
++        .map(|(_, name)| *name)
++        .collect::<Vec<_>>()
++        .join(", ")
++}
++
++/// How far on from `now` (seconds into the week, Monday's start being 0) is the next time the
++/// clock reads `target` seconds into a day on one of `days`, and how far back was the last. Both
++/// are zero at that second. `None` when no day is chosen.
++fn distances(days: u8, target: i64, now: i64) -> Option<(i64, i64)> {
++    let now = now.rem_euclid(WEEK);
++    (0..7_u32)
++        .filter(|&day| days >> day & 1 == 1)
++        .map(|day| {
++            let at = i64::from(day) * 86_400 + target;
++            ((at - now).rem_euclid(WEEK), (now - at).rem_euclid(WEEK))
++        })
++        .fold(None, |best, (to, since)| match best {
++            None => Some((to, since)),
++            Some((nearest, latest)) => Some((nearest.min(to), latest.min(since))),
++        })
++}
++
++/// Reads a time of day as typed: `22:30`, `9:55am`, `10:30pm`, `9am`.
++pub fn parse_time_of_day(text: &str) -> Option<u32> {
++    crate::make_cli::parse_time_of_day(text)
++        .ok()
++        .map(|(hour, minute, second)| u32::from(hour) * 3600 + u32::from(minute) * 60 + u32::from(second))
+ }
+ 
+ fn file() -> Option<std::path::PathBuf> {
+@@ -259,6 +376,43 @@ mod tests {
+         assert_eq!(up.text(t0 + Duration::from_secs(200), 0), "00:01:30", "stops at its end");
+     }
+ 
++    #[test]
++    fn a_countdown_clears_itself_once_it_has_been_at_zero_as_long_as_it_was_told() {
++        let t0 = Instant::now();
++        let mut timer = Timer { kind: Kind::Countdown { seconds: 10 }, ..Timer::new("T".to_owned()) };
++        timer.start(t0);
++        assert!(!timer.due_to_clear(t0 + Duration::from_secs(60), 0), "not told to clear: it stays at zero");
++        timer.clear_after = Some(5);
++        assert!(!timer.due_to_clear(t0 + Duration::from_secs(14), 0));
++        assert!(timer.due_to_clear(t0 + Duration::from_secs(15), 0));
++        timer.allow_overrun = true;
++        assert!(!timer.due_to_clear(t0 + Duration::from_secs(60), 0), "one that runs over never clears itself");
++        timer.allow_overrun = false;
++        timer.stop(t0 + Duration::from_secs(12));
++        assert!(!timer.due_to_clear(t0 + Duration::from_secs(90), 0), "a stopped timer is left alone");
++        // Counting down to a time of day, and a count up, which has no zero.
++        let to = Timer {
++            kind: Kind::CountdownTo { hour: 11, minute: 0, second: 0 },
++            clear_after: Some(30),
++            ..Timer::new("To".to_owned())
++        };
++        let mut to = to;
++        to.start(t0);
++        assert!(!to.due_to_clear(t0, 10 * 3600 + 59 * 60));
++        assert!(!to.due_to_clear(t0, 11 * 3600 + 29));
++        assert!(to.due_to_clear(t0, 11 * 3600 + 30));
++        let mut up = Timer { kind: Kind::Elapsed { start: 0, end: Some(5) }, clear_after: Some(1), ..Timer::new("U".to_owned()) };
++        up.start(t0);
++        assert!(!up.due_to_clear(t0 + Duration::from_secs(60), 0));
++        // Kept in the file only when set; a file from before reads as none.
++        let saved = serde_json::to_string(&Timer::new("Plain".to_owned())).unwrap();
++        assert!(!saved.contains("clear_after"));
++        let read: Timer = serde_json::from_str(&saved).unwrap();
++        assert_eq!(read.clear_after, None);
++        let with = serde_json::to_string(&Timer { clear_after: Some(7), ..Timer::new("Set".to_owned()) }).unwrap();
++        assert_eq!(serde_json::from_str::<Timer>(&with).unwrap().clear_after, Some(7));
++    }
++
+     #[test]
+     fn clock_text_reads_back() {
+         assert_eq!(parse_clock("00:05:00"), Some(300));
+@@ -274,4 +428,71 @@ mod tests {
+         assert_eq!((again[0].name.as_str(), again[0].kind), ("T", timer.kind));
+         assert!(!again[0].running());
+     }
++
++    #[test]
++    fn a_countdown_to_a_time_on_chosen_days_counts_to_the_next_one_however_far() {
++        let t0 = Instant::now();
++        let (mon, wed, sun) = (1 << 0, 1 << 2, 1 << 6);
++        let day = 86_400;
++        let mut sunday = Timer {
++            kind: Kind::CountdownTo { hour: 10, minute: 0, second: 0 },
++            days: sun,
++            ..Timer::new("Service".to_owned())
++        };
++        // Saturday 09:59 is a day and a minute from Sunday at ten.
++        assert_eq!(sunday.text(t0, 5 * day + 9 * 3600 + 59 * 60), "24:01:00");
++        assert_eq!(sunday.text(t0, 6 * day + 9 * 3600 + 55 * 60), "00:05:00");
++        assert_eq!(sunday.text(t0, 6 * day + 10 * 3600), "00:00:00");
++        // A second after, it is on to the next Sunday.
++        assert_eq!(sunday.text(t0, 6 * day + 10 * 3600 + 1), "167:59:59");
++        // Whatever is started or stopped, it counts the same.
++        sunday.start(t0);
++        assert_eq!(sunday.text(t0, 5 * day + 9 * 3600 + 59 * 60), "24:01:00");
++        // Several days: the nearest of them, across the end of the week.
++        let two = Timer { days: mon | wed, ..sunday.clone() };
++        assert_eq!(two.text(t0, day + 12 * 3600), "22:00:00");
++        assert_eq!(two.text(t0, 6 * day + 12 * 3600), "22:00:00");
++        // With none chosen it is the one time today, as before.
++        let today = Timer { days: 0, ..sunday.clone() };
++        assert_eq!(today.text(t0, 3 * day + 11 * 3600), "00:00:00");
++        assert_eq!(today.text(t0, 3 * day + 9 * 3600), "01:00:00");
++        assert_eq!(sunday.describe(), "Counts down to 10:00 AM (Sun)");
++        assert_eq!(two.describe(), "Counts down to 10:00 AM (Mon, Wed)");
++    }
++
++    #[test]
++    fn a_repeating_countdown_stays_at_zero_as_long_as_it_clears_after_then_goes_on() {
++        let t0 = Instant::now();
++        let day = 86_400;
++        let sunday_ten = 6 * day + 10 * 3600;
++        let timer = Timer {
++            kind: Kind::CountdownTo { hour: 10, minute: 0, second: 0 },
++            days: 1 << 6,
++            clear_after: Some(5),
++            ..Timer::new("Service".to_owned())
++        };
++        // Never started, it still counts and still clears.
++        assert!(!timer.running());
++        assert_eq!(timer.text(t0, sunday_ten + 5), "00:00:00");
++        assert_eq!(timer.text(t0, sunday_ten + 6), "167:59:54");
++        assert!(!timer.due_to_clear(t0, sunday_ten + 4));
++        assert!(timer.due_to_clear(t0, sunday_ten + 5));
++        assert!(!timer.due_to_clear(t0, sunday_ten + 6));
++        // Kept in the file only when days are chosen.
++        assert!(!serde_json::to_string(&Timer::new("Plain".to_owned())).unwrap().contains("days"));
++        let saved = serde_json::to_string(&timer).unwrap();
++        assert_eq!(serde_json::from_str::<Timer>(&saved).unwrap().days, 1 << 6);
++    }
++
++    #[test]
++    fn a_time_of_day_reads_in_twelve_hours_or_twenty_four() {
++        let nine_fifty_five = 9 * 3600 + 55 * 60;
++        assert_eq!(parse_time_of_day("9:55am"), Some(nine_fifty_five));
++        assert_eq!(parse_time_of_day("09:55"), Some(nine_fifty_five));
++        assert_eq!(parse_time_of_day("09:55:00"), Some(nine_fifty_five));
++        assert_eq!(parse_time_of_day("9:55 PM"), Some(nine_fifty_five + 12 * 3600));
++        assert_eq!(parse_time_of_day("12am"), Some(0));
++        assert_eq!(parse_time_of_day("24:00"), None);
++        assert_eq!(parse_time_of_day("words"), None);
++    }
+ }
