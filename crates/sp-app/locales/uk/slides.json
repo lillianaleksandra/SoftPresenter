@@ -135,6 +135,7 @@
   ],
   "slides.playlist.empty": "Тут ще нічого немає",
   "slides.playlist.off": "Вимкнено",
+  "slides.playlist.tile_hint": "Натисніть, щоб показувати картинки й відео по черзі, по колу; подвійне натискання відкриває список",
   "slides.playlist.all_off": "Усе вимкнено",
   "slides.playlist.click_off": "{n} грають, {off} вимкнено · натисніть, щоб запустити по колу",
   "slides.playlist.switch_on": "Увімкнути: цикл знову показуватиме це",

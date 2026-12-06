@@ -9,6 +9,7 @@
   "slides.playlist.gone": "Gelöscht",
   "slides.playlist.empty": "Noch leer",
   "slides.playlist.off": "Aus",
+  "slides.playlist.tile_hint": "Klicken, um die Bilder und Videos nacheinander in Schleife abzuspielen; doppelklicken, um die Liste zu öffnen",
   "slides.playlist.all_off": "Alle ausgeschaltet",
   "slides.playlist.click_off": "{n} spielen, {off} aus · zum Abspielen klicken",
   "slides.playlist.switch_on": "Einschalten: Die Schleife spielt es wieder",

@@ -7,6 +7,7 @@
   "slides.playlist.gone": "Удалён",
   "slides.playlist.empty": "Пока пусто",
   "slides.playlist.off": "Выключено",
+  "slides.playlist.tile_hint": "Нажмите, чтобы показывать картинки и видео по очереди, по кругу; двойной щелчок открывает список",
   "slides.playlist.all_off": "Всё выключено",
   "slides.playlist.click_off": "{n} играют, {off} выключено · нажмите, чтобы запустить по кругу",
   "slides.playlist.switch_on": "Включить: цикл снова будет показывать это",

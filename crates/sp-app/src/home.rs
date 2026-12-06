@@ -696,6 +696,10 @@ pub struct HomeState {
     /// The media playlists opened in the slide area, to see every picture and switch each off or
     /// on. Not kept between runs.
     pub open_playlists: Vec<sp_model::Uuid>,
+    /// A click on a media playlist's tile that plays it once the moment for a second click has
+    /// passed: the playlist, its item in the service, and when it was clicked. A second click
+    /// makes it a double-click, which opens the playlist instead and plays nothing.
+    pub loop_click: Option<(sp_model::Uuid, usize, f64)>,
     /// How large the Edit view shows the slide: 0 fits it to the window, otherwise how many
     /// screen pixels each of the slide's pixels takes. How far it has been moved when it is
     /// larger than the window, and whether the grid shows.
@@ -2325,6 +2329,7 @@ impl Default for HomeState {
             message_selected: None,
             media_hidden: false,
             open_playlists: Vec::new(),
+            loop_click: None,
             edit_zoom: 0.0,
             edit_pan: egui::Vec2::ZERO,
             edit_grid: false,

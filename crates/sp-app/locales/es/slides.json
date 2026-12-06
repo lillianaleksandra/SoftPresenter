@@ -7,6 +7,7 @@
   "slides.playlist.gone": "Ya no existe",
   "slides.playlist.empty": "Aún no tiene nada",
   "slides.playlist.off": "Desactivada",
+  "slides.playlist.tile_hint": "Clic para reproducir sus imágenes y vídeos por turno, en bucle; doble clic para abrirla",
   "slides.playlist.all_off": "Todo desactivado",
   "slides.playlist.click_off": "{n} se reproducen, {off} desactivadas · clic para reproducirlas en bucle",
   "slides.playlist.switch_on": "Activarla: el bucle vuelve a reproducirla",

@@ -911,6 +911,17 @@ impl Sheet {
     }
 }
 
+/// Opens a media playlist in the slide area, or closes it again (the chevron on its bar, and a
+/// double-click on its tile).
+fn toggle_open_playlist(state: &mut HomeState, playlist: Uuid) {
+    match state.open_playlists.iter().position(|open| *open == playlist) {
+        Some(at) => {
+            state.open_playlists.remove(at);
+        }
+        None => state.open_playlists.push(playlist),
+    }
+}
+
 /// How tall the strip asking about a song changed outside SoftPresenter is, under its title bar
 /// (none while nothing is asked about it), for slides laid out `width` wide.
 fn ask_height(ui: &egui::Ui, state: &HomeState, slides: &SlideDeck, width: f32) -> f32 {
@@ -973,6 +984,21 @@ pub fn slide_scroll(
     commands: &mut Vec<Command>,
 ) {
     let view = state.slide_view;
+    // A click on a media playlist's tile plays it once the moment for a second click has passed
+    // (a second click opens it instead); one left from a long time ago is forgotten.
+    if let Some((playlist, item, at)) = state.loop_click {
+        let now = ui.ctx().input(|input| input.time);
+        let wait = ui.ctx().options(|options| options.input_options.max_double_click_delay);
+        if now - at > 2.0 {
+            state.loop_click = None;
+        } else if now - at >= wait {
+            state.loop_click = None;
+            state.services.chosen = Some(item);
+            crate::studio::play_media_playlist(state, playlist);
+        } else {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait - (now - at)));
+        }
+    }
     state.rows.begin();
     if state.passages.waiting {
         ui.ctx().request_repaint();
@@ -1290,17 +1316,21 @@ pub fn slide_scroll(
                     let pictures: Vec<Option<TextureId>> =
                         shown.iter().map(|at| thumb(ThumbOf::Media(*at)).map(|(texture, _)| texture)).collect();
                     let response = item_tile(ui, &sheet, tile, ("playlist tile", *item), &pictures, &words, live, None);
-                    if !*gone
-                        && *count > 0
-                        && response
-                            .hint(t(
-                                "slides.playlist.hint",
-                                "Play its pictures (8 seconds each) and videos in turn, round and round",
-                            ))
-                            .clicked()
-                    {
-                        state.services.chosen = Some(*item);
-                        crate::studio::play_media_playlist(state, *id);
+                    if !*gone {
+                        let response = response.hint(t(
+                            "slides.playlist.tile_hint",
+                            "Click to play its pictures and videos in turn, round and round; double-click to open it",
+                        ));
+                        if response.double_clicked() {
+                            // As the chevron on its bar: open it. The first click plays nothing.
+                            state.loop_click = None;
+                            state.services.chosen = Some(*item);
+                            toggle_open_playlist(state, *id);
+                        } else if response.clicked() && *count > 0 {
+                            // Plays once the moment for a second click has passed.
+                            state.loop_click = Some((*id, *item, ui.ctx().input(|input| input.time)));
+                            ui.ctx().request_repaint();
+                        }
                     }
                 }
                 Deck::Placeholder { item, .. } => {
@@ -2335,12 +2365,7 @@ fn item_bar(
             )
         };
         if icon_button(ui, place(), id.with("open loop"), chevron, strength, *is_open).hint(hint).clicked() {
-            match state.open_playlists.iter().position(|open| open == playlist) {
-                Some(at) => {
-                    state.open_playlists.remove(at);
-                }
-                None => state.open_playlists.push(*playlist),
-            }
+            toggle_open_playlist(state, *playlist);
         }
     }
     // What the "more" button and a right-click on the bar open: a playlist item's one menu, as
