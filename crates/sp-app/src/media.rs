@@ -110,11 +110,38 @@ pub struct Playlist {
     /// missing ones back into it, whatever it has been renamed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sample: bool,
+    /// How many seconds each picture stays up when the playlist plays, on the media layer or the
+    /// Announcements layer. A video plays to its end.
+    #[serde(default = "eight_seconds", skip_serializing_if = "is_eight_seconds")]
+    pub picture_seconds: u32,
+}
+
+/// How long a picture of a playing media playlist stays up, until the playlist is told otherwise.
+pub const PICTURE_SECONDS: u32 = 8;
+
+fn eight_seconds() -> u32 {
+    PICTURE_SECONDS
+}
+
+fn is_eight_seconds(seconds: &u32) -> bool {
+    *seconds == PICTURE_SECONDS
 }
 
 impl Playlist {
     pub fn new(name: String) -> Playlist {
-        Playlist { id: sp_model::Uuid::new_v4(), name, files: Vec::new(), folder: None, sample: false }
+        Playlist {
+            id: sp_model::Uuid::new_v4(),
+            name,
+            files: Vec::new(),
+            folder: None,
+            sample: false,
+            picture_seconds: PICTURE_SECONDS,
+        }
+    }
+
+    /// How long each of its pictures stays up when it plays, in seconds (at least one).
+    pub fn picture_time(&self) -> f32 {
+        self.picture_seconds.clamp(1, 3600) as f32
     }
 
     pub fn has(&self, path: &Path) -> bool {
@@ -621,6 +648,24 @@ pub fn load_small(path: &Path) -> Result<(Picture, bool), String> {
 mod tests {
 
     use super::*;
+
+    /// A playlist keeps its picture time in its file only when it is not the usual 8 seconds, a
+    /// file from before has none and reads as 8, and a time out of range is held to 1 to 3600.
+    #[test]
+    fn a_playlist_keeps_its_seconds_per_picture() {
+        let mut list = Playlist::new("Loop".to_owned());
+        assert_eq!(list.picture_seconds, 8);
+        assert!(!serde_json::to_string(&list).unwrap().contains("picture_seconds"), "the usual time is not written");
+        list.picture_seconds = 20;
+        let read: Playlist = serde_json::from_str(&serde_json::to_string(&list).unwrap()).unwrap();
+        assert_eq!(read.picture_seconds, 20);
+        let older = r#"{"id":"00000000-0000-0000-0000-000000000000","name":"Old","files":[]}"#;
+        assert_eq!(serde_json::from_str::<Playlist>(older).unwrap().picture_seconds, 8);
+        list.picture_seconds = 0;
+        assert_eq!(list.picture_time(), 1.0);
+        list.picture_seconds = 99_999;
+        assert_eq!(list.picture_time(), 3600.0);
+    }
 
     /// A playlist goes on from a video that ended at once, and from one that won't play (never
     /// gave a picture in time, or can't play) only once it has been up as long as a picture;

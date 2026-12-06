@@ -23,6 +23,8 @@
   "inspector.link.group": "Часть",
   "inspector.link.slide_label": "Метка слайда",
   "inspector.link.next_slide": "Следующий слайд",
+  "inspector.link.main": "Основной",
+  "inspector.link.translation": "Перевод",
   "inspector.link.notes": "Заметки к слайду",
   "inspector.link.stage_message": "Сообщение для сцены",
   "inspector.link.copyright": "Авторские права",

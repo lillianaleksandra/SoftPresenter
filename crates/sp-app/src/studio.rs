@@ -7361,6 +7361,23 @@ fn media_playlist_menu(show: &Show, state: &mut HomeState, picker: &egui::Respon
                     }
                 }
                 ui.separator();
+                // How long each picture stays up when the playlist plays, on the media layer or
+                // the Announcements layer.
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(t("media.picture_seconds", "Seconds per picture")).color(TEXT_DIM));
+                    let seconds = ui
+                        .add(
+                            egui::DragValue::new(&mut state.media_playlists[at].picture_seconds)
+                                .range(1..=3600)
+                                .speed(0.2)
+                                .suffix(" s"),
+                        )
+                        .hint(t(
+                            "media.picture_seconds.hint",
+                            "How long each picture stays up when this playlist plays, here or on the Announcements layer. A video plays to its end.",
+                        ));
+                    state.media_playlists_changed |= seconds.changed();
+                });
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(t("media.name", "Name")).color(TEXT_DIM));
                     let field = ui.add(

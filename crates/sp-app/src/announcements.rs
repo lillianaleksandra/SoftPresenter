@@ -679,13 +679,15 @@ impl crate::App {
                     .and_then(|index| self.show.media().get(index))
                     .is_some_and(|i| crate::media::is_video(&i.path));
                 let ended = self.announcing.as_ref().and_then(|on| on.video.as_ref()).is_some_and(|v| v.ended());
+                // How long a picture stays up: the playlist's own time.
+                let picture_time = Duration::from_secs_f32(self.playlist_picture_seconds(id));
                 // The item shown has gone from the playlist, or has had its time: the next one.
                 let done = match index {
                     Some(index) if items.contains(&index) => {
                         if is_video {
                             items.len() > 1 && ended
                         } else {
-                            items.len() > 1 && since.elapsed() >= Duration::from_secs_f32(SECONDS)
+                            items.len() > 1 && since.elapsed() >= picture_time
                         }
                     }
                     _ => true,
@@ -699,7 +701,7 @@ impl crate::App {
                     return Some(Instant::now() + Duration::from_millis(50));
                 }
                 let video_due = self.tick_announcement_video();
-                let picture_due = (!is_video && items.len() > 1).then(|| since + Duration::from_secs_f32(SECONDS));
+                let picture_due = (!is_video && items.len() > 1).then(|| since + picture_time);
                 [video_due, picture_due].into_iter().flatten().min()
             }
         }

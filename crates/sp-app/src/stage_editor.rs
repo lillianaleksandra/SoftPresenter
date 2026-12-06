@@ -519,10 +519,45 @@ pub fn item_settings(ui: &mut egui::Ui, object: &mut Object, timers: &[(sp_model
                 ui.label(egui::RichText::new(said).size(11.5).color(TEXT_FAINT));
             });
         }
+        "now" | "next" => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(t("editor.item.words", "Words")).size(12.5).color(TEXT_DIM));
+                for (which, name, what) in [
+                    (
+                        sp_model::StageWords::All,
+                        t("editor.item.words.all", "All"),
+                        t("editor.item.words.all.hint", "Show the words of every box of the slide"),
+                    ),
+                    (
+                        sp_model::StageWords::Main,
+                        t("editor.item.words.main", "Main"),
+                        t("editor.item.words.main.hint", "Show only the main language's words"),
+                    ),
+                    (
+                        sp_model::StageWords::Translation,
+                        t("editor.item.words.translation", "Translation"),
+                        t("editor.item.words.translation.hint", "Show only the translation's words"),
+                    ),
+                ] {
+                    if ui.add(egui::Button::selectable(shows.words == which, name)).hint(what).clicked() {
+                        shows.words = which;
+                    }
+                }
+            });
+            let said = match (item, shows.words) {
+                ("now", sp_model::StageWords::All) => {
+                    t("editor.item.now", "The words of the slide on screen, every box's.")
+                }
+                ("next", sp_model::StageWords::All) => {
+                    t("editor.item.next", "The words of the slide that Next would show.")
+                }
+                ("now", _) => t("editor.item.now.only", "Only the chosen box of the slide on screen."),
+                _ => t("editor.item.next.only", "Only the chosen box of the slide that Next would show."),
+            };
+            ui.label(egui::RichText::new(said).size(11.5).color(TEXT_FAINT));
+        }
         other => {
             let said = match other {
-                "now" => t("editor.item.now", "The words of the slide on screen, every box's."),
-                "next" => t("editor.item.next", "The words of the slide that Next would show."),
                 "next-label" => t("editor.item.next_label", "NEXT, while there is a next slide."),
                 "song-title" => t("editor.item.song_title", "The title of the song on screen."),
                 "group" => t("editor.item.group", "The group of the slide on screen."),

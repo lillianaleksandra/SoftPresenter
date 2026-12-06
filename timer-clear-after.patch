@@ -1,0 +1,287 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index acc4b72..f4eabae 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -5,10 +5,11 @@ Versions are numbered 0.x until version 1, and until then things may still chang
+ 
+ ## Unreleased
+ 
+-Which words a screen or a stage item shows, how long each picture of a media playlist stays up, and songs found by number in number order.
++Which words a screen or a stage item shows, how long each picture of a media playlist stays up, a timer that clears itself after zero, and songs found by number in number order.
+ 
+ ### New
+ 
++- **Clear a timer after zero.** A countdown that stops at zero, with Runs over left off, has Clear after zero in its settings, with a number of seconds, 10 to begin with. Once it has been at zero that long, it is put back to its start and the message showing it comes off the screens, which also takes it off a stage screen that shows whichever timer is running. It is off until you tick it, a timer that runs over never clears itself, and a count up has no zero to clear at.
+ - **Choose what words a screen shows.** Settings › Screens › Look has a Words row with a Song translation tick and a Bible row with Bible 1 and Bible 2 ticks, so a lower third for a stream can leave out the translation of songs and still show both Bibles with their references, or only the first, whatever its theme has boxes for. Bible 1 is the Main box and its reference, Bible 2 the Translation box and its reference; a third or fourth Bible on the Bible page is not controlled by these ticks. Everything is ticked for every screen to begin with, so nothing changes until you untick one.
+ - **Seconds per picture.** A media playlist's menu, beside MEDIA, has Seconds per picture, from 1 to 3600, and 8 unless set. It is how long each picture of that playlist stays up when it plays on the media layer or on the Announcements layer; a video plays to its end, and one that can't play is passed over after the same time.
+ - **Choose which words a stage item shows.** In the stage layout editor (Edit › Stage), a Current Slide or Next Slide object has Words: All, Main or Translation. Set Current Slide to Main for a stage screen that shows only the main language while the audience screen shows both; a slide with no such box leaves the object empty. Layouts saved before keep showing every box.
+diff --git a/FORK.md b/FORK.md
+index 0adf6d4..294ad83 100644
+--- a/FORK.md
++++ b/FORK.md
+@@ -16,6 +16,8 @@ sharing the fork.
+   (Edit › Stage).
+ - **Shows: Main and Translation:** on the Text tab, a text box can show only the slide's main
+   words or only its translation.
++- **Clear a timer after zero:** a countdown that stops at zero can clear itself some seconds
++  later, putting it back and taking its message off the screens.
+ - **Songs found by number:** a number typed in the find box lists that song first, then the
+   songs whose numbers begin with it, in number order.
+ 
+diff --git a/crates/sp-app/locales/de/quickhelp.json b/crates/sp-app/locales/de/quickhelp.json
+index 733a722..9faf959 100644
+--- a/crates/sp-app/locales/de/quickhelp.json
++++ b/crates/sp-app/locales/de/quickhelp.json
+@@ -204,6 +204,8 @@
+   "quickhelp.tools.timer.kind": "Wie dieser Timer zählt: Countdown einer Dauer, Countdown bis zu einer Uhrzeit oder Hochzählen.",
+   "quickhelp.tools.timer.name": "Der Name dieses Timers, wie Nachrichten und die Bühne ihn verwenden.",
+   "quickhelp.tools.timer.overrun": "Nach dem Ende weiterzählen, damit man sieht, um wie viel überzogen wurde.",
++  "quickhelp.tools.timer.clears": "Hat der Timer so lange bei null gestanden, wird er zurückgesetzt, und die Nachricht, die ihn zeigt, verschwindet von den Bildschirmen.",
++  "quickhelp.tools.timer.clears_after": "Wie viele Sekunden nach null der Timer gelöscht wird.",
+   "quickhelp.tools.timer.time": "Die Zeit in Minuten und Sekunden oder eine Uhrzeit.",
+   "quickhelp.transition.pick": "Folien auf diese Weise wechseln.",
+   "quickhelp.transition.sheet": "Alle Arten von Folienwechseln, mit Dauer und Richtung."
+diff --git a/crates/sp-app/locales/de/tools.json b/crates/sp-app/locales/de/tools.json
+index bb4aabb..1770495 100644
+--- a/crates/sp-app/locales/de/tools.json
++++ b/crates/sp-app/locales/de/tools.json
+@@ -116,6 +116,7 @@
+   "tools.timer.stops_at": "Stoppt bei",
+   "tools.timer.never": "Nie",
+   "tools.timer.runs_over": "Überziehen (zählt nach dem Ende weiter)",
++  "tools.timer.clears": "Nach Null löschen",
+   "tools.message.paste_first": "Kopiere oder schneide zuerst eine Nachricht aus",
+   "tools.message.no_words": "Noch kein Text",
+   "tools.message.summary.leaves": "bleibt {seconds}\u00a0s",
+diff --git a/crates/sp-app/locales/es/quickhelp.json b/crates/sp-app/locales/es/quickhelp.json
+index 7c02524..0899ac4 100644
+--- a/crates/sp-app/locales/es/quickhelp.json
++++ b/crates/sp-app/locales/es/quickhelp.json
+@@ -204,6 +204,8 @@
+   "quickhelp.tools.timer.kind": "Cómo cuenta este temporizador: atrás desde un tiempo, atrás hasta una hora del día o hacia arriba.",
+   "quickhelp.tools.timer.name": "El nombre de este temporizador, tal como lo usan los mensajes y el escenario.",
+   "quickhelp.tools.timer.overrun": "Seguir contando después del final, para que se vea cuánto se ha pasado del tiempo.",
++  "quickhelp.tools.timer.clears": "Cuando el temporizador lleva tanto tiempo en cero, vuelve al inicio y el mensaje que lo muestra sale de las pantallas.",
++  "quickhelp.tools.timer.clears_after": "Cuántos segundos después de llegar a cero se borra el temporizador.",
+   "quickhelp.tools.timer.time": "El tiempo, en minutos y segundos, o una hora del día.",
+   "quickhelp.transition.pick": "Cambiar las diapositivas de esta forma.",
+   "quickhelp.transition.sheet": "Todos los tipos de cambio entre diapositivas, con su duración y su dirección."
+diff --git a/crates/sp-app/locales/es/tools.json b/crates/sp-app/locales/es/tools.json
+index 503c3a4..a74598e 100644
+--- a/crates/sp-app/locales/es/tools.json
++++ b/crates/sp-app/locales/es/tools.json
+@@ -116,6 +116,7 @@
+   "tools.timer.stops_at": "Se para en",
+   "tools.timer.never": "Nunca",
+   "tools.timer.runs_over": "Se pasa (sigue contando tras el final)",
++  "tools.timer.clears": "Borrar tras llegar a cero",
+   "tools.message.paste_first": "Copia o corta primero un mensaje",
+   "tools.message.no_words": "Aún sin texto",
+   "tools.message.summary.leaves": "se quita a los {seconds} s",
+diff --git a/crates/sp-app/locales/ru/quickhelp.json b/crates/sp-app/locales/ru/quickhelp.json
+index 16e1123..0635a26 100644
+--- a/crates/sp-app/locales/ru/quickhelp.json
++++ b/crates/sp-app/locales/ru/quickhelp.json
+@@ -204,6 +204,8 @@
+   "quickhelp.tools.timer.kind": "Как идёт отсчёт: обратный от заданного времени, обратный до времени суток или прямой.",
+   "quickhelp.tools.timer.name": "Название этого таймера — по нему его выбирают в сообщениях и на сцене.",
+   "quickhelp.tools.timer.overrun": "Считать дальше после конца, чтобы было видно, на сколько превышено время.",
++  "quickhelp.tools.timer.clears": "Когда таймер простоит на нуле столько времени, он возвращается в начало, а сообщение с ним исчезает с экранов.",
++  "quickhelp.tools.timer.clears_after": "Через сколько секунд после нуля таймер очищается.",
+   "quickhelp.tools.timer.time": "Время: минуты и секунды или время суток.",
+   "quickhelp.transition.pick": "Менять слайды так.",
+   "quickhelp.transition.sheet": "Все виды смены слайдов, с длительностью и направлением."
+diff --git a/crates/sp-app/locales/ru/tools.json b/crates/sp-app/locales/ru/tools.json
+index 5fc003c..b12da10 100644
+--- a/crates/sp-app/locales/ru/tools.json
++++ b/crates/sp-app/locales/ru/tools.json
+@@ -116,6 +116,7 @@
+   "tools.timer.stops_at": "Остановка на",
+   "tools.timer.never": "Никогда",
+   "tools.timer.runs_over": "Идёт дальше (считает после конца)",
++  "tools.timer.clears": "Очистить после нуля",
+   "tools.message.paste_first": "Сначала скопируйте или вырежьте сообщение",
+   "tools.message.no_words": "Слов пока нет",
+   "tools.message.summary.leaves": "уходит через {seconds} с",
+diff --git a/crates/sp-app/locales/uk/quickhelp.json b/crates/sp-app/locales/uk/quickhelp.json
+index a2ad263..e8eed34 100644
+--- a/crates/sp-app/locales/uk/quickhelp.json
++++ b/crates/sp-app/locales/uk/quickhelp.json
+@@ -204,6 +204,8 @@
+   "quickhelp.tools.timer.kind": "Як іде відлік: зворотний від заданого часу, зворотний до часу доби або прямий.",
+   "quickhelp.tools.timer.name": "Назва цього таймера — за нею його вибирають у повідомленнях і на сцені.",
+   "quickhelp.tools.timer.overrun": "Рахувати далі після кінця, щоб було видно, на скільки перевищено час.",
++  "quickhelp.tools.timer.clears": "Коли таймер простоїть на нулі стільки часу, він повертається на початок, а повідомлення з ним зникає з екранів.",
++  "quickhelp.tools.timer.clears_after": "Через скільки секунд після нуля таймер очищається.",
+   "quickhelp.tools.timer.time": "Час: хвилини й секунди або час доби.",
+   "quickhelp.transition.pick": "Змінювати слайди так.",
+   "quickhelp.transition.sheet": "Усі види зміни слайдів, із тривалістю й напрямом."
+diff --git a/crates/sp-app/locales/uk/tools.json b/crates/sp-app/locales/uk/tools.json
+index ce53fc0..fb25d73 100644
+--- a/crates/sp-app/locales/uk/tools.json
++++ b/crates/sp-app/locales/uk/tools.json
+@@ -116,6 +116,7 @@
+   "tools.timer.stops_at": "Зупиняється на",
+   "tools.timer.never": "Ніколи",
+   "tools.timer.runs_over": "Іти понад час (рахувати далі після кінця)",
++  "tools.timer.clears": "Очистити після нуля",
+   "tools.message.paste_first": "Спершу скопіюйте або виріжте повідомлення",
+   "tools.message.no_words": "Тексту ще немає",
+   "tools.message.summary.leaves": "зникає через {seconds} с",
+diff --git a/crates/sp-app/src/live_tabs.rs b/crates/sp-app/src/live_tabs.rs
+index d66ac00..e09ec0c 100644
+--- a/crates/sp-app/src/live_tabs.rs
++++ b/crates/sp-app/src/live_tabs.rs
+@@ -558,6 +558,29 @@ fn timer_settings(ui: &mut egui::Ui, timer: &mut Timer) -> (bool, Option<String>
+         .checkbox(&mut timer.allow_overrun, t("tools.timer.runs_over", "Runs over (counts on past the end)"))
+         .hint(t("quickhelp.tools.timer.overrun", "Go on counting past the end, so a running-over shows."))
+         .changed();
++    // A countdown that stops at zero can clear itself some seconds after it gets there.
++    if !timer.allow_overrun && matches!(timer.kind, timers::Kind::Countdown { .. } | timers::Kind::CountdownTo { .. }) {
++        ui.horizontal(|ui| {
++            let mut clears = timer.clear_after.is_some();
++            let tick = ui
++                .checkbox(&mut clears, t("tools.timer.clears", "Clear after zero"))
++                .hint(t(
++                    "quickhelp.tools.timer.clears",
++                    "Once the timer has been at zero this long, it is put back and the message showing it comes off the screens.",
++                ))
++                .changed();
++            if tick {
++                timer.clear_after = clears.then_some(timer.clear_after.unwrap_or(10));
++                changed = true;
++            }
++            if let Some(after) = timer.clear_after.as_mut() {
++                changed |= ui
++                    .add(egui::DragValue::new(after).range(0..=3600).suffix(" s"))
++                    .hint(t("quickhelp.tools.timer.clears_after", "How many seconds after getting to zero the timer clears."))
++                    .changed();
++            }
++        });
++    }
+     (changed, renamed)
+ }
+ 
+diff --git a/crates/sp-app/src/main.rs b/crates/sp-app/src/main.rs
+index fd82ba9..cbc12fd 100644
+--- a/crates/sp-app/src/main.rs
++++ b/crates/sp-app/src/main.rs
+@@ -12789,6 +12789,21 @@ impl App {
+             props.iter().any(|prop| prop.id == *id)
+                 && after.is_none_or(|after| since.elapsed().as_secs() < u64::from(after))
+         });
++        // A countdown that was told to clear once it has been at zero long enough is put back, and
++        // the message showing it comes off the screens.
++        let (moment, day) = (Instant::now(), timers::seconds_into_day());
++        let mut cleared = Vec::new();
++        for timer in state.timers.iter_mut().filter(|timer| timer.due_to_clear(moment, day)) {
++            timer.reset();
++            cleared.push(messages::timer_token(&timer.name));
++        }
++        if !cleared.is_empty()
++            && let Some((id, _)) = state.message_live
++            && let Some(message) = state.messages.iter().find(|message| message.id == id)
++            && cleared.iter().any(|token| message.text.contains(token))
++        {
++            state.message_live = None;
++        }
+         // A message that leaves by itself, once its time is up.
+         if let Some((id, since)) = state.message_live
+             && let Some(after) = state.messages.iter().find(|message| message.id == id).and_then(|m| m.dismiss_after)
+diff --git a/crates/sp-app/src/timers.rs b/crates/sp-app/src/timers.rs
+index 68cae6c..e35b532 100644
+--- a/crates/sp-app/src/timers.rs
++++ b/crates/sp-app/src/timers.rs
+@@ -28,6 +28,11 @@ pub struct Timer {
+     /// Keep counting past the end (shown with a minus sign), rather than stopping there.
+     #[serde(default)]
+     pub allow_overrun: bool,
++    /// For a countdown that stops at zero: how many seconds after it gets there it clears, being
++    /// put back to its start and taken off the screens (the message that shows it comes down).
++    /// `None` leaves it at zero until it is cleared. A timer that runs over never clears itself.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub clear_after: Option<u32>,
+     /// Running or not, and the time counted so far. Not kept between runs.
+     #[serde(skip)]
+     pub run: Run,
+@@ -50,6 +55,7 @@ impl Timer {
+             name,
+             kind: Kind::Countdown { seconds: 5 * 60 },
+             allow_overrun: false,
++            clear_after: None,
+             run: Run::default(),
+         }
+     }
+@@ -79,6 +85,28 @@ impl Timer {
+         self.run = Run::default();
+     }
+ 
++    /// How many whole seconds a running countdown that stops at zero has been at zero: `None`
++    /// before it gets there, while it is not running, for one that runs over and for a count up.
++    pub fn seconds_at_zero(&self, now: Instant, seconds_into_day: u32) -> Option<u64> {
++        if !self.running() || self.allow_overrun {
++            return None;
++        }
++        match self.kind {
++            Kind::Countdown { seconds } => self.counted(now).as_secs().checked_sub(u64::from(seconds)),
++            Kind::CountdownTo { hour, minute, second } => {
++                let target = u32::from(hour) * 3600 + u32::from(minute) * 60 + u32::from(second);
++                seconds_into_day.checked_sub(target).map(u64::from)
++            }
++            Kind::Elapsed { .. } => None,
++        }
++    }
++
++    /// True when it was told to clear after it gets to zero and has been at zero that long.
++    pub fn due_to_clear(&self, now: Instant, seconds_into_day: u32) -> bool {
++        self.clear_after
++            .is_some_and(|after| self.seconds_at_zero(now, seconds_into_day).is_some_and(|at| at >= u64::from(after)))
++    }
++
+     /// The timer's value in seconds at `now`: what is left for a countdown (below zero once it
+     /// has run over, if it may), or what has passed for a count up. `seconds_into_day` is the
+     /// wall clock, for counting down to a time of day.
+@@ -259,6 +287,43 @@ mod tests {
+         assert_eq!(up.text(t0 + Duration::from_secs(200), 0), "00:01:30", "stops at its end");
+     }
+ 
++    #[test]
++    fn a_countdown_clears_itself_once_it_has_been_at_zero_as_long_as_it_was_told() {
++        let t0 = Instant::now();
++        let mut timer = Timer { kind: Kind::Countdown { seconds: 10 }, ..Timer::new("T".to_owned()) };
++        timer.start(t0);
++        assert!(!timer.due_to_clear(t0 + Duration::from_secs(60), 0), "not told to clear: it stays at zero");
++        timer.clear_after = Some(5);
++        assert!(!timer.due_to_clear(t0 + Duration::from_secs(14), 0));
++        assert!(timer.due_to_clear(t0 + Duration::from_secs(15), 0));
++        timer.allow_overrun = true;
++        assert!(!timer.due_to_clear(t0 + Duration::from_secs(60), 0), "one that runs over never clears itself");
++        timer.allow_overrun = false;
++        timer.stop(t0 + Duration::from_secs(12));
++        assert!(!timer.due_to_clear(t0 + Duration::from_secs(90), 0), "a stopped timer is left alone");
++        // Counting down to a time of day, and a count up, which has no zero.
++        let to = Timer {
++            kind: Kind::CountdownTo { hour: 11, minute: 0, second: 0 },
++            clear_after: Some(30),
++            ..Timer::new("To".to_owned())
++        };
++        let mut to = to;
++        to.start(t0);
++        assert!(!to.due_to_clear(t0, 10 * 3600 + 59 * 60));
++        assert!(!to.due_to_clear(t0, 11 * 3600 + 29));
++        assert!(to.due_to_clear(t0, 11 * 3600 + 30));
++        let mut up = Timer { kind: Kind::Elapsed { start: 0, end: Some(5) }, clear_after: Some(1), ..Timer::new("U".to_owned()) };
++        up.start(t0);
++        assert!(!up.due_to_clear(t0 + Duration::from_secs(60), 0));
++        // Kept in the file only when set; a file from before reads as none.
++        let saved = serde_json::to_string(&Timer::new("Plain".to_owned())).unwrap();
++        assert!(!saved.contains("clear_after"));
++        let read: Timer = serde_json::from_str(&saved).unwrap();
++        assert_eq!(read.clear_after, None);
++        let with = serde_json::to_string(&Timer { clear_after: Some(7), ..Timer::new("Set".to_owned()) }).unwrap();
++        assert_eq!(serde_json::from_str::<Timer>(&with).unwrap().clear_after, Some(7));
++    }
++
+     #[test]
+     fn clock_text_reads_back() {
+         assert_eq!(parse_clock("00:05:00"), Some(300));
