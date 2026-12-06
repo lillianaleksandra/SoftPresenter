@@ -620,7 +620,7 @@ fn item_value(
                 Some(id) => overlay.timers.iter().find(|timer| timer.id == id),
                 None => overlay.timers.iter().find(|timer| timer.running()),
             }?;
-            let value = timer.text(std::time::Instant::now(), crate::timers::seconds_into_day());
+            let value = timer.text(std::time::Instant::now(), crate::timers::seconds_into_week());
             Some(format!("{}  {value}", timer.name))
         }
         NOW => now.map(|now| words(now, shows.words)),

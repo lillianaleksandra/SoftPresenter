@@ -143,12 +143,12 @@ pub fn has_tokens(text: &str) -> bool {
 }
 
 /// The words with each token replaced by its value now.
-pub fn fill_in(text: &str, timers: &[Timer], now: Instant, seconds_into_day: u32) -> String {
+pub fn fill_in(text: &str, timers: &[Timer], now: Instant, seconds_into_week: u32) -> String {
     let mut out = text.replace(CLOCK_TOKEN, &chrono::Local::now().format("%-I:%M").to_string());
     for timer in timers {
         let token = timer_token(&timer.name);
         if out.contains(&token) {
-            out = out.replace(&token, &timer.text(now, seconds_into_day));
+            out = out.replace(&token, &timer.text(now, seconds_into_week));
         }
     }
     out

@@ -241,7 +241,13 @@ fn more_key(ui: &egui::Ui, rect: Rect, id: egui::Id) -> egui::Response {
 /// A field for a length of time or a time of day as `HH:MM:SS`. What is typed is kept while the
 /// field has the keyboard and read when it is left. Returns `Some` once it is left with
 /// something that reads (`Some(None)` when it was emptied).
-fn clock_field(ui: &mut egui::Ui, id: egui::Id, current: Option<u32>, empty: &str) -> Option<Option<u32>> {
+fn clock_field_with(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    current: Option<u32>,
+    empty: &str,
+    parse: fn(&str) -> Option<u32>,
+) -> Option<Option<u32>> {
     let shown = current.map(|seconds| timers::clock_text(i64::from(seconds))).unwrap_or_default();
     let mut text = ui.data_mut(|data| data.get_temp::<String>(id)).unwrap_or(shown);
     let response = ui
@@ -252,9 +258,52 @@ fn clock_field(ui: &mut egui::Ui, id: egui::Id, current: Option<u32>, empty: &st
     }
     if response.lost_focus() {
         ui.data_mut(|data| data.remove::<String>(id));
-        return if text.trim().is_empty() { Some(None) } else { timers::parse_clock(&text).map(Some) };
+        return if text.trim().is_empty() { Some(None) } else { parse(&text).map(Some) };
     }
     None
+}
+
+fn clock_field(ui: &mut egui::Ui, id: egui::Id, current: Option<u32>, empty: &str) -> Option<Option<u32>> {
+    clock_field_with(ui, id, current, empty, timers::parse_clock)
+}
+
+/// A dropdown of the days of the week, Monday first, each with a tick: a timer that counts to a
+/// time on chosen days repeats on the ones ticked. It stays open while days are ticked, and
+/// shows the chosen ones beside its arrow, so it takes one line however many there are. One day
+/// always stays ticked. Returns whether a day was changed.
+fn day_picker(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, days: &mut u8) -> bool {
+    let names = [
+        t("tools.timer.day.mon", "Mon"),
+        t("tools.timer.day.tue", "Tue"),
+        t("tools.timer.day.wed", "Wed"),
+        t("tools.timer.day.thu", "Thu"),
+        t("tools.timer.day.fri", "Fri"),
+        t("tools.timer.day.sat", "Sat"),
+        t("tools.timer.day.sun", "Sun"),
+    ];
+    let shown = if *days == 0b111_1111 {
+        t("tools.timer.every_day", "Every day").to_owned()
+    } else {
+        timers::day_names(*days)
+    };
+    let mut changed = false;
+    egui::ComboBox::from_id_salt(salt)
+        .selected_text(shown)
+        .width(160.0)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show_ui(ui, |ui| {
+            for (bit, name) in names.into_iter().enumerate() {
+                let mut on = *days >> bit & 1 == 1;
+                // Unticking the last one does nothing: with none it would be the one time today.
+                if ui.checkbox(&mut on, name).changed() && *days ^ (1 << bit) != 0 {
+                    *days ^= 1 << bit;
+                    changed = true;
+                }
+            }
+        })
+        .response
+        .hint(t("quickhelp.tools.timer.days", "The days of the week it counts to its time on. One stays ticked."));
+    changed
 }
 
 /// How long until the clock's next whole second, when a running timer's readout is drawn again.
@@ -307,7 +356,7 @@ fn timers_tab(ui: &mut egui::Ui, state: &mut HomeState) {
         return;
     }
     let now = Instant::now();
-    let day = timers::seconds_into_day();
+    let day = timers::seconds_into_week();
     let mut asked: Option<(usize, TimerAsk)> = None;
     let next_tick = state.timers.iter().any(Timer::running).then(until_next_second);
     for index in 0..state.timers.len() {
@@ -320,11 +369,19 @@ fn timers_tab(ui: &mut egui::Ui, state: &mut HomeState) {
             // The time, in the fixed-width face: room is kept for its longest (with a minus sign
             // when the timer may run over), so the name beside it never moves.
             let time_font = fixed(17.0);
-            let longest = if timer.allow_overrun { "-00:00:00" } else { "00:00:00" };
+            // One that repeats on chosen days can have days to go: room for three figures of hours.
+            let repeats = matches!(timer.kind, timers::Kind::CountdownTo { .. }) && timer.days != 0;
+            let longest = if repeats {
+                "000:00:00"
+            } else if timer.allow_overrun {
+                "-00:00:00"
+            } else {
+                "00:00:00"
+            };
             // A countdown to a time of day says when it ends until it is started, rather than
             // counting while it is stopped; room is kept for that too.
             let ends = match timer.kind {
-                timers::Kind::CountdownTo { hour, minute, .. } => {
+                timers::Kind::CountdownTo { hour, minute, .. } if !repeats => {
                     Some(tf("tools.timer.to", "to {time}", &[("time", &format!("{hour:02}:{minute:02}"))]))
                 }
                 _ => None,
@@ -468,32 +525,40 @@ fn timer_settings(ui: &mut egui::Ui, timer: &mut Timer) -> (bool, Option<String>
         }
         ui.end_row();
         ui.label(egui::RichText::new(t("tools.timer.counts", "Counts")).color(TEXT_DIM));
-        let (down_from, down_to, up) = (
+        let (down_from, down_to, down_days, up) = (
             t("tools.timer.kind.down_from", "Down from a length"),
             t("tools.timer.kind.down_to", "Down to a time of day"),
+            t("tools.timer.kind.down_to_days", "Down to a time, on chosen days"),
             t("tools.timer.kind.up", "Up"),
         );
         let kind_name = match timer.kind {
             timers::Kind::Countdown { .. } => down_from,
+            timers::Kind::CountdownTo { .. } if timer.days != 0 => down_days,
             timers::Kind::CountdownTo { .. } => down_to,
             timers::Kind::Elapsed { .. } => up,
         };
         // Wide enough for the longest choice in the language set, beside the arrow.
         let font = egui::TextStyle::Button.resolve(ui.style());
-        let wide = (crate::studio::widest(ui, &[down_from, down_to, up], &font) + 40.0).max(160.0);
+        let wide = (crate::studio::widest(ui, &[down_from, down_to, down_days, up], &font) + 40.0).max(160.0);
         egui::ComboBox::from_id_salt(("timer type", timer.id))
             .selected_text(kind_name)
             .width(wide)
             .show_ui(ui, |ui| {
+                // The days a choice starts with: none for the one time today, Sunday for the one that
+                // repeats (its keys then turn others on).
+                let sunday = 1 << 6;
                 let choices = [
-                    (down_from, timers::Kind::Countdown { seconds: 300 }),
-                    (down_to, timers::Kind::CountdownTo { hour: 11, minute: 0, second: 0 }),
-                    (up, timers::Kind::Elapsed { start: 0, end: None }),
+                    (down_from, timers::Kind::Countdown { seconds: 300 }, 0),
+                    (down_to, timers::Kind::CountdownTo { hour: 11, minute: 0, second: 0 }, 0),
+                    (down_days, timers::Kind::CountdownTo { hour: 10, minute: 0, second: 0 }, sunday),
+                    (up, timers::Kind::Elapsed { start: 0, end: None }, 0),
                 ];
-                for (name, kind) in choices {
-                    let same = std::mem::discriminant(&kind) == std::mem::discriminant(&timer.kind);
+                for (name, kind, days) in choices {
+                    let same = std::mem::discriminant(&kind) == std::mem::discriminant(&timer.kind)
+                        && (days != 0) == (timer.days != 0);
                     if ui.add(egui::Button::selectable(same, name)).clicked() && !same {
                         timer.kind = kind;
+                        timer.days = days;
                         timer.reset();
                         changed = true;
                     }
@@ -521,7 +586,13 @@ fn timer_settings(ui: &mut egui::Ui, timer: &mut Timer) -> (bool, Option<String>
                 let current = u32::from(hour) * 3600 + u32::from(minute) * 60 + u32::from(second);
                 ui.horizontal(|ui| {
                     if let Some(Some(at)) =
-                        clock_field(ui, ui.scope_id().with(("time", timer.id)), Some(current), "11:00:00")
+                        clock_field_with(
+                            ui,
+                            ui.scope_id().with(("time", timer.id)),
+                            Some(current),
+                            "11:00:00",
+                            timers::parse_time_of_day,
+                        )
                     {
                         let at = at % (24 * 3600);
                         timer.kind = timers::Kind::CountdownTo {
@@ -531,9 +602,21 @@ fn timer_settings(ui: &mut egui::Ui, timer: &mut Timer) -> (bool, Option<String>
                         };
                         changed = true;
                     }
-                    ui.label(egui::RichText::new(t("tools.timer.24_hour", "24-hour")).size(11.0).color(TEXT_FAINT));
+                    // Cut short with … rather than pushing past the panel's edge.
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(t("tools.timer.24_hour", "24-hour or 9:55am")).size(11.0).color(TEXT_FAINT),
+                        )
+                        .truncate(),
+                    );
                 });
                 ui.end_row();
+                // Only the choice that repeats has days.
+                if timer.days != 0 {
+                    ui.label(egui::RichText::new(t("tools.timer.days", "Days")).color(TEXT_DIM));
+                    changed |= day_picker(ui, ("timer days", timer.id), &mut timer.days);
+                    ui.end_row();
+                }
             }
             timers::Kind::Elapsed { start, end } => {
                 ui.label(egui::RichText::new(t("tools.timer.from", "From")).color(TEXT_DIM));
@@ -554,10 +637,39 @@ fn timer_settings(ui: &mut egui::Ui, timer: &mut Timer) -> (bool, Option<String>
             }
         }
     });
-    changed |= ui
-        .checkbox(&mut timer.allow_overrun, t("tools.timer.runs_over", "Runs over (counts on past the end)"))
-        .hint(t("quickhelp.tools.timer.overrun", "Go on counting past the end, so a running-over shows."))
-        .changed();
+    // One that repeats on chosen days goes on to the next time, so it has no running over.
+    let repeats = matches!(timer.kind, timers::Kind::CountdownTo { .. }) && timer.days != 0;
+    if !repeats {
+        changed |= ui
+            .checkbox(&mut timer.allow_overrun, t("tools.timer.runs_over", "Runs over (counts on past the end)"))
+            .hint(t("quickhelp.tools.timer.overrun", "Go on counting past the end, so a running-over shows."))
+            .changed();
+    }
+    // A countdown that stops at zero can clear itself some seconds after it gets there.
+    if (repeats || !timer.allow_overrun)
+        && matches!(timer.kind, timers::Kind::Countdown { .. } | timers::Kind::CountdownTo { .. })
+    {
+        ui.horizontal(|ui| {
+            let mut clears = timer.clear_after.is_some();
+            let tick = ui
+                .checkbox(&mut clears, t("tools.timer.clears", "Clear after zero"))
+                .hint(t(
+                    "quickhelp.tools.timer.clears",
+                    "Once the timer has been at zero this long, it is put back and the message showing it comes off the screens.",
+                ))
+                .changed();
+            if tick {
+                timer.clear_after = clears.then_some(timer.clear_after.unwrap_or(10));
+                changed = true;
+            }
+            if let Some(after) = timer.clear_after.as_mut() {
+                changed |= ui
+                    .add(egui::DragValue::new(after).range(0..=3600).suffix(" s"))
+                    .hint(t("quickhelp.tools.timer.clears_after", "How many seconds after getting to zero the timer clears."))
+                    .changed();
+            }
+        });
+    }
     (changed, renamed)
 }
 

@@ -204,6 +204,8 @@
   "quickhelp.tools.timer.kind": "Wie dieser Timer zählt: Countdown einer Dauer, Countdown bis zu einer Uhrzeit oder Hochzählen.",
   "quickhelp.tools.timer.name": "Der Name dieses Timers, wie Nachrichten und die Bühne ihn verwenden.",
   "quickhelp.tools.timer.overrun": "Nach dem Ende weiterzählen, damit man sieht, um wie viel überzogen wurde.",
+  "quickhelp.tools.timer.clears": "Hat der Timer so lange bei null gestanden, wird er zurückgesetzt, und die Nachricht, die ihn zeigt, verschwindet von den Bildschirmen.",
+  "quickhelp.tools.timer.clears_after": "Wie viele Sekunden nach null der Timer gelöscht wird.",
   "quickhelp.tools.timer.time": "Die Zeit in Minuten und Sekunden oder eine Uhrzeit.",
   "quickhelp.transition.pick": "Folien auf diese Weise wechseln.",
   "quickhelp.transition.sheet": "Alle Arten von Folienwechseln, mit Dauer und Richtung."

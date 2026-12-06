@@ -1305,7 +1305,7 @@ pub fn toolbar(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands: 
         // nothing moves when one starts or stops, and none is kept for it while none runs.
         if let Some(timer) = state.timers.iter().find(|timer| timer.running()) {
             let words =
-                format!("{} {}", timer.name, timer.text(std::time::Instant::now(), crate::timers::seconds_into_day()));
+                format!("{} {}", timer.name, timer.text(std::time::Instant::now(), crate::timers::seconds_into_week()));
             let right = clock.min.x - 10.0;
             let wide = (right - free_from).min(150.0);
             if wide >= 48.0 {

@@ -2906,7 +2906,7 @@ impl Output {
         // A message shows over whatever is on the audience screens.
         let message = self.overlay.message.as_ref().filter(|_| look.messages).map(|(text, look)| {
             let words =
-                crate::messages::fill_in(text, &self.overlay.timers, Instant::now(), crate::timers::seconds_into_day());
+                crate::messages::fill_in(text, &self.overlay.timers, Instant::now(), crate::timers::seconds_into_week());
             crate::messages::slide(&words, *look)
         });
         // Props and the message share the layer over the slide.

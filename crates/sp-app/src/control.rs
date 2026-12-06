@@ -2155,7 +2155,7 @@ impl crate::App {
     /// Each timer: its name, kind, whether it runs, and what it shows now.
     fn timer_states(&self) -> Vec<serde_json::Value> {
         let Some(state) = self.running.as_ref().map(|r| &r.home_state) else { return Vec::new() };
-        let (now, day) = (std::time::Instant::now(), crate::timers::seconds_into_day());
+        let (now, day) = (std::time::Instant::now(), crate::timers::seconds_into_week());
         state
             .timers
             .iter()

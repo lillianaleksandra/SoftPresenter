@@ -53,7 +53,7 @@ pub fn value(link: TextLink, slide: &Slide, values: &Values) -> String {
             .timers
             .iter()
             .find(|timer| timer.id == id)
-            .map_or_else(String::new, |timer| timer.text(Instant::now(), crate::timers::seconds_into_day())),
+            .map_or_else(String::new, |timer| timer.text(Instant::now(), crate::timers::seconds_into_week())),
         TextLink::SongTitle => owned(values.title),
         TextLink::Group => owned(values.group),
         TextLink::SlideLabel => owned(slide.label.as_deref()),

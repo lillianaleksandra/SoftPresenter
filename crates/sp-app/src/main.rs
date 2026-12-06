@@ -6118,7 +6118,7 @@ impl App {
         // sees them.
         let message = state.message_live.and_then(|(id, _)| {
             let message = state.messages.iter().find(|message| message.id == id)?;
-            let words = messages::fill_in(&message.text, &state.timers, Instant::now(), timers::seconds_into_day());
+            let words = messages::fill_in(&message.text, &state.timers, Instant::now(), timers::seconds_into_week());
             Some(messages::slide(&words, message.look))
         });
         let mut live_props: Vec<Slide> = state
@@ -12804,6 +12804,21 @@ impl App {
             props.iter().any(|prop| prop.id == *id)
                 && after.is_none_or(|after| since.elapsed().as_secs() < u64::from(after))
         });
+        // A countdown that was told to clear once it has been at zero long enough is put back, and
+        // the message showing it comes off the screens.
+        let (moment, day) = (Instant::now(), timers::seconds_into_week());
+        let mut cleared = Vec::new();
+        for timer in state.timers.iter_mut().filter(|timer| timer.due_to_clear(moment, day)) {
+            timer.reset();
+            cleared.push(messages::timer_token(&timer.name));
+        }
+        if !cleared.is_empty()
+            && let Some((id, _)) = state.message_live
+            && let Some(message) = state.messages.iter().find(|message| message.id == id)
+            && cleared.iter().any(|token| message.text.contains(token))
+        {
+            state.message_live = None;
+        }
         // A message that leaves by itself, once its time is up.
         if let Some((id, since)) = state.message_live
             && let Some(after) = state.messages.iter().find(|message| message.id == id).and_then(|m| m.dismiss_after)
