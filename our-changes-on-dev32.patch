@@ -1,0 +1,772 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 6486c5a..8a06fb3 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -5,7 +5,13 @@ Versions are numbered 0.x until version 1, and until then things may still chang
+ 
+ ## Unreleased
+ 
+-Nothing yet.
++How long each picture of a media playlist stays up, which words a stage item shows, and Main and Translation under Shows.
++
++### New
++
++- **Seconds per picture.** A media playlist's menu, beside MEDIA, has Seconds per picture, from 1 to 3600, and 8 unless set. It is how long each picture of that playlist stays up when it plays on the media layer or on the Announcements layer; a video plays to its end, and one that can't play is passed over after the same time.
++- **Choose which words a stage item shows.** In the stage layout editor (Edit › Stage), a Current Slide or Next Slide object has Words: All, Main or Translation. Set Current Slide to Main for a stage screen that shows only the main language while the audience screen shows both; a slide with no such box leaves the object empty. Layouts saved before keep showing every box.
++- **Main and Translation under Shows.** On the Text tab, the Shows row can show a slide's main words or its translation. On a stage layout, add a text box and choose Main under Shows to show only the main words of the slide on screen, or Translation for only the translation. Choosing one also marks the box as that language, so a theme draws it in that language's box; a box that has words of its own keeps them, and one that only says [Main] or [Translation] takes the words from the slide's other boxes.
+ 
+ ## 0.9.0-dev.32 — 30 November 2026 (development build)
+ 
+diff --git a/FORK.md b/FORK.md
+new file mode 100644
+index 0000000..a8965f0
+--- /dev/null
++++ b/FORK.md
+@@ -0,0 +1,76 @@
++# This fork: what it adds, and how to build and share it
++
++This is a fork of [SoftPresenter](https://github.com/esraell/SoftPresenter) (GPL-3.0-or-later),
++kept on top of his newest version, with the changes below. The steps for using each are in
++[CHANGELOG.md](CHANGELOG.md), under Unreleased. This page is for building the program and
++sharing the fork.
++
++## What it adds
++
++- **Seconds per picture:** in a media playlist's menu, beside MEDIA. How long each picture stays
++  up on the media layer or the Announcements layer.
++- **Stage items:** a Current Slide or Next Slide object can show All, Main or Translation
++  (Edit › Stage).
++- **Shows: Main and Translation:** on the Text tab, a text box can show only the slide's main
++  words or only its translation.
++
++Two things this fork once added are now done by the original, so they are not here any more:
++the media bin in rows you can pull up (his dev.31), and each screen showing only the boxes its
++theme has (his dev.32, which is how a lower third for NDI leaves out a translation).
++
++## A stream (NDI) screen with two Bibles and no song translation
++
++This uses his dev.32 way of doing it:
++
++1. Edit › Themes: make a theme for the stream. In its song templates, keep only the Main box.
++2. In its Bible template, keep a box for each Bible the stream shows, each with its reference
++   (give each box its job with Holds in the Text tab).
++3. Settings › Screens: open the NDI screen's card. Under Theme, pick the stream's theme. Set
++   Background to See-through.
++
++Songs then go out in the main language only, and Bible slides with both.
++
++## Build the Windows program
++
++Install Git (git-scm.com) and Rust (rustup.rs, with the Visual Studio C++ Build Tools it asks
++for), then restart the computer. In PowerShell:
++
++    git clone https://github.com/YOURUSERNAME/SoftPresenter
++    cd SoftPresenter
++    git checkout dev32-mine
++    cargo build --release --bin softpresenter
++
++The first build takes a while. The program is `target\release\softpresenter.exe`. It runs on
++its own; the first time a video plays it fetches FFmpeg by itself. The build needs the
++`assets` and `third_party` folders that come with the repository, so copy the whole folder, or
++clone again, rather than copying only some of it.
++
++## Share the fork on GitHub
++
++1. On github.com/esraell/SoftPresenter, click Fork, then Create fork.
++2. In PowerShell, in your SoftPresenter folder (use your own name, email and username):
++
++       git config --global user.name "Your Name"
++       git config --global user.email "you@example.com"
++       git remote add fork https://github.com/YOURUSERNAME/SoftPresenter.git
++       git push -u fork dev32-mine
++
++   A browser window may open to sign in to GitHub.
++3. To share the program, don't put the EXE in the code. On your fork's page, go to Releases ›
++   Draft a new release, type a tag such as `v0.9.0-dev.32-mine.1`, attach the EXE, and publish.
++4. If GitHub offers to turn on Actions for your fork, leave them off.
++
++## Updates
++
++SoftPresenter's Check for Updates button looks at the original project's releases, not this
++fork's, and installing an original build would replace these changes. To update another PC,
++build again and copy the new EXE over the old one. To bring in the original's newer changes:
++
++    git remote add upstream https://github.com/esraell/SoftPresenter.git
++    git fetch upstream
++    git merge upstream/master
++
++Changes to the same lines may need fixing by hand first.
++
++The GPL asks that people who get the program can also get its source. This fork on GitHub is
++that source.
+diff --git a/crates/sp-app/locales/de/editor.json b/crates/sp-app/locales/de/editor.json
+index ebf7908..51086e4 100644
+--- a/crates/sp-app/locales/de/editor.json
++++ b/crates/sp-app/locales/de/editor.json
+@@ -61,6 +61,15 @@
+   "editor.item.notes.all": "alle",
+   "editor.item.notes.top": "von oben",
+   "editor.item.now": "Der Text der Folie, die live ist, aus allen ihren Feldern.",
++  "editor.item.words": "Text",
++  "editor.item.words.all": "Alles",
++  "editor.item.words.main": "Haupttext",
++  "editor.item.words.translation": "Übersetzung",
++  "editor.item.words.all.hint": "Den Text aller Felder der Folie zeigen",
++  "editor.item.words.main.hint": "Nur den Text der Hauptsprache zeigen",
++  "editor.item.words.translation.hint": "Nur den Text der Übersetzung zeigen",
++  "editor.item.now.only": "Nur das gewählte Feld der Folie, die live ist.",
++  "editor.item.next.only": "Nur das gewählte Feld der Folie, die „Weiter“ zeigen würde.",
+   "editor.item.next": "Der Text der Folie, die „Weiter“ zeigen würde.",
+   "editor.item.next_label": "ALS NÄCHSTES, solange es eine nächste Folie gibt.",
+   "editor.item.song_title": "Der Titel des Lieds, das live ist.",
+diff --git a/crates/sp-app/locales/de/inspector.json b/crates/sp-app/locales/de/inspector.json
+index 61fcfc7..e7a4c65 100644
+--- a/crates/sp-app/locales/de/inspector.json
++++ b/crates/sp-app/locales/de/inspector.json
+@@ -17,6 +17,8 @@
+   "inspector.fit.fill": "Füllen",
+   "inspector.fit.stretch": "Strecken",
+   "inspector.link.clock": "Uhr",
++  "inspector.link.main": "Haupttext",
++  "inspector.link.translation": "Übersetzung",
+   "inspector.link.date": "Datum",
+   "inspector.link.timer_kind": "Timer",
+   "inspector.link.song_title": "Liedtitel",
+diff --git a/crates/sp-app/locales/de/media.json b/crates/sp-app/locales/de/media.json
+index 9a38708..cfb2b63 100644
+--- a/crates/sp-app/locales/de/media.json
++++ b/crates/sp-app/locales/de/media.json
+@@ -32,6 +32,8 @@
+   "media.follows": "Folgt dem Ordner {folder}",
+   "media.unfollow": "Dem Ordner nicht mehr folgen",
+   "media.follow": "Einem Ordner folgen…",
++  "media.picture_seconds": "Sekunden pro Bild",
++  "media.picture_seconds.hint": "Wie lange jedes Bild steht, wenn diese Medienliste abspielt, hier oder auf der Ebene Ankündigungen. Ein Video läuft bis zu seinem Ende.",
+   "media.follow.hint": "Bilder und Videos aus einem Ordner kommen in diese Medienliste, sobald sie dazukommen oder sich ändern",
+   "media.name": "Name",
+   "media.delete_playlist": "Medienliste löschen",
+diff --git a/crates/sp-app/locales/es/editor.json b/crates/sp-app/locales/es/editor.json
+index bb88494..cdbea81 100644
+--- a/crates/sp-app/locales/es/editor.json
++++ b/crates/sp-app/locales/es/editor.json
+@@ -62,6 +62,15 @@
+   "editor.item.notes.top": "desde arriba",
+   "editor.item.now": "La letra de la diapositiva en pantalla, la de todos sus cuadros.",
+   "editor.item.next": "La letra de la diapositiva que mostraría Siguiente.",
++  "editor.item.words": "Letra",
++  "editor.item.words.all": "Todo",
++  "editor.item.words.main": "Principal",
++  "editor.item.words.translation": "Traducción",
++  "editor.item.words.all.hint": "Mostrar la letra de todos los cuadros de la diapositiva",
++  "editor.item.words.main.hint": "Mostrar solo la letra del idioma principal",
++  "editor.item.words.translation.hint": "Mostrar solo la letra de la traducción",
++  "editor.item.now.only": "Solo el cuadro elegido de la diapositiva en pantalla.",
++  "editor.item.next.only": "Solo el cuadro elegido de la diapositiva que mostraría Siguiente.",
+   "editor.item.next_label": "SIGUIENTE, mientras haya una diapositiva siguiente.",
+   "editor.item.song_title": "El título de la canción en pantalla.",
+   "editor.item.group": "El grupo de la diapositiva en pantalla.",
+diff --git a/crates/sp-app/locales/es/inspector.json b/crates/sp-app/locales/es/inspector.json
+index 0a0a414..bb0b8c1 100644
+--- a/crates/sp-app/locales/es/inspector.json
++++ b/crates/sp-app/locales/es/inspector.json
+@@ -23,6 +23,8 @@
+   "inspector.link.group": "Grupo",
+   "inspector.link.slide_label": "Etiqueta de la diapositiva",
+   "inspector.link.next_slide": "Diapositiva siguiente",
++  "inspector.link.main": "Principal",
++  "inspector.link.translation": "Traducción",
+   "inspector.link.notes": "Notas de la diapositiva",
+   "inspector.link.stage_message": "Mensaje al escenario",
+   "inspector.link.copyright": "Derechos de autor",
+diff --git a/crates/sp-app/locales/es/media.json b/crates/sp-app/locales/es/media.json
+index 8c93373..db8c534 100644
+--- a/crates/sp-app/locales/es/media.json
++++ b/crates/sp-app/locales/es/media.json
+@@ -32,6 +32,8 @@
+   "media.follows": "Sigue {folder}",
+   "media.unfollow": "Dejar de seguir la carpeta",
+   "media.follow": "Seguir una carpeta…",
++  "media.picture_seconds": "Segundos por imagen",
++  "media.picture_seconds.hint": "Cuánto tiempo se queda cada imagen cuando se reproduce esta lista, aquí o en la capa de Anuncios. Un vídeo se reproduce hasta el final.",
+   "media.follow.hint": "Las imágenes y vídeos de una carpeta entran en esta lista a medida que llegan y cambian",
+   "media.name": "Nombre",
+   "media.delete_playlist": "Eliminar lista",
+diff --git a/crates/sp-app/locales/ru/editor.json b/crates/sp-app/locales/ru/editor.json
+index 402dfe1..a209e1f 100644
+--- a/crates/sp-app/locales/ru/editor.json
++++ b/crates/sp-app/locales/ru/editor.json
+@@ -62,6 +62,15 @@
+   "editor.item.notes.top": "сверху",
+   "editor.item.now": "Слова слайда на экране, из всех его блоков.",
+   "editor.item.next": "Слова слайда, который покажет «Далее».",
++  "editor.item.words": "Слова",
++  "editor.item.words.all": "Все",
++  "editor.item.words.main": "Основной",
++  "editor.item.words.translation": "Перевод",
++  "editor.item.words.all.hint": "Показать слова всех блоков слайда",
++  "editor.item.words.main.hint": "Показать только слова основного языка",
++  "editor.item.words.translation.hint": "Показать только слова перевода",
++  "editor.item.now.only": "Только выбранный блок слайда на экране.",
++  "editor.item.next.only": "Только выбранный блок слайда, который покажет «Далее».",
+   "editor.item.next_label": "ДАЛЕЕ, пока есть следующий слайд.",
+   "editor.item.song_title": "Название песни на экране.",
+   "editor.item.group": "Часть песни, к которой относится слайд на экране.",
+diff --git a/crates/sp-app/locales/ru/inspector.json b/crates/sp-app/locales/ru/inspector.json
+index ae97643..badeaec 100644
+--- a/crates/sp-app/locales/ru/inspector.json
++++ b/crates/sp-app/locales/ru/inspector.json
+@@ -23,6 +23,8 @@
+   "inspector.link.group": "Часть",
+   "inspector.link.slide_label": "Метка слайда",
+   "inspector.link.next_slide": "Следующий слайд",
++  "inspector.link.main": "Основной",
++  "inspector.link.translation": "Перевод",
+   "inspector.link.notes": "Заметки к слайду",
+   "inspector.link.stage_message": "Сообщение для сцены",
+   "inspector.link.copyright": "Авторские права",
+diff --git a/crates/sp-app/locales/ru/media.json b/crates/sp-app/locales/ru/media.json
+index 3d64592..afb0116 100644
+--- a/crates/sp-app/locales/ru/media.json
++++ b/crates/sp-app/locales/ru/media.json
+@@ -32,6 +32,8 @@
+   "media.follows": "Берётся из папки {folder}",
+   "media.unfollow": "Не брать из папки",
+   "media.follow": "Брать из папки…",
++  "media.picture_seconds": "Секунд на картинку",
++  "media.picture_seconds.hint": "Сколько каждая картинка остаётся на экране, когда играет этот список, здесь или на слое объявлений. Видео играет до конца.",
+   "media.follow.hint": "Картинки и видео из папки попадают в этот список, как только появляются или меняются",
+   "media.name": "Название",
+   "media.delete_playlist": "Удалить список",
+diff --git a/crates/sp-app/locales/uk/editor.json b/crates/sp-app/locales/uk/editor.json
+index cdf5292..4b02fae 100644
+--- a/crates/sp-app/locales/uk/editor.json
++++ b/crates/sp-app/locales/uk/editor.json
+@@ -62,6 +62,15 @@
+   "editor.item.notes.top": "згори",
+   "editor.item.now": "Слова слайда, що на екрані, з усіх його полів.",
+   "editor.item.next": "Слова слайда, який буде наступним.",
++  "editor.item.words": "Слова",
++  "editor.item.words.all": "Усе",
++  "editor.item.words.main": "Основний",
++  "editor.item.words.translation": "Переклад",
++  "editor.item.words.all.hint": "Показати слова всіх полів слайда",
++  "editor.item.words.main.hint": "Показати лише слова основної мови",
++  "editor.item.words.translation.hint": "Показати лише слова перекладу",
++  "editor.item.now.only": "Лише вибране поле слайда, що на екрані.",
++  "editor.item.next.only": "Лише вибране поле слайда, який покаже «Далі».",
+   "editor.item.next_label": "ДАЛІ, поки є наступний слайд.",
+   "editor.item.song_title": "Назва пісні, що на екрані.",
+   "editor.item.group": "Частина пісні, до якої належить слайд на екрані.",
+diff --git a/crates/sp-app/locales/uk/inspector.json b/crates/sp-app/locales/uk/inspector.json
+index ad15ffc..bb42c69 100644
+--- a/crates/sp-app/locales/uk/inspector.json
++++ b/crates/sp-app/locales/uk/inspector.json
+@@ -23,6 +23,8 @@
+   "inspector.link.group": "Частина",
+   "inspector.link.slide_label": "Мітка слайда",
+   "inspector.link.next_slide": "Наступний слайд",
++  "inspector.link.main": "Основний",
++  "inspector.link.translation": "Переклад",
+   "inspector.link.notes": "Нотатки слайда",
+   "inspector.link.stage_message": "Повідомлення для сцени",
+   "inspector.link.copyright": "Авторські права",
+diff --git a/crates/sp-app/locales/uk/media.json b/crates/sp-app/locales/uk/media.json
+index ab780a6..72a5437 100644
+--- a/crates/sp-app/locales/uk/media.json
++++ b/crates/sp-app/locales/uk/media.json
+@@ -46,6 +46,8 @@
+   "media.ffmpeg.windows": "Покладіть ffmpeg.exe у ту саму папку, де й програма.",
+   "media.fold": "Сховати смугу медіа",
+   "media.follow": "Стежити за папкою…",
++  "media.picture_seconds": "Секунд на картинку",
++  "media.picture_seconds.hint": "Скільки кожна картинка лишається на екрані, коли грає цей список, тут або на шарі оголошень. Відео грає до кінця.",
+   "media.follow.hint": "Зображення й відео з папки потрапляють у цей список, щойно зʼявляються чи змінюються",
+   "media.follows": "Стежить за папкою {folder}",
+   "media.follows_a_folder": "Стежить за папкою: що є в папці, те є й тут, за назвою",
+diff --git a/crates/sp-app/src/announcements.rs b/crates/sp-app/src/announcements.rs
+index 9c61149..78ac02f 100644
+--- a/crates/sp-app/src/announcements.rs
++++ b/crates/sp-app/src/announcements.rs
+@@ -599,13 +599,15 @@ impl crate::App {
+                     .and_then(|index| self.show.media().get(index))
+                     .is_some_and(|i| crate::media::is_video(&i.path));
+                 let ended = self.announcing.as_ref().and_then(|on| on.video.as_ref()).is_some_and(|v| v.ended());
++                // How long a picture stays up: the playlist's own time.
++                let picture_time = Duration::from_secs_f32(self.playlist_picture_seconds(id));
+                 // The item shown has gone from the playlist, or has had its time: the next one.
+                 let done = match index {
+                     Some(index) if items.contains(&index) => {
+                         if is_video {
+                             items.len() > 1 && ended
+                         } else {
+-                            items.len() > 1 && since.elapsed() >= Duration::from_secs_f32(SECONDS)
++                            items.len() > 1 && since.elapsed() >= picture_time
+                         }
+                     }
+                     _ => true,
+@@ -619,7 +621,7 @@ impl crate::App {
+                     return Some(Instant::now() + Duration::from_millis(50));
+                 }
+                 let video_due = self.tick_announcement_video();
+-                let picture_due = (!is_video && items.len() > 1).then(|| since + Duration::from_secs_f32(SECONDS));
++                let picture_due = (!is_video && items.len() > 1).then(|| since + picture_time);
+                 [video_due, picture_due].into_iter().flatten().min()
+             }
+         }
+diff --git a/crates/sp-app/src/inspector.rs b/crates/sp-app/src/inspector.rs
+index 6da98c7..c27a125 100644
+--- a/crates/sp-app/src/inspector.rs
++++ b/crates/sp-app/src/inspector.rs
+@@ -161,6 +161,8 @@ fn fit_name(fit: sp_model::ImageFit) -> &'static str {
+ pub fn link_name(link: sp_model::TextLink) -> &'static str {
+     use sp_model::TextLink;
+     match link {
++        TextLink::Main => t("inspector.link.main", "Main"),
++        TextLink::Translation => t("inspector.link.translation", "Translation"),
+         TextLink::Clock => t("inspector.link.clock", "Clock"),
+         TextLink::Date => t("inspector.link.date", "Date"),
+         TextLink::Timer { .. } => t("inspector.link.timer_kind", "Timer"),
+@@ -2714,6 +2716,13 @@ fn text_tab(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) {
+             if link.is_some() {
+                 spans.clear();
+             }
++            // Main and Translation also say which language the box is, so a theme draws it in
++            // that language's box.
++            match link {
++                Some(sp_model::TextLink::Main) => object.role = Some(sp_model::Role::primary()),
++                Some(sp_model::TextLink::Translation) => object.role = Some(sp_model::Role::translation()),
++                _ => {}
++            }
+             object.link = link;
+         }
+     }
+diff --git a/crates/sp-app/src/links.rs b/crates/sp-app/src/links.rs
+index ef0875d..1261bcd 100644
+--- a/crates/sp-app/src/links.rs
++++ b/crates/sp-app/src/links.rs
+@@ -19,10 +19,34 @@ pub struct Values<'a> {
+     pub copyright: Option<&'a str>,
+ }
+ 
++/// The words of a slide's main language or of its translation, each box's on its own lines.
++/// Linked boxes are left out, with one exception: a box linked to Main or Translation that has
++/// words of its own is those words (the slide's own main box, linked to Main, still shows its
++/// lyrics), while one that only says "[Main]" takes them from the others and never reads itself.
++fn words_of(slide: &Slide, which: sp_model::StageWords) -> String {
++    slide
++        .objects
++        .iter()
++        .filter(|object| match object.link {
++            None => true,
++            Some(link @ (TextLink::Main | TextLink::Translation)) => {
++                object.as_text().is_some_and(|text| text.trim() != placeholder(link, None))
++            }
++            Some(_) => false,
++        })
++        .filter(|object| which.includes(object.role.as_ref()))
++        .filter_map(|object| object.as_text())
++        .filter(|text| !text.trim().is_empty())
++        .collect::<Vec<_>>()
++        .join("\n")
++}
++
+ /// What a link shows now, on a slide.
+ pub fn value(link: TextLink, slide: &Slide, values: &Values) -> String {
+     let owned = |text: Option<&str>| text.unwrap_or("").to_owned();
+     match link {
++        TextLink::Main => words_of(slide, sp_model::StageWords::Main),
++        TextLink::Translation => words_of(slide, sp_model::StageWords::Translation),
+         TextLink::Clock => chrono::Local::now().format("%-I:%M").to_string(),
+         TextLink::Date => chrono::Local::now().format("%A, %-d %B %Y").to_string(),
+         TextLink::Timer { id } => values
+@@ -80,6 +104,34 @@ mod tests {
+     use super::*;
+     use sp_model::{Object, Role};
+ 
++    #[test]
++    fn linked_main_and_translation_show_only_those_words_and_never_themselves() {
++        let song = sp_model::parse_song_text("S", "One\n--\nОдин\n");
++        let mut slide = song.slide(0).unwrap().1.clone();
++        let mut main = Object::text(Role("copy-a".to_owned()), "[Main]");
++        main.link = Some(TextLink::Main);
++        let mut translation = Object::text(Role("copy-b".to_owned()), "[Translation]");
++        translation.link = Some(TextLink::Translation);
++        slide.objects.push(main);
++        slide.objects.push(translation);
++        let filled = fill(&slide, &Values::default());
++        let words: Vec<&str> = filled.objects.iter().filter_map(|object| object.as_text()).collect();
++        assert_eq!(words, ["One", "Один", "One", "Один"]);
++
++        // A slide's own main and translation boxes, linked to Main and Translation, keep
++        // their lyrics: the screen must not go blank.
++        let mut own = song.slide(0).unwrap().1.clone();
++        for object in &mut own.objects {
++            object.link = match object.role.as_ref() {
++                Some(role) if *role == Role::translation() => Some(TextLink::Translation),
++                _ => Some(TextLink::Main),
++            };
++        }
++        let filled = fill(&own, &Values::default());
++        let words: Vec<&str> = filled.objects.iter().filter_map(|object| object.as_text()).collect();
++        assert_eq!(words, ["One", "Один"]);
++    }
++
+     #[test]
+     fn linked_boxes_show_their_values_and_others_keep_their_words() {
+         let mut timer = Timer::new("Sermon".to_owned());
+diff --git a/crates/sp-app/src/main.rs b/crates/sp-app/src/main.rs
+index 3f0a1ba..fd82ba9 100644
+--- a/crates/sp-app/src/main.rs
++++ b/crates/sp-app/src/main.rs
+@@ -3668,6 +3668,15 @@ impl App {
+         }
+     }
+ 
++    /// How long a picture of a media playlist stays up when it plays: the playlist's own time,
++    /// 8 seconds unless it was set.
++    pub(crate) fn playlist_picture_seconds(&self, id: Uuid) -> f32 {
++        self.running
++            .as_ref()
++            .and_then(|running| running.home_state.media_playlists.iter().find(|playlist| playlist.id == id))
++            .map_or(PICTURE_SECONDS, media::Playlist::picture_time)
++    }
++
+     /// The media bin places of a media playlist's files, in its order (as its view shows them).
+     fn playlist_media(&self, id: Uuid) -> Vec<usize> {
+         let Some(running) = self.running.as_ref() else { return Vec::new() };
+@@ -3850,7 +3859,7 @@ impl App {
+             && self.show.media().get(cycle.shown).is_some_and(|item| media::is_video(&item.path))
+             && items > 1
+             && self.cycle_failed + 1 < items
+-            && (!now || cycle.since.elapsed() >= Duration::from_secs_f32(PICTURE_SECONDS))
++            && (!now || cycle.since.elapsed() >= Duration::from_secs_f32(self.playlist_picture_seconds(cycle.playlist)))
+     }
+ 
+     /// Whether a media playlist playing shows the media on screen (and so comes back to it each
+@@ -3900,7 +3909,7 @@ impl App {
+         }
+         let items = self.playlist_media(id);
+         let is_video = self.show.media().get(shown).is_some_and(|item| media::is_video(&item.path));
+-        let dwelt = since.elapsed() >= Duration::from_secs_f32(PICTURE_SECONDS);
++        let dwelt = since.elapsed() >= Duration::from_secs_f32(self.playlist_picture_seconds(id));
+         let (done, wont_play) = if is_video {
+             // One video on its own loops, so it never ends; with others, it plays to its end, or
+             // is gone on from when it never starts or can't play, once it has been up as long
+diff --git a/crates/sp-app/src/media.rs b/crates/sp-app/src/media.rs
+index d40564e..d3685a7 100644
+--- a/crates/sp-app/src/media.rs
++++ b/crates/sp-app/src/media.rs
+@@ -110,11 +110,38 @@ pub struct Playlist {
+     /// missing ones back into it, whatever it has been renamed.
+     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+     pub sample: bool,
++    /// How many seconds each picture stays up when the playlist plays, on the media layer or the
++    /// Announcements layer. A video plays to its end.
++    #[serde(default = "eight_seconds", skip_serializing_if = "is_eight_seconds")]
++    pub picture_seconds: u32,
++}
++
++/// How long a picture of a playing media playlist stays up, until the playlist is told otherwise.
++pub const PICTURE_SECONDS: u32 = 8;
++
++fn eight_seconds() -> u32 {
++    PICTURE_SECONDS
++}
++
++fn is_eight_seconds(seconds: &u32) -> bool {
++    *seconds == PICTURE_SECONDS
+ }
+ 
+ impl Playlist {
+     pub fn new(name: String) -> Playlist {
+-        Playlist { id: sp_model::Uuid::new_v4(), name, files: Vec::new(), folder: None, sample: false }
++        Playlist {
++            id: sp_model::Uuid::new_v4(),
++            name,
++            files: Vec::new(),
++            folder: None,
++            sample: false,
++            picture_seconds: PICTURE_SECONDS,
++        }
++    }
++
++    /// How long each of its pictures stays up when it plays, in seconds (at least one).
++    pub fn picture_time(&self) -> f32 {
++        self.picture_seconds.clamp(1, 3600) as f32
+     }
+ 
+     pub fn has(&self, path: &Path) -> bool {
+@@ -696,6 +723,24 @@ mod tests {
+ 
+     use super::*;
+ 
++    /// A playlist keeps its picture time in its file only when it is not the usual 8 seconds, a
++    /// file from before has none and reads as 8, and a time out of range is held to 1 to 3600.
++    #[test]
++    fn a_playlist_keeps_its_seconds_per_picture() {
++        let mut list = Playlist::new("Loop".to_owned());
++        assert_eq!(list.picture_seconds, 8);
++        assert!(!serde_json::to_string(&list).unwrap().contains("picture_seconds"), "the usual time is not written");
++        list.picture_seconds = 20;
++        let read: Playlist = serde_json::from_str(&serde_json::to_string(&list).unwrap()).unwrap();
++        assert_eq!(read.picture_seconds, 20);
++        let older = r#"{"id":"00000000-0000-0000-0000-000000000000","name":"Old","files":[]}"#;
++        assert_eq!(serde_json::from_str::<Playlist>(older).unwrap().picture_seconds, 8);
++        list.picture_seconds = 0;
++        assert_eq!(list.picture_time(), 1.0);
++        list.picture_seconds = 99_999;
++        assert_eq!(list.picture_time(), 3600.0);
++    }
++
+     /// A playlist goes on from a video that ended at once, and from one that won't play (never
+     /// gave a picture in time, or can't play) only once it has been up as long as a picture;
+     /// never from one still playing or still within its wait, and never from the only item,
+diff --git a/crates/sp-app/src/stage.rs b/crates/sp-app/src/stage.rs
+index 9eedf8b..cc9a19f 100644
+--- a/crates/sp-app/src/stage.rs
++++ b/crates/sp-app/src/stage.rs
+@@ -552,11 +552,13 @@ fn base_box() -> BoxStyle {
+     }
+ }
+ 
+-/// All the words on a slide, each box's on its own lines.
+-fn words(slide: &Slide) -> String {
++/// The words on a slide, each box's on its own lines: every box's, or only the main
++/// language's or the translation's, as an item says.
++fn words(slide: &Slide, which: sp_model::StageWords) -> String {
+     slide
+         .texts()
+         .into_iter()
++        .filter(|(role, _)| which.includes(role.as_ref()))
+         .map(|(_, text)| text)
+         .filter(|text| !text.trim().is_empty())
+         .collect::<Vec<_>>()
+@@ -621,7 +623,7 @@ fn item_value(
+             let value = timer.text(std::time::Instant::now(), crate::timers::seconds_into_day());
+             Some(format!("{}  {value}", timer.name))
+         }
+-        NOW => now.map(words),
++        NOW => now.map(|now| words(now, shows.words)),
+         NOTES => now
+             .and_then(|now| now.notes.as_deref())
+             .filter(|notes| !notes.trim().is_empty())
+@@ -629,7 +631,7 @@ fn item_value(
+         TITLE => about.title.clone(),
+         GROUP => about.group.clone().filter(|group| !group.trim().is_empty()),
+         NEXT_LABEL => next.map(|_| t("tools.stage.next_word", "NEXT").to_owned()),
+-        NEXT => next.map(words),
++        NEXT => next.map(|next| words(next, shows.words)),
+         MESSAGE => overlay.stage_message.clone().filter(|message| !message.trim().is_empty()),
+         _ => None,
+     }
+@@ -813,6 +815,33 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn an_item_can_show_only_the_main_words_or_only_the_translation() {
++        let song = sp_model::parse_song_text("S", "One\n--\nОдин\n\nTwo\n--\nДва\n");
++        let (now, next) = (song.slide(0).unwrap().1, song.slide(1).unwrap().1);
++        let none = About::default();
++        let mut layout = builtin_layouts()[0].clone();
++        let shown = |layout: &ThemeTemplate, role: &str| {
++            slide(Some(now), Some(next), &crate::output::Overlay::default(), &none, layout)
++                .objects
++                .iter()
++                .find(|o| o.role == Some(Role(role.to_owned())))
++                .and_then(|o| o.as_text())
++                .map(str::to_owned)
++        };
++        for (which, now_words, next_words) in [
++            (sp_model::StageWords::All, "One\nОдин", "Two\nДва"),
++            (sp_model::StageWords::Main, "One", "Two"),
++            (sp_model::StageWords::Translation, "Один", "Два"),
++        ] {
++            for object in layout.objects.iter_mut().filter(|o| matches!(item_of(o), Some(NOW | NEXT))) {
++                object.shows.words = which;
++            }
++            assert_eq!(shown(&layout, NOW).as_deref(), Some(now_words));
++            assert_eq!(shown(&layout, NEXT).as_deref(), Some(next_words));
++        }
++    }
++
+     #[test]
+     fn a_stage_screen_shows_the_time_the_words_now_and_the_next_words() {
+         let song = sp_model::parse_song_text("S", "One\n--\nОдин\n\nTwo\n");
+diff --git a/crates/sp-app/src/stage_editor.rs b/crates/sp-app/src/stage_editor.rs
+index 83b1d44..e208e05 100644
+--- a/crates/sp-app/src/stage_editor.rs
++++ b/crates/sp-app/src/stage_editor.rs
+@@ -519,10 +519,45 @@ pub fn item_settings(ui: &mut egui::Ui, object: &mut Object, timers: &[(sp_model
+                 ui.label(egui::RichText::new(said).size(11.5).color(TEXT_FAINT));
+             });
+         }
++        "now" | "next" => {
++            ui.horizontal(|ui| {
++                ui.label(egui::RichText::new(t("editor.item.words", "Words")).size(12.5).color(TEXT_DIM));
++                for (which, name, what) in [
++                    (
++                        sp_model::StageWords::All,
++                        t("editor.item.words.all", "All"),
++                        t("editor.item.words.all.hint", "Show the words of every box of the slide"),
++                    ),
++                    (
++                        sp_model::StageWords::Main,
++                        t("editor.item.words.main", "Main"),
++                        t("editor.item.words.main.hint", "Show only the main language's words"),
++                    ),
++                    (
++                        sp_model::StageWords::Translation,
++                        t("editor.item.words.translation", "Translation"),
++                        t("editor.item.words.translation.hint", "Show only the translation's words"),
++                    ),
++                ] {
++                    if ui.add(egui::Button::selectable(shows.words == which, name)).hint(what).clicked() {
++                        shows.words = which;
++                    }
++                }
++            });
++            let said = match (item, shows.words) {
++                ("now", sp_model::StageWords::All) => {
++                    t("editor.item.now", "The words of the slide on screen, every box's.")
++                }
++                ("next", sp_model::StageWords::All) => {
++                    t("editor.item.next", "The words of the slide that Next would show.")
++                }
++                ("now", _) => t("editor.item.now.only", "Only the chosen box of the slide on screen."),
++                _ => t("editor.item.next.only", "Only the chosen box of the slide that Next would show."),
++            };
++            ui.label(egui::RichText::new(said).size(11.5).color(TEXT_FAINT));
++        }
+         other => {
+             let said = match other {
+-                "now" => t("editor.item.now", "The words of the slide on screen, every box's."),
+-                "next" => t("editor.item.next", "The words of the slide that Next would show."),
+                 "next-label" => t("editor.item.next_label", "NEXT, while there is a next slide."),
+                 "song-title" => t("editor.item.song_title", "The title of the song on screen."),
+                 "group" => t("editor.item.group", "The group of the slide on screen."),
+diff --git a/crates/sp-app/src/studio.rs b/crates/sp-app/src/studio.rs
+index 15d5062..eef9730 100644
+--- a/crates/sp-app/src/studio.rs
++++ b/crates/sp-app/src/studio.rs
+@@ -7521,6 +7521,23 @@ fn media_playlist_menu(show: &Show, state: &mut HomeState, picker: &egui::Respon
+                     }
+                 }
+                 ui.separator();
++                // How long each picture stays up when the playlist plays, on the media layer or
++                // the Announcements layer.
++                ui.horizontal(|ui| {
++                    ui.label(egui::RichText::new(t("media.picture_seconds", "Seconds per picture")).color(TEXT_DIM));
++                    let seconds = ui
++                        .add(
++                            egui::DragValue::new(&mut state.media_playlists[at].picture_seconds)
++                                .range(1..=3600)
++                                .speed(0.2)
++                                .suffix(" s"),
++                        )
++                        .hint(t(
++                            "media.picture_seconds.hint",
++                            "How long each picture stays up when this playlist plays, here or on the Announcements layer. A video plays to its end.",
++                        ));
++                    state.media_playlists_changed |= seconds.changed();
++                });
+                 ui.horizontal(|ui| {
+                     ui.label(egui::RichText::new(t("media.name", "Name")).color(TEXT_DIM));
+                     let field = ui.add(
+diff --git a/crates/sp-model/src/lib.rs b/crates/sp-model/src/lib.rs
+index 7674f22..95d15ae 100644
+--- a/crates/sp-model/src/lib.rs
++++ b/crates/sp-model/src/lib.rs
+@@ -73,7 +73,8 @@ pub use tidy::{
+ pub use transition::{Direction, Transition, TransitionKind};
+ pub use types::{
+     Arrangement, CatalogOrigin, Copyright, Group, ImageFit, MOST_TIMES, MediaItem, NdiQuality, Object, ObjectKind,
+-    Pass, Presentation, Rgba, Role, Run, Shape, Slide, StageShows, StrokeLook, Sung, ndi_computer, ndi_short_name,
++    Pass, Presentation, Rgba, Role, Run, Shape, Slide, StageShows, StageWords, StrokeLook, Sung, ndi_computer,
++    ndi_short_name,
+ };
+ pub use uuid::Uuid;
+ 
+diff --git a/crates/sp-model/src/link.rs b/crates/sp-model/src/link.rs
+index 0cf8f4a..2bfd0e0 100644
+--- a/crates/sp-model/src/link.rs
++++ b/crates/sp-model/src/link.rs
+@@ -7,6 +7,10 @@ use uuid::Uuid;
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(tag = "to", rename_all = "snake_case")]
+ pub enum TextLink {
++    /// The words of the slide's main language: every box that is not the translation's.
++    Main,
++    /// The words of the slide's translation.
++    Translation,
+     /// The time of day.
+     Clock,
+     /// Today's date.
+@@ -31,7 +35,9 @@ pub enum TextLink {
+ 
+ impl TextLink {
+     /// The links that need nothing more to choose, in menu order. A timer is chosen by name.
+-    pub const SIMPLE: [TextLink; 9] = [
++    pub const SIMPLE: [TextLink; 11] = [
++        TextLink::Main,
++        TextLink::Translation,
+         TextLink::Clock,
+         TextLink::Date,
+         TextLink::SongTitle,
+@@ -45,6 +51,8 @@ impl TextLink {
+ 
+     pub fn name(self) -> &'static str {
+         match self {
++            TextLink::Main => "Main",
++            TextLink::Translation => "Translation",
+             TextLink::Clock => "Clock",
+             TextLink::Date => "Date",
+             TextLink::Timer { .. } => "Timer",
+diff --git a/crates/sp-model/src/types.rs b/crates/sp-model/src/types.rs
+index 21c9a00..5df3b92 100644
+--- a/crates/sp-model/src/types.rs
++++ b/crates/sp-model/src/types.rs
+@@ -217,6 +217,43 @@ pub struct StageShows {
+     /// How many lines of the slide's notes show, from the top; 0 shows them all.
+     #[serde(default, skip_serializing_if = "is_zero_lines")]
+     pub lines: u8,
++    /// Which of the slide's text boxes a Current Slide or Next Slide item shows: all of them,
++    /// or only the main words or only the translation.
++    #[serde(default, skip_serializing_if = "StageWords::is_all")]
++    pub words: StageWords,
++}
++
++/// Which text boxes of a slide a stage item shows.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum StageWords {
++    /// Every box's words, each on its own lines.
++    #[default]
++    All,
++    /// Only the main language's box.
++    Main,
++    /// Only the translation's box.
++    Translation,
++}
++
++impl StageWords {
++    pub fn is_all(&self) -> bool {
++        *self == StageWords::All
++    }
++
++    /// True when a text box with this role is shown.
++    pub fn includes(self, role: Option<&Role>) -> bool {
++        match self {
++            StageWords::All => true,
++            StageWords::Main => !is_translation(role),
++            StageWords::Translation => is_translation(role),
++        }
++    }
++}
++
++/// True for the translation's words and the line that says where they are from.
++fn is_translation(role: Option<&Role>) -> bool {
++    role.is_some_and(|role| *role == Role::translation() || *role == Role::translation_reference())
+ }
+ 
+ impl StageShows {

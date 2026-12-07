@@ -1,0 +1,175 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 2de5e1f..3c9b59a 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -9,7 +9,7 @@ Which words a screen or a stage item shows, how long each picture of a media pla
+ 
+ ### New
+ 
+-- **Switch pictures off in a media playlist.** A media playlist in the slide area has a Play button and a chevron on its bar. The chevron opens it to a tile for every picture and video in it, each with a tick; a click on a tile switches it off or on, and the loop, on the media layer or the Announcements layer, goes round without what is off and goes on from where it was. A switched-off picture stays in the playlist, faint with a cross, to be switched on again, and the playlist's tile says how many play and how many are off. The playlist keeps what is off when SoftPresenter is closed; opening it is not kept.
++- **Switch pictures off in a media playlist.** A media playlist in the slide area has a Play button and a chevron on its bar. The chevron, or a double-click on its tile, opens it to a tile for every picture and video in it, each with a tick; a click on a tile switches it off or on, and the loop, on the media layer or the Announcements layer, goes round without what is off and goes on from where it was. A switched-off picture stays in the playlist, faint with a cross, to be switched on again, and the playlist's tile says how many play and how many are off. A click on its tile still plays it, a moment after the click, so that a double-click opens it without playing it first. The playlist keeps what is off when SoftPresenter is closed; opening it is not kept.
+ - **Clear a timer after zero.** A countdown that stops at zero, with Runs over left off, has Clear after zero in its settings, with a number of seconds, 10 to begin with. Once it has been at zero that long, it is put back to its start and the message showing it comes off the screens, which also takes it off a stage screen that shows whichever timer is running. It is off until you tick it, a timer that runs over never clears itself, and a count up has no zero to clear at.
+ - **Choose what words a screen shows.** Settings › Screens › Look has a Words row with a Song translation tick and a Bible row with Bible 1 and Bible 2 ticks, so a lower third for a stream can leave out the translation of songs and still show both Bibles with their references, or only the first, whatever its theme has boxes for. Bible 1 is the Main box and its reference, Bible 2 the Translation box and its reference; a third or fourth Bible on the Bible page is not controlled by these ticks. Everything is ticked for every screen to begin with, so nothing changes until you untick one.
+ - **Seconds per picture.** A media playlist's menu, beside MEDIA, has Seconds per picture, from 1 to 3600, and 8 unless set. It is how long each picture of that playlist stays up when it plays on the media layer or on the Announcements layer; a video plays to its end, and one that can't play is passed over after the same time.
+diff --git a/crates/sp-app/locales/de/slides.json b/crates/sp-app/locales/de/slides.json
+index 4bdd215..680eab4 100644
+--- a/crates/sp-app/locales/de/slides.json
++++ b/crates/sp-app/locales/de/slides.json
+@@ -9,6 +9,7 @@
+   "slides.playlist.gone": "Gelöscht",
+   "slides.playlist.empty": "Noch leer",
+   "slides.playlist.off": "Aus",
++  "slides.playlist.tile_hint": "Klicken, um die Bilder und Videos nacheinander in Schleife abzuspielen; doppelklicken, um die Liste zu öffnen",
+   "slides.playlist.all_off": "Alle ausgeschaltet",
+   "slides.playlist.click_off": "{n} spielen, {off} aus · zum Abspielen klicken",
+   "slides.playlist.switch_on": "Einschalten: Die Schleife spielt es wieder",
+diff --git a/crates/sp-app/locales/es/slides.json b/crates/sp-app/locales/es/slides.json
+index a08699a..bac5b19 100644
+--- a/crates/sp-app/locales/es/slides.json
++++ b/crates/sp-app/locales/es/slides.json
+@@ -7,6 +7,7 @@
+   "slides.playlist.gone": "Ya no existe",
+   "slides.playlist.empty": "Aún no tiene nada",
+   "slides.playlist.off": "Desactivada",
++  "slides.playlist.tile_hint": "Clic para reproducir sus imágenes y vídeos por turno, en bucle; doble clic para abrirla",
+   "slides.playlist.all_off": "Todo desactivado",
+   "slides.playlist.click_off": "{n} se reproducen, {off} desactivadas · clic para reproducirlas en bucle",
+   "slides.playlist.switch_on": "Activarla: el bucle vuelve a reproducirla",
+diff --git a/crates/sp-app/locales/ru/slides.json b/crates/sp-app/locales/ru/slides.json
+index 942afc1..b61c93d 100644
+--- a/crates/sp-app/locales/ru/slides.json
++++ b/crates/sp-app/locales/ru/slides.json
+@@ -7,6 +7,7 @@
+   "slides.playlist.gone": "Удалён",
+   "slides.playlist.empty": "Пока пусто",
+   "slides.playlist.off": "Выключено",
++  "slides.playlist.tile_hint": "Нажмите, чтобы показывать картинки и видео по очереди, по кругу; двойной щелчок открывает список",
+   "slides.playlist.all_off": "Всё выключено",
+   "slides.playlist.click_off": "{n} играют, {off} выключено · нажмите, чтобы запустить по кругу",
+   "slides.playlist.switch_on": "Включить: цикл снова будет показывать это",
+diff --git a/crates/sp-app/locales/uk/slides.json b/crates/sp-app/locales/uk/slides.json
+index 6bbc495..799aaf0 100644
+--- a/crates/sp-app/locales/uk/slides.json
++++ b/crates/sp-app/locales/uk/slides.json
+@@ -135,6 +135,7 @@
+   ],
+   "slides.playlist.empty": "Тут ще нічого немає",
+   "slides.playlist.off": "Вимкнено",
++  "slides.playlist.tile_hint": "Натисніть, щоб показувати картинки й відео по черзі, по колу; подвійне натискання відкриває список",
+   "slides.playlist.all_off": "Усе вимкнено",
+   "slides.playlist.click_off": "{n} грають, {off} вимкнено · натисніть, щоб запустити по колу",
+   "slides.playlist.switch_on": "Увімкнути: цикл знову показуватиме це",
+diff --git a/crates/sp-app/src/home.rs b/crates/sp-app/src/home.rs
+index 656b728..6719802 100644
+--- a/crates/sp-app/src/home.rs
++++ b/crates/sp-app/src/home.rs
+@@ -687,6 +687,10 @@ pub struct HomeState {
+     /// The media playlists opened in the slide area, to see every picture and switch each off or
+     /// on. Not kept between runs.
+     pub open_playlists: Vec<sp_model::Uuid>,
++    /// A click on a media playlist's tile that plays it once the moment for a second click has
++    /// passed: the playlist, its item in the service, and when it was clicked. A second click
++    /// makes it a double-click, which opens the playlist instead and plays nothing.
++    pub loop_click: Option<(sp_model::Uuid, usize, f64)>,
+     /// How large the Edit view shows the slide: 0 fits it to the window, otherwise how many
+     /// screen pixels each of the slide's pixels takes. How far it has been moved when it is
+     /// larger than the window, and whether the grid shows.
+@@ -2313,6 +2317,7 @@ impl Default for HomeState {
+             message_selected: None,
+             media_hidden: false,
+             open_playlists: Vec::new(),
++            loop_click: None,
+             edit_zoom: 0.0,
+             edit_pan: egui::Vec2::ZERO,
+             edit_grid: false,
+diff --git a/crates/sp-app/src/home/slides.rs b/crates/sp-app/src/home/slides.rs
+index 6b332bd..8e1cc5c 100644
+--- a/crates/sp-app/src/home/slides.rs
++++ b/crates/sp-app/src/home/slides.rs
+@@ -911,6 +911,17 @@ impl Sheet {
+     }
+ }
+ 
++/// Opens a media playlist in the slide area, or closes it again (the chevron on its bar, and a
++/// double-click on its tile).
++fn toggle_open_playlist(state: &mut HomeState, playlist: Uuid) {
++    match state.open_playlists.iter().position(|open| *open == playlist) {
++        Some(at) => {
++            state.open_playlists.remove(at);
++        }
++        None => state.open_playlists.push(playlist),
++    }
++}
++
+ /// How tall the strip asking about a song changed outside SoftPresenter is, under its title bar
+ /// (none while nothing is asked about it), for slides laid out `width` wide.
+ fn ask_height(ui: &egui::Ui, state: &HomeState, slides: &SlideDeck, width: f32) -> f32 {
+@@ -973,6 +984,21 @@ pub fn slide_scroll(
+     commands: &mut Vec<Command>,
+ ) {
+     let view = state.slide_view;
++    // A click on a media playlist's tile plays it once the moment for a second click has passed
++    // (a second click opens it instead); one left from a long time ago is forgotten.
++    if let Some((playlist, item, at)) = state.loop_click {
++        let now = ui.ctx().input(|input| input.time);
++        let wait = ui.ctx().options(|options| options.input_options.max_double_click_delay);
++        if now - at > 2.0 {
++            state.loop_click = None;
++        } else if now - at >= wait {
++            state.loop_click = None;
++            state.services.chosen = Some(item);
++            crate::studio::play_media_playlist(state, playlist);
++        } else {
++            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait - (now - at)));
++        }
++    }
+     state.rows.begin();
+     if state.passages.waiting {
+         ui.ctx().request_repaint();
+@@ -1290,17 +1316,21 @@ pub fn slide_scroll(
+                     let pictures: Vec<Option<TextureId>> =
+                         shown.iter().map(|at| thumb(ThumbOf::Media(*at)).map(|(texture, _)| texture)).collect();
+                     let response = item_tile(ui, &sheet, tile, ("playlist tile", *item), &pictures, &words, live, None);
+-                    if !*gone
+-                        && *count > 0
+-                        && response
+-                            .hint(t(
+-                                "slides.playlist.hint",
+-                                "Play its pictures (8 seconds each) and videos in turn, round and round",
+-                            ))
+-                            .clicked()
+-                    {
+-                        state.services.chosen = Some(*item);
+-                        crate::studio::play_media_playlist(state, *id);
++                    if !*gone {
++                        let response = response.hint(t(
++                            "slides.playlist.tile_hint",
++                            "Click to play its pictures and videos in turn, round and round; double-click to open it",
++                        ));
++                        if response.double_clicked() {
++                            // As the chevron on its bar: open it. The first click plays nothing.
++                            state.loop_click = None;
++                            state.services.chosen = Some(*item);
++                            toggle_open_playlist(state, *id);
++                        } else if response.clicked() && *count > 0 {
++                            // Plays once the moment for a second click has passed.
++                            state.loop_click = Some((*id, *item, ui.ctx().input(|input| input.time)));
++                            ui.ctx().request_repaint();
++                        }
+                     }
+                 }
+                 Deck::Placeholder { item, .. } => {
+@@ -2335,12 +2365,7 @@ fn item_bar(
+             )
+         };
+         if icon_button(ui, place(), id.with("open loop"), chevron, strength, *is_open).hint(hint).clicked() {
+-            match state.open_playlists.iter().position(|open| open == playlist) {
+-                Some(at) => {
+-                    state.open_playlists.remove(at);
+-                }
+-                None => state.open_playlists.push(*playlist),
+-            }
++            toggle_open_playlist(state, *playlist);
+         }
+     }
+     // What the "more" button and a right-click on the bar open: a playlist item's one menu, as

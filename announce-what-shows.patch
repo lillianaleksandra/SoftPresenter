@@ -1,0 +1,192 @@
+diff --git a/crates/sp-app/locales/de/right.json b/crates/sp-app/locales/de/right.json
+--- a/crates/sp-app/locales/de/right.json	2026-12-05 17:39:47.145275781 +0000
++++ b/crates/sp-app/locales/de/right.json	2026-12-05 17:40:14.151138188 +0000
+@@ -17,6 +17,9 @@
+   "right.layer.announce.short": "Ankünd.",
+   "right.layer.announce.clear": "Ankündigungen ausblenden: sie von den Bildschirmen nehmen",
+   "right.layer.idle": "Nichts aktiv",
++  "right.preview.announce.hint": "Das, was gerade angezeigt wird, auf die Ankündigungsebene legen",
++  "right.preview.announce.idle": "Es wird nichts angezeigt, was angekündigt werden könnte",
++  "right.preview.announce.only": "Nur eine Folie oder ein Bild oder Video kann auf die Ankündigungsebene.",
+   "right.preview.audience": "Saal",
+   "right.preview.audience.hint": "Anzeigen, was die Bildschirme im Saal zeigen",
+   "right.preview.stage": "Bühne",
+diff --git a/crates/sp-app/locales/es/right.json b/crates/sp-app/locales/es/right.json
+--- a/crates/sp-app/locales/es/right.json	2026-12-05 17:39:47.145622753 +0000
++++ b/crates/sp-app/locales/es/right.json	2026-12-05 17:40:14.151400766 +0000
+@@ -17,6 +17,9 @@
+   "right.layer.announce": "Anuncios",
+   "right.layer.announce.clear": "Quitar los anuncios: sacarlos de las pantallas",
+   "right.layer.idle": "No se muestra nada",
++  "right.preview.announce.hint": "Poner lo que se muestra en la capa de anuncios",
++  "right.preview.announce.idle": "No se muestra nada que anunciar",
++  "right.preview.announce.only": "Solo una diapositiva, una imagen o un video puede ir a la capa de anuncios.",
+   "right.preview.audience": "Público",
+   "right.preview.audience.hint": "Ver lo que muestran las pantallas del público",
+   "right.preview.stage": "Escenario",
+diff --git a/crates/sp-app/locales/ru/right.json b/crates/sp-app/locales/ru/right.json
+--- a/crates/sp-app/locales/ru/right.json	2026-12-05 17:39:47.146267889 +0000
++++ b/crates/sp-app/locales/ru/right.json	2026-12-05 17:40:14.151619513 +0000
+@@ -19,6 +19,9 @@
+   "right.layer.announce.short": "Объявл.",
+   "right.layer.announce.clear": "Убрать объявления с экранов",
+   "right.layer.idle": "Ничего не показано",
++  "right.preview.announce.hint": "Показать то, что на экране, на слое объявлений",
++  "right.preview.announce.idle": "Нечего показывать на слое объявлений",
++  "right.preview.announce.only": "На слой объявлений можно поместить только слайд, картинку или видео.",
+   "right.preview.audience": "Зал",
+   "right.preview.audience.hint": "Показать то, что на экранах для зала",
+   "right.preview.stage": "Сцена",
+diff --git a/crates/sp-app/locales/uk/right.json b/crates/sp-app/locales/uk/right.json
+--- a/crates/sp-app/locales/uk/right.json	2026-12-05 17:39:47.146629075 +0000
++++ b/crates/sp-app/locales/uk/right.json	2026-12-05 17:40:14.151823319 +0000
+@@ -19,6 +19,9 @@
+   "right.layer.announce.short": "Оголош.",
+   "right.layer.announce.clear": "Прибрати оголошення: зняти їх з екранів",
+   "right.layer.idle": "Нічого не показується",
++  "right.preview.announce.hint": "Показати те, що на екрані, в шарі оголошень",
++  "right.preview.announce.idle": "Немає чого показувати в шарі оголошень",
++  "right.preview.announce.only": "У шар оголошень можна помістити лише слайд, зображення або відео.",
+   "right.preview.audience": "Зал",
+   "right.preview.audience.hint": "Бачити те, що показують екрани для залу",
+   "right.preview.stage": "Сцена",
+diff --git a/crates/sp-app/src/announcements.rs b/crates/sp-app/src/announcements.rs
+--- a/crates/sp-app/src/announcements.rs	2026-12-05 17:39:47.146782276 +0000
++++ b/crates/sp-app/src/announcements.rs	2026-12-05 17:40:34.108878244 +0000
+@@ -57,6 +57,10 @@
+     pub video: Option<sp_video::Player>,
+     /// False once a slide has gone on screen (see the module's notes).
+     pub on_slide_screens: bool,
++    /// A song's slide handed over from the slide layer (the light beside the preview's
++    /// Audience and Stage keys): it stays up as it is, and the song's other slides don't
++    /// follow it round.
++    pub held: bool,
+ }
+ 
+ /// The picture or video the layer shows, as the window shows it.
+@@ -220,6 +224,7 @@
+     pub(crate) fn handle_announcement(&mut self) {
+         let Some(state) = self.running.as_mut().map(|r| &mut r.home_state) else { return };
+         let (asked, clicked) = (state.announcement_request.take(), state.announcement_click.take());
++        let what_shows = std::mem::take(&mut state.announce_live_request);
+         match asked {
+             Some(Some(what)) => self.start_announcement(what),
+             Some(None) => self.apply(vec![sp_engine::Command::Clear(sp_engine::Layer::Announcements)]),
+@@ -228,6 +233,38 @@
+         if let Some((what, from)) = clicked {
+             self.announce_clicked(what, from);
+         }
++        if what_shows {
++            self.announce_what_shows();
++        }
++    }
++
++    /// Puts what is on screen on the Announcements layer (the light beside the preview's
++    /// Audience and Stage keys): the slide that is live, held as it is, else the picture or
++    /// video on the media layer. What it was taken from stays where it is, so a layer cleared
++    /// afterwards (the media, say) leaves the rest on the Announcements layer. Both a slide and
++    /// a picture on screen: the slide goes, since the layer holds one thing, and the picture
++    /// is still on the media layer.
++    pub(crate) fn announce_what_shows(&mut self) {
++        if let Some(at) = self.show.live() {
++            self.announcing = None;
++            self.show_announcement_slide(at.presentation, at.slide);
++            if let Some(on) = self.announcing.as_mut() {
++                on.held = true;
++            }
++            return;
++        }
++        if let Some(item) = self.show.live_media().and_then(|index| self.show.media().get(index)) {
++            let id = item.id;
++            self.start_announcement(Announce::Media(id));
++            return;
++        }
++        if let Some(running) = self.running.as_mut() {
++            running.home_state.notices.refuse(t(
++                "right.preview.announce.only",
++                "Only a slide, a picture or a video can go on the Announcements layer.",
++            ));
++            running.home_window.request_redraw();
++        }
+     }
+ 
+     /// Plays on the layer what a click on a picture, video or media playlist that belongs to the
+@@ -326,6 +363,7 @@
+             shown,
+             video: None,
+             on_slide_screens,
++            held: false,
+         });
+         self.refresh_preview(false);
+     }
+@@ -382,7 +420,7 @@
+         }
+         self.send_announcement(what, &shown, title);
+         self.announcing =
+-            Some(Announcing { what, at, item: Some(item.id), since: Instant::now(), shown, video, on_slide_screens });
++            Some(Announcing { what, at, item: Some(item.id), since: Instant::now(), shown, video, on_slide_screens, held: false });
+         self.refresh_preview(false);
+         self.read_ahead_on_layer();
+     }
+@@ -511,6 +549,7 @@
+     pub(crate) fn tick_announcements(&mut self) -> Option<Instant> {
+         let (what, at, item, since) = self.announcing.as_ref().map(|on| (on.what, on.at, on.item, on.since))?;
+         match what {
++            Announce::Song(_) if self.announcing.as_ref().is_some_and(|on| on.held) => None,
+             Announce::Song(song) => {
+                 let seconds = self
+                     .show
+diff --git a/crates/sp-app/src/home.rs b/crates/sp-app/src/home.rs
+--- a/crates/sp-app/src/home.rs	2026-12-05 17:39:47.147829823 +0000
++++ b/crates/sp-app/src/home.rs	2026-12-05 17:39:47.212300459 +0000
+@@ -307,6 +307,9 @@
+     /// plays there, with its name.
+     pub announcement_request: Option<Option<crate::announcements::Announce>>,
+     pub announcement_live: Option<(crate::announcements::Announce, String)>,
++    /// The on-screen light beside the preview's Audience/Stage switch was clicked: whatever is
++    /// on screen goes on the Announcements layer (see `App::announce_what_shows`).
++    pub announce_live_request: bool,
+     /// What last played on the Announcements layer this run, kept after it stops, so that a
+     /// click on it plays it there again (see `announcements::for_media`).
+     pub announced_last: Option<crate::announcements::Announce>,
+@@ -2058,6 +2061,7 @@
+             song_transition_request: None,
+             announcement_request: None,
+             announcement_live: None,
++            announce_live_request: false,
+             announced_last: None,
+             announcement_click: None,
+             announcement_media: None,
+diff --git a/crates/sp-app/src/studio.rs b/crates/sp-app/src/studio.rs
+--- a/crates/sp-app/src/studio.rs	2026-12-05 17:39:47.152352481 +0000
++++ b/crates/sp-app/src/studio.rs	2026-12-05 17:39:47.214038097 +0000
+@@ -5648,12 +5648,28 @@
+     // The head.
+     let head = block.min.y + 24.0;
+     let light = pos2(inner.min.x + 6.5, head);
++    // The light is also a key: it puts whatever is on screen on the Announcements layer (the
++    // slide when one shows, else the picture or video), where it stays when the layers it
++    // came from are cleared. It acts only while something shows.
++    let light_key = ui.interact(
++        Rect::from_center_size(light, vec2(24.0, 24.0)),
++        ui.scope_id().with("announce what shows"),
++        Sense::click(),
++    );
+     if on_screen {
+-        ui.painter().circle_filled(light, 6.5, TALLY.gamma_multiply(0.3));
++        let grown = if light_key.hovered() { 8.0 } else { 6.5 };
++        ui.painter().circle_filled(light, grown, TALLY.gamma_multiply(0.3));
+         ui.painter().circle_filled(light, 3.5, TALLY);
+     } else {
+         ui.painter().circle_filled(light, 3.5, Color32::from_rgb(0x3a, 0x3a, 0x3a));
+     }
++    let light_hint = light_key.hint_or_greyed(
++        t("right.preview.announce.hint", "Put what is on screen on the Announcements layer"),
++        (!on_screen).then_some(t("right.preview.announce.idle", "Nothing is showing to announce")),
++    );
++    if on_screen && light_hint.clicked() {
++        state.announce_live_request = true;
++    }
+     let (switch, picked) = pill_switch(
+         ui,
+         "preview of",

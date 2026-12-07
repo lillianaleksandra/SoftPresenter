@@ -1,0 +1,57 @@
+diff --git a/crates/sp-app/src/inspector.rs b/crates/sp-app/src/inspector.rs
+index c27a1252..7d9a24de 100644
+--- a/crates/sp-app/src/inspector.rs
++++ b/crates/sp-app/src/inspector.rs
+@@ -2594,7 +2594,8 @@ fn text_tab(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) {
+                 // What a word cannot have (alignment, shadow) goes to the box.
+                 let mut whole = wanted.clone();
+                 for_each_span_setting(&mut whole, &box_look);
+-                *style = TextStyle::between(&base, &whole);
++                let next = box_settings(style, &base, &whole, &shown);
++                *style = next;
+                 // The words stay selected: the field takes the keyboard back.
+                 inspector.refocus_typing = true;
+             }
+@@ -2604,7 +2605,8 @@ fn text_tab(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) {
+                 let mut whole = wanted.clone();
+                 for_each_span_setting(&mut whole, &box_look);
+                 crate::editor::apply_to_whole_box(spans, length, &shown, &wanted, &mut whole);
+-                *style = TextStyle::between(&base, &whole);
++                let next = box_settings(style, &base, &whole, &shown);
++                *style = next;
+             }
+         }
+         // A switch or a choice is a step of its own; dragging a size or a colour is one run.
+@@ -2630,7 +2632,8 @@ fn text_tab(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) {
+             None => {
+                 let mut whole = box_look.clone();
+                 whole.size = stepped(box_look.size);
+-                *style = TextStyle::between(&base, &whole);
++                let next = box_settings(style, &base, &whole, &box_look);
++                *style = next;
+                 for span in spans.iter_mut() {
+                     if let Some(size) = span.style.size {
+                         span.style.size = Some(stepped(size));
+@@ -2825,6 +2828,22 @@ fn text_tab(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) {
+     });
+ }
+ 
++/// The box's own settings that make `whole` out of the theme's `base`: only what differs from the
++/// theme is kept, except Align and Up/Down. Those stay the box's own once they are chosen, and
++/// after, even where they match this theme: otherwise a choice that happened to be the theme's was
++/// not kept, and the box then followed whichever theme or version drew it, so it seemed not to
++/// take. `shown` is the look before the change.
++fn box_settings(was: &TextStyle, base: &BoxStyle, whole: &BoxStyle, shown: &BoxStyle) -> TextStyle {
++    let mut now = TextStyle::between(base, whole);
++    if whole.valign != shown.valign || was.valign.is_some() {
++        now.valign = Some(whole.valign);
++    }
++    if whole.align != shown.align || was.align.is_some() {
++        now.align = Some(whole.align);
++    }
++    now
++}
++
+ /// Puts the box's own value back in each setting a word can have.
+ fn for_each_span_setting(look: &mut BoxStyle, box_look: &BoxStyle) {
+     look.font_family.clone_from(&box_look.font_family);
