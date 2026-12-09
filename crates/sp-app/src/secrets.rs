@@ -26,10 +26,41 @@ use crate::i18n::{t, tf};
 /// every system's store.
 const LONGEST: usize = 32 * 1024;
 
-/// What is kept under `service` and `account`, or `None` when nothing is. The error is a
-/// sentence.
-pub fn get(service: &str, account: &str) -> Result<Option<String>, String> {
-    Store::for_app().get(service, account)
+/// What is kept under `service` and `account`, or `None` when nothing is, saying why it couldn't
+/// be read in a way the caller can tell apart: whether there is no store here at all, the person
+/// turned the system's question down (the Keychain's Deny), so a caller doesn't ask again by
+/// itself, or the store didn't give it.
+pub fn read(service: &str, account: &str) -> Result<Option<String>, Unread> {
+    Store::for_app().read(service, account)
+}
+
+/// Why what is kept couldn't be read. Each holds a sentence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unread {
+    /// There is no store to ask in this session (Linux without `secret-tool` or a running
+    /// Secret Service).
+    #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+    NoStore(String),
+    /// The person turned the system's question down: on a Mac, Deny or Cancel when macOS asked
+    /// whether SoftPresenter may use the item. Only a Mac tells this apart from [`Unread::Failed`].
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Denied(String),
+    /// The store didn't give it: the keyring stayed locked, the store failed, or it is damaged.
+    Failed(String),
+}
+
+impl Unread {
+    /// Why, in words.
+    pub fn words(self) -> String {
+        match self {
+            Unread::NoStore(words) | Unread::Denied(words) | Unread::Failed(words) => words,
+        }
+    }
+
+    /// Whether the person turned the system's question down ([`Unread::Denied`]).
+    pub fn denied(&self) -> bool {
+        matches!(self, Unread::Denied(_))
+    }
 }
 
 /// Keeps `secret` under `service` and `account`, in place of what was there. The error is a
@@ -64,10 +95,16 @@ impl Store {
 
     /// What is kept under `service` and `account`, or `None` when nothing is.
     pub fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
-        named(service, account)?;
+        self.read(service, account).map_err(Unread::words)
+    }
+
+    /// What is kept under `service` and `account`, as `get` says, with why it couldn't be read
+    /// told apart ([`Unread`]).
+    pub fn read(&self, service: &str, account: &str) -> Result<Option<String>, Unread> {
+        named(service, account).map_err(Unread::Failed)?;
         match self {
-            Store::System => system::get(service, account),
-            Store::TestCopy(folder) => test_copy::get(folder, service, account),
+            Store::System => system::read(service, account),
+            Store::TestCopy(folder) => test_copy::get(folder, service, account).map_err(Unread::Failed),
         }
     }
 
@@ -206,16 +243,22 @@ mod system {
 
     /// The Keychain's answer when there is no such item (`errSecItemNotFound`).
     const NOT_FOUND: i32 = -25300;
+    /// Its answers when the person turned its question down: Cancel (`errSecUserCanceled`) and
+    /// Deny (`errSecAuthFailed`).
+    const TURNED_DOWN: [i32; 2] = [-128, -25293];
 
-    pub fn get(service: &str, account: &str) -> Result<Option<String>, String> {
+    pub fn read(service: &str, account: &str) -> Result<Option<String>, Unread> {
         match get_generic_password(service, account) {
-            Ok(bytes) => String::from_utf8(bytes).map(Some).map_err(|_| damaged()),
+            Ok(bytes) => String::from_utf8(bytes).map(Some).map_err(|_| Unread::Failed(damaged())),
             Err(e) if e.code() == NOT_FOUND => Ok(None),
-            Err(e) => Err(tf(
-                "integrations.kept.mac.unreadable",
-                "The Keychain could not be read: {error}",
-                &[("error", &e.to_string())],
-            )),
+            Err(e) => {
+                let words = tf(
+                    "integrations.kept.mac.unreadable",
+                    "The Keychain could not be read: {error}",
+                    &[("error", &e.to_string())],
+                );
+                Err(if TURNED_DOWN.contains(&e.code()) { Unread::Denied(words) } else { Unread::Failed(words) })
+            }
         }
     }
 
@@ -270,16 +313,16 @@ mod system {
         }
     }
 
-    pub fn get(service: &str, account: &str) -> Result<Option<String>, String> {
+    pub fn read(service: &str, account: &str) -> Result<Option<String>, Unread> {
         match split::get(&Manager { account }, &entry_name(service, account)) {
-            Ok(Some(bytes)) => String::from_utf8(bytes).map(Some).map_err(|_| damaged()),
+            Ok(Some(bytes)) => String::from_utf8(bytes).map(Some).map_err(|_| Unread::Failed(damaged())),
             Ok(None) => Ok(None),
-            Err(Failure::Damaged) => Err(damaged()),
-            Err(Failure::Store(error)) => Err(tf(
+            Err(Failure::Damaged) => Err(Unread::Failed(damaged())),
+            Err(Failure::Store(error)) => Err(Unread::Failed(tf(
                 "integrations.kept.windows.unreadable",
                 "Windows' Credential Manager could not be read: {error}",
                 &[("error", &error)],
-            )),
+            ))),
         }
     }
 
@@ -336,15 +379,34 @@ mod system {
         }
     }
 
-    pub fn get(service: &str, account: &str) -> Result<Option<String>, String> {
-        secret_tool::get(PROGRAM.as_ref(), service, account, secret_tool::PATIENCE).map_err(|failure| {
-            words(failure, |error| {
+    pub fn read(service: &str, account: &str) -> Result<Option<String>, Unread> {
+        read_with(PROGRAM.as_ref(), service, account)
+    }
+
+    pub(super) fn read_with(program: &std::ffi::OsStr, service: &str, account: &str) -> Result<Option<String>, Unread> {
+        secret_tool::get(program, service, account, secret_tool::PATIENCE).map_err(|failure| {
+            let no_store = match &failure {
+                Failure::NoTool => true,
+                Failure::Refused(error) => {
+                    let error = error.strip_prefix("secret-tool: ").unwrap_or(error);
+                    error.contains("Cannot autolaunch D-Bus")
+                        || error.starts_with("Could not connect: No such file or directory")
+                        || error.starts_with("Could not connect: Connection refused")
+                        || error == "The name is not activatable"
+                        || error.ends_with(": The name is not activatable")
+                        || (error.contains("org.freedesktop.secrets")
+                            && error.contains("was not provided by any .service files"))
+                }
+                _ => false,
+            };
+            let said = words(failure, |error| {
                 tf(
                     "integrations.kept.linux.unreadable",
                     "The system keyring could not be read: {error}",
                     &[("error", error)],
                 )
-            })
+            });
+            if no_store { Unread::NoStore(said) } else { Unread::Failed(said) }
         })
     }
 
@@ -547,6 +609,8 @@ mod secret_tool {
     fn run(program: &OsStr, arguments: &[&str], secret: Option<&str>, patience: Duration) -> Result<Ran, Failure> {
         let mut child = Command::new(program)
             .args(arguments)
+            // GLib's lookup diagnostics distinguish a missing service from a refusal.
+            .env("LC_ALL", "C")
             .stdin(if secret.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -846,6 +910,12 @@ if [ "$action" = store ]; then shift; fi
 file="$here/kept-$(printf '%s' "$*" | tr -c 'A-Za-z0-9' '_')"
 case "$4" in
   *broken*) echo "secret-tool: The name org.freedesktop.secrets was not provided by any .service files" >&2; exit 1;;
+  *no-bus*) echo 'secret-tool: Cannot autolaunch D-Bus without X11 $DISPLAY' >&2; exit 1;;
+  *stale-bus*) echo 'secret-tool: Could not connect: No such file or directory' >&2; exit 1;;
+  *no-service*) echo 'secret-tool: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable' >&2; exit 1;;
+  *locked*) if [ "$action" = lookup ] && [ -f "$file" ]; then
+    echo 'secret-tool: Cannot get secret of a locked object' >&2; exit 1
+  fi;;
   *slow*) sleep 30;;
 esac
 case "$action" in
@@ -921,6 +991,22 @@ esac
             let text = std::fs::read(file.path()).unwrap();
             assert!(!String::from_utf8_lossy(&text).contains("SENTINEL"), "{}", file.path().display());
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_missing_secret_service_is_distinct_from_a_refused_lookup() {
+        let dir = folder("keyring-read");
+        let program = stand_in(&dir);
+        let program = program.as_os_str();
+        let read = |account| system::read_with(program, "SoftPresenter Test", account);
+        for account in ["broken", "no-bus", "stale-bus", "no-service"] {
+            assert!(matches!(read(account), Err(Unread::NoStore(_))), "{account}");
+        }
+        assert_eq!(read("locked"), Ok(None));
+        secret_tool::set(program, "SoftPresenter Test", "locked", "SENTINEL-7", secret_tool::PATIENCE).unwrap();
+        assert!(matches!(read("locked"), Err(Unread::Failed(_))));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -111,6 +111,10 @@ pub const DOWNLOAD_URL: &str = "https://ndi.video/";
 /// repeat and go a whole turn later still, which made a picture 20 ms late stand 90 ms. A
 /// picture said to be the last that moves ([`NdiOutput::show_shared_last`]) is sent again at
 /// its next turn.
+///
+/// Pictures that come slower than the source sends, on a beat of whole turns (a 30 fps video
+/// on a source that sends 59.94 a second), are sent again in the turns between and waited for
+/// at the turn the next is due: see [`Beat`].
 const RESEND_GRACE: u32 = 1;
 
 /// How often a source whose NDI runtime can't count its receivers sends its picture again:
@@ -193,13 +197,19 @@ const MOVING_AFTER: u32 = 3;
 /// one, and a hitch is said a picture or three after it ends.
 const STILL_MOVING_UP_TO: Duration = Duration::from_millis(250);
 
-/// A gap longer than this is pictures having stopped, not one coming late: a video ended, a
-/// slide stayed. Nothing is counted for it.
+/// A gap longer than this is a stop. Count its duration separately when new pictures were
+/// moving and the source hadn't been told they were stopping.
 const STOPPED_AFTER: Duration = Duration::from_secs(2);
 
 /// A source's hitches are told to the log at most this often; the next line says how many
 /// more there were.
 const TELL_EVERY: Duration = Duration::from_secs(5);
+
+/// A picture that stood still at least this long while pictures were moving is a freeze anyone
+/// watching saw, not a stutter: a problem for the log ([`Hitch::trouble`], [`Minute::trouble`]).
+/// A shorter hitch, or a picture late or skipped (a 60 fps video on a source that sends 30 a
+/// second skips one in two), is said as an event.
+pub const TROUBLE_FROM: Duration = Duration::from_millis(500);
 
 /// Said to the app's log, from a source's own thread: a line, and whether it is a problem.
 pub type Log = Arc<dyn Fn(&str, bool) + Send + Sync>;
@@ -508,6 +518,14 @@ pub struct Hitch {
     pub took: Duration,
 }
 
+impl Hitch {
+    /// True when the picture stood still long enough to be a problem, not an event
+    /// ([`TROUBLE_FROM`]).
+    pub fn trouble(&self) -> bool {
+        self.gap >= TROUBLE_FROM
+    }
+}
+
 /// How a source's pictures went out over one minute: the figures of its per-minute line
 /// ([`Minute::words`]), counted only while somebody watched (or the count of receivers wasn't
 /// known, when the source sends all the time).
@@ -524,7 +542,8 @@ pub struct Minute {
     /// New pictures sent.
     pub sent: u32,
     /// The same picture sent again, because nothing new came for one picture's time (as it
-    /// always is while the slide stays as it is).
+    /// always is while the slide stays as it is), or in the turns between two pictures of a
+    /// video slower than the source sends (a 30 fps video at 59.94 a second: once each).
     pub repeated: u32,
     /// New pictures sent more than one and a half pictures' times after the one before, at the
     /// pictures' own pace, while pictures were moving (see [`Hitch`]).
@@ -536,6 +555,8 @@ pub struct Minute {
     /// The longest time between two new pictures while pictures were moving; `None` when
     /// nothing moved.
     pub longest_gap: Option<Duration>,
+    /// The longest stop after pictures were moving, excluding intentional rests.
+    pub longest_stop: Option<Duration>,
     /// The longest one send took.
     pub longest_send: Duration,
     /// The fewest and the most receivers counted while somebody watched; `None` when NDI
@@ -567,6 +588,7 @@ impl Minute {
             ),
         };
         let gap = self.longest_gap.map_or("nothing moving".to_owned(), |gap| format!("longest gap {}", ms(gap)));
+        let stop = self.longest_stop.map_or(String::new(), |stop| format!(", longest stop {}", ms(stop)));
         let receivers = match self.receivers {
             None => "receivers not known".to_owned(),
             Some((fewest, most)) if fewest == most => format!("receivers {most}"),
@@ -578,8 +600,15 @@ impl Minute {
         } else {
             format!("in the {:.0} s watched of the last minute", self.watched.as_secs_f64())
         };
+        // Said first and plainly: whoever watched saw one picture stand still, while newer
+        // ones were meant for the source and none reached it (they were passed over, not drawn
+        // or lost). A slide that only stays as it is has none meant for it, and says nothing.
+        let none = match self.wanted_in_vain() {
+            0 => String::new(),
+            wanted => format!("no new picture went out though {wanted} were wanted: "),
+        };
         format!(
-            "NDI \"{name}\"{size}: {} pictures sent ({rate:.1}/s), {} repeated, {} late, {skipped}, {gap}, {} not \
+            "NDI \"{name}\"{size}: {none}{} pictures sent ({rate:.1}/s), {} repeated, {} late, {skipped}, {gap}{stop}, {} not \
              drawn, {} lost on the way back from the GPU (back in up to {}), {receivers}, send took up to {} {when}",
             self.sent,
             self.repeated,
@@ -591,9 +620,22 @@ impl Minute {
         )
     }
 
-    /// True when something went wrong that a receiver may have seen: worth a problem's line.
+    /// How many pictures were meant for the source in a minute in which it sent no new one:
+    /// those passed over before they were drawn, not drawn, or lost on the way back from the
+    /// GPU. Nought when it sent a new picture, or none was meant for it (nothing changed).
+    pub fn wanted_in_vain(&self) -> u32 {
+        if self.sent > 0 { 0 } else { self.passed_over + self.not_drawn + self.lost }
+    }
+
+    /// True when something went wrong that whoever watched could not miss, worth a problem's
+    /// line: more of the pictures meant for the source failed to reach it (passed over, not
+    /// drawn or lost) than went out, so it mostly stood still (all the more when none went out);
+    /// or one stood still for [`TROUBLE_FROM`] or longer while pictures were moving, including
+    /// a stop longer than [`STOPPED_AFTER`]. A few pictures late, skipped, not drawn or lost
+    /// while the rest went out are in the line all the same, as an event.
     pub fn trouble(&self) -> bool {
-        self.late + self.skipped + self.passed_over + self.not_drawn + self.lost > 0
+        let missed = self.passed_over + self.not_drawn + self.lost;
+        missed > self.sent || self.longest_gap.max(self.longest_stop).is_some_and(|gap| gap >= TROUBLE_FROM)
     }
 }
 
@@ -883,6 +925,10 @@ trait Sink: Send + Sync {
     /// Sends one picture, see-through with `alpha` (else solid); may wait until it is time for
     /// the next.
     fn send(&self, width: u32, height: u32, rgba: &[u8], alpha: bool);
+    /// The work a send does apart from waiting for its turn, if the sink can say.
+    fn known_send_work(&self) -> Option<Duration> {
+        None
+    }
     /// Sends one block of sound, the left channel's samples and then the right's, at
     /// [`SOUND_RATE`], the first of them heard at `heard`; never waits for its time.
     fn sound(&self, planar: &[f32], heard: std::time::SystemTime);
@@ -933,6 +979,11 @@ impl Sink for Pretend {
         *turn = next;
     }
 
+    fn known_send_work(&self) -> Option<Duration> {
+        // An overslept pacing wait is still a wait. This sink never compresses a picture.
+        Some(Duration::ZERO)
+    }
+
     fn sound(&self, _planar: &[f32], _heard: std::time::SystemTime) {}
 }
 
@@ -947,7 +998,7 @@ fn pretend_turn(turn: Instant, now: Instant, frame: Duration) -> (Duration, Inst
 /// How often a pretend source says how its pictures went, when the testing switch asks for
 /// pretend sources at all (see [`Pretend`]).
 fn pretend_minute() -> Option<Duration> {
-    let asked = std::env::var("SOFTPRESENTER_PRETEND_NDI").ok()?;
+    let asked = testing_aid("SOFTPRESENTER_PRETEND_NDI")?;
     pretend_minute_of(&asked)
 }
 
@@ -963,6 +1014,14 @@ fn pretend_minute_of(asked: &str) -> Option<Duration> {
 
 /// True when the testing switch has every source send to a stand-in (see [`Pretend`]): a quiet
 /// run may then have its NDI screens, which send nothing anywhere.
+/// A testing switch's value (`SOFTPRESENTER_…`), honoured only in a test copy: one started with a
+/// data folder of its own (`SOFTPRESENTER_DATA`), so a switch left set on a church's computer
+/// never hides NDI or sends to a stand-in there (sp-app's `testing_aids` lists them all).
+pub(crate) fn testing_aid(name: &str) -> Option<String> {
+    let test_copy = std::env::var_os("SOFTPRESENTER_DATA").is_some_and(|data| !data.is_empty());
+    if test_copy { std::env::var(name).ok() } else { None }
+}
+
 pub fn pretending() -> bool {
     pretend_minute().is_some()
 }
@@ -1093,7 +1152,9 @@ fn serve(sink: &impl Sink, rx: &Receiver<Told>, shared: &Shared, wake: &mut impl
         if let Some((width, height, alpha)) = gate.blank_due() {
             let began = Instant::now();
             sink.send(width, height, &vec![0; width as usize * height as usize * 4], alpha);
-            shared.sent_in(began.elapsed());
+            let ended = Instant::now();
+            shared.sent_in(ended - began);
+            gate.send_took(began, ended);
         }
         if let Some((picture, fresh)) = gate.picture_due(Instant::now()) {
             // Changed once, the first time it is sent, then sent again as it is.
@@ -1101,6 +1162,7 @@ fn serve(sink: &impl Sink, rx: &Receiver<Told>, shared: &Shared, wake: &mut impl
             picture.prepare();
             sink.send(picture.width, picture.height, &picture.rgba, picture.sent.alpha());
             let ended = Instant::now();
+            let more_coming = !picture.last;
             shared.sent_in(ended - began);
             if !fresh {
                 pace.sent_again(ended - began);
@@ -1108,13 +1170,13 @@ fn serve(sink: &impl Sink, rx: &Receiver<Told>, shared: &Shared, wake: &mut impl
                 if let Some(hitch) = pace.sent_new((picture.width, picture.height), picture.handed, began, ended) {
                     shared.hitched(hitch);
                 }
-                if picture.last {
+                if !more_coming {
                     pace.rested();
                 }
             }
+            let took = sink.known_send_work().unwrap_or_else(|| gate.send_took(began, ended));
             if fresh {
-                let more_coming = !picture.last;
-                gate.sent_new(ended, more_coming);
+                gate.sent_new(ended, more_coming, took);
             }
         }
         if let Some(mut minute) = pace.minute_over(Instant::now()) {
@@ -1160,6 +1222,7 @@ struct Pace {
     skipped: u32,
     hitches: u32,
     longest_gap: Option<Duration>,
+    longest_stop: Option<Duration>,
     longest_send: Duration,
     size: Option<(u32, u32)>,
     /// When the last new picture's send returned, while somebody watches, how many gaps in a
@@ -1233,6 +1296,7 @@ impl Pace {
             skipped: 0,
             hitches: 0,
             longest_gap: None,
+            longest_stop: None,
             longest_send: Duration::ZERO,
             size: None,
             last_new: None,
@@ -1306,6 +1370,9 @@ impl Pace {
         self.longest_send = self.longest_send.max(ended.saturating_duration_since(began));
         let last = self.last_new.replace(ended)?;
         let gap = ended.saturating_duration_since(last);
+        if gap > STOPPED_AFTER && self.run >= MOVING_AFTER {
+            self.longest_stop = self.longest_stop.max(Some(gap));
+        }
         let this = Hitch {
             at: ended,
             gap,
@@ -1416,6 +1483,7 @@ impl Pace {
             late: self.late,
             skipped: self.skipped,
             longest_gap: self.longest_gap,
+            longest_stop: self.longest_stop,
             longest_send: self.longest_send,
             receivers: self.receivers.filter(|_| !self.count_unknown),
             hitches: self.hitches,
@@ -1443,6 +1511,114 @@ impl Pace {
     }
 }
 
+/// Pictures keep a beat once this many gaps in a row between them were the same whole number of
+/// the source's turns ([`Beat`]): a tenth of a second of a 30 fps video.
+const BEAT_AFTER: usize = 3;
+
+/// The beat of moving pictures that come slower than the source sends: how many of the
+/// source's turns lie between one new picture and the next (two for a 30 fps video on a source
+/// that sends 59.94 a second), found from when the pictures are handed over. The gate sends by
+/// it (see [`Gate::sent_new`]): the picture again in the turns between, and the wait for a
+/// late one only at the turn the next is due.
+///
+/// A beat is found when [`BEAT_AFTER`] gaps in a row are the same number of turns, to the
+/// nearest (two or more, and no slower than [`SLOWEST_FRAME`]), and together are that many
+/// beats long to within half a turn: a 24 fps video's pictures, two and a half turns apart
+/// at 59.94, do not fit a beat of two or three. At 50, 24 and 23.976 fps are close enough
+/// to two turns apart to learn a beat of two. At 59.94, four uneven gaps can also show
+/// a beat of two if together they cover eight turns to within three quarters of a turn,
+/// with each gap within one and a quarter turns of two.
+///
+/// A beat is kept while at most one of the last four gaps is off it by more than
+/// three quarters of a turn (pictures are handed
+/// over some milliseconds early and late): one picture late is, and the gap after it is not
+/// when the two together are two beats long (the video caught up). The four-gap span can
+/// also keep a beat of two at 59.94 when individual gaps disagree. With no beat, the source
+/// sends as it does for pictures that come every turn.
+#[derive(Debug)]
+struct Beat {
+    /// One picture's time at the source's rate: a turn.
+    frame: Duration,
+    /// When the last new pictures were handed over, the newest last.
+    handed: [Option<Instant>; BEAT_AFTER],
+    /// The gaps between the last five pairs of pictures, the newest last.
+    gaps: [Option<Duration>; 5],
+    /// The beat: how many turns apart pictures come; 1 when there is none.
+    turns: u32,
+}
+
+impl Beat {
+    fn new(frame: Duration) -> Beat {
+        Beat { frame, handed: [None; BEAT_AFTER], gaps: [None; 5], turns: 1 }
+    }
+
+    /// How many turns apart the pictures come: 1 when they keep no beat (or come every turn).
+    fn turns(&self) -> u32 {
+        self.turns
+    }
+
+    /// The pictures have stopped: whatever comes next starts afresh.
+    fn rest(&mut self) {
+        *self = Beat::new(self.frame);
+    }
+
+    /// A new picture was handed over at `handed`, with more to follow it.
+    fn came(&mut self, handed: Instant) {
+        let [oldest, .., last] = self.handed;
+        self.handed.rotate_left(1);
+        self.handed[BEAT_AFTER - 1] = Some(handed);
+        let Some(last) = last else { return };
+        let gap = handed.saturating_duration_since(last);
+        if gap > STILL_MOVING_UP_TO {
+            self.rest();
+            self.handed[BEAT_AFTER - 1] = Some(handed);
+            return;
+        }
+        self.gaps.rotate_left(1);
+        self.gaps[4] = Some(gap);
+        // An uneven handoff can move two gaps in opposite directions. Look at the span
+        // as well for 30 fps into 59.94, where four gaps cover about eight source turns.
+        let four_at_half_rate = self.frame == Rate::R59_94.frame()
+            && self.gaps[1..].iter().copied().sum::<Option<Duration>>().is_some_and(|span| {
+                span.abs_diff(self.frame * 8) <= self.frame * 3 / 4
+                    && self.gaps[1..].iter().flatten().all(|gap| gap.abs_diff(self.frame * 2) <= self.frame * 5 / 4)
+            });
+        if self.turns > 1 {
+            let beat = self.frame * self.turns;
+            let off = |length: Duration, beats: u32| length.abs_diff(beat * beats) > self.frame * 3 / 4;
+            let count = (1..5)
+                .filter(|&at| {
+                    let Some(gap) = self.gaps[at] else { return false };
+                    let caught_up = self.gaps[at - 1].is_some_and(|before| off(before, 1) && !off(before + gap, 2));
+                    off(gap, 1) && !caught_up
+                })
+                .count();
+            if count > 1 && (self.turns != 2 || !four_at_half_rate) {
+                self.turns = 1;
+            }
+        }
+        if self.turns == 1 {
+            // To the nearest turn.
+            let frame = self.frame.as_nanos().max(1);
+            let nearest = |gap: Duration| u32::try_from((gap.as_nanos() + frame / 2) / frame).unwrap_or(u32::MAX);
+            let slowest = nearest(SLOWEST_FRAME);
+            let turns = nearest(gap);
+            let alike = self.gaps[5 - BEAT_AFTER..].iter().all(|gap| gap.is_some_and(|gap| nearest(gap) == turns));
+            if (2..=slowest).contains(&turns)
+                && alike
+                && oldest.is_some_and(|oldest| {
+                    let beats = self.frame * turns * BEAT_AFTER as u32;
+                    handed.saturating_duration_since(oldest).abs_diff(beats) <= self.frame / 2
+                })
+            {
+                self.turns = turns;
+            } else if four_at_half_rate {
+                self.turns = 2;
+            }
+        }
+    }
+}
+
 /// What a source's thread remembers between one wake and the next, and its rule for what to
 /// send when. Told the time rather than reading the clock, so it can be tested on its own.
 struct Gate {
@@ -1465,8 +1641,16 @@ struct Gate {
     cover: Option<bool>,
     next_count: Instant,
     next_resend: Instant,
+    /// The estimated turn of the next send in NDI's own pacing.
+    next_send_turn: Instant,
     /// One picture's time at the source's rate: how often the current picture is sent again.
     frame: Duration,
+    /// The beat of the pictures being handed over, when they keep one.
+    beat: Beat,
+    /// How many more times the current picture is sent again in the turns before the next is
+    /// due by the beat, and when it is sent again after those if the next has not come.
+    between: u32,
+    late_turn: Instant,
 }
 
 impl Gate {
@@ -1489,7 +1673,11 @@ impl Gate {
             cover: None,
             next_count: now,
             next_resend: now,
+            next_send_turn: now,
             frame,
+            beat: Beat::new(frame),
+            between: 0,
+            late_turn: now,
         }
     }
 
@@ -1512,11 +1700,17 @@ impl Gate {
     /// one NDI was last sent is then out of date too.
     fn picture(&mut self, picture: Picture) {
         if self.watched() {
+            if picture.last {
+                self.beat.rest();
+            } else {
+                self.beat.came(picture.handed);
+            }
             self.current = Some(picture);
             self.fresh = true;
             self.stale = false;
             self.cover = None;
         } else {
+            self.beat.rest();
             self.stale = true;
             self.cover = Some(picture.sent.alpha());
         }
@@ -1550,6 +1744,7 @@ impl Gate {
             self.current = None;
             self.fresh = false;
         }
+        self.beat.rest();
         self.stale = true;
     }
 
@@ -1583,6 +1778,7 @@ impl Gate {
         let changed = self.receivers != receivers;
         self.receivers = receivers;
         if !self.watched() {
+            self.beat.rest();
             let dropped = self.current.take();
             // A picture not sent yet goes unsent, so the one sent before it is out of date.
             if std::mem::take(&mut self.fresh) {
@@ -1603,23 +1799,54 @@ impl Gate {
         let every = self.again_every();
         let picture = self.current.as_mut()?;
         let fresh = std::mem::take(&mut self.fresh);
-        // Sent again, it keeps to its turns: the next is one picture's time after this turn,
-        // not after this send returns (compressing the picture takes a few milliseconds, which
-        // would stretch every turn and send 25 pictures a second for 30).
-        // (One held up past its next turn starts its turns again from now.)
-        let turn = self.next_resend + every;
-        self.next_resend = if fresh || turn <= now { now + every } else { turn };
+        if !fresh && self.between > 0 {
+            // Sent again between two pictures of a beat: again as soon as this send returns
+            // while turns are left before the next is due, then at the turn after that one.
+            self.between -= 1;
+            self.next_resend = if self.between > 0 { now } else { self.late_turn };
+        } else {
+            self.between = 0;
+            // Sent again, it keeps to its turns: the next is one picture's time after this
+            // turn, not after this send returns (compressing the picture takes a few
+            // milliseconds, which would stretch every turn and send 25 pictures a second for
+            // 30). (One held up past its next turn starts its turns again from now.)
+            let turn = self.next_resend + every;
+            self.next_resend = if fresh || turn <= now { now + every } else { turn };
+        }
         self.given = Some((picture.width, picture.height, picture.sent.alpha()));
         Some((picture, fresh))
+    }
+
+    /// Estimates how long the send worked after waiting for NDI's turn. A turn can have come
+    /// no later than the send's return, even when NDI's clock runs ahead of the estimate.
+    fn send_took(&mut self, began: Instant, ended: Instant) -> Duration {
+        let turn = self.next_send_turn.max(began).min(ended);
+        self.next_send_turn = turn + self.frame;
+        ended - turn
     }
 
     /// A new picture has been sent, its send returning at `ended` (it may have waited for its
     /// turn): it is sent again one picture's time after that, unless a newer one comes first.
     /// When others follow it by themselves (`more_coming`), the next of them is given a turn
     /// longer (see [`RESEND_GRACE`]).
-    fn sent_new(&mut self, ended: Instant, more_coming: bool) {
+    ///
+    /// Pictures that keep a beat slower than the source's rate (a 30 fps video on a source that
+    /// sends 59.94 a second: see [`Beat`]) are sent again in the turns between, starting as
+    /// soon as the send returns: NDI holds each send to its turn, so the source goes on
+    /// sending at its own rate, and the next new picture, which comes while one of those is
+    /// held or after, goes at the very next turn. The turn longer is waited at the turn the
+    /// next picture is due, not the one after this picture. (Waited after this one, it ran out
+    /// just as a picture two turns on was due: one a moment late found the picture before it
+    /// being sent again and went a turn later, three turns after the one before, and the one
+    /// after it one turn on.) A send that took more than a source turn leaves the next turn
+    /// free so a second compression cannot hold up the next picture. A runtime that can't
+    /// count its receivers sends the picture again once a second.
+    fn sent_new(&mut self, ended: Instant, more_coming: bool, took: Duration) {
         let grace = if more_coming { self.frame * RESEND_GRACE } else { Duration::ZERO };
-        self.next_resend = ended + self.again_every().max(self.frame + grace);
+        let turns = if more_coming && self.receivers.is_some() && took <= self.frame { self.beat.turns() } else { 1 };
+        self.between = turns - 1;
+        self.late_turn = ended + self.again_every().max(self.frame * turns + grace);
+        self.next_resend = if self.between > 0 { ended } else { self.late_turn };
     }
 
     /// How often the current picture is sent again: at the source's rate while receivers are
@@ -2357,6 +2584,45 @@ mod tests {
     }
 
     #[test]
+    fn a_ten_second_stop_is_trouble_even_when_most_pictures_went_out() {
+        let t = Instant::now();
+        let mut pace = Pace::new(t, MINUTE);
+        pace.counted(t, Some(1));
+        let before_shorter = video(&mut pace, t, 300);
+        let before_stop = video(&mut pace, before_shorter + Duration::from_secs(3), 300);
+        let stop = Duration::from_secs(10);
+        video(&mut pace, before_stop + stop, 780);
+        let mut minute = pace.minute_over(t + MINUTE).expect("a minute");
+        minute.not_drawn = 390;
+        assert_eq!((minute.sent, minute.hitches), (1380, 0));
+        assert_eq!(minute.longest_stop, Some(stop));
+        assert!(minute.trouble());
+        assert!(minute.words("Main").contains("longest stop 10000.0 ms"));
+        assert_eq!(pace.minute_over(t + 2 * MINUTE).unwrap().longest_stop, None);
+    }
+
+    #[test]
+    fn steady_sending_with_small_hitches_is_an_event() {
+        let t = Instant::now();
+        let mut pace = Pace::new(t, MINUTE);
+        pace.counted(t, Some(1));
+        let hitch = Duration::from_millis(120);
+        let mut at = video(&mut pace, t, 400);
+        for _ in 0..3 {
+            at += hitch;
+            assert_eq!(new_at(&mut pace, at), None);
+            at += FRAME;
+            assert!(new_at(&mut pace, at).is_some());
+            at = video(&mut pace, at + FRAME, 400);
+        }
+        let minute = pace.minute_over(t + MINUTE).expect("a minute");
+        assert_eq!(minute.hitches, 3);
+        assert_eq!(minute.longest_gap, Some(hitch));
+        assert_eq!(minute.longest_stop, None);
+        assert!(!minute.trouble());
+    }
+
+    #[test]
     fn a_slide_that_stays_is_sent_again_each_second_and_nothing_counts_as_moving() {
         let t = Instant::now();
         let mut pace = Pace::new(t, MINUTE);
@@ -2428,7 +2694,7 @@ mod tests {
         assert_eq!((minute.late, minute.hitches), (2, 1));
         assert_eq!(minute.longest_gap, Some(Duration::from_millis(200)));
         assert_eq!(minute.longest_send, Duration::from_millis(9));
-        assert!(minute.trouble());
+        assert!(!minute.trouble(), "a stutter of 200 ms is an event, not a problem");
     }
 
     #[test]
@@ -2466,12 +2732,13 @@ mod tests {
         assert_eq!(new_at(&mut pace, at), None);
         assert_eq!(new_at(&mut pace, at + Duration::from_millis(20)), None);
         assert_eq!(new_at(&mut pace, at + Duration::from_secs(1)), None);
-        // A gap of more than two seconds counts nothing at all: the video stopped.
+        // A gap of more than two seconds counts as a stop.
         at = video(&mut pace, at + Duration::from_secs(2), 10);
         assert_eq!(new_at(&mut pace, at + Duration::from_millis(2500)), None);
         let minute = pace.minute_over(t + MINUTE).expect("a minute");
         assert_eq!((minute.late, minute.hitches), (6, 6));
         assert_eq!(minute.longest_gap, Some(Duration::from_millis(400)));
+        assert_eq!(minute.longest_stop, Some(Duration::from_millis(2500)));
     }
 
     #[test]
@@ -2680,6 +2947,7 @@ mod tests {
             late: 3,
             skipped: 2,
             longest_gap: Some(Duration::from_millis(412)),
+            longest_stop: None,
             longest_send: Duration::from_micros(34_120),
             receivers: Some((2, 2)),
             hitches: 1,
@@ -2696,8 +2964,95 @@ mod tests {
              last minute"
         );
         let clean = Minute { late: 0, skipped: 0, hitches: 0, not_drawn: 0, passed_over: 0, lost: 0, ..minute };
-        assert!(minute.trouble() && !clean.trouble());
+        assert!(!minute.trouble() && !clean.trouble(), "nothing stood still 500 ms, and new pictures went out");
         assert!(clean.words("Main").contains(", 0 skipped, longest gap"));
+        assert!(!minute.words("Main").contains("no new picture"), "it sent new pictures");
+    }
+
+    /// A church's log had a problem's line about every two and a half minutes for stutters
+    /// nobody could tell from a steady picture: pictures a little late, or a 60 fps video
+    /// skipping one in two. Only a freeze of half a second or more, or a source that sent nothing new though
+    /// pictures were wanted, is a problem now; the rest is said as an event.
+    #[test]
+    fn only_a_freeze_or_a_source_standing_still_is_a_problem() {
+        let watched = Minute {
+            length: MINUTE,
+            watched: MINUTE,
+            size: Some((1920, 1080)),
+            rate: Rate::R30,
+            sent: 1790,
+            receivers: Some((1, 1)),
+            ..Minute::default()
+        };
+        assert!(!watched.trouble());
+        let stutters = Minute {
+            late: 12,
+            skipped: 1800,
+            hitches: 2,
+            not_drawn: 3,
+            passed_over: 2,
+            lost: 1,
+            longest_gap: Some(TROUBLE_FROM - Duration::from_millis(1)),
+            ..watched
+        };
+        assert!(!stutters.trouble(), "{}", stutters.words("Main"));
+        let frozen = Minute { late: 1, hitches: 1, longest_gap: Some(TROUBLE_FROM), ..watched };
+        assert!(frozen.trouble());
+        let standing_still = Minute { sent: 0, not_drawn: 1, ..watched };
+        assert!(standing_still.trouble(), "no new picture went out though one was wanted");
+        assert!(!Minute { sent: 0, ..watched }.trouble(), "a slide that stays, with nothing new wanted");
+        // One picture went out, and the rest of the minute's were passed over: it stood still
+        // all the same, though no gap between new pictures was judged (it was too long).
+        let mostly_still = Minute { sent: 1, passed_over: 1800, ..watched };
+        assert!(mostly_still.trouble());
+        assert!(!Minute { sent: 900, passed_over: 600, not_drawn: 200, lost: 100, ..watched }.trouble());
+        assert!(Minute { sent: 900, passed_over: 601, not_drawn: 200, lost: 100, ..watched }.trouble());
+        // A hitch's own line, the same way.
+        let at = Instant::now();
+        let hitch = |gap: Duration| Hitch { at, gap, handed_after: gap, waited: Duration::ZERO, took: Duration::ZERO };
+        assert!(!hitch(Duration::from_millis(120)).trouble());
+        assert!(!hitch(TROUBLE_FROM - Duration::from_millis(1)).trouble());
+        assert!(hitch(TROUBLE_FROM).trouble() && hitch(Duration::from_secs(3)).trouble());
+    }
+
+    /// A Sunday's service: a copy back from the GPU was never said to be done, so every newer
+    /// picture was passed over, for twenty minutes. Each minute's line read like a slide that
+    /// stays as it is ("0 pictures sent … nothing moving"), with the cause in brackets far
+    /// along it. It says so first now.
+    #[test]
+    fn a_minute_with_no_new_picture_though_some_were_wanted_says_so_plainly() {
+        let stuck = Minute {
+            length: Duration::from_secs(60),
+            watched: Duration::from_secs(60),
+            size: Some((1920, 1080)),
+            rate: Rate::R29_97,
+            repeated: 1799,
+            passed_over: 1800,
+            receivers: Some((1, 1)),
+            ..Minute::default()
+        };
+        let words = stuck.words("Stage");
+        assert!(
+            words.starts_with(
+                "NDI \"Stage\" at 1920x1080 29.97fps: no new picture went out though 1800 were wanted: 0 pictures \
+                 sent (0.0/s), 1799 repeated, 0 late, 1800 skipped (1800 of them before drawing"
+            ),
+            "{words}"
+        );
+        assert!(stuck.trouble());
+        assert_eq!(stuck.wanted_in_vain(), 1800);
+        // Pictures not drawn or lost were wanted too.
+        let lost = Minute { passed_over: 0, not_drawn: 2, lost: 3, ..stuck };
+        assert!(lost.words("Stage").contains(": no new picture went out though 5 were wanted: 0 pictures sent"));
+        // A slide that stays as it is: no new picture, and none wanted.
+        let still = Minute { passed_over: 0, ..stuck };
+        assert!(!still.words("Stage").contains("no new picture"), "{}", still.words("Stage"));
+        assert_eq!(still.wanted_in_vain(), 0);
+        // One new picture sent: the rest of the line says how the others went, and it is still
+        // a problem (more were passed over than went out).
+        let moving = Minute { sent: 1, ..stuck };
+        assert!(moving.trouble());
+        assert!(!moving.words("Stage").contains("no new picture"), "{}", moving.words("Stage"));
     }
 
     #[test]
@@ -2770,7 +3125,9 @@ mod tests {
         };
         assert!(line.starts_with("NDI \"Main\" at 2x1 59.94fps: 1 pictures sent"), "{line}");
         assert!(line.contains("1 lost on the way back from the GPU (back in up to 7.0 ms), receivers 1"), "{line}");
-        assert!(problem, "a picture lost is a problem");
+        // A picture lost while another went out is an event: nothing stood still half a second
+        // (`Minute::trouble`).
+        assert!(!problem, "{line}");
         let kept = output.last_minute().expect("the figures are kept");
         assert_eq!((kept.sent, kept.lost, kept.receivers), (1, 1, Some((1, 1))));
         // Nobody watching: the next minutes say only that.
@@ -2841,9 +3198,12 @@ mod tests {
         at += Duration::from_millis(120);
         assert_eq!(new_at(&mut pace, at), None);
         assert!(new_at(&mut pace, at + FRAME).is_some(), "said as the fade goes on");
+        pace.rested();
+        video(&mut pace, at + Duration::from_secs(12), 12);
         let minute = pace.minute_over(t + MINUTE).expect("a minute");
         assert_eq!((minute.late, minute.hitches), (1, 1));
         assert_eq!(minute.longest_gap, Some(Duration::from_millis(120)), "the rests are not gaps");
+        assert_eq!(minute.longest_stop, None, "the rests are not stops");
     }
 
     #[test]
@@ -2858,7 +3218,7 @@ mod tests {
         // Its send returned 5 ms later, and more pictures follow it (a fade): the next has its
         // turn and a turn more to come before this one is sent again in its place.
         let sent = t + Duration::from_millis(5);
-        gate.sent_new(sent, true);
+        gate.sent_new(sent, true, sent - t);
         assert_eq!(gate.wait(sent), 2 * frame);
         assert!(due(&mut gate, sent + frame + frame / 2).is_none(), "not yet: a new one may be late");
         let again = sent + 2 * frame;
@@ -2879,7 +3239,7 @@ mod tests {
         gate.picture(picture(2));
         let now = late + Duration::from_millis(1);
         assert_eq!(due(&mut gate, now), Some((2, true)));
-        gate.sent_new(now, false);
+        gate.sent_new(now, false, Duration::ZERO);
         assert_eq!(due(&mut gate, now + frame), Some((2, false)));
     }
 
@@ -2995,6 +3355,7 @@ mod tests {
             pretend.send(1, 1, &[0; 4], false);
         }
         assert!(began.elapsed() >= 5 * frame, "took {:?}", began.elapsed());
+        assert_eq!(pretend.known_send_work(), Some(Duration::ZERO));
     }
 
     #[test]
@@ -3046,10 +3407,10 @@ mod tests {
         // A new picture goes at once, and the next new one too, a picture's time later.
         gate.picture(picture(1));
         assert_eq!(due(&mut gate, t), Some((1, true)));
-        gate.sent_new(t, true);
+        gate.sent_new(t, true, Duration::ZERO);
         gate.picture(picture(2));
         assert_eq!(due(&mut gate, t + frame), Some((2, true)));
-        gate.sent_new(t + frame, false);
+        gate.sent_new(t + frame, false, Duration::ZERO);
         // Nothing new: not again at the next turn, as for a source that knows it is watched,
         // but a second later, and each second after that.
         assert!(due(&mut gate, t + 3 * frame).is_none());
@@ -3105,5 +3466,590 @@ mod tests {
         let took = began.elapsed();
         assert_eq!(seen.load(Ordering::Relaxed) / 1000, 3, "every source was let go");
         assert!(took < Duration::from_millis(550), "waited {took:?}");
+    }
+
+    /// How a run of pictures went out through a gate, told the time by the test (see
+    /// [`paced`]).
+    struct Paced {
+        /// One picture's time at the source's rate.
+        frame: Duration,
+        /// Every send: when NDI let it go, and which picture it was.
+        sends: Vec<(Duration, u32)>,
+        /// Each new picture: when it was handed over and when NDI let it go.
+        new: Vec<(Duration, Duration)>,
+        minute: Minute,
+    }
+
+    impl Paced {
+        /// How many of the source's picture times lay between one new picture and the next,
+        /// to the nearest, after the first `settle` of the run: how many gaps of each length,
+        /// from none (`[0]`) to seven and more.
+        fn gaps(&self, settle: Duration) -> [u32; 8] {
+            self.gaps_in(settle..Duration::MAX)
+        }
+
+        /// As `gaps`, between the new pictures NDI let go in this part of the run.
+        fn gaps_in(&self, part: std::ops::Range<Duration>) -> [u32; 8] {
+            let mut gaps = [0; 8];
+            for pair in self.new.windows(2).filter(|pair| part.contains(&pair[0].1) && part.contains(&pair[1].1)) {
+                let turns = (pair[1].1 - pair[0].1).as_secs_f64() / self.frame.as_secs_f64();
+                gaps[(turns.round() as usize).min(7)] += 1;
+            }
+            gaps
+        }
+
+        /// What a receiver that plays at the source's rate shows: at each of its own picture
+        /// times (which come `phase` after the source's first), the newest picture NDI had let
+        /// go by then. For how many of its picture times it showed each picture, as `gaps`.
+        fn shown(&self, phase: Duration, settle: Duration) -> [u32; 8] {
+            let mut shown = [0; 8];
+            let (mut at, mut next, mut showing, mut held) = (phase, 0, None, 0);
+            let end = self.sends.last().map_or(Duration::ZERO, |(at, _)| *at);
+            while at <= end {
+                while self.sends.get(next).is_some_and(|(sent, _)| *sent <= at) {
+                    next += 1;
+                }
+                let picture = next.checked_sub(1).map(|last| self.sends[last].1);
+                if picture == showing {
+                    held += 1;
+                } else {
+                    if showing.is_some() && at >= settle {
+                        shown[held.min(7)] += 1;
+                    }
+                    (showing, held) = (picture, 1);
+                }
+                at += self.frame;
+            }
+            shown
+        }
+
+        /// The longest a new picture waited between being handed over and NDI letting it go,
+        /// after the first `settle` of the run.
+        fn longest_wait(&self, settle: Duration) -> Duration {
+            self.new.iter().filter(|new| new.0 >= settle).map(|new| new.1 - new.0).max().unwrap_or_default()
+        }
+    }
+
+    /// Pictures handed over at these times, each followed by more, through a gate and a pace
+    /// at `rate` as a source's thread takes them (`serve`, step for step, told the time): the
+    /// thread waits for a picture or for the gate's next turn, counts its one receiver each
+    /// second, and sends what is due. NDI is stood in for as it was measured to pace a source
+    /// (`how_ndi_paces_a_sources_sends_is_said`), near enough: a send is let go at once, or one
+    /// picture's time after the one before was let go if that is later, and returns `took`
+    /// after that (the compressing).
+    fn paced(rate: Rate, handed: &[Duration], took: Duration) -> Paced {
+        paced_with(rate, handed, took, true)
+    }
+
+    /// As `paced`; without `beat`, as the source sent before it found the pictures' beat: every
+    /// new picture was given a turn longer straight after it, and none was sent again before.
+    fn paced_with(rate: Rate, handed: &[Duration], took: Duration, beat: bool) -> Paced {
+        let t = Instant::now();
+        let frame = rate.frame();
+        let (mut gate, mut pace) = (Gate::at(t, frame), Pace::at(t, 10 * MINUTE, rate));
+        if !beat {
+            // No gap is ever a whole number of turns as long as this.
+            gate.beat = Beat::new(Duration::MAX);
+        }
+        let (mut now, mut turn, mut next) = (t, t, 0);
+        let (mut sends, mut new) = (Vec::new(), Vec::new());
+        let end = t + handed.last().copied().unwrap_or_default() + SECOND / 4;
+        while now < end {
+            let wake = now + gate.wait(now);
+            match handed.get(next).map(|at| t + *at) {
+                Some(at) if at <= wake => {
+                    now = now.max(at);
+                    // The newest of those that have come by now.
+                    let mut newest = next;
+                    while handed.get(newest + 1).is_some_and(|at| t + *at <= now) {
+                        newest += 1;
+                    }
+                    pace.skipped((newest - next) as u32);
+                    let mut picture = picture(newest as u32 + 1);
+                    picture.handed = t + handed[newest];
+                    gate.told(Some(picture), None, true);
+                    next = newest + 1;
+                }
+                _ => now = wake,
+            }
+            if gate.count_due(now) {
+                gate.counted(now, Some(1));
+                pace.counted(now, Some(1));
+            }
+            if let Some((picture, fresh)) = gate.picture_due(now) {
+                let (began, go) = (now, turn.max(now));
+                let ended = go + took;
+                (turn, now) = (go + frame, ended);
+                sends.push((go - t, picture.width));
+                if fresh {
+                    new.push((picture.handed - t, go - t));
+                    pace.sent_new((1920, 1080), picture.handed, began, ended);
+                } else {
+                    pace.sent_again(ended - began);
+                }
+                let send_work = gate.send_took(began, ended);
+                if fresh {
+                    gate.sent_new(ended, true, send_work);
+                }
+            }
+        }
+        let minute = pace.minute_over(t + 10 * MINUTE).expect("the minute is over");
+        Paced { frame, sends, new, minute }
+    }
+
+    /// When a video's pictures are handed over: `count` of them, one every `every`, each up
+    /// to `jitter` early or late (the screens' thread draws by the display's clock, and a
+    /// picture comes back from the GPU when it does). The same every time: `seed` picks which.
+    fn video_handed(every: Duration, jitter: Duration, count: u32, seed: u64) -> Vec<Duration> {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let start = Duration::from_millis(100);
+        (0..count)
+            .map(|index| {
+                // A linear congruential step; its top bits are the evenly spread ones.
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                let part = (state >> 40) as f64 / (1u64 << 24) as f64;
+                start + every * index + jitter.mul_f64(2.0 * part) - jitter
+            })
+            .collect()
+    }
+
+    /// The figures of a run, for the test's output (`--nocapture`).
+    fn say_paced(what: &str, run: &Paced) {
+        let settle = SECOND;
+        eprintln!(
+            "{what}: {} new, {} sent again, {} late, {} skipped; turns between new pictures {:?}; a receiver showed \
+             each for {:?} of its pictures (half a turn off: {:?}); longest wait for its turn {:.1} ms",
+            run.minute.sent,
+            run.minute.repeated,
+            run.minute.late,
+            run.minute.skipped,
+            run.gaps(settle),
+            run.shown(Duration::ZERO, settle),
+            run.shown(run.frame / 2, settle),
+            run.longest_wait(settle).as_secs_f64() * 1000.0,
+        );
+    }
+
+    const THIRTY: Duration = Duration::from_nanos(1_000_000_000 / 30);
+    const SIXTY: Duration = Duration::from_nanos(1_000_000_000 / 60);
+
+    #[test]
+    fn a_video_at_half_the_sources_rate_goes_out_every_two_turns() {
+        let ms = Duration::from_millis;
+        // A minute of a 29.97 fps video on a source that sends 59.94 a second, each picture
+        // handed over up to 4 ms early or late, each send taking 4 ms to compress.
+        let handed = video_handed(Rate::R29_97.frame(), ms(4), 1800, 1);
+        // As it was: a picture a moment late found the one before it being sent again, and
+        // went three turns after it, the next one turn on.
+        let before = paced_with(Rate::R59_94, &handed, ms(4), false);
+        say_paced("29.97 fps into 59.94, as it was", &before);
+        let gaps = before.gaps(SECOND);
+        assert!(gaps[3] > 90 && gaps[1] > 90, "the fault this is the test of: {gaps:?}");
+        assert!(before.minute.late > 90, "counted late, as the log said: {}", before.minute.late);
+        // Now: two turns between every picture and the next, and each sent again in between.
+        let run = paced(Rate::R59_94, &handed, ms(4));
+        say_paced("29.97 fps into 59.94", &run);
+        let gaps = run.gaps(SECOND);
+        assert_eq!(gaps[2], gaps.iter().sum::<u32>(), "every picture two turns after the one before: {gaps:?}");
+        assert!(gaps[2] > 1700, "{gaps:?}");
+        assert_eq!((run.minute.sent, run.minute.late, run.minute.skipped), (1800, 0, 0));
+        assert!(run.minute.repeated >= 1790, "sent again in the turn between: {}", run.minute.repeated);
+        // Whenever in a turn a receiver's own picture times come, it shows each picture twice.
+        for eighth in 0..8 {
+            let shown = run.shown(run.frame * eighth / 8, SECOND);
+            assert_eq!(shown[2], shown.iter().sum::<u32>(), "{eighth} eighths of a turn off: {shown:?}");
+        }
+        // No picture waits longer for its turn than the pictures come early and late.
+        assert!(run.longest_wait(SECOND) <= ms(9), "{:?}", run.longest_wait(SECOND));
+        // The same at 25 a second into 50, and at other paces of compressing and of coming.
+        for (rate, every, count) in [(Rate::R59_94, Rate::R29_97.frame(), 1800), (Rate::R50, ms(40), 1500)] {
+            for (took, jitter, seed) in [(0, 4, 2), (2, 2, 3), (4, 6, 4), (7, 4, 5), (12, 3, 6), (16, 2, 1)] {
+                let run = paced(rate, &video_handed(every, ms(jitter), count, seed), ms(took));
+                let gaps = run.gaps(SECOND);
+                assert_eq!(gaps[2], gaps.iter().sum::<u32>(), "took {took} ms, {jitter} ms early or late: {gaps:?}");
+                assert_eq!((run.minute.late, run.minute.skipped), (0, 0));
+            }
+        }
+        // When compression takes longer than a turn, leave room for the next new picture.
+        let handed = video_handed(Rate::R29_97.frame(), ms(2), 1800, 1);
+        for took in [18, 20, 25] {
+            let run = paced(Rate::R59_94, &handed, ms(took));
+            let before = paced_with(Rate::R59_94, &handed, ms(took), false);
+            assert!(
+                run.minute.late <= before.minute.late,
+                "{took} ms: {} late, previously {}",
+                run.minute.late,
+                before.minute.late
+            );
+            assert_eq!(run.sends, before.sends, "the earlier send schedule at {took} ms");
+        }
+    }
+
+    #[test]
+    fn a_video_a_little_faster_than_half_the_sources_rate_gives_up_one_turn_now_and_then() {
+        let ms = Duration::from_millis;
+        // A 30 fps video on a source that sends 59.94 a second: 1800 pictures a minute for
+        // 1798.2 pairs of turns. Each picture waits a little longer for its turn than the one
+        // before, until one comes before the picture before it has been sent again: it goes
+        // in that turn instead. Some three times a minute a picture is shown for one turn;
+        // none for three, and none is passed over.
+        for (took, jitter, seed) in [(4, 4, 1), (2, 2, 2), (7, 5, 3), (0, 4, 4)] {
+            let handed = video_handed(THIRTY, ms(jitter), 1800, seed);
+            let run = paced(Rate::R59_94, &handed, ms(took));
+            say_paced(&format!("30 fps into 59.94, {took} ms to compress, {jitter} ms early or late"), &run);
+            let gaps = run.gaps(SECOND);
+            assert_eq!(gaps[1] + gaps[2], gaps.iter().sum::<u32>(), "one turn or two, never more: {gaps:?}");
+            assert!((2..=5).contains(&gaps[1]), "a turn given up some three times a minute: {gaps:?}");
+            assert_eq!((run.minute.late, run.minute.skipped), (0, 0));
+            for eighth in 0..8 {
+                let shown = run.shown(run.frame * eighth / 8, SECOND);
+                assert_eq!(shown[3..].iter().sum::<u32>(), 0, "{eighth} eighths of a turn off: {shown:?}");
+            }
+            // No longer than two turns and how early a picture may come.
+            assert!(run.longest_wait(SECOND) <= 2 * run.frame + ms(jitter), "{:?}", run.longest_wait(SECOND));
+        }
+        // As it was, for the same pictures.
+        let before = paced_with(Rate::R59_94, &video_handed(THIRTY, ms(4), 1800, 1), ms(4), false);
+        say_paced("30 fps into 59.94, as it was", &before);
+        assert!(before.gaps(SECOND)[3] > 90, "{:?}", before.gaps(SECOND));
+    }
+
+    #[test]
+    fn uneven_handoffs_keep_a_30_fps_beat_at_59_94() {
+        let ms = Duration::from_millis;
+        // Several handoffs can arrive early or late in quick succession, although the
+        // video stays at 30 fps. The source still has room to repeat between most pictures.
+        for seed in 1..=3 {
+            let handed = video_handed(THIRTY, ms(11), 301, seed);
+            let run = paced(Rate::R59_94, &handed, Duration::ZERO);
+            let minute = run.minute;
+            assert_eq!((minute.sent, minute.skipped), (301, 0), "seed {seed}");
+            assert!(minute.repeated * 10 >= minute.sent * 9, "seed {seed}: {} repeated", minute.repeated);
+            assert!(minute.late <= 3, "seed {seed}: {} late", minute.late);
+        }
+    }
+
+    #[test]
+    fn repeats_follow_the_beat_the_source_rate_can_fit() {
+        let ms = Duration::from_millis;
+        let twenty_four = Duration::from_nanos(1_000_000_000 / 24);
+        // A video at the source's own rate, a fade drawn at the display's, and videos whose
+        // pictures come two and three turns apart by turns (24 and 25 fps at 59.94): every
+        // send is when it was before the beat was looked for, to the nanosecond.
+        for (rate, every, count) in [
+            (Rate::R29_97, Rate::R29_97.frame(), 900),
+            (Rate::R29_97, THIRTY, 900),
+            (Rate::R30, THIRTY, 900),
+            (Rate::R59_94, Rate::R59_94.frame(), 1800),
+            (Rate::R59_94, SIXTY, 1800),
+            (Rate::R60, SIXTY, 1800),
+            (Rate::R50, ms(20), 1500),
+            (Rate::R25, ms(40), 750),
+            (Rate::R59_94, twenty_four, 720),
+            (Rate::R59_94, ms(40), 750),
+            (Rate::R29_97, twenty_four, 720),
+            (Rate::R29_97, SIXTY, 1800),
+        ] {
+            for (took, jitter, seed) in [(4, 4, 1), (1, 2, 2), (8, 6, 3)] {
+                let handed = video_handed(every, ms(jitter), count, seed);
+                let (now, before) = (paced(rate, &handed, ms(took)), paced_with(rate, &handed, ms(took), false));
+                let what = format!("{} a second, one every {every:?}, {took} ms, {jitter} ms", rate.name());
+                assert_eq!(now.sends, before.sends, "{what}");
+                assert_eq!(now.minute, before.minute, "{what}");
+            }
+        }
+        // At 50, these pictures come close enough to two turns apart to learn a beat of two.
+        let twenty_three_976 = Duration::from_nanos(1_000_000_000 * 1001 / 24_000);
+        for every in [twenty_four, twenty_three_976] {
+            let handed = video_handed(every, ms(2), 1440, 1);
+            let run = paced(Rate::R50, &handed, ms(4));
+            let before = paced_with(Rate::R50, &handed, ms(4), false);
+            let gaps = run.gaps(SECOND);
+            assert_eq!(gaps[2], gaps.iter().sum::<u32>(), "one every {every:?}: {gaps:?}");
+            assert_eq!((run.minute.sent, run.minute.late, run.minute.skipped), (1440, 0, 0));
+            assert!(
+                run.minute.repeated >= 1437 && before.minute.repeated < 200,
+                "one every {every:?}: {} repeated, previously {}",
+                run.minute.repeated,
+                before.minute.repeated
+            );
+            assert!(before.minute.late > 0, "one every {every:?}: late before the beat was found");
+        }
+    }
+
+    #[test]
+    fn a_24_fps_video_after_a_30_fps_one_goes_out_no_less_evenly_than_before() {
+        let ms = Duration::from_millis;
+        let twenty_four = Duration::from_nanos(1_000_000_000 / 24);
+        // Its pictures come two and a half turns apart at 59.94, within the three quarters of
+        // a turn that keep the 30 fps video's beat of two: each is still sent as it comes (the
+        // one before it was sent again a turn and a half earlier), two turns or three after
+        // the one before as they fall, as before.
+        for seed in 1..=4 {
+            let mut handed = video_handed(THIRTY, ms(4), 60, seed);
+            let after = *handed.last().unwrap() + twenty_four - ms(100);
+            handed.extend(video_handed(twenty_four, ms(4), 480, seed + 10).iter().map(|at| after + *at));
+            let (now, before) = (paced(Rate::R59_94, &handed, ms(4)), paced_with(Rate::R59_94, &handed, ms(4), false));
+            let (gaps, were) = (now.gaps(3 * SECOND), before.gaps(3 * SECOND));
+            assert_eq!(gaps[4..].iter().sum::<u32>() + gaps[0], 0, "{gaps:?}");
+            assert!(gaps[1] <= were[1] + 5, "no more pictures one turn after the one before: {gaps:?}, {were:?}");
+            assert!(gaps[2] + gaps[3] + 5 >= were[2] + were[3], "{gaps:?}, {were:?}");
+            assert_eq!(now.minute.skipped, 0);
+        }
+    }
+
+    #[test]
+    fn a_fade_over_a_video_and_a_picture_that_comes_late_leave_no_picture_standing() {
+        let ms = Duration::from_millis;
+        let frame = Rate::R59_94.frame();
+        // Two seconds of a 29.97 fps video, a second of a fade's pictures every turn, then the
+        // video again. The fade's pictures go every turn from its second on (a turn after
+        // they come, the first having been sent again as the video's were); the video's every
+        // two again once its beat is found, a few pictures in. Nothing is passed over.
+        let mut handed = video_handed(2 * frame, ms(3), 60, 1);
+        let fade = *handed.last().unwrap() + 2 * frame - ms(100);
+        handed.extend(video_handed(frame, ms(3), 60, 2).iter().map(|at| fade + *at));
+        let video = *handed.last().unwrap() + frame - ms(100);
+        handed.extend(video_handed(2 * frame, ms(3), 120, 3).iter().map(|at| video + *at));
+        let run = paced(Rate::R59_94, &handed, ms(4));
+        say_paced("a video, a fade, the video", &run);
+        let (fade, video) = (fade + ms(100), video + ms(100));
+        let gaps = run.gaps_in(SECOND / 2..fade);
+        assert_eq!(gaps[2], gaps.iter().sum::<u32>(), "the video: {gaps:?}");
+        let gaps = run.gaps_in(fade + 3 * frame..video);
+        assert_eq!(gaps[1], gaps.iter().sum::<u32>(), "the fade: {gaps:?}");
+        assert!(gaps[1] >= 50, "{gaps:?}");
+        let gaps = run.gaps_in(video + 10 * frame..Duration::MAX);
+        assert_eq!(gaps[2], gaps.iter().sum::<u32>(), "the video again: {gaps:?}");
+        assert!(gaps[2] >= 100, "{gaps:?}");
+        let gaps = run.gaps(SECOND / 2);
+        assert_eq!(gaps[4..].iter().sum::<u32>(), 0, "{gaps:?}");
+        assert_eq!(run.minute.skipped, 0);
+        // One picture of the video drawn a turn late, the next on its own time: one gap of
+        // three turns, which is the video's own, and two turns again from the next picture
+        // on, with the beat kept.
+        let mut handed: Vec<Duration> = (0..300).map(|index| ms(100) + 2 * frame * index).collect();
+        handed[150] += frame;
+        let run = paced(Rate::R59_94, &handed, ms(4));
+        say_paced("a video with one picture a turn late", &run);
+        let gaps = run.gaps(SECOND / 2);
+        assert_eq!((gaps[3], gaps[2] + gaps[3]), (1, gaps.iter().sum::<u32>()), "{gaps:?}");
+        assert_eq!((run.minute.late, run.minute.skipped), (1, 0), "late as the video was, once");
+    }
+
+    #[test]
+    fn a_beat_is_found_from_three_gaps_alike_and_kept_through_one_picture_late() {
+        let t = Instant::now();
+        let frame = Rate::R59_94.frame();
+        let mut beat = Beat::new(frame);
+        // What the beat is after pictures these many turns apart (in hundredths), one after
+        // another from where the last ones left off.
+        let mut at = t;
+        let mut after = |beat: &mut Beat, turns: &[u32]| {
+            for turns in turns {
+                at += frame * *turns / 100;
+                beat.came(at);
+            }
+            beat.turns()
+        };
+        assert_eq!(after(&mut beat, &[0]), 1, "one picture is no beat");
+        assert_eq!(after(&mut beat, &[200, 200]), 1, "nor are two gaps");
+        assert_eq!(after(&mut beat, &[200]), 2, "three alike are");
+        // Early and late by a few milliseconds, it is the same beat.
+        assert_eq!(after(&mut beat, &[230, 170, 215, 185, 200]), 2);
+        // One picture a turn late, and the next on its own time (three turns and one); one
+        // late that the rest follow; one a turn early.
+        assert_eq!(after(&mut beat, &[300]), 2);
+        assert_eq!(after(&mut beat, &[100, 200, 200, 200]), 2);
+        assert_eq!(after(&mut beat, &[300, 200, 200, 200]), 2);
+        assert_eq!(after(&mut beat, &[100, 300, 200, 200, 200]), 2);
+        // A fade's pictures every turn: no beat from the second of them.
+        assert_eq!(after(&mut beat, &[100]), 2);
+        assert_eq!(after(&mut beat, &[100]), 1);
+        assert_eq!(after(&mut beat, &[100, 100, 100, 100]), 1, "every turn is no beat to send between");
+        // The video again, then a slower one: its own beat, once three gaps say so.
+        assert_eq!(after(&mut beat, &[200, 200, 200]), 2);
+        assert_eq!(after(&mut beat, &[300]), 2);
+        assert_eq!(after(&mut beat, &[300]), 1, "two off the beat: none");
+        assert_eq!(after(&mut beat, &[300]), 3);
+        assert_eq!(after(&mut beat, &[400, 400, 400]), 4, "15 a second");
+        assert_eq!(after(&mut beat, &[500, 500, 500, 500]), 1, "slower than pictures are taken to move");
+        // Two and three turns by turns (24 fps), and two and a half each (the same video
+        // handed over by another clock): never a beat, though three gaps may round alike.
+        assert_eq!(after(&mut beat, &[300, 200, 300, 200, 300, 200, 300]), 1);
+        assert_eq!(after(&mut beat, &[251, 251, 251, 251, 249, 249, 249, 249]), 1);
+        // Pictures that stop start afresh: a gap of over a quarter of a second, or word of it.
+        assert_eq!(after(&mut beat, &[200, 200, 200, 200]), 2);
+        assert_eq!(after(&mut beat, &[1800]), 1);
+        assert_eq!(after(&mut beat, &[200, 200]), 1);
+        assert_eq!(after(&mut beat, &[200]), 2);
+        beat.rest();
+        assert_eq!(after(&mut beat, &[200, 200, 200]), 1, "the first after a rest starts the count");
+        assert_eq!(after(&mut beat, &[200]), 2);
+        // At 29.97 a second a 15 fps video keeps a beat of two; nothing slower does.
+        let mut beat = Beat::new(Rate::R29_97.frame());
+        for index in 0..5 {
+            beat.came(t + 2 * Rate::R29_97.frame() * index);
+        }
+        assert_eq!(beat.turns(), 2);
+        let mut beat = Beat::new(Rate::R29_97.frame());
+        for index in 0..5 {
+            beat.came(t + 3 * Rate::R29_97.frame() * index);
+        }
+        assert_eq!(beat.turns(), 1);
+    }
+
+    #[test]
+    fn pictures_that_keep_a_beat_are_sent_again_between_and_waited_for_when_the_next_is_due() {
+        let t = Instant::now();
+        let frame = Rate::R59_94.frame();
+        let ms = Duration::from_millis;
+        let due = |gate: &mut Gate, at: Instant| gate.picture_due(at).map(|(picture, fresh)| (picture.width, fresh));
+        let handed = |width: u32, at: Instant| Picture { handed: at, ..picture(width) };
+        let mut gate = Gate::at(t, frame);
+        gate.counted(t, Some(1));
+        // A video's pictures two turns apart, each sent as it comes: until they are found to
+        // keep a beat, each is given a turn longer straight after it and not sent again.
+        for index in 0..4 {
+            let at = t + 2 * frame * index;
+            gate.picture(handed(index + 1, at));
+            assert_eq!(due(&mut gate, at), Some((index + 1, true)));
+            gate.sent_new(at + ms(4), true, ms(4));
+            if index < 3 {
+                assert_eq!(gate.wait(at + ms(4)), 2 * frame);
+            }
+        }
+        // The fourth is the third gap alike: it is sent again as soon as its send returns
+        // (NDI holds that send to the next turn), and then not until a turn after the next
+        // picture is due: three turns after its own send returned.
+        let sent = t + 6 * frame + ms(4);
+        assert_eq!(gate.wait(sent), Duration::ZERO);
+        assert_eq!(due(&mut gate, sent), Some((4, false)));
+        let again = sent + frame;
+        assert_eq!(gate.wait(again), 2 * frame);
+        assert!(due(&mut gate, sent + 3 * frame - ms(1)).is_none(), "the next may be late");
+        // The next comes a little late: it goes at once, and is sent again the same way.
+        let next = t + 8 * frame + ms(6);
+        gate.picture(handed(5, next));
+        assert_eq!(due(&mut gate, next), Some((5, true)));
+        gate.sent_new(next + ms(4), true, ms(4));
+        assert_eq!(due(&mut gate, next + ms(4)), Some((5, false)));
+        // None comes: the picture is sent again a turn after the next was due, and every turn
+        // from then on.
+        let late = next + ms(4) + 3 * frame;
+        assert!(due(&mut gate, late - ms(1)).is_none());
+        assert_eq!(due(&mut gate, late), Some((5, false)));
+        assert_eq!(gate.wait(late), frame);
+        assert_eq!(due(&mut gate, late + frame), Some((5, false)));
+        // A new one that comes before the one before it was sent again goes in its place.
+        let mut gate = Gate::at(t, frame);
+        gate.counted(t, Some(1));
+        for index in 0..4 {
+            gate.picture(handed(index + 1, t + 2 * frame * index));
+        }
+        assert_eq!(due(&mut gate, t + 6 * frame), Some((4, true)));
+        gate.picture(handed(5, t + 6 * frame + ms(2)));
+        gate.sent_new(t + 6 * frame + ms(4), true, ms(4));
+        assert_eq!(due(&mut gate, t + 6 * frame + ms(4)), Some((5, true)));
+        // The last picture that moves, and a runtime that can't count its receivers: as ever.
+        let mut gate = Gate::at(t, frame);
+        gate.counted(t, None);
+        for index in 0..4 {
+            gate.picture(handed(index + 1, t + 2 * frame * index));
+        }
+        assert_eq!(due(&mut gate, t + 6 * frame), Some((4, true)));
+        gate.sent_new(t + 6 * frame, true, Duration::ZERO);
+        assert!(due(&mut gate, t + 16 * frame).is_none(), "again once a second");
+        let mut gate = Gate::at(t, frame);
+        gate.counted(t, Some(1));
+        for index in 0..4 {
+            gate.picture(handed(index + 1, t + 2 * frame * index));
+        }
+        assert_eq!(due(&mut gate, t + 6 * frame), Some((4, true)));
+        gate.sent_new(t + 6 * frame, false, Duration::ZERO);
+        assert_eq!(gate.wait(t + 6 * frame), frame, "nothing follows it: again at its next turn");
+    }
+
+    /// Measures, by hand, a 30 fps video on a source that sends 59.94 a second over NDI
+    /// itself, with a receiver in this same program: twenty seconds of pictures, each handed
+    /// over up to 4 ms early or late, as the screens' thread hands them; once at 1920x1080 and
+    /// once at 960x540, which NDI compresses in less time than the pictures come early and
+    /// late by (as a faster computer does the larger). Says how many turns lay between each
+    /// new picture's send returning and the next one's, and the source's own lines:
+    /// `cargo test -p sp-ndi -- --ignored --nocapture a_video_over_ndi`.
+    #[test]
+    #[ignore = "needs the NDI runtime and the network"]
+    fn a_video_over_ndi_itself_at_half_the_sources_rate_and_how_it_went_is_said() {
+        /// NDI itself, and when each send returned with where its pixels were.
+        struct Timed(runtime::Source, Arc<Mutex<Vec<(Instant, usize)>>>);
+        impl Sink for Timed {
+            fn receivers(&self) -> Option<u32> {
+                self.0.receivers()
+            }
+            fn send(&self, width: u32, height: u32, rgba: &[u8], alpha: bool) {
+                self.0.send(width, height, rgba, alpha);
+                if let Ok(mut sends) = self.1.lock() {
+                    sends.push((Instant::now(), rgba.as_ptr().addr()));
+                }
+            }
+            fn sound(&self, _planar: &[f32], _heard: std::time::SystemTime) {}
+        }
+        let Ok(runtime) = runtime::get() else { return };
+        let rate = Rate::R59_94;
+        for (w, h) in [(1920u32, 1080u32), (960, 540)] {
+            let name = format!("sp-ndi-video-{}-{h}", std::process::id());
+            let sends: Arc<Mutex<Vec<(Instant, usize)>>> = Arc::default();
+            let theirs = sends.clone();
+            let open = move |name: &str| runtime::Source::new(runtime, name, rate).map(|source| Timed(source, theirs));
+            let log: Log = Arc::new(|line: &str, _: bool| eprintln!("[ndi] {line}"));
+            let output = spawn(&name, rate, open, || {}, log, Duration::from_secs(10)).expect("starts");
+            let finder = receive::Finder::start();
+            let began = Instant::now();
+            let found = loop {
+                if let Some(found) = finder.sources().into_iter().find(|n| n.ends_with(&format!("({name})"))) {
+                    break found;
+                }
+                assert!(began.elapsed() < Duration::from_secs(15), "the source is never found");
+                std::thread::sleep(Duration::from_millis(100));
+            };
+            let incoming = receive::Incoming::start(&found, false, |_| {});
+            while output.receivers().unwrap_or(0) == 0 {
+                assert!(began.elapsed() < Duration::from_secs(30), "nobody ever watches");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let pictures: Vec<Arc<Vec<u8>>> = (0..4usize)
+                .map(|shift| {
+                    Arc::new((0..w as usize * h as usize * 4).map(|i| ((i / 4 + shift * 97) % 251) as u8).collect())
+                })
+                .collect();
+            let start = Instant::now();
+            for (index, at) in video_handed(THIRTY, Duration::from_millis(4), 600, 1).into_iter().enumerate() {
+                let at = start + at;
+                let wait = at.saturating_duration_since(Instant::now());
+                std::thread::sleep(wait.saturating_sub(Duration::from_millis(2)));
+                while Instant::now() < at {
+                    std::hint::spin_loop();
+                }
+                output.show_shared(w, h, pictures[index % 4].clone(), Sent::Opaque);
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            let sends = sends.lock().unwrap().clone();
+            let frame = rate.frame();
+            let new: Vec<Instant> =
+                sends.windows(2).filter(|pair| pair[1].1 != pair[0].1).map(|pair| pair[1].0).collect();
+            let mut gaps = [0u32; 8];
+            for pair in new.windows(2).skip(30) {
+                let turns = (pair[1] - pair[0]).as_secs_f64() / frame.as_secs_f64();
+                gaps[(turns.round() as usize).min(7)] += 1;
+            }
+            eprintln!(
+                "{w}x{h}: {} sends, {} of them new pictures; turns between one new picture and the next, from none \
+                 to seven and more: {gaps:?}",
+                sends.len(),
+                new.len() + 1
+            );
+            drop(incoming);
+            output.stop();
+        }
     }
 }

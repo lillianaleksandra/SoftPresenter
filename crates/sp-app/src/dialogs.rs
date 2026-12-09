@@ -608,9 +608,10 @@ pub enum For {
     ThemePicture {
         theme: Uuid,
     },
-    /// A picture or video for the slide (or layout) open in the editor (its draft's number).
+    /// A file for the open slide or layout (by draft number), optionally replacing a given box.
     SlidePicture {
         draft: Option<u64>,
+        replace: Option<Uuid>,
     },
     /// A folder for this media playlist to follow.
     FollowFolder {
@@ -620,6 +621,11 @@ pub enum For {
     /// when Add was clicked (by its id), if any.
     AddMedia {
         playlist: Option<Uuid>,
+    },
+    /// Locate… on a media bin item that is missing or can't be read (by its id): where its file
+    /// is now.
+    LocateMedia {
+        item: Uuid,
     },
     /// Whether to put a song pack's videos in it, then where to save it.
     ExportVideos {
@@ -648,6 +654,15 @@ pub enum For {
     /// Where a file window takes files or a folder but not both: which, then that window.
     #[cfg(not(target_os = "macos"))]
     LibraryFilesOrFolder(Files),
+    /// The files of a drop that macOS wouldn't let the app open (each with the system's number
+    /// for its refusal), to be chosen here instead, and the place they were dropped on (a
+    /// playlist with the name it had, to find it again by).
+    #[cfg(target_os = "macos")]
+    DroppedAgain {
+        refused: Vec<(PathBuf, i32)>,
+        target: Option<crate::file_drop::DropTarget>,
+        playlist: Option<String>,
+    },
 }
 
 /// What a theme's picture is asked for: the theme open in the theme editor, by its id (its place
@@ -670,6 +685,7 @@ impl Purpose for For {
             For::SlidePicture { .. } => "Slide Picture or Video",
             For::FollowFolder { .. } => "Folder to Follow",
             For::AddMedia { .. } => "Add Media",
+            For::LocateMedia { .. } => "Locate Media",
             For::ExportVideos { .. } => "Export Songs (videos?)",
             For::ExportTo { .. } => "Export Songs (where?)",
             For::PackSame { .. } => "Import Song Pack (songs here already?)",
@@ -678,6 +694,8 @@ impl Purpose for For {
             For::ImportSongs { .. } => "Import Songs",
             #[cfg(not(target_os = "macos"))]
             For::LibraryFilesOrFolder(_) => "Import a Library Folder (folder or files?)",
+            #[cfg(target_os = "macos")]
+            For::DroppedAgain { .. } => "Choose Dropped Files macOS Refused",
         }
     }
 }
@@ -685,10 +703,17 @@ impl Purpose for For {
 impl crate::App {
     /// Shows a window the operator asked for (none if one is open: that one is brought forward).
     pub(crate) fn ask(&mut self, purpose: For, window: Window) {
-        let Some(running) = self.running.as_ref() else { return };
+        self.asked(purpose, window);
+    }
+
+    /// As [`App::ask`], and whether the window was shown (not when another is open, or the
+    /// operator's window isn't there).
+    pub(crate) fn asked(&mut self, purpose: For, window: Window) -> bool {
+        let Some(running) = self.running.as_ref() else { return false };
         let parent: &dyn Parent = &*running.home_window;
-        self.dialogs.ask(purpose, window, Some(parent), running.frames);
+        let asked = self.dialogs.ask(purpose, window, Some(parent), running.frames);
         running.home_window.request_redraw();
+        asked == Asked::Shown
     }
 
     /// Shows a window that work done in the background needs answered, once none is open.
@@ -712,7 +737,7 @@ impl crate::App {
                 }
             }
             For::ThemePicture { theme } => self.theme_picture_chosen(theme, answer.paths()),
-            For::SlidePicture { draft } => self.slide_picture_chosen(draft, answer.paths()),
+            For::SlidePicture { draft, replace } => self.slide_picture_chosen(draft, replace, answer.paths()),
             For::FollowFolder { playlist } => {
                 if let Some(folder) = answer.paths().into_iter().next() {
                     self.follow_folder(playlist, Some(folder));
@@ -721,6 +746,11 @@ impl crate::App {
             For::AddMedia { playlist } => {
                 for path in answer.paths() {
                     self.add_dropped_file_to(&path, playlist);
+                }
+            }
+            For::LocateMedia { item } => {
+                if let Some(path) = answer.paths().into_iter().next() {
+                    self.locate_media(item, path);
                 }
             }
             For::ExportVideos { mut export, file } => match answer.button() {
@@ -754,14 +784,32 @@ impl crate::App {
                     .into_iter()
                     .filter(|path| crate::media::is_media(path) && !crate::media::is_video(path))
                     .collect();
+                // Chosen from the New window, they take the name typed there and go into the
+                // playlist it listed.
+                let asked = self.new_files.take().unwrap_or_default();
                 if !pictures.is_empty() {
-                    self.start_deck(crate::deck::chosen_pictures(pictures));
+                    let mut source = crate::deck::chosen_pictures(pictures);
+                    if let (Some(name), crate::deck::Source::Pictures { title, .. }) = (asked.name, &mut source) {
+                        *title = name;
+                    }
+                    self.start_deck_to(
+                        source,
+                        &crate::SongsTo { playlist: asked.playlist, ..crate::SongsTo::default() },
+                    );
                 }
             }
             For::ImportPresentations => {
                 let files = answer.paths();
+                // Chosen from the New window: one file takes the name typed there, several are
+                // each named after their file; all go into the playlist it listed.
+                let asked = self.new_files.take().unwrap_or_default();
                 if !files.is_empty() {
-                    self.import_slides_asking(&files);
+                    let to = crate::SongsTo {
+                        playlist: asked.playlist,
+                        deck_name: asked.name.filter(|_| files.len() == 1),
+                        ..crate::SongsTo::default()
+                    };
+                    self.import_slides_asking(&files, &to);
                 }
             }
             For::ImportSongs { setup } => {
@@ -776,6 +824,10 @@ impl crate::App {
                 Some(1) => self.ask(For::ImportSongs { setup: false }, Window::Files(files.choosing(Choose::Files))),
                 _ => {}
             },
+            #[cfg(target_os = "macos")]
+            For::DroppedAgain { refused, target, playlist } => {
+                self.dropped_chosen(&refused, target, playlist.as_deref(), answer.paths());
+            }
         }
         // On Windows, a file window of the app's own (none owns it) gives the front, as it
         // closes, to the next window in line, which may be a screen's on the projector: the
@@ -830,27 +882,36 @@ impl crate::App {
             return;
         }
         match crate::images::import(path) {
-            Ok(picture) => {
-                if let Some(edit) = state.theme_edit.as_mut() {
-                    edit.theme.background_picture = Some(picture.file);
-                    edit.changed = true;
-                }
-            }
+            Ok(picture) => state.set_theme_picture(Some(picture)),
             Err(problem) => state.notices.trouble(problem),
         }
     }
 
-    /// A picture or video chosen for a slide goes on it, copied into the Images folder, if that
-    /// slide is still the one open in the editor.
-    fn slide_picture_chosen(&mut self, draft: Option<u64>, chosen: Vec<PathBuf>) {
+    /// A file chosen for a slide goes on it or into the chosen box, if the target is still open.
+    fn slide_picture_chosen(&mut self, draft: Option<u64>, replace: Option<Uuid>, chosen: Vec<PathBuf>) {
         let Some(path) = chosen.first() else { return };
         let Some(running) = self.running.as_mut() else { return };
         let state = &mut running.home_state;
         if state.editing.as_ref().map(|editing| editing.serial) != draft {
             return;
         }
+        let replacement = draft.zip(replace);
+        if let Some((_, id)) = replacement
+            && !state.editing.as_ref().is_some_and(|editing| {
+                editing
+                    .slide
+                    .objects
+                    .iter()
+                    .any(|object| object.id == id && matches!(object.kind, sp_model::ObjectKind::Image { .. }))
+            })
+        {
+            return;
+        }
         match crate::images::import(path) {
-            Ok(picture) => state.picture_to_add.push(picture),
+            Ok(picture) => match replacement {
+                Some((serial, object)) => state.picture_to_replace = Some((serial, object, picture)),
+                None => state.picture_to_add.push(picture),
+            },
             Err(problem) => state.notices.trouble(problem),
         }
     }
@@ -1068,14 +1129,7 @@ mod tests {
     #[test]
     fn a_themes_picture_goes_to_that_theme_wherever_it_is_in_the_list() {
         use crate::home::ThemeEdit;
-        let edit = |index, theme: &sp_model::Theme| ThemeEdit {
-            index,
-            theme: theme.clone(),
-            version: None,
-            template: 0,
-            changed: false,
-            leave: false,
-        };
+        let edit = |index, theme: &sp_model::Theme| ThemeEdit::of(index, theme.clone());
         let (mut one, mut two) = (sp_model::Theme::builtin(), sp_model::Theme::builtin());
         one.id = Uuid::from_u128(1);
         two.id = Uuid::from_u128(2);

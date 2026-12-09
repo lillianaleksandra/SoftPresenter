@@ -5,8 +5,8 @@
 
 use egui::{Align, Align2, Color32, FontId, Frame, Layout, Rect, Sense, Stroke, pos2, vec2};
 use sp_model::{
-    Align as TextAlign, BoxStyle, Caps, LineTransform, ObjectKind, Rgba, SLIDE_HEIGHT, SLIDE_WIDTH, Scaling, TextStyle,
-    Theme, VAlign,
+    Align as TextAlign, BoxStyle, Caps, ClockFormat, ClockHours, LineTransform, MediaItem, ObjectKind, Rgba,
+    SLIDE_HEIGHT, SLIDE_WIDTH, Scaling, StageWords, TextStyle, Theme, TimerFormat, VAlign,
 };
 use sp_render::object_frame;
 
@@ -14,6 +14,7 @@ use crate::editor::MIN_SIDE;
 use crate::home::HomeState;
 use crate::i18n::{t, tf, tk};
 use crate::quick_help::Hint;
+use crate::recent_fonts::{self, FontLists};
 
 const PANEL: Color32 = crate::studio::PANEL;
 /// What is chosen: grey, as the rest of the app.
@@ -67,14 +68,17 @@ pub struct InspectorState {
     /// The text field in the panel that had the keyboard when it was last drawn, if one had: an
     /// Escape that takes the keyboard out of it is its alone (see `edit_view`).
     pub field_with_keys: Option<egui::Id>,
-    /// The boxes picked when the Gradient and To rows were last shown for a box that shows a
-    /// picture (one saved with a gradient by an older version): the rows stay while the same
-    /// boxes are picked, though Gradient is then set to None, so no row under them moves.
-    pub gradient_rows_for: Vec<sp_model::Uuid>,
+    /// The boxes picked when the ramp to the gradient was last shown at the end of Behind for a
+    /// box that shows a picture (one saved with a gradient by an older version): it stays while
+    /// the same boxes are picked, though the gradient is then set to its plain colour, so no
+    /// swatch moves.
+    pub gradient_ramp_for: Vec<sp_model::Uuid>,
     /// The small panel open over the rows, if one is (see [`Panel`]), and the tab and the boxes
     /// it was opened for: another tab or another pick closes it.
     pub panel: Option<Panel>,
     pub panel_for: (InspectorTab, Vec<sp_model::Uuid>),
+    /// The name typed for a new kind of words, in the Holds menu of a template's box.
+    pub new_kind: String,
 }
 
 /// What is set once and then left alone opens from a key on its own row, as a small panel laid
@@ -92,12 +96,18 @@ pub enum Panel {
     Spacing,
     /// How the lines are broken, their bullets, scrolling, and the band behind them.
     Lines,
-    /// The box's own colour running to a second one: from the last swatch of Behind.
+    /// The box's own colour running to a second one: from the last swatch of Behind, or of a
+    /// shape's Fill.
     BehindGradient,
-    /// The line round a box: its width and colour (the Box tab).
+    /// The line round a box or a shape: its width and colour (the Box tab's Effects, or a
+    /// shape's own tab).
     BoxOutline,
     /// The shadow under a box: its throw, opacity and colour (the Box tab).
     BoxShadow,
+    /// How an object comes on: from where, when it starts, how long it lasts (the Animation tab).
+    BuildIn,
+    /// How an object goes off: to where, how long it lasts (the Animation tab).
+    BuildOut,
 }
 
 /// A web page box's address field, as the Edit view's Delete and Undo need it.
@@ -157,14 +167,14 @@ fn fit_name(fit: sp_model::ImageFit) -> &'static str {
 pub fn link_name(link: sp_model::TextLink) -> &'static str {
     use sp_model::TextLink;
     match link {
-        TextLink::Clock => t("inspector.link.clock", "Clock"),
+        TextLink::Clock { .. } => t("inspector.link.clock", "Clock"),
         TextLink::Date => t("inspector.link.date", "Date"),
         TextLink::Timer { .. } => t("inspector.link.timer_kind", "Timer"),
         TextLink::SongTitle => t("inspector.link.song_title", "Song Title"),
         TextLink::Group => t("inspector.link.group", "Group"),
         TextLink::SlideLabel => t("inspector.link.slide_label", "Slide Label"),
-        TextLink::NextSlide => t("inspector.link.next_slide", "Next Slide"),
-        TextLink::Notes => t("inspector.link.notes", "Slide Notes"),
+        TextLink::NextSlide { .. } => t("inspector.link.next_slide", "Next Slide"),
+        TextLink::Notes { .. } => t("inspector.link.notes", "Slide Notes"),
         TextLink::StageMessage => t("inspector.link.stage_message", "Stage Message"),
         TextLink::Copyright => t("inspector.link.copyright", "Copyright"),
     }
@@ -173,6 +183,50 @@ pub fn link_name(link: sp_model::TextLink) -> &'static str {
 /// A link to the timer called `name`, as the linked text choices offer it.
 pub fn timer_link_name(name: &str) -> String {
     tf("inspector.link.timer", "Timer: {name}", &[("name", name)])
+}
+
+/// What a link to the first timer that is running is called, in place of a timer's name.
+pub fn first_timer_name() -> &'static str {
+    t("editor.item.timer.first", "The first one running")
+}
+
+/// What a link to a timer that has been deleted is called, in place of its name.
+fn gone_timer_name() -> &'static str {
+    t("inspector.link.gone", "(gone)")
+}
+
+/// What linked text can show, in the order every editor offers it (Add › Linked Text, and a
+/// box's Shows menu after its own words), each with its words: the links that need nothing
+/// more, then the timers: the first one running, and each timer by name.
+pub fn link_choices(timers: &[(sp_model::Uuid, String)]) -> Vec<(sp_model::TextLink, String)> {
+    let simple = sp_model::TextLink::SIMPLE.into_iter().map(|link| (link, link_name(link).to_owned()));
+    let first = std::iter::once((sp_model::TextLink::FIRST_TIMER, timer_link_name(first_timer_name())));
+    let named = timers.iter().map(|(id, name)| {
+        (sp_model::TextLink::Timer { id: Some(*id), format: TimerFormat::Automatic }, timer_link_name(name))
+    });
+    simple.chain(first).chain(named).collect()
+}
+
+/// Whether a menu's choice `option` is what a box linked to `link` shows: the same kind of link
+/// (a clock in any form), or for a timer, the same timer.
+fn link_chosen(link: Option<sp_model::TextLink>, option: sp_model::TextLink) -> bool {
+    use sp_model::TextLink::Timer;
+    match (link, option) {
+        (Some(Timer { id, .. }), Timer { id: other, .. }) => id == other,
+        (Some(link), option) => link.same_kind(option),
+        (None, _) => false,
+    }
+}
+
+/// The link a box takes when `option` is chosen in a menu: the same kind as it has keeps its
+/// settings (a clock its form, a timer its format, the notes their lines…).
+fn link_taken(link: Option<sp_model::TextLink>, option: sp_model::TextLink) -> sp_model::TextLink {
+    use sp_model::TextLink::Timer;
+    match (link, option) {
+        (Some(Timer { format, .. }), Timer { id, .. }) => Timer { id, format },
+        (Some(link), option) if link.same_kind(option) => link,
+        (_, option) => option,
+    }
 }
 
 /// The marks before each line of a box, in the language set.
@@ -218,16 +272,17 @@ fn rule(ui: &mut egui::Ui) {
 fn percent_slider(ui: &mut egui::Ui, percent: &mut f32, hint: &str) -> bool {
     let slider = egui::Slider::new(percent, 0.0..=100.0).step_by(1.0).show_value(false);
     let moved = ui.add(slider).hint(hint).changed();
-    let typed = ui
-        .add(
-            egui::DragValue::new(percent)
-                .range(0.0..=100.0)
-                .speed(1.0)
-                .custom_formatter(|n, _| percent_text(n))
-                .custom_parser(typed_percent),
-        )
-        .hint(hint)
-        .changed();
+    let typed = drag_field(
+        ui,
+        PERCENT_BOX,
+        egui::DragValue::new(percent)
+            .range(0.0..=100.0)
+            .speed(1.0)
+            .custom_formatter(|n, _| percent_text(n))
+            .custom_parser(typed_percent),
+    )
+    .hint(hint)
+    .changed();
     *percent = percent.round();
     moved || typed
 }
@@ -319,13 +374,26 @@ fn align_mark(painter: &egui::Painter, cell: Rect, which: usize, ink: Color32) {
     }
 }
 
-/// A place `width` wide and a key tall in a row, for a menu: one whose words are cut short may
-/// draw a hair wider than it is asked to be. It is drawn in a layout of its own inside the
-/// place, which the row has already counted, so what follows it in the row stays where it should.
-fn fixed<R>(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+/// Egui also uses the layout to align text inside a value's box.
+fn value_layout(vertical: Align) -> Layout {
+    Layout::left_to_right(vertical).with_main_align(Align::Min)
+}
+
+/// A fixed cell keeps an elided value inside the room reserved for it.
+fn value_cell(ui: &mut egui::Ui, width: f32) -> egui::Ui {
     let (place, _) = ui.allocate_exact_size(vec2(width, KEY), Sense::hover());
-    let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(place).layout(Layout::left_to_right(Align::Center)));
-    add(&mut inside)
+    let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(place).layout(value_layout(Align::Center)));
+    inside.spacing_mut().button_padding.x = VALUE_INSET;
+    inside
+}
+
+pub(crate) fn dropdown(
+    ui: &mut egui::Ui,
+    width: f32,
+    combo: egui::ComboBox<'_>,
+    menu: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    combo.width(width).truncate().show_ui(&mut value_cell(ui, width), menu).response
 }
 
 /// A tick box with a bold title, as each group of options starts with.
@@ -342,19 +410,12 @@ fn choice<T: PartialEq + Copy>(
     options: &[(T, &str)],
 ) {
     let shown = options.iter().find(|(v, _)| v == value).map_or("", |(_, name)| name);
-    fixed(ui, width, |ui| {
-        egui::ComboBox::from_id_salt(salt)
-            .selected_text(shown)
-            .width(width)
-            .wrap_mode(egui::TextWrapMode::Truncate)
-            .show_ui(ui, |ui| {
-                for (option, name) in options {
-                    ui.selectable_value(value, *option, *name);
-                }
-            })
-            .response
-            .hint(hint);
-    });
+    dropdown(ui, width, egui::ComboBox::from_id_salt(salt).selected_text(shown), |ui| {
+        for (option, name) in options {
+            ui.selectable_value(value, *option, *name);
+        }
+    })
+    .hint(hint);
 }
 
 /// The colours in the grid at the top of every colour pop-up: greys,
@@ -402,8 +463,12 @@ const SWATCHES: [[u8; 3]; 40] = [
     [255, 255, 200],
 ];
 
+/// The most room the list of shapes takes: enough for all ten, so none is scrolled out of view.
+const SHAPE_LIST_TALL: f32 = 420.0;
+
 /// How tall a key, a field and a menu are in an object's tabs.
 const KEY: f32 = 30.0;
+const VALUE_INSET: f32 = 8.0;
 /// How wide a key with one letter or picture is, where its row has the room.
 const KEY_WIDE: f32 = 34.0;
 /// The room between the controls of one row.
@@ -469,11 +534,12 @@ fn row(ui: &mut egui::Ui, column: f32, caption: &str, add: impl FnOnce(&mut egui
     row_tall(ui, column, caption, KEY, add)
 }
 
-/// A [`row`] `tall` points tall, its controls standing on its foot. Returns where it is, across
-/// the whole column, for a panel to open against.
+/// A [`row`] `tall` points tall. In rows with names above number fields, the other controls
+/// line up with those fields at the foot. Returns the whole row for a panel to open against.
 fn row_tall(ui: &mut egui::Ui, column: f32, caption: &str, tall: f32, add: impl FnOnce(&mut egui::Ui)) -> Rect {
     let width = ui.available_width();
-    let drawn = ui.allocate_ui_with_layout(vec2(width, tall), Layout::left_to_right(Align::Max), |ui| {
+    let vertical = if tall > KEY { Align::Max } else { Align::Center };
+    let drawn = ui.allocate_ui_with_layout(vec2(width, tall), value_layout(vertical), |ui| {
         ui.spacing_mut().item_spacing.x = BETWEEN;
         let (cell, over) = ui.allocate_exact_size(vec2(column, tall), Sense::hover());
         // A caption longer than the widest column is cut short with "…", never drawn under the
@@ -567,6 +633,47 @@ fn word_key(ui: &mut egui::Ui, words: &str, on: bool, enabled: bool) -> egui::Re
     crate::studio::flat_button(ui, rect, id, words, word_key_font(), look, enabled && ui.is_enabled())
 }
 
+/// The size of a [`switch_with_words`]' switch, and the room between it and its words.
+const SWITCH: egui::Vec2 = vec2(34.0, 20.0);
+const SWITCH_GAP: f32 = 8.0;
+
+/// The face of the words beside a [`switch_with_words`].
+fn switch_words_font() -> FontId {
+    FontId::proportional(12.5)
+}
+
+/// How wide a [`switch_with_words`] saying `words` in full is.
+fn switch_with_words_width(ui: &egui::Ui, words: &str) -> f32 {
+    SWITCH.x + SWITCH_GAP + crate::studio::widest(ui, &[words], &switch_words_font())
+}
+
+/// A switch with a few words beside it, at most `room` wide: the green switch of the Settings
+/// window, and `words` in ink while it is on, faint while it is off (cut short with "…" where
+/// there is no room for them), after the switch or (`words_first`) before it. A click on the
+/// switch or on the words switches it; `name` is what it is called to a screen reader.
+fn switch_with_words(
+    ui: &mut egui::Ui,
+    room: f32,
+    (name, words): (&str, &str),
+    on: bool,
+    words_first: bool,
+) -> egui::Response {
+    let ink = if on { INK } else { DIM };
+    let said = crate::studio::spaced_within(ui, words, switch_words_font(), ink, 0.0, room - SWITCH.x - SWITCH_GAP);
+    let wide = said.size().x;
+    let (rect, response) = ui.allocate_exact_size(vec2(SWITCH.x + SWITCH_GAP + wide, KEY), Sense::click());
+    let (track_left, words_left) = if words_first {
+        (rect.min.x + wide + SWITCH_GAP, rect.min.x)
+    } else {
+        (rect.min.x, rect.min.x + SWITCH.x + SWITCH_GAP)
+    };
+    let track = Rect::from_min_size(pos2(track_left, rect.center().y - SWITCH.y / 2.0), SWITCH);
+    crate::home::paint_switch(ui, track, response.id, on);
+    ui.painter().galley(pos2(words_left, rect.center().y - said.size().y / 2.0), said, ink);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, name));
+    response
+}
+
 /// A number in a field `width` wide and [`KEY`] tall.
 fn number(
     ui: &mut egui::Ui,
@@ -574,7 +681,19 @@ fn number(
     (width, hint): (f32, &str),
     make: impl FnOnce(egui::DragValue) -> egui::DragValue,
 ) -> egui::Response {
-    ui.add_sized([width, KEY], make(egui::DragValue::new(value).speed(1.0).max_decimals(0))).hint(hint)
+    drag_field(ui, width, make(egui::DragValue::new(value).speed(1.0).max_decimals(0))).hint(hint)
+}
+
+/// A number uses this alignment both while dragging and while typing.
+pub(crate) fn drag_field(ui: &mut egui::Ui, width: f32, drag: egui::DragValue<'_>) -> egui::Response {
+    let size = vec2(width, KEY);
+    ui.allocate_ui_with_layout(size, value_layout(Align::Center), |ui| ui.add(drag.min_size(size))).inner
+}
+
+/// A single-line field shares the inset and height of the other values.
+pub(crate) fn text_field(ui: &mut egui::Ui, width: f32, edit: egui::TextEdit<'_>) -> egui::Response {
+    let padding = egui::Margin::symmetric(VALUE_INSET as i8, ui.spacing().button_padding.y as i8);
+    ui.add(edit.align(Align2::LEFT_CENTER).margin(padding).min_size(vec2(0.0, KEY)).desired_width(width))
 }
 
 /// A number `width` wide with its name over it in small capitals: the usual words where they
@@ -646,8 +765,8 @@ struct Swatches<'a> {
     room: f32,
     /// How many of [`ROW_SWATCHES`] it offers.
     count: usize,
-    /// It starts with a swatch for no colour at all.
-    none_too: bool,
+    /// When present, the hint for the swatch that clears the colour.
+    clear_hint: Option<&'static str>,
     /// What is picked has several colours: no swatch is ringed, and the last well shows this
     /// one beside the first.
     mixed: Option<Rgba>,
@@ -655,7 +774,7 @@ struct Swatches<'a> {
 
 /// How big each swatch of a row is, and how many it has with the well for any colour.
 fn swatch_side(row: &Swatches) -> (f32, usize) {
-    let cells = row.count + 1 + usize::from(row.none_too);
+    let cells = row.count + 1 + usize::from(row.clear_hint.is_some());
     let side = ((row.room - BETWEEN * (cells as f32 - 1.0)) / cells as f32).floor().min(SWATCH);
     (side, cells)
 }
@@ -664,6 +783,14 @@ fn swatch_side(row: &Swatches) -> (f32, usize) {
 /// a well for any other colour, which opens the grid of swatches and the full picker. The one
 /// in use is ringed. Returns true when the colour was changed.
 fn swatch_row(ui: &mut egui::Ui, row: &Swatches, colour: &mut Option<Rgba>) -> bool {
+    swatch_row_picked(ui, row, colour).0
+}
+
+/// [`swatch_row`], that also says whether a colour was picked (a swatch clicked, or a colour
+/// chosen in the pop-up), even one the colour already was. Where what is picked has several
+/// colours, that is a change: the colour shown is only the first one's.
+fn swatch_row_picked(ui: &mut egui::Ui, row: &Swatches, colour: &mut Option<Rgba>) -> (bool, bool) {
+    let mut picked_one = false;
     let (side, cells) = swatch_side(row);
     let (strip, _) =
         ui.allocate_exact_size(vec2(side * cells as f32 + BETWEEN * (cells as f32 - 1.0), side), Sense::hover());
@@ -676,10 +803,10 @@ fn swatch_row(ui: &mut egui::Ui, row: &Swatches, colour: &mut Option<Rgba>) -> b
     let now = before.filter(|_| row.mixed.is_none());
     let alpha = before.map_or(255, |c| c.a);
     let mut place = 0;
-    if row.none_too {
+    if let Some(hint) = row.clear_hint {
         let cell = cell_at(place);
         place += 1;
-        let response = ui.interact(cell, id.with("none"), Sense::click()).hint(t("inspector.swatch.none", "None"));
+        let response = ui.interact(cell, id.with("none"), Sense::click()).hint(hint);
         let painter = ui.painter();
         painter.rect_filled(cell, 5.0, crate::studio::CARD);
         let inside = cell.shrink(3.0);
@@ -690,6 +817,7 @@ fn swatch_row(ui: &mut egui::Ui, row: &Swatches, colour: &mut Option<Rgba>) -> b
         }
         if response.clicked() {
             *colour = None;
+            picked_one = true;
         }
     }
     let offered = &ROW_SWATCHES[..row.count.min(ROW_SWATCHES.len())];
@@ -706,6 +834,7 @@ fn swatch_row(ui: &mut egui::Ui, row: &Swatches, colour: &mut Option<Rgba>) -> b
         }
         if response.clicked() {
             *colour = Some(Rgba { r: *r, g: *g, b: *b, a: alpha });
+            picked_one = true;
         }
     }
     // Any other colour: the well shows it once one is chosen, and the two when they are mixed.
@@ -738,8 +867,9 @@ fn swatch_row(ui: &mut egui::Ui, row: &Swatches, colour: &mut Option<Rgba>) -> b
     colour_popup(&response, &mut picked);
     if picked != start {
         *colour = Some(picked);
+        picked_one = true;
     }
-    *colour != before
+    (*colour != before, picked_one)
 }
 
 /// The face of the well for any colour while none of its own is chosen: the hues side by side.
@@ -757,12 +887,17 @@ fn paint_any_colour(painter: &egui::Painter, cell: Rect) {
 
 /// [`swatch_row`] for something that always has a colour.
 fn swatches(ui: &mut egui::Ui, row: &Swatches, colour: &mut Rgba) {
+    swatches_picked(ui, row, colour);
+}
+
+/// [`swatches`], that returns true when a colour was picked, even the one it already was.
+fn swatches_picked(ui: &mut egui::Ui, row: &Swatches, colour: &mut Rgba) -> bool {
     let mut chosen = Some(*colour);
-    if swatch_row(ui, row, &mut chosen)
-        && let Some(chosen) = chosen
-    {
+    let (changed, picked) = swatch_row_picked(ui, row, &mut chosen);
+    if changed && let Some(chosen) = chosen {
         *colour = chosen;
     }
+    picked
 }
 
 /// What a colour well or a row's last swatch opens: the grid of swatches to pick from, and the
@@ -813,36 +948,6 @@ fn colour_well(ui: &mut egui::Ui, width: f32, tall: f32, value: &mut Rgba, hint:
 /// The colour well of the theme's and the stage layout's panels.
 fn colour(ui: &mut egui::Ui, value: &mut Rgba, hint: &str) {
     colour_well(ui, 54.0, ROW - 2.0, value, hint);
-}
-
-/// The rows of a fill that can run to a second colour: Gradient (which kind, and for a linear
-/// one its angle) and To (the colour it runs to). They stay while there is no gradient, or no
-/// fill at all (`filled`), greyed, so no row under them moves.
-fn gradient_rows(ui: &mut egui::Ui, column: f32, salt: &str, filled: bool, gradient: &mut sp_model::Gradient) {
-    let room = control_room(column);
-    row(ui, column, t("inspector.row.gradient", "Gradient"), |ui| {
-        ui.add_enabled_ui(filled, |ui| {
-            let options: Vec<(sp_model::GradientKind, &str)> =
-                sp_model::GradientKind::ALL.iter().map(|kind| (*kind, gradient_name(*kind))).collect();
-            choice(
-                ui,
-                (salt, t("quickhelp.inspector.fill_kind", "A plain colour, or one that fades to another.")),
-                room - NUMBER - BETWEEN,
-                &mut gradient.kind,
-                &options,
-            );
-            ui.add_enabled_ui(gradient.kind == sp_model::GradientKind::Linear, |ui| {
-                number(ui, &mut gradient.angle, (NUMBER, ""), |d| d.range(0.0..=359.0).suffix("°"))
-                    .hint(t("inspector.gradient.angle", "The way it runs: 0° left to right, 90° top to bottom"));
-            });
-        });
-    });
-    let swatches_tall = swatch_side(&Swatches { salt, room, count: 8, none_too: false, mixed: None }).0;
-    row_tall(ui, column, t("inspector.row.to", "To"), swatches_tall, |ui| {
-        ui.add_enabled_ui(filled && gradient.on(), |ui| {
-            swatches(ui, &Swatches { salt, room, count: 8, none_too: false, mixed: None }, &mut gradient.to);
-        });
-    });
 }
 
 /// A row of swatches under `caption`, as tall as its swatches.
@@ -1022,9 +1127,21 @@ fn panel_note(ui: &mut egui::Ui, words: &str) {
     ui.add(egui::Label::new(egui::RichText::new(words).size(11.5).color(crate::studio::TEXT_FAINT)).wrap());
 }
 
+/// The most an angle is set to, in degrees: a gradient's and a shadow's take 0 to this, as 360 is
+/// 0 again.
+const ANGLE_MOST: f32 = 359.0;
+
+/// A number field's settings for an angle, the same for a gradient's and a shadow's: 0 to
+/// [`ANGLE_MOST`] degrees. An angle saved outside them (a shadow's 360, from an earlier version)
+/// is shown and kept as it is until it is changed: drawing changes nothing.
+fn angle_drag(drag: egui::DragValue<'_>) -> egui::DragValue<'_> {
+    drag.range(0.0..=ANGLE_MOST).clamp_existing_to_range(false).suffix("°")
+}
+
 /// A gradient's rows in its panel: Kind, Angle (for a linear one; greyed otherwise) and To (the
 /// colour it runs to; greyed while there is none). `filled` is whether there is a colour to
-/// run from.
+/// run from. It is the one form of a gradient: the words' colour's, and the colour of a box or
+/// a shape (see [`fill_row`]).
 fn gradient_panel(ui: &mut egui::Ui, salt: &str, filled: bool, gradient: &mut sp_model::Gradient) {
     let captions = [t("inspector.row.kind", "Kind"), t("inspector.shadow.angle", "Angle"), t("inspector.row.to", "To")];
     let column = caption_column(ui, &captions);
@@ -1044,11 +1161,11 @@ fn gradient_panel(ui: &mut egui::Ui, salt: &str, filled: bool, gradient: &mut sp
     });
     row(ui, column, captions[1], |ui| {
         ui.add_enabled_ui(filled && gradient.kind == sp_model::GradientKind::Linear, |ui| {
-            number(ui, &mut gradient.angle, (NUMBER, ""), |d| d.range(0.0..=359.0).suffix("°"))
+            number(ui, &mut gradient.angle, (NUMBER, ""), angle_drag)
                 .hint(t("inspector.gradient.angle", "The way it runs: 0° left to right, 90° top to bottom"));
         });
     });
-    let look = Swatches { salt, room, count: 8, none_too: false, mixed: None };
+    let look = Swatches { salt, room, count: 8, clear_hint: None, mixed: None };
     swatches_row(ui, column, captions[2], &look, |ui, look| {
         ui.add_enabled_ui(filled && gradient.on(), |ui| swatches(ui, look, &mut gradient.to));
     });
@@ -1072,7 +1189,7 @@ fn shadow_panel(ui: &mut egui::Ui, salt: &str, can: bool, look: &mut sp_model::S
                 (each, t("quickhelp.inspector.shadow_angle", "Which way the shadow falls, in degrees.")),
                 tk("inspector.shadow.angle", "Angle"),
                 &mut look.angle,
-                |d| d.range(0.0..=360.0).suffix("°"),
+                angle_drag,
             );
             mini(
                 ui,
@@ -1093,7 +1210,6 @@ fn shadow_panel(ui: &mut egui::Ui, salt: &str, can: bool, look: &mut sp_model::S
     row(ui, column, captions[1], |ui| {
         ui.add_enabled_ui(can, |ui| {
             ui.spacing_mut().slider_width = room - BETWEEN - PERCENT_BOX;
-            ui.spacing_mut().interact_size.x = PERCENT_BOX;
             let shown = (look.opacity * 100.0).round();
             let mut percent = shown;
             let hint =
@@ -1103,7 +1219,7 @@ fn shadow_panel(ui: &mut egui::Ui, salt: &str, can: bool, look: &mut sp_model::S
             }
         });
     });
-    let colours = Swatches { salt, room, count: 8, none_too: false, mixed: None };
+    let colours = Swatches { salt, room, count: 8, clear_hint: None, mixed: None };
     swatches_row(ui, column, captions[2], &colours, |ui, colours| {
         ui.add_enabled_ui(can, |ui| swatches(ui, colours, &mut look.color));
     });
@@ -1112,7 +1228,7 @@ fn shadow_panel(ui: &mut egui::Ui, salt: &str, can: bool, look: &mut sp_model::S
 /// The inspector, drawn in the room it is given: under Clear All in the right column, where the
 /// tool tabs are in the other views. Returns true when the operator asks to go back to the Show
 /// view.
-pub fn inspector(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) -> bool {
+pub fn inspector(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme, media: &[MediaItem]) -> bool {
     let mut leave = false;
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -1247,7 +1363,9 @@ pub fn inspector(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) -> boo
         // Testing aid: SOFTPRESENTER_INSPECTOR_SCROLL=<points> opens the inspector scrolled down
         // that far, to take a picture of rows below the fold.
         let mut body = egui::ScrollArea::vertical().id_salt("inspector body").auto_shrink([false, false]);
-        if let Some(down) = std::env::var("SOFTPRESENTER_INSPECTOR_SCROLL").ok().and_then(|v| v.parse::<f32>().ok()) {
+        if let Some(down) =
+            crate::testing_aids::var("SOFTPRESENTER_INSPECTOR_SCROLL").and_then(|v| v.parse::<f32>().ok())
+        {
             body = body.vertical_scroll_offset(down);
         }
         body.show(ui, |ui| {
@@ -1255,6 +1373,10 @@ pub fn inspector(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) -> boo
             // that and the height they used, never what they measured: a control wider than
             // its room cannot widen the column and take the right margin with it.
             let room = ui.available_rect_before_wrap();
+            // Where the rows start, wherever they are scrolled to: a row that decides its form
+            // by the room the column has (Auto-start) measures from here, not from what is in
+            // sight, so it never changes as the column scrolls.
+            ui.data_mut(|data| data.insert_temp(body_top_id(), room.min.y));
             let inside =
                 Rect::from_min_max(pos2(room.min.x, room.min.y + TOP), pos2(room.max.x, room.min.y + TOP + 100_000.0));
             let mut content = ui.new_child(egui::UiBuilder::new().max_rect(inside));
@@ -1268,7 +1390,7 @@ pub fn inspector(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) -> boo
                     visuals.widgets.inactive.bg_fill = CONTROL;
                     visuals.selection.bg_fill = BLUE;
                     if theme_slide {
-                        theme_slide_panel(ui, state);
+                        theme_slide_panel(ui, state, media);
                     } else if layout {
                         crate::stage_editor::layout_panel(ui, state);
                     } else if nothing_picked {
@@ -1280,7 +1402,7 @@ pub fn inspector(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) -> boo
                         let text = before.as_ref().is_some_and(|object| object.as_text().is_some());
                         match state.inspector.tab {
                             InspectorTab::Own if text => text_tab(ui, state, theme),
-                            InspectorTab::Own => kind_tab(ui, state),
+                            InspectorTab::Own => kind_tab(ui, state, theme, media),
                             InspectorTab::Box => box_tab(ui, state, theme),
                             InspectorTab::Animation => build_tab(ui, state),
                         }
@@ -1304,12 +1426,15 @@ pub fn inspector(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) -> boo
 }
 
 /// The panel for a theme as a whole, shown in the Theme Editor when no box is selected.
-fn theme_slide_panel(ui: &mut egui::Ui, state: &mut HomeState) {
+fn theme_slide_panel(ui: &mut egui::Ui, state: &mut HomeState, media: &[MediaItem]) {
     let mut end_look_asked = None;
+    let mut box_asked = None;
+    let left_out = state.template_left_out.clone();
     let end_looks = state.theme_end_looks.clone();
     let picture_request = &mut state.theme_picture_request;
+    let mut remove_picture = false;
     let Some(edit) = state.theme_edit.as_mut() else { return };
-    let before = (edit.theme.name.clone(), edit.theme.background, edit.theme.background_picture.clone());
+    let before = (edit.theme.name.clone(), edit.theme.background);
     ui.add_space(4.0);
     // The two names share a column as wide as the wider of them.
     let (name, size) = (t("inspector.theme.name", "Name"), t("inspector.theme.size", "Size"));
@@ -1318,7 +1443,7 @@ fn theme_slide_panel(ui: &mut egui::Ui, state: &mut HomeState) {
         // As the window calls it (the built-in theme in the language set); typed back as shown,
         // the built-in theme keeps the app's name for it, so no translation is saved.
         let mut shown = crate::theme_store::shown_theme_name(&edit.theme).into_owned();
-        if ui.add(egui::TextEdit::singleline(&mut shown).desired_width(f32::INFINITY)).changed() {
+        if text_field(ui, f32::INFINITY, egui::TextEdit::singleline(&mut shown)).changed() {
             edit.theme.name = crate::theme_store::typed_theme_name(edit.theme.id, &shown);
         }
     });
@@ -1347,11 +1472,13 @@ fn theme_slide_panel(ui: &mut egui::Ui, state: &mut HomeState) {
             "A picture behind every slide drawn with this theme, while no media is showing",
         ));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if edit.theme.background_picture.is_some() {
-                if ui.button(t("inspector.theme.picture.remove", "Remove")).clicked() {
-                    edit.theme.background_picture = None;
-                }
-                if ui.button(t("inspector.theme.picture.change", "Change…")).clicked() {
+            if let Some(file) = &edit.theme.background_picture {
+                remove_picture = ui
+                    .button(t("inspector.theme.picture.remove", "Remove"))
+                    .hint(t("inspector.theme.picture.remove.hint", "Remove the theme’s background picture."))
+                    .clicked();
+                let name = shown_file_name(file, edit.theme.background_picture_name.as_deref(), media);
+                if file_button(ui, name, ui.available_width()).clicked() {
                     *picture_request = true;
                 }
             } else if ui
@@ -1388,21 +1515,76 @@ fn theme_slide_panel(ui: &mut egui::Ui, state: &mut HomeState) {
         }
         rule(ui);
     }
+    // What this template leaves off the screens drawn with the theme: the words in use that
+    // it has no box for, each with the key that adds one. Nothing when it leaves nothing out.
+    if !left_out.is_empty() {
+        box_asked = left_out_rows(ui, &left_out);
+        rule(ui);
+    }
     let about = t(
         "inspector.theme.about",
         "A song's slide uses, of the templates marked Songs, the one that suits what is on it: with the main language and a translation, the first with a box for both; with one language, the first with no translation box. Bible slides use the template marked Bible. Right-click a template to change what it is for. Songs and Bible slides are drawn with the main theme; right-click a theme to make it the main one.",
     );
     ui.label(egui::RichText::new(about).size(11.5).color(DIM));
-    if before != (edit.theme.name.clone(), edit.theme.background, edit.theme.background_picture.clone()) {
+    if before != (edit.theme.name.clone(), edit.theme.background) {
         // A theme always has a name.
         if edit.theme.name.trim().is_empty() {
             edit.theme.name = before.0;
         }
         edit.changed = true;
     }
+    if remove_picture {
+        state.set_theme_picture(None);
+    }
     if let Some(theme) = end_look_asked {
         crate::end_look::open(state, theme, crate::end_look::Door::Editor);
     }
+    // The box is added as the Add toolbar's A Box for Words adds one: in the middle, picked.
+    if let (Some(words), Some(draft)) = (box_asked, state.editing.as_mut()) {
+        crate::add_bar::add_words_box(draft, words.role, words.box_name);
+    }
+}
+
+/// The rows saying what the open template leaves off the screens: a heading, then each kind of
+/// words by name with Add a Box at the row's right end. A name too long for its room is cut
+/// short, and said whole under the pointer. Returns the words a box was asked for.
+fn left_out_rows(ui: &mut egui::Ui, left_out: &[crate::left_out::LeftOut]) -> Option<crate::left_out::LeftOut> {
+    let mut asked = None;
+    ui.label(
+        egui::RichText::new(t("inspector.theme.left_out", "Not shown with this template"))
+            .size(13.0)
+            .strong()
+            .color(INK),
+    )
+    .hint(t(
+        "inspector.theme.left_out.hint",
+        "Words in use that this template has no box for: screens drawn with this theme leave them out",
+    ));
+    for words in left_out {
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let hint = tf(
+                    "inspector.theme.left_out.add.hint",
+                    "Add a box for {name} to this template, so screens with this theme show those words",
+                    &[("name", &crate::i18n::quoted(&words.name))],
+                );
+                if ui.button(t("inspector.theme.left_out.add", "Add a Box")).hint(hint).clicked() {
+                    asked = Some(words.clone());
+                }
+                let (place, over) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+                let mut job =
+                    egui::text::LayoutJob::simple_singleline(words.name.clone(), FontId::proportional(12.5), INK);
+                job.wrap = egui::text::TextWrapping::truncate_at_width(place.width());
+                let name = ui.ctx().fonts_mut(|fonts| fonts.layout_job(job));
+                let cut = name.elided;
+                ui.painter().galley(pos2(place.min.x, place.center().y - name.size().y / 2.0), name, INK);
+                if cut {
+                    over.full_name(words.name.as_str());
+                }
+            });
+        });
+    }
+    asked
 }
 
 /// A bold label on the left, in a column `column` wide, and a control filling the rest of the row.
@@ -1438,6 +1620,7 @@ fn nothing_selected(ui: &mut egui::Ui) {
 fn tab_style(ui: &mut egui::Ui) {
     ui.spacing_mut().item_spacing = vec2(BETWEEN, ROWS_APART);
     ui.spacing_mut().interact_size.y = KEY;
+    ui.spacing_mut().button_padding.x = VALUE_INSET;
     ui.style_mut().drag_value_text_style = egui::TextStyle::Monospace;
     let visuals = ui.visuals_mut();
     visuals.extreme_bg_color = WELL;
@@ -1532,25 +1715,20 @@ fn slide_panel(ui: &mut egui::Ui, state: &mut HomeState) {
     row(ui, column, captions[0], |ui| {
         let none = t("slides.menu.label.none", "None");
         let shown = label.as_deref().map_or(none, crate::home::slide_label_words).to_owned();
-        egui::ComboBox::from_id_salt("slide label")
-            .selected_text(shown)
-            .width(room)
-            .wrap_mode(egui::TextWrapMode::Truncate)
-            .show_ui(ui, |ui| {
-                if ui.add(egui::Button::selectable(label.is_none(), none)).clicked() {
-                    label = None;
+        dropdown(ui, room, egui::ComboBox::from_id_salt("slide label").selected_text(shown), |ui| {
+            if ui.add(egui::Button::selectable(label.is_none(), none)).clicked() {
+                label = None;
+            }
+            // In the language set, and ticked whatever language the slide's label was given in.
+            for offered in crate::home::SLIDE_LABELS {
+                let name = crate::i18n::tg(offered.0, offered.1);
+                let ticked = crate::i18n::every_wording(offered).any(|said| label.as_deref() == Some(said));
+                if ui.add(egui::Button::selectable(ticked, name)).clicked() {
+                    label = Some(name.to_owned());
                 }
-                // In the language set, and ticked whatever language the slide's label was given in.
-                for offered in crate::home::SLIDE_LABELS {
-                    let name = crate::i18n::tg(offered.0, offered.1);
-                    let ticked = crate::i18n::every_wording(offered).any(|said| label.as_deref() == Some(said));
-                    if ui.add(egui::Button::selectable(ticked, name)).clicked() {
-                        label = Some(name.to_owned());
-                    }
-                }
-            })
-            .response
-            .hint(t("quickhelp.edit.slide_label", "A label for the slide, such as Blank Slide or Instrumental."));
+            }
+        })
+        .hint(t("quickhelp.edit.slide_label", "A label for the slide, such as Blank Slide or Instrumental."));
     });
     // Which of the theme's templates the slide is drawn with. Usual lets the theme pick the one
     // that suits what is on the slide.
@@ -1562,23 +1740,18 @@ fn slide_panel(ui: &mut egui::Ui, state: &mut HomeState) {
                 .iter()
                 .find(|(id, _)| Some(*id) == current)
                 .map_or(usual.to_owned(), |(id, name)| crate::theme_store::template_name(*id, name).into_owned());
-            egui::ComboBox::from_id_salt("slide template")
-                .selected_text(shown)
-                .width(room)
-                .wrap_mode(egui::TextWrapMode::Truncate)
-                .show_ui(ui, |ui| {
-                    if ui.add(egui::Button::selectable(current.is_none(), usual)).clicked() {
-                        template = None;
+            dropdown(ui, room, egui::ComboBox::from_id_salt("slide template").selected_text(shown), |ui| {
+                for (id, name) in &templates {
+                    let shown = crate::theme_store::template_name(*id, name);
+                    if ui.add(egui::Button::selectable(current == Some(*id), shown.as_ref())).clicked() {
+                        template = Some(*id);
                     }
-                    for (id, name) in &templates {
-                        let shown = crate::theme_store::template_name(*id, name);
-                        if ui.add(egui::Button::selectable(current == Some(*id), shown.as_ref())).clicked() {
-                            template = Some(*id);
-                        }
-                    }
-                })
-                .response
-                .hint(t("quickhelp.edit.slide_template", "Which of the theme\u{2019}s layouts this slide uses."));
+                }
+                if ui.add(egui::Button::selectable(current.is_none(), usual)).clicked() {
+                    template = None;
+                }
+            })
+            .hint(t("quickhelp.edit.slide_template", "Which of the theme\u{2019}s layouts this slide uses."));
         });
     }
     // Going on to the next slide by itself, after a time.
@@ -1587,21 +1760,17 @@ fn slide_panel(ui: &mut egui::Ui, state: &mut HomeState) {
             |seconds: f32| tf("slides.menu.go_next.after", "After {n} Seconds", &[("n", &format!("{seconds:.0}"))]);
         let none = t("slides.menu.go_next.none", "None");
         let shown = advance.map_or(none.to_owned(), after);
-        egui::ComboBox::from_id_salt("slide go to next")
-            .selected_text(shown)
-            .width(room)
-            .show_ui(ui, |ui| {
-                if ui.add(egui::Button::selectable(advance.is_none(), none)).clicked() {
-                    advance = None;
+        dropdown(ui, room, egui::ComboBox::from_id_salt("slide go to next").selected_text(shown), |ui| {
+            if ui.add(egui::Button::selectable(advance.is_none(), none)).clicked() {
+                advance = None;
+            }
+            for seconds in [3.0, 5.0, 8.0, 10.0, 15.0, 20.0, 30.0, 45.0, 60.0] {
+                if ui.add(egui::Button::selectable(advance == Some(seconds), after(seconds))).clicked() {
+                    advance = Some(seconds);
                 }
-                for seconds in [3.0, 5.0, 8.0, 10.0, 15.0, 20.0, 30.0, 45.0, 60.0] {
-                    if ui.add(egui::Button::selectable(advance == Some(seconds), after(seconds))).clicked() {
-                        advance = Some(seconds);
-                    }
-                }
-            })
-            .response
-            .hint(t("quickhelp.edit.slide_advance", "Go on to the next slide by itself after a time."));
+            }
+        })
+        .hint(t("quickhelp.edit.slide_advance", "Go on to the next slide by itself after a time."));
     });
     if (label.clone(), template, advance) != before {
         draft.record();
@@ -1618,13 +1787,44 @@ fn is_video_file(file: &str) -> bool {
     crate::media::is_video(std::path::Path::new(file))
 }
 
+fn shown_file_name<'a>(file: &str, saved: Option<&'a str>, media: &'a [MediaItem]) -> &'a str {
+    if let Some(name) = saved.filter(|name| !name.is_empty()) {
+        return name;
+    }
+    if !media.is_empty() {
+        let resolved = crate::images::resolve(file);
+        if let Some(item) = media.iter().find(|item| {
+            !item.name.is_empty()
+                && (item.path.as_path() == std::path::Path::new(file) || resolved.as_ref() == Some(&item.path))
+        }) {
+            return &item.name;
+        }
+    }
+    picture_tab_name(file)
+}
+
+fn picture_tab_name(file: &str) -> &'static str {
+    if is_video_file(file) { t("inspector.tab.video", "Video") } else { t("inspector.tab.picture", "Picture") }
+}
+
+fn file_button(ui: &mut egui::Ui, name: &str, width: f32) -> egui::Response {
+    let words = crate::studio::spaced_within(ui, name, word_key_font(), INK, 0.0, width - 2.0 * VALUE_INSET);
+    let cut = words.elided;
+    value_cell(ui, width)
+        .add(egui::Button::new(words).min_size(vec2(width, KEY)))
+        .full_name_and_hint(
+            t("inspector.row.file.hint", "Click to choose a different file for this picture or video."),
+            cut.then_some(name),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// The name of an object's own tab: what the object is.
 fn own_tab_name(kind: &ObjectKind) -> &'static str {
     match kind {
         ObjectKind::Text { .. } => t("inspector.tab.text", "Text"),
         ObjectKind::Shape { .. } => t("inspector.tab.shape", "Shape"),
-        ObjectKind::Image { file, .. } if is_video_file(file) => t("inspector.tab.video", "Video"),
-        ObjectKind::Image { .. } => t("inspector.tab.picture", "Picture"),
+        ObjectKind::Image { file, .. } => picture_tab_name(file),
         ObjectKind::Web { .. } => t("inspector.web", "Web Page"),
         ObjectKind::Ndi { .. } => t("inspector.ndi", "NDI Source"),
         ObjectKind::Mirror { .. } => t("inspector.tab.mirror", "AirPlay"),
@@ -1686,11 +1886,8 @@ fn web_address(
     let mut typed = ui.data_mut(|data| data.get_temp::<String>(id)).unwrap_or_else(|| url.clone());
     let mut field = None;
     row(ui, column, caption, |ui| {
-        let edit = egui::TextEdit::singleline(&mut typed)
-            .id(id.with("field"))
-            .hint_text("https://…")
-            .align(Align2::LEFT_CENTER);
-        field = Some(ui.add_sized([control_room(column), KEY], edit));
+        let edit = egui::TextEdit::singleline(&mut typed).id(id.with("field")).hint_text("https://…");
+        field = Some(text_field(ui, control_room(column), edit));
     });
     let Some(field) = field else { return column };
     let has_keys = |ui: &egui::Ui| ui.memory(|memory| memory.has_focus(field.id));
@@ -1782,11 +1979,11 @@ fn ndi_source(
         let (key, english) = tk("inspector.ndi.look_again", "Look again");
         let again = crate::studio::within(ui, key, english, word_key_font(), 0.0, 74.0, false);
         let again_wide = crate::studio::flat_button_width(ui, &[&again], &word_key_font(), 13.0);
-        let chooser = egui::ComboBox::from_id_salt(("ndi source", object))
-            .selected_text(shown)
-            .width(room - again_wide - BETWEEN)
-            .wrap_mode(egui::TextWrapMode::Truncate)
-            .show_ui(ui, |ui| {
+        let chooser = dropdown(
+            ui,
+            room - again_wide - BETWEEN,
+            egui::ComboBox::from_id_salt(("ndi source", object)).selected_text(shown),
+            |ui| {
                 // The one chosen stays in the list while it is away.
                 if !source.is_empty() && !view.sources.contains(source) {
                     let name = crate::ndi_in::menu_name(source);
@@ -1799,10 +1996,11 @@ fn ndi_source(
                     let none = t("inspector.ndi.none_found", "None found yet");
                     ui.label(egui::RichText::new(none).size(11.5).color(crate::studio::TEXT_DIM));
                 }
-            });
-        chooser.response.clone().hint(t("quickhelp.inspector.ndi_source", "The NDI source this box shows."));
+            },
+        );
+        chooser.clone().hint(t("quickhelp.inspector.ndi_source", "The NDI source this box shows."));
         if ui.data_mut(|data| data.remove_temp::<bool>(egui::Id::unique("ndi source focus"))).is_some() {
-            chooser.response.request_focus();
+            chooser.request_focus();
         }
         let hint = t("inspector.ndi.look_again.hint", "Look for NDI sources on the network again");
         if word_key(ui, &again, false, true).hint(hint).clicked() {
@@ -1851,69 +2049,205 @@ fn ndi_source(
     column
 }
 
-/// Which of the fill's rows a tab has, for what is picked.
+/// Which of the fill's parts a tab has, for what is picked.
 #[derive(Clone, Copy)]
 struct FillRows {
     /// The colour is captioned Behind, not Fill: everything picked shows a picture.
     behind: bool,
-    /// Gradient and To are there: nothing picked shows a picture, or one of them has a gradient
-    /// already (from an older file), so nothing saved is out of reach.
+    /// The ramp at the end of the swatches, which opens the gradient: a shape's Fill has it,
+    /// and Behind has it when one of the boxes has a gradient already (from an older file), so
+    /// nothing saved is out of reach.
     gradient: bool,
 }
 
-/// The rows for the colour inside a box or a shape: Fill (none, the swatches, any colour), then
-/// its gradient's where it has them (see [`FillRows`]).
-fn fill_rows(ui: &mut egui::Ui, column: f32, object: &mut sp_model::Object, rows: FillRows) {
-    let room = control_room(column);
-    let look = Swatches { salt: "fill", room, count: 8, none_too: true, mixed: None };
+/// The row for the colour inside a shape (Fill) or a box that shows a picture (Behind), with the
+/// ramp to its gradient where it has one (see [`FillRows`]).
+fn fill_rows(ui: &mut egui::Ui, column: f32, object: &mut sp_model::Object, rows: FillRows, panel: &mut Option<Panel>) {
     // Behind a picture, the colour shows in the bars beside it and while it hasn't come:
     // "Fill" there would read as how the picture fits.
     let caption = if rows.behind { t("inspector.row.behind", "Behind") } else { t("inspector.shape.fill", "Fill") };
-    swatches_row(ui, column, caption, &look, |ui, look| {
+    let clear = t("inspector.swatch.none", "None");
+    let colour = (&mut object.fill, &mut object.gradient);
+    fill_row(ui, column, (caption, clear), panel, colour, (rows.gradient, false));
+}
+
+/// The one row for the colour inside a box or a shape, its own fill: a text box's Behind, a
+/// shape's Fill, and the Behind of a box that shows a picture. None (`clear_hint` says what it
+/// leaves), the swatches, any colour, and last, where it has one (`ramp`), a ramp that opens the
+/// colour's gradient ([`gradient_panel`]: Kind, Angle, To) in a panel over the rows under it,
+/// or over those above it (`up`).
+fn fill_row(
+    ui: &mut egui::Ui,
+    column: f32,
+    (caption, clear_hint): (&str, &'static str),
+    panel: &mut Option<Panel>,
+    (fill, gradient): (&mut Option<Rgba>, &mut Option<sp_model::Gradient>),
+    (ramp, up): (bool, bool),
+) {
+    let room = control_room(column);
+    let (swatch_room, side) = if ramp { room_before_ramp(room, 10, 18.0) } else { (room, 0.0) };
+    let look = Swatches { salt: "fill", room: swatch_room, count: 8, clear_hint: Some(clear_hint), mixed: None };
+    let ends = fill.zip(gradient.filter(sp_model::Gradient::on)).map(|(fill, gradient)| (fill, gradient.to));
+    let swatches = swatches_row(ui, column, caption, &look, |ui, look| {
         // A colour chosen for a box that had none starts part see-through over what is behind
         // it, as a new fill always has.
-        let had = object.fill.is_some();
-        if swatch_row(ui, look, &mut object.fill)
+        let had = fill.is_some();
+        if swatch_row(ui, look, fill)
             && !had
-            && let Some(fill) = object.fill.as_mut()
+            && let Some(fill) = fill.as_mut()
         {
             fill.a = 160;
         }
+        if ramp {
+            ramp_swatch(ui, side, panel, Panel::BehindGradient, ends);
+        }
     });
-    if !rows.gradient {
+    if !ramp {
         return;
     }
-    // Drawing changes nothing: the gradient is written back only when a control changed it.
-    let mut gradient = object.gradient.unwrap_or_default();
-    let before = gradient;
-    gradient_rows(ui, column, "fill gradient", object.fill.is_some(), &mut gradient);
-    if gradient != before {
-        object.gradient = gradient.on().then_some(gradient);
-    }
-}
-
-/// The row for the line round a box or a shape: its width (none at 0), then its colour.
-fn outline_row(ui: &mut egui::Ui, column: f32, object: &mut sp_model::Object) {
-    let room = control_room(column);
-    let look = Swatches { salt: "outline", room: room - NUMBER - BETWEEN, count: 5, none_too: false, mixed: None };
-    row(ui, column, t("inspector.row.outline", "Outline"), |ui| {
-        let mut line = object.stroke.unwrap_or(sp_model::StrokeLook { width: 0.0, color: Rgba::WHITE });
-        let before = line;
-        number(ui, &mut line.width, (NUMBER, ""), |d| d.speed(0.2).range(0.0..=100.0).max_decimals(1))
-            .hint(t("inspector.shape.stroke.hint", "Draw a line round the box or shape"));
-        swatches(ui, &look, &mut line.color);
-        if line != before {
-            // A colour chosen while there is no line draws one: 3 points to start with.
-            if before.width == 0.0 && line.width == 0.0 {
-                line.width = 3.0;
-            }
-            object.stroke = (line.width > 0.0).then_some(line);
+    let title = t("inspector.row.gradient", "Gradient");
+    panel_over(ui, panel, (Panel::BehindGradient, up), swatches, title, |ui| {
+        // Drawing changes nothing: the gradient is written back only when a control changed it.
+        let mut look = gradient.unwrap_or_default();
+        let before = look;
+        gradient_panel(ui, "fill gradient", fill.is_some(), &mut look);
+        if look != before {
+            *gradient = look.on().then_some(look);
         }
     });
 }
 
-/// How wide the line round a box is when Outline is switched on, in slide units.
+/// A shape still called what the shape it `was` is called takes the name of the shape it is now:
+/// another chosen from the list, or the plain rectangle and the rounded one as Corners reaches 0
+/// and leaves it. A name of its own stays.
+pub(crate) fn follow_shape_name(object: &mut sp_model::Object, was: sp_model::Shape) {
+    if let ObjectKind::Shape { shape: now, .. } = object.kind
+        && now != was
+        && object.name == crate::editor::shape_name(was)
+    {
+        crate::editor::shape_name(now).clone_into(&mut object.name);
+    }
+}
+
+/// The Outline control of the Box tab's Effects, for the line round a box (`Object::stroke`): a
+/// switch that draws a white line [`BOX_OUTLINE`] points wide, or takes it away, with the dots
+/// joined to it, which open [`outline_panel`]. A shape has the same on its own tab, on a row
+/// that names it ([`outline_switch_named_by_its_row`]).
+fn outline_switch(ui: &mut egui::Ui, panel: &mut Option<Panel>, stroke: &mut Option<sp_model::StrokeLook>) {
+    let outlined = stroke.is_some();
+    let outline = (t("inspector.row.outline", "Outline"), outlined);
+    let hint = t("inspector.outline.more", "Outline: width and colour");
+    if switch_with_more(ui, panel, Panel::BoxOutline, outline, hint) {
+        switch_outline(stroke);
+    }
+}
+
+/// Draws the line [`outline_switch`] switches on, or takes away the one there is.
+fn switch_outline(stroke: &mut Option<sp_model::StrokeLook>) {
+    *stroke = stroke.is_none().then_some(sp_model::StrokeLook { width: BOX_OUTLINE, color: Rgba::WHITE });
+}
+
+/// [`outline_switch`] on a row captioned Outline (a shape's own tab): the same line, the same
+/// dots and the same panel, but the row's caption names it, so the switch says On or Off, as a
+/// clock's Seconds does, and Outline is said once. The dots stay where they are whichever it says.
+fn outline_switch_named_by_its_row(
+    ui: &mut egui::Ui,
+    panel: &mut Option<Panel>,
+    stroke: &mut Option<sp_model::StrokeLook>,
+) {
+    let outlined = stroke.is_some();
+    let (yes, no) = (t("settings.on", "On"), t("settings.off", "Off"));
+    let most = switch_with_words_width(ui, yes).max(switch_with_words_width(ui, no));
+    let words = (t("inspector.row.outline", "Outline"), if outlined { yes } else { no });
+    let switch = switch_with_words(ui, f32::INFINITY, words, outlined, false)
+        .hint(t("inspector.shape.stroke.hint", "Draw a line round the box or shape"));
+    ui.add_space((most - switch.rect.width()).max(0.0));
+    more_key(ui, panel, Panel::BoxOutline, t("inspector.outline.more", "Outline: width and colour"), false);
+    if switch.clicked() {
+        switch_outline(stroke);
+    }
+}
+
+/// The panel [`outline_switch`] opens, over the rows under `against` (the row the switch is on):
+/// Width, from 0 (no line) to 100 in steps of 0.2, and Colour, the eight swatches and any colour.
+/// A colour chosen while there is no line draws one, as wide as the switch makes it.
+fn outline_panel(
+    ui: &mut egui::Ui,
+    panel: &mut Option<Panel>,
+    against: Rect,
+    stroke: &mut Option<sp_model::StrokeLook>,
+) {
+    let title = t("inspector.row.outline", "Outline");
+    panel_over(ui, panel, (Panel::BoxOutline, false), against, title, |ui| {
+        let captions = [t("inspector.stroke.width", "Width"), t("inspector.row.colour", "Colour")];
+        let column = caption_column(ui, &captions);
+        let room = panel_room(column);
+        let mut line = stroke.unwrap_or(sp_model::StrokeLook { width: 0.0, color: Rgba::WHITE });
+        let before = line;
+        row(ui, column, captions[0], |ui| {
+            number(ui, &mut line.width, (NUMBER, ""), |d| d.speed(0.2).range(0.0..=100.0).max_decimals(1))
+                .hint(t("inspector.shape.stroke.hint", "Draw a line round the box or shape"));
+        });
+        let colours = Swatches { salt: "box outline", room, count: 8, clear_hint: None, mixed: None };
+        swatches_row(ui, column, captions[1], &colours, |ui, look| swatches(ui, look, &mut line.color));
+        if line != before {
+            if before.width == 0.0 && line.width == 0.0 {
+                line.width = BOX_OUTLINE;
+            }
+            *stroke = (line.width > 0.0).then_some(line);
+        }
+    });
+}
+
+/// How wide the line round a box or a shape is when Outline is switched on, in slide units.
 const BOX_OUTLINE: f32 = 4.0;
+
+/// The Corners row, the same for a rectangle and for a screen picture on a stage layout: a slider
+/// from 0% (sharp) to 100% (the roundest a rectangle can be, its short ends half circles), with
+/// its percentage. `share` is how round the corners are now, as a share of that most (0 to 1).
+/// Returns the new share when the slider or its number changed the whole percentage shown, so
+/// a corner in between is kept until it is changed.
+fn corners_row(ui: &mut egui::Ui, column: f32, share: f32, hint: &str) -> Option<f32> {
+    let mut changed = None;
+    row(ui, column, t("inspector.row.corners", "Corners"), |ui| {
+        ui.spacing_mut().slider_width = control_room(column) - BETWEEN - PERCENT_BOX;
+        let shown = (share * 100.0).round();
+        let mut percent = shown;
+        if percent_slider(ui, &mut percent, hint) && percent != shown {
+            changed = Some(percent / 100.0);
+        }
+    });
+    changed
+}
+
+/// The most a screen picture's corners are rounded, in slide pixels: half its box's shorter
+/// side, as the screens draw it.
+fn screen_corner_most(rect: sp_model::SlideRect) -> f32 {
+    (rect.w.min(rect.h) / 2.0).max(0.0)
+}
+
+/// How round a screen picture's corners are (`corner`, in slide pixels, as it keeps them, so a
+/// layout reads and draws the same in any version), as a share of the most its box `rect` can
+/// round. More than that is drawn as that, so it is 1.
+fn screen_corner_share(corner: f32, rect: sp_model::SlideRect) -> f32 {
+    let most = screen_corner_most(rect);
+    if most > 0.0 && corner > 0.0 { (corner / most).min(1.0) } else { 0.0 }
+}
+
+/// A screen picture's own rows on a stage layout, under which screen it shows: Corners, the same
+/// slider as a rectangle's, for its box `rect`, and Label.
+fn screen_rows(ui: &mut egui::Ui, column: f32, object: &mut sp_model::Object, rect: sp_model::SlideRect) {
+    let ObjectKind::Screen { corner, label, .. } = &mut object.kind else { return };
+    let hint = t("quickhelp.stage.corners", "How round the picture\u{2019}s corners are.");
+    if let Some(share) = corners_row(ui, column, screen_corner_share(*corner, rect), hint) {
+        *corner = share * screen_corner_most(rect);
+    }
+    row(ui, column, t("editor.screen.label", "Label"), |ui| {
+        let none = t("editor.screen.label.none", "None");
+        text_field(ui, control_room(column), egui::TextEdit::singleline(label).hint_text(none))
+            .hint(t("quickhelp.stage.label", "Words over the picture, saying which screen it is."));
+    });
+}
 
 /// The shadow a box or a shape starts with: 75 % black, falling down and to the right.
 const BOX_SHADOW: sp_model::Shadow =
@@ -1947,99 +2281,109 @@ fn flip_mark(painter: &egui::Painter, cell: Rect, across: bool, ink: Color32) {
     painter.add(egui::Shape::convex_polygon(vec![c + a, c + b, c + tip], ink, Stroke::NONE));
 }
 
-/// The captions of the rows for the colour behind a box that shows a picture.
-fn behind_captions(rows: FillRows) -> Vec<&'static str> {
-    let mut captions = vec![t("inspector.row.behind", "Behind")];
-    if rows.gradient {
-        captions.extend([t("inspector.row.gradient", "Gradient"), t("inspector.row.to", "To")]);
-    }
-    captions
-}
-
 /// The object's own tab for everything but text: what makes it what it is. For a shape that
 /// is which shape, its fill and its outline. A box that shows a picture (a picture, a video, a
 /// web page, an NDI source, AirPlay, a screen picture) ends with Behind: the colour of the box
 /// itself, which shows in the bars beside the picture and while it hasn't come.
-fn kind_tab(ui: &mut egui::Ui, state: &mut HomeState) {
+fn kind_tab(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme, media: &[MediaItem]) {
     let stage = state.editing.as_ref().is_some_and(crate::stage_editor::is_stage) && state.theme_edit.is_none();
     let screens = if stage { state.screens.clone() } else { Vec::new() };
     let address = &mut state.inspector.address;
-    let gradient_rows_for = &mut state.inspector.gradient_rows_for;
+    let gradient_ramp_for = &mut state.inspector.gradient_ramp_for;
+    let panel = &mut state.inspector.panel;
     let (ndi_view, ndi_installed, ndi_download) = (&mut state.ndi, state.ndi_available, &mut state.ndi_download);
     let mirror_view = &state.mirror;
     let Some(draft) = state.editing.as_mut() else { return nothing_selected(ui) };
-    // Gradient and To are there only for a box saved with a gradient (by an older version), so
-    // nothing saved is out of reach. Whether they show is settled when the boxes are picked,
-    // not as they are changed: a gradient set to None here leaves its rows where they are.
+    // Behind's ramp to a gradient is there only for a box saved with a gradient (by an older
+    // version), so nothing saved is out of reach. Whether it shows is settled when the boxes are
+    // picked, not as they are changed: a gradient set to a plain colour leaves it where it is.
     let picked = draft.selection();
     if draft.slide.objects.iter().any(|object| picked.contains(&object.id) && object.gradient.is_some()) {
-        gradient_rows_for.clone_from(&picked);
+        gradient_ramp_for.clone_from(&picked);
     }
-    let behind = FillRows { behind: true, gradient: *gradient_rows_for == picked };
-    let also = behind_captions(behind);
-    let Some(object) = draft.selected_object_mut() else {
+    let behind = FillRows { behind: true, gradient: *gradient_ramp_for == picked };
+    let also = [t("inspector.row.behind", "Behind")];
+    let serial = draft.serial;
+    // The box as the screens draw it, for a screen picture's corners.
+    let rect = draft.selected_object().map(|object| object_frame(&draft.slide, object, theme));
+    let (Some(rect), Some(object)) = (rect, draft.selected_object_mut()) else {
         return nothing_selected(ui);
     };
     let object_id = object.id;
-    // A screen picture: which screen it shows, its corners and its label.
+    // A screen picture: which screen it shows, then its corners and its label.
     if matches!(object.kind, ObjectKind::Screen { .. }) {
         crate::stage_editor::screen_settings(ui, object, &screens);
-        let column = caption_column(ui, &also);
-        return fill_rows(ui, column, object, behind);
+        let captions = [t("inspector.row.corners", "Corners"), t("editor.screen.label", "Label"), also[0]];
+        let column = caption_column(ui, &captions);
+        screen_rows(ui, column, object, rect);
+        return fill_rows(ui, column, object, behind, panel);
     }
-    if let ObjectKind::Shape { shape } = &mut object.kind {
+    if let ObjectKind::Shape { shape: was, .. } = object.kind {
         let captions = [
             t("inspector.tab.shape", "Shape"),
             t("inspector.shape.fill", "Fill"),
-            t("inspector.row.gradient", "Gradient"),
-            t("inspector.row.to", "To"),
             t("inspector.row.outline", "Outline"),
+            t("inspector.row.corners", "Corners"),
         ];
         let column = caption_column(ui, &captions);
-        // Which shape it is. One still called what it was takes the new shape's name.
-        let was = *shape;
+        // Which shape it is: each with its picture before its name, all in view at once.
         row(ui, column, captions[0], |ui| {
-            let shapes: Vec<(sp_model::Shape, &str)> =
-                sp_model::Shape::ALL.into_iter().map(|shape| (shape, crate::editor::shape_name(shape))).collect();
-            choice(
+            let mut chosen = was;
+            let shown = (crate::icons::shape_atom(was), crate::editor::shape_name(was));
+            let list = dropdown(
                 ui,
-                (
-                    "which shape",
-                    t(
-                        "quickhelp.inspector.shape_kind",
-                        "Make this shape another, keeping its place, size and colours.",
-                    ),
-                ),
                 control_room(column),
-                shape,
-                &shapes,
-            );
+                egui::ComboBox::from_id_salt("which shape").selected_text(shown).height(SHAPE_LIST_TALL),
+                |ui| {
+                    for shape in sp_model::Shape::ALL {
+                        let named = (crate::icons::shape_atom(shape), crate::editor::shape_name(shape));
+                        ui.selectable_value(&mut chosen, shape, named);
+                    }
+                },
+            )
+            .hint(t("quickhelp.inspector.shape_kind", "Make this shape another, keeping its place, size and colours."));
+            object.kind.set_shape(chosen);
+            // Testing aid: SOFTPRESENTER_CAPTURE_SHAPE_MENU=inspector opens this list once, for
+            // a capture.
+            static LIST_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if crate::testing_aids::capture_var("SOFTPRESENTER_CAPTURE_SHAPE_MENU").as_deref() == Some("inspector")
+                && !LIST_OPENED.swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                egui::Popup::open_id(ui.ctx(), list.id.with("popup"));
+            }
         });
-        let now = *shape;
-        if now != was && object.name == crate::editor::shape_name(was) {
-            crate::editor::shape_name(now).clone_into(&mut object.name);
+        // A rectangle's corners, from sharp to ends fully round: the plain rectangle and the
+        // rounded one are one shape here, so the row stays while the slider crosses 0.
+        if let Some(share) = object.kind.corner() {
+            let hint = t(
+                "quickhelp.inspector.shape_corners",
+                "How round the rectangle\u{2019}s corners are. At 0% they are sharp; at 100% its short ends are fully round.",
+            );
+            if let Some(share) = corners_row(ui, column, share / sp_model::Shape::CORNER_MOST, hint) {
+                object.kind.set_corner(share * sp_model::Shape::CORNER_MOST);
+            }
         }
-        fill_rows(ui, column, object, FillRows { behind: false, gradient: true });
-        outline_row(ui, column, object);
+        follow_shape_name(object, was);
+        fill_rows(ui, column, object, FillRows { behind: false, gradient: true }, panel);
+        // Outline: the Box tab's own control and panel, which a shape has here on a row that
+        // names it.
+        let outline = row(ui, column, captions[2], |ui| outline_switch_named_by_its_row(ui, panel, &mut object.stroke));
+        outline_panel(ui, panel, outline, &mut object.stroke);
         return;
     }
     let mut video = false;
     let column = match &mut object.kind {
         ObjectKind::Text { .. } | ObjectKind::Shape { .. } | ObjectKind::Screen { .. } => return,
         // A picture: how it sits in its place.
-        ObjectKind::Image { file, fit } => {
+        ObjectKind::Image { file, file_name, fit } => {
             let captions =
                 [&[t("inspector.row.file", "File"), t("inspector.row.fits", "Fits")][..], &also[..]].concat();
             let column = caption_column(ui, &captions);
-            // The file by its name alone, cut short where it is long and whole under the pointer.
-            let name = std::path::Path::new(file.as_str()).file_name().map(|name| name.to_string_lossy().into_owned());
-            let name = name.unwrap_or_else(|| file.clone());
+            let name = shown_file_name(file, file_name.as_deref(), media);
             row(ui, column, captions[0], |ui| {
-                let words = egui::RichText::new(name.as_str()).size(12.5).color(INK);
-                let room = vec2(control_room(column), KEY);
-                ui.allocate_ui_with_layout(room, Layout::left_to_right(Align::Center), |ui| {
-                    ui.add(egui::Label::new(words).truncate()).hint(name.as_str());
-                });
+                if file_button(ui, name, control_room(column)).clicked() {
+                    state.replace_picture_request = Some((serial, object_id));
+                }
             });
             fits_row(ui, column, "picture fit", fit);
             video = is_video_file(file);
@@ -2061,7 +2405,7 @@ fn kind_tab(ui: &mut egui::Ui, state: &mut HomeState) {
             column
         }
     };
-    fill_rows(ui, column, object, behind);
+    fill_rows(ui, column, object, behind, panel);
     if video {
         let plays = t("inspector.video.plays", "It plays from the start while the slide is on screen.");
         line_of_words(ui, plays, crate::studio::TEXT_DIM);
@@ -2261,7 +2605,6 @@ fn box_tab(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) {
     row(ui, column, opacity, |ui| {
         // How solid the object is: the slider, and beside it the percentage, which can be typed.
         ui.spacing_mut().slider_width = room - BETWEEN - PERCENT_BOX;
-        ui.spacing_mut().interact_size.x = PERCENT_BOX;
         // It shows a whole percentage, and an opacity in between is kept until it is changed.
         let shown = (object.opacity * 100.0).round();
         let mut percent = shown;
@@ -2272,14 +2615,10 @@ fn box_tab(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) {
     });
 
     // Effects: Outline and Shadow, each a switch with the key to its look beside it.
-    let (outlined, shadowed) = (object.stroke.is_some(), object.shadow.is_some());
+    let shadowed = object.shadow.is_some();
     let effects = row(ui, column, effects, |ui| {
         if !any_shape {
-            let outline = (t("inspector.row.outline", "Outline"), outlined);
-            let hint = t("inspector.outline.more", "Outline: width and colour");
-            if switch_with_more(ui, panel, Panel::BoxOutline, outline, hint) {
-                object.stroke = (!outlined).then_some(sp_model::StrokeLook { width: BOX_OUTLINE, color: Rgba::WHITE });
-            }
+            outline_switch(ui, panel, &mut object.stroke);
         }
         let shadow = (t("inspector.shadow", "Shadow"), shadowed);
         let hint = t("inspector.shadow.more", "Shadow: angle, offset, blur, opacity and colour");
@@ -2287,27 +2626,7 @@ fn box_tab(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) {
             object.shadow = (!shadowed).then_some(BOX_SHADOW);
         }
     });
-    let title = t("inspector.row.outline", "Outline");
-    panel_over(ui, panel, (Panel::BoxOutline, false), effects, title, |ui| {
-        let captions = [t("inspector.stroke.width", "Width"), t("inspector.row.colour", "Colour")];
-        let column = caption_column(ui, &captions);
-        let room = panel_room(column);
-        let mut line = object.stroke.unwrap_or(sp_model::StrokeLook { width: 0.0, color: Rgba::WHITE });
-        let before = line;
-        row(ui, column, captions[0], |ui| {
-            number(ui, &mut line.width, (NUMBER, ""), |d| d.speed(0.2).range(0.0..=100.0).max_decimals(1))
-                .hint(t("inspector.shape.stroke.hint", "Draw a line round the box or shape"));
-        });
-        let colours = Swatches { salt: "box outline", room, count: 8, none_too: false, mixed: None };
-        swatches_row(ui, column, captions[1], &colours, |ui, look| swatches(ui, look, &mut line.color));
-        if line != before {
-            // A colour chosen while there is no line draws one, as wide as the switch makes it.
-            if before.width == 0.0 && line.width == 0.0 {
-                line.width = BOX_OUTLINE;
-            }
-            object.stroke = (line.width > 0.0).then_some(line);
-        }
-    });
+    outline_panel(ui, panel, effects, &mut object.stroke);
     let title = t("inspector.shadow", "Shadow");
     panel_over(ui, panel, (Panel::BoxShadow, false), effects, title, |ui| {
         // Without a shadow its rows are there, greyed: a box keeps no look for one it hasn't got.
@@ -2444,10 +2763,306 @@ fn object_keys_named(ui: &egui::Ui, room: f32) -> bool {
 /// How far apart the keys at the foot of a tab are, side by side and where they wrap.
 const FOOT_APART: f32 = 6.0;
 
+/// What the Shows menu takes round its list: the toolkit's margin above and below it, and as
+/// much again to the window's edge, so it never opens hard against the edge.
+const SHOWS_FRAME: f32 = 24.0;
+/// The least the Shows menu is tall where the window has hardly any room: four lines.
+const SHOWS_LEAST: f32 = 128.0;
+
+/// How many lines the Shows menu lists: its own words, the simple links, and then under a
+/// separator and their heading the timers: the first one running and each by name.
+fn shows_menu_lines(timers: usize) -> usize {
+    1 + sp_model::TextLink::SIMPLE.len() + 2 + 1 + timers
+}
+
+/// How tall the Shows menu opens: `lines` lines, each a row of the menu `row` tall (a control's
+/// height and the room under it), as far as the window has `room` for the list, and never less
+/// than [`SHOWS_LEAST`]. Every line is in view without scrolling until the list is taller than
+/// the window has room for; past that the list scrolls.
+fn shows_menu_height(lines: usize, row: f32, room: f32) -> f32 {
+    (lines as f32 * row).min(room.max(SHOWS_LEAST))
+}
+
+/// The room a format's list keeps beside its words: the inset at each side, and its arrow.
+const FORMAT_LIST_EDGES: f32 = 2.0 * VALUE_INSET + 30.0;
+
+/// A timer format as a pattern, for where its words are too long: the two long ones.
+fn timer_format_pattern(format: TimerFormat) -> Option<&'static str> {
+    match format {
+        TimerFormat::HoursMinutesSeconds => Some("H:MM:SS"),
+        TimerFormat::MinutesSeconds => Some("M:SS"),
+        _ => None,
+    }
+}
+
+/// The Format menu of a text box showing a timer (a stage layout's Timer item too): which
+/// parts of the timer's time it shows, `width` wide. A format whose words don't fit is named by
+/// its pattern (the list itself has the words).
+fn timer_format_menu(ui: &mut egui::Ui, width: f32, format: &mut TimerFormat, salt: &str) -> egui::Response {
+    let options = timer_format_options();
+    let full = options.iter().find(|(have, _)| have == format).map_or("", |(_, name)| name);
+    let fits = crate::studio::widest(ui, &[full], &FontId::proportional(13.5)) + FORMAT_LIST_EDGES <= width;
+    let shown = if fits { full } else { timer_format_pattern(*format).unwrap_or(full) };
+    dropdown(ui, width, egui::ComboBox::from_id_salt(salt).selected_text(shown), |ui| {
+        for (option, name) in options {
+            ui.selectable_value(format, option, name);
+        }
+    })
+    .hint(t("inspector.timer_format.hint", "Choose which parts of the timer to show."))
+}
+
+/// The words a box's Shows menu shows for its link, `room` wide: the link's name, or for a timer
+/// "Timer:" and the timer's name (the first one running, or that it has gone), the name alone
+/// where those words would run past the menu (less its padding and arrow).
+fn link_words(ui: &egui::Ui, link: sp_model::TextLink, timers: &[(sp_model::Uuid, String)], room: f32) -> String {
+    let sp_model::TextLink::Timer { id, .. } = link else { return link_name(link).to_owned() };
+    let name = match id {
+        None => first_timer_name(),
+        Some(id) => timers.iter().find(|(have, _)| *have == id).map_or(gone_timer_name(), |(_, name)| name.as_str()),
+    };
+    let full = timer_link_name(name);
+    if crate::studio::widest(ui, &[full.as_str()], &FontId::proportional(13.0)) <= room - 40.0 {
+        full
+    } else {
+        crate::i18n::fill(crate::i18n::ts("inspector.link.timer", "Timer: {name}"), &[("name", name)])
+    }
+}
+
+/// How tall a menu of `lines` lines opens under or over the row it is in: as tall as its lines
+/// where the window has that much room under the row or over it (less its frame), so no choice
+/// hides below a scroll until the list is taller than the window. A line is a control's height
+/// and the room under it.
+fn menu_height(ui: &egui::Ui, lines: usize) -> f32 {
+    let app_style = ui.ctx().global_style();
+    let row_height = app_style.spacing.interact_size.y + app_style.spacing.item_spacing.y;
+    let window = ui.ctx().content_rect();
+    let at = ui.max_rect();
+    let under_or_over = (window.max.y - at.max.y).max(at.min.y - window.min.y);
+    shows_menu_height(lines, row_height, under_or_over - SHOWS_FRAME)
+}
+
+/// The Shows menu of a text box, `room` wide: its own words, or something that changes in their
+/// place, chosen from what every editor offers ([`link_choices`]), the timers apart under their
+/// heading. Choosing what it shows already keeps the link's settings.
+fn shows_menu(
+    ui: &mut egui::Ui,
+    room: f32,
+    link: &mut Option<sp_model::TextLink>,
+    timers: &[(sp_model::Uuid, String)],
+) {
+    let own = t("inspector.shows.own", "Its own words");
+    let shown = link.map_or_else(|| own.to_owned(), |linked| link_words(ui, linked, timers, room));
+    let height = menu_height(ui, shows_menu_lines(timers.len()));
+    // The toolkit gives a new menu's area 400 points whatever the menu asks for, so that is
+    // raised while the menu is made, and put back, as the Keys page's choosers are.
+    let taller = crate::home::settings::keys_card::TallerLists::raise(ui.ctx(), height + 60.0);
+    dropdown(ui, room, egui::ComboBox::from_id_salt("linked text").selected_text(shown).height(height), |ui| {
+        if ui.add(egui::Button::selectable(link.is_none(), own)).clicked() {
+            *link = None;
+        }
+        for (option, words) in link_choices(timers) {
+            if matches!(option, sp_model::TextLink::Timer { id: None, .. }) {
+                ui.separator();
+                crate::live_tabs::menu_heading(ui, t("right.tab.timers", "Timers"));
+            }
+            if ui.add(egui::Button::selectable(link_chosen(*link, option), words)).clicked() {
+                *link = Some(link_taken(*link, option));
+            }
+        }
+    })
+    .hint(t(
+        "inspector.text.linked.hint",
+        "Show something that changes, such as the time or a timer, instead of these words",
+    ));
+    drop(taller);
+}
+
+/// A stage Timer item's Shows menu, `room` wide: which timer it shows, the first one running or
+/// one by name, as every box's Shows menu offers them. The item shows a timer, whichever.
+fn timer_menu(
+    ui: &mut egui::Ui,
+    room: f32,
+    link: &mut Option<sp_model::TextLink>,
+    timers: &[(sp_model::Uuid, String)],
+) {
+    let shown = link.map_or_else(String::new, |linked| link_words(ui, linked, timers, room));
+    let height = menu_height(ui, 1 + timers.len());
+    let taller = crate::home::settings::keys_card::TallerLists::raise(ui.ctx(), height + 60.0);
+    dropdown(ui, room, egui::ComboBox::from_id_salt("linked timer").selected_text(shown).height(height), |ui| {
+        let choices =
+            link_choices(timers).into_iter().filter(|(option, _)| matches!(option, sp_model::TextLink::Timer { .. }));
+        for (option, words) in choices {
+            if ui.add(egui::Button::selectable(link_chosen(*link, option), words)).clicked() {
+                *link = Some(link_taken(*link, option));
+            }
+        }
+    })
+    .hint(t("quickhelp.stage.timer", "Which timer this box shows."));
+    drop(taller);
+}
+
+/// The captions of the rows a link has under Shows, and the stage's words now (which choose
+/// their words as a box showing the next slide does), for the caption column.
+fn link_captions(link: Option<sp_model::TextLink>, item: Option<&str>) -> Vec<&'static str> {
+    use sp_model::TextLink;
+    let mut captions = match link {
+        Some(TextLink::Timer { .. }) => vec![t("inspector.row.timer_format", "Format")],
+        Some(TextLink::Clock { .. }) => clock_captions().to_vec(),
+        Some(TextLink::Notes { .. }) => vec![lines_caption()],
+        Some(TextLink::NextSlide { .. }) => words_captions().to_vec(),
+        _ => Vec::new(),
+    };
+    if item == Some(crate::stage::NOW) {
+        captions.extend(words_captions());
+    }
+    captions
+}
+
+fn lines_caption() -> &'static str {
+    t("editor.item.notes.lines", "Lines")
+}
+
+/// The Lines row of a box showing the slide's notes: how many lines show, from the top (0 for
+/// all of them), and a few words saying which.
+fn lines_row(ui: &mut egui::Ui, column: f32, lines: &mut u8) {
+    row(ui, column, lines_caption(), |ui| {
+        let most = sp_model::TextLink::MOST_LINES;
+        drag_field(ui, NUMBER, egui::DragValue::new(lines).range(0..=most))
+            .hint(t("quickhelp.stage.lines", "How many lines of the notes show; 0 shows them all."));
+        let said = if *lines == 0 {
+            t("editor.item.notes.all", "all of them")
+        } else {
+            t("editor.item.notes.top", "from the top")
+        };
+        ui.label(egui::RichText::new(said).size(11.5).color(crate::studio::TEXT_FAINT));
+    });
+}
+
+/// What a box showing a slide's words can show of a song's slide, in the menu's order.
+const SONG_WORDS: [StageWords; 3] = [StageWords::All, StageWords::Main, StageWords::Translation];
+
+/// And of a Bible passage's.
+const BIBLE_WORDS: [StageWords; 2] = [StageWords::All, StageWords::Main];
+
+/// What a choice of words is called, for a song's slide or a Bible passage's.
+fn words_name(bible: bool, words: StageWords) -> &'static str {
+    match (bible, words) {
+        (false, StageWords::All) => t("editor.item.words.both", "Both languages"),
+        (true, StageWords::All) => t("editor.item.words.every", "Every translation"),
+        (false, StageWords::Main) => t("editor.item.words.main", "Main language only"),
+        (true, StageWords::Main) => t("editor.item.words.main_translation", "Main translation only"),
+        (_, StageWords::Translation) => t("editor.item.words.translation", "Translation only"),
+    }
+}
+
+fn words_captions() -> [&'static str; 2] {
+    [t("editor.item.songs", "Songs"), t("editor.item.bible", "Bible")]
+}
+
+/// The Songs and Bible rows of a box showing a slide's words (the next slide, the stage's words
+/// now): which of a song's languages it shows, and which of a passage's translations. True when
+/// one was changed.
+fn words_rows(ui: &mut egui::Ui, column: f32, songs: &mut StageWords, bible: &mut StageWords) -> bool {
+    let before = (*songs, *bible);
+    let room = control_room(column);
+    let [songs_caption, bible_caption] = words_captions();
+    let rows = [
+        (
+            songs_caption,
+            false,
+            &mut *songs,
+            &SONG_WORDS[..],
+            t("quickhelp.stage.songs", "Which of a song's languages this box shows."),
+        ),
+        (
+            bible_caption,
+            true,
+            &mut *bible,
+            &BIBLE_WORDS[..],
+            t("quickhelp.stage.bible", "Which of a Bible passage's translations this box shows."),
+        ),
+    ];
+    for (caption, is_bible, value, options, hint) in rows {
+        row(ui, column, caption, |ui| {
+            let combo =
+                egui::ComboBox::from_id_salt(("words shown", is_bible)).selected_text(words_name(is_bible, *value));
+            dropdown(ui, room, combo, |ui| {
+                for option in options {
+                    ui.selectable_value(&mut *value, *option, words_name(is_bible, *option));
+                }
+            })
+            .hint(hint);
+        });
+    }
+    (*songs, *bible) != before
+}
+
+fn clock_captions() -> [&'static str; 2] {
+    [t("inspector.clock.hours", "Hours"), t("editor.item.clock.seconds", "Seconds")]
+}
+
+fn clock_rows(ui: &mut egui::Ui, column: f32, saved: &mut Option<ClockFormat>) -> bool {
+    let [hours, seconds] = clock_captions();
+    let before = *saved;
+    let format = saved.unwrap_or(ClockFormat::LEGACY);
+    let room = control_room(column);
+    let choices = [
+        (ClockHours::Automatic, t("inspector.timer_format.automatic", "Automatic")),
+        (ClockHours::TwelveHour, t("editor.item.clock.12", "12-hour")),
+        (ClockHours::TwentyFourHour, t("editor.item.clock.24", "24-hour")),
+    ];
+    row(ui, column, hours, |ui| {
+        let shown = choices.iter().find(|(have, _)| *have == format.hours).map_or("", |(_, name)| name);
+        dropdown(ui, room, egui::ComboBox::from_id_salt("clock hours").selected_text(shown), |ui| {
+            for (hours, name) in choices {
+                if ui.selectable_label(format.hours == hours, name).clicked() {
+                    *saved = Some(ClockFormat { hours, ..format });
+                }
+            }
+        })
+        .hint(t("inspector.clock.hours.hint", "Choose 12-hour or 24-hour time, or follow this computer’s setting."));
+    });
+    row(ui, column, seconds, |ui| {
+        let shown = if format.seconds { t("settings.on", "On") } else { t("settings.off", "Off") };
+        if switch_with_words(ui, room, (seconds, shown), format.seconds, false)
+            .hint(t("quickhelp.stage.seconds", "Show the seconds too."))
+            .clicked()
+        {
+            *saved = Some(ClockFormat { seconds: !format.seconds, ..format });
+        }
+    });
+    *saved != before
+}
+
+/// Where the inspector's scrolling body keeps the top of its rows, each frame.
+fn body_top_id() -> egui::Id {
+    egui::Id::unique("inspector body top")
+}
+
+/// The room under the top of the Format row that Auto-start needs for a row of its own: the
+/// Format row, its own, and the row of keys after them (Copy style, Paste style), each with the
+/// room under it. In a window with less in sight there, it goes at the end of the Format row,
+/// so those keys stay in sight without scrolling.
+const AUTO_START_OWN_ROW: f32 = 3.0 * (KEY + TEXT_ROWS_APART) + BOTTOM;
+
+fn timer_format_options() -> [(TimerFormat, &'static str); 5] {
+    [
+        (TimerFormat::Automatic, t("inspector.timer_format.automatic", "Automatic")),
+        (
+            TimerFormat::HoursMinutesSeconds,
+            t("inspector.timer_format.hours_minutes_seconds", "Hours, minutes and seconds"),
+        ),
+        (TimerFormat::MinutesSeconds, t("inspector.timer_format.minutes_seconds", "Minutes and seconds")),
+        (TimerFormat::MinutesOnly, t("inspector.timer_format.minutes_only", "Minutes only")),
+        (TimerFormat::SecondsOnly, t("inspector.timer_format.seconds_only", "Seconds only")),
+    ]
+}
+
 fn text_tab(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) {
     let stage = state.editing.as_ref().is_some_and(crate::stage_editor::is_stage) && state.theme_edit.is_none();
     let for_theme = state.theme_edit.is_some();
     let fonts = state.fonts.clone();
+    let recent = &mut state.recent_fonts;
     let timers: Vec<(sp_model::Uuid, String)> =
         state.timers.iter().map(|timer| (timer.id, timer.name.clone())).collect();
     let inspector = &mut state.inspector;
@@ -2457,44 +3072,28 @@ fn text_tab(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) {
     let boxes = draft.selection().len();
     let taken_roles: Vec<sp_model::Role> =
         draft.slide.objects.iter().filter_map(|object| object.role.clone()).collect();
+    let template = theme.template_for(&draft.slide);
+    // Start when the slide is shown: for a box of a song's slide that shows a timer. It is the
+    // slide's own Start action for that timer, seen from the box: nothing more is kept.
+    let on_song_slide =
+        !for_theme && !crate::stage_editor::is_stage(draft) && draft.at.presentation != crate::props::PROP_SLOT;
+    let started: Vec<sp_model::Uuid> =
+        timers.iter().map(|(id, _)| *id).filter(|id| draft.slide.starts_timer(*id)).collect();
+    let mut start_asked: Option<(sp_model::Uuid, bool)> = None;
     let Some(object) = draft.selected_object_mut() else {
         return nothing_selected(ui);
     };
-    // A stage item: what it shows, and that item's own settings (which timer, the clock's form).
-    let stage_item = stage && crate::stage::item_of(object).is_some();
-    if stage_item {
-        crate::stage_editor::item_settings(ui, object, &timers);
-    }
-    let role = object.role.clone();
+    // A stage item (the clock, a timer, the words now…) shows what it is made for: its Shows row
+    // says what, and for a timer offers the timers.
+    let item = if stage { crate::stage::item_of(object) } else { None };
     let object_id = object.id;
     let linked = object.link.is_some();
-    let ObjectKind::Text { text, style, spans } = &mut object.kind else { return };
-    let Some(base) = theme.text_style(role.as_ref(), &TextStyle::default()) else { return };
-    let picked = words_selected.filter(|(id, ..)| *id == object_id);
-    // What the rows below change: the words picked, or the whole box.
-    match picked {
-        Some((_, from, to)) => {
-            let words: String = text.chars().skip(from).take(to - from).collect::<String>().replace('\n', " ");
-            let words = if words.chars().count() > 26 {
-                crate::i18n::quoted(&format!("{}\u{2026}", words.chars().take(25).collect::<String>().trim_end()))
-            } else {
-                crate::i18n::quoted(&words)
-            };
-            scope_line(ui, !stage_item, t("inspector.text.selected", "SELECTED WORDS"), &words);
-        }
-        None if boxes > 1 => {
-            let count = crate::i18n::tn("inspector.text.boxes", boxes as u64, "{n} box", "{n} boxes", &[]);
-            scope_line(ui, !stage_item, &count, "");
-        }
-        None => {
-            let note =
-                if linked { "" } else { t("inspector.text.whole_box.note", "Select words in it to change only them") };
-            scope_line(ui, !stage_item, t("inspector.text.whole_box", "THE WHOLE BOX"), note);
-        }
-    }
-    // The words are typed on the slide itself (double-click the box), not here.
-
-    let shows = !for_theme && !stage_item;
+    let base = template.and_then(|template| template.object_text_base(object));
+    let auto_start = on_song_slide && matches!(object.link, Some(sp_model::TextLink::Timer { id: Some(_), .. }));
+    let Some(base) = base else { return };
+    // Shows, and the link's own rows: on every text box but a theme's boxes for a slide's words,
+    // which hold those words (Holds), in every editor alike.
+    let shows = !for_theme || linked || object.role.is_none();
     let mut captions = vec![
         t("inspector.row.font", "Font"),
         t("inspector.row.size", "Size"),
@@ -2509,11 +3108,44 @@ fn text_tab(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) {
     ];
     if shows {
         captions.push(t("inspector.row.shows", "Shows"));
+        captions.extend(link_captions(object.link, item));
     }
-    if for_theme && boxes == 1 {
+    if for_theme && boxes == 1 && !linked {
         captions.push(t("inspector.row.holds", "Holds"));
     }
+    // Auto-start's caption counts only while it has its row (decided where the Format row is
+    // drawn, so known from the frame before): in the Format row it has no caption to make room for.
+    let auto_start_row = egui::Id::unique("auto-start in the format row");
+    let had_own_row = !ui.data(|data| data.get_temp::<bool>(auto_start_row)).unwrap_or(false);
+    if auto_start && had_own_row {
+        captions.push(t("inspector.timer_start", "Auto-start"));
+    }
     let column = caption_column(ui, &captions);
+
+    let ObjectKind::Text { text, style, spans } = &mut object.kind else { return };
+    let picked = words_selected.filter(|(id, ..)| *id == object_id);
+    // What the rows below change: the words picked, or the whole box.
+    match picked {
+        Some((_, from, to)) => {
+            let words: String = text.chars().skip(from).take(to - from).collect::<String>().replace('\n', " ");
+            let words = if words.chars().count() > 26 {
+                crate::i18n::quoted(&format!("{}\u{2026}", words.chars().take(25).collect::<String>().trim_end()))
+            } else {
+                crate::i18n::quoted(&words)
+            };
+            scope_line(ui, true, t("inspector.text.selected", "SELECTED WORDS"), &words);
+        }
+        None if boxes > 1 => {
+            let count = crate::i18n::tn("inspector.text.boxes", boxes as u64, "{n} box", "{n} boxes", &[]);
+            scope_line(ui, true, &count, "");
+        }
+        None => {
+            let note =
+                if linked { "" } else { t("inspector.text.whole_box.note", "Select words in it to change only them") };
+            scope_line(ui, true, t("inspector.text.whole_box", "THE WHOLE BOX"), note);
+        }
+    }
+    // The words are typed on the slide itself (double-click the box), not here.
 
     // With words selected on the slide the controls show, and change, those words; with none,
     // the whole box.
@@ -2523,12 +3155,18 @@ fn text_tab(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) {
         None => sp_model::look_of_range(spans, 0, text.chars().count(), &box_look),
     };
     let mut wanted = shown.clone();
-    text_look(ui, column, &mut wanted, &base, &fonts, inspector, (mix, picked.is_some()));
-    if wanted != shown {
+    let lists = FontLists { installed: &fonts, recent };
+    let recoloured = text_look(ui, column, &mut wanted, &base, lists, inspector, (mix, picked.is_some()));
+    if wanted != shown || recoloured {
         let length = text.chars().count();
         match picked {
             Some((_, from, to)) => {
-                sp_model::restyle_range(spans, from, to, length, &box_look, |look| look.follow_change(&shown, &wanted));
+                sp_model::restyle_range(spans, from, to, length, &box_look, |look| {
+                    look.follow_change(&shown, &wanted);
+                    if recoloured {
+                        look.fill = wanted.fill;
+                    }
+                });
                 // What a word cannot have (alignment, shadow) goes to the box.
                 let mut whole = wanted.clone();
                 for_each_span_setting(&mut whole, &box_look);
@@ -2542,6 +3180,10 @@ fn text_tab(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) {
                 let mut whole = wanted.clone();
                 for_each_span_setting(&mut whole, &box_look);
                 crate::editor::apply_to_whole_box(spans, length, &shown, &wanted, &mut whole);
+                if recoloured {
+                    whole.fill = wanted.fill;
+                    sp_model::clear_in_spans(spans, length, |span| span.fill = None);
+                }
                 *style = TextStyle::between(&base, &whole);
             }
         }
@@ -2580,70 +3222,40 @@ fn text_tab(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) {
     }
 
     // Behind: the colour of the box itself, behind its words.
-    behind_row(ui, column, &mut inspector.panel, &mut object.fill, &mut object.gradient);
+    let clear_hint = if !for_theme && base.background.is_some() {
+        t("quickhelp.inspector.behind_theme", "Use the template’s box background.")
+    } else {
+        t("inspector.swatch.none", "None")
+    };
+    behind_row(ui, column, &mut inspector.panel, &mut object.fill, &mut object.gradient, clear_hint);
 
-    // Shows: the box's own words, or something that changes, such as the time, in their place.
+    // Shows: the box's own words, or something that changes, such as the time, in their place;
+    // then what the link has to set: a timer's format, a clock's form, the notes' lines, which
+    // words of the next slide. The same rows in every editor.
     if shows {
-        let timer_name =
-            |id: sp_model::Uuid| timers.iter().find(|(have, _)| *have == id).map(|(_, name)| name.as_str());
-        let mut link = object.link;
         let room = control_room(column);
-        row(ui, column, t("inspector.row.shows", "Shows"), |ui| {
-            let own = t("inspector.shows.own", "Its own words");
-            let shown = match link {
-                None => own.to_owned(),
-                Some(sp_model::TextLink::Timer { id }) => {
-                    let name = timer_name(id).unwrap_or(t("inspector.link.gone", "(gone)"));
-                    let full = tf("inspector.link.timer", "Timer: {name}", &[("name", name)]);
-                    // Where those words would run past the menu (less its padding and arrow),
-                    // the short form: the timer's name alone.
-                    if crate::studio::widest(ui, &[full.as_str()], &FontId::proportional(13.0)) <= room - 40.0 {
-                        full
-                    } else {
-                        crate::i18n::fill(crate::i18n::ts("inspector.link.timer", "Timer: {name}"), &[("name", name)])
-                    }
-                }
-                Some(other) => link_name(other).to_owned(),
-            };
-            egui::ComboBox::from_id_salt("linked text")
-                .selected_text(shown)
-                .width(room)
-                .wrap_mode(egui::TextWrapMode::Truncate)
-                .show_ui(ui, |ui| {
-                    if ui.add(egui::Button::selectable(link.is_none(), own)).clicked() {
-                        link = None;
-                    }
-                    for option in sp_model::TextLink::SIMPLE {
-                        if ui.add(egui::Button::selectable(link == Some(option), link_name(option))).clicked() {
-                            link = Some(option);
-                        }
-                    }
-                    for (id, name) in &timers {
-                        let option = sp_model::TextLink::Timer { id: *id };
-                        let words = timer_link_name(name);
-                        if ui.add(egui::Button::selectable(link == Some(option), words)).clicked() {
-                            link = Some(option);
-                        }
-                    }
-                })
-                .response
-                .hint(t(
-                    "inspector.text.linked.hint",
-                    "Show something that changes, such as the time or a timer, instead of these words",
-                ));
+        let mut link = object.link;
+        row(ui, column, t("inspector.row.shows", "Shows"), |ui| match item {
+            Some(crate::stage::TIMER) => timer_menu(ui, room, &mut link, &timers),
+            Some(item) => {
+                ui.label(
+                    egui::RichText::new(crate::stage::item_name(&sp_model::Role(item.to_owned())))
+                        .size(13.0)
+                        .color(INK),
+                );
+            }
+            None => shows_menu(ui, room, &mut link, &timers),
         });
         if link != object.link {
-            // The box's own words say what it is linked to, so its picture in the editor does too.
+            // The box's own words say what it is linked to before the value is filled in.
             let placeholder = text.is_empty()
                 || crate::editor::is_sample_words(text)
                 || (text.starts_with('[') && text.ends_with(']'));
             match link {
+                // A stage item keeps the words it stands in with.
+                Some(_) if item.is_some() => {}
                 Some(chosen) if placeholder => {
-                    let name = match chosen {
-                        sp_model::TextLink::Timer { id } => timer_name(id),
-                        _ => None,
-                    };
-                    sp_model::edit_text(text, spans, 0, usize::MAX, &crate::links::placeholder(chosen, name));
+                    sp_model::edit_text(text, spans, 0, usize::MAX, &crate::links::placeholder(chosen));
                 }
                 // Unlinked: the words the link put there go too, and the box says the sample
                 // words again ("Text", in the language set), as a new one does. Words of its own
@@ -2655,38 +3267,150 @@ fn text_tab(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) {
                 spans.clear();
             }
             object.link = link;
+            // A new link is an undo step of its own, as a new look is.
+            inspector.new_step = true;
+        }
+        // What a stage item shows, in a line under its Shows row.
+        if let Some(about) = item.and_then(|item| crate::stage::item_about(item, object.link)) {
+            ui.label(egui::RichText::new(about).size(11.5).color(crate::studio::TEXT_FAINT));
+        }
+        match &mut object.link {
+            Some(sp_model::TextLink::Timer { id, format }) => {
+                let before = *format;
+                // Auto-start, on a song's slide, for a timer by name: a switch, green while the
+                // slide starts this box's timer. It has a row of its own under Format, with a few
+                // words saying when, where the window has room for the row and the keys after
+                // it; in a window too short for that (the smallest), it is at the end of the
+                // Format row instead, named, and the format's list names a format too long for
+                // the room left by its pattern (the list itself has the words).
+                let name = t("inspector.timer_start", "Auto-start");
+                let hint = t(
+                    "inspector.timer_start.hint",
+                    "Start this timer when this slide goes on screen, so nobody has to press Start: it is the slide's own Start Timer action for this box's timer. A timer counting is left alone and a stopped one goes on from where it stopped; one that has finished starts again from the top, unless the slide went on by itself. A slide on the Announcements layer starts nothing.",
+                );
+                let on = id.is_some_and(|id| started.contains(&id));
+                // By the room the column has, not by how far it is scrolled: how far down the rows
+                // the Format row is, against how high the part of the column in sight is.
+                let body_top = ui.data(|data| data.get_temp::<f32>(body_top_id())).unwrap_or(ui.cursor().min.y);
+                let room_under = ui.clip_rect().height() - (ui.cursor().min.y - body_top);
+                let in_format_row = auto_start && room_under < AUTO_START_OWN_ROW;
+                ui.data_mut(|data| data.insert_temp(auto_start_row, in_format_row));
+                row(ui, column, t("inspector.row.timer_format", "Format"), |ui| {
+                    let beside = if in_format_row { switch_with_words_width(ui, name) + BETWEEN } else { 0.0 };
+                    timer_format_menu(ui, room - beside, format, "linked timer format");
+                    if in_format_row
+                        && let Some(id) = *id
+                        && switch_with_words(ui, f32::INFINITY, (name, name), on, true).hint(hint).clicked()
+                    {
+                        start_asked = Some((id, !on));
+                    }
+                });
+                if auto_start
+                    && !in_format_row
+                    && let Some(id) = *id
+                {
+                    row(ui, column, name, |ui| {
+                        let when = t("inspector.timer_start.when", "When the slide is shown");
+                        if switch_with_words(ui, room, (name, when), on, false).hint(hint).clicked() {
+                            start_asked = Some((id, !on));
+                        }
+                    });
+                }
+                inspector.new_step |= *format != before;
+            }
+            Some(sp_model::TextLink::Clock { format }) => inspector.new_step |= clock_rows(ui, column, format),
+            Some(sp_model::TextLink::Notes { lines }) => lines_row(ui, column, lines),
+            Some(sp_model::TextLink::NextSlide { songs, bible }) => {
+                inspector.new_step |= words_rows(ui, column, songs, bible);
+            }
+            _ => {}
+        }
+        // The stage's words now, which no link shows, choose their words the same way.
+        if item == Some(crate::stage::NOW) {
+            inspector.new_step |= words_rows(ui, column, &mut object.shows.songs, &mut object.shows.bible);
         }
     }
 
-    // In a template: which of a slide's words the box holds. No two boxes hold the same, and
-    // every text box holds some (one with no role yet takes one from its name when the
-    // template is kept), so there is no choice of none.
-    if for_theme && boxes == 1 {
+    // In a template: which of a slide's words the box holds, or that it holds none (fixed
+    // text: its own words, the same on every slide). No two boxes hold the same words. A kind
+    // of the template's own is made here, on purpose and by name, and nowhere else.
+    if for_theme && boxes == 1 && !linked {
         let mut holds = object.role.clone();
+        let mut new_kind = None;
         row(ui, column, t("inspector.row.holds", "Holds"), |ui| {
-            let shown = holds.as_ref().map_or_else(|| object.name.clone(), crate::editor::role_label);
-            egui::ComboBox::from_id_salt("holds")
+            let shown =
+                holds.as_ref().map_or_else(|| crate::editor::fixed_text_label().to_owned(), crate::editor::role_label);
+            let combo = egui::ComboBox::from_id_salt("holds")
                 .selected_text(shown)
-                .width(control_room(column))
-                .wrap_mode(egui::TextWrapMode::Truncate)
-                .show_ui(ui, |ui| {
-                    for role in crate::editor::word_roles() {
-                        let on = holds.as_ref() == Some(&role);
-                        let taken = !on && taken_roles.contains(&role);
-                        let key =
-                            ui.add_enabled(!taken, egui::Button::selectable(on, crate::editor::role_label(&role)));
-                        let why = t("editor.add.box.taken", "This template has one already");
-                        if key.reason(why).clicked() {
-                            holds = Some(role);
-                        }
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            dropdown(ui, control_room(column), combo, |ui| {
+                for role in crate::editor::word_roles() {
+                    let on = holds.as_ref() == Some(&role);
+                    let taken = !on && taken_roles.contains(&role);
+                    let key = ui.add_enabled(!taken, egui::Button::selectable(on, crate::editor::role_label(&role)));
+                    let why = t("editor.add.box.taken", "This template has one already");
+                    if key.reason(why).clicked() {
+                        holds = Some(role);
+                        ui.close();
                     }
-                })
-                .response
-                .hint(t(
-                    "quickhelp.inspector.holds",
-                    "Which of a slide\u{2019}s words this box of the template holds.",
-                ));
+                }
+                // A kind of the template's own, when the box holds one.
+                if let Some(own) = holds.clone().filter(|role| !crate::editor::word_roles().contains(role)) {
+                    ui.add(egui::Button::selectable(true, crate::editor::role_label(&own))).hint(t(
+                        "inspector.holds.own.hint",
+                        "A kind of words of this template\u{2019}s own. The Bible page can put a translation in it.",
+                    ));
+                }
+                ui.separator();
+                let fixed = egui::Button::selectable(holds.is_none(), crate::editor::fixed_text_label());
+                let hint = t(
+                    "inspector.holds.fixed.hint",
+                    "Words typed into the template itself, the same on every slide. Double-click the box to type them.",
+                );
+                if ui.add(fixed).hint(hint).clicked() {
+                    holds = None;
+                    ui.close();
+                }
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(t("inspector.holds.new_kind", "New kind of words\u{2026}")).size(12.0).color(DIM),
+                )
+                .no_hint();
+                ui.horizontal(|ui| {
+                    let field = egui::TextEdit::singleline(&mut inspector.new_kind)
+                        .hint_text(t("inspector.holds.new_kind.name", "Name"))
+                        .desired_width(120.0);
+                    let typed = ui.add(field).hint(t(
+                        "inspector.holds.new_kind.hint",
+                        "A kind of words of this template\u{2019}s own, such as a third Bible\u{2019}s verse. The Bible page can put a translation in it.",
+                    ));
+                    let entered = typed.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    let named = !inspector.new_kind.trim().is_empty();
+                    let add = ui
+                        .add_enabled(named, egui::Button::new(t("inspector.holds.new_kind.add", "Add")))
+                        .hint_or_greyed(
+                            t("inspector.holds.new_kind.add.hint", "Make this box hold a new kind of words with that name"),
+                            (!named).then(|| t("inspector.holds.new_kind.add.why", "Type a name for the kind first")),
+                        );
+                    if named && (entered || add.clicked()) {
+                        new_kind = Some(std::mem::take(&mut inspector.new_kind).trim().to_owned());
+                        ui.close();
+                    }
+                });
+            })
+            .hint(t(
+                "quickhelp.inspector.holds",
+                "Which of a slide\u{2019}s words this box of the template holds, or fixed text of its own.",
+            ));
         });
+        // A new kind: a role no box of the template has, made from the name typed, which the
+        // box is then called.
+        if let (Some(name), Some(template)) = (new_kind, template) {
+            let others: Vec<sp_model::Role> =
+                taken_roles.iter().filter(|role| Some(*role) != object.role.as_ref()).cloned().collect();
+            holds = Some(template.unused_role(&name, &others));
+            object.name = name;
+        }
         if holds != object.role {
             // A box still named after what it held is named after what it holds now.
             let named_for_role = object.role.as_ref().is_some_and(|role| object.name == role.label());
@@ -2717,9 +3441,14 @@ fn text_tab(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) {
         {
             *style = copied.clone();
         }
-        // More: let the theme decide the look again (on a slide), and give every word the
-        // box's look again. Each is greyed where it has nothing to do.
-        let hint = t("inspector.text.more", "More: back to the theme, clear word styles");
+        // More: let the theme decide the look again (on a slide), or give a stage layout's box
+        // the look its kind starts with again, and give every word the box's look again. Each
+        // is greyed where it has nothing to do.
+        let hint = if stage {
+            t("inspector.text.more.stage", "More: back to the stage look, clear word styles")
+        } else {
+            t("inspector.text.more", "More: back to the theme, clear word styles")
+        };
         let more = square_key(ui, KEY, (false, false), hint, |painter, cell, ink| {
             let c = cell.center();
             for step in [-5.0, 0.0, 5.0] {
@@ -2728,20 +3457,39 @@ fn text_tab(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) {
         });
         more.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, hint));
         egui::Popup::menu(&more).show(|ui| {
-            if !for_theme && !stage {
-                let plain = style.is_default();
-                let hint = if plain {
-                    t("inspector.text.plain", "Looks as the theme has it")
-                } else {
-                    t(
-                        "inspector.text.reset.hint",
-                        "Give this text the theme's look again; words you styled one by one keep theirs",
-                    )
+            if !for_theme {
+                // On a stage, the look a new box of its kind has: an item's own, or the plain
+                // stage look (`stage::starting_look`).
+                let stage_look = stage.then(|| crate::stage::starting_look(item, linked));
+                let plain = has_plain_look(stage_look.as_ref(), style, &base);
+                let (words, hint) = match (stage, plain) {
+                    (false, true) => (
+                        t("inspector.text.reset", "Back to theme"),
+                        t("inspector.text.plain", "Looks as the theme has it"),
+                    ),
+                    (false, false) => (
+                        t("inspector.text.reset", "Back to theme"),
+                        t(
+                            "inspector.text.reset.hint",
+                            "Give this text the theme's look again; words you styled one by one keep theirs",
+                        ),
+                    ),
+                    (true, true) => (
+                        t("inspector.text.reset.stage", "Back to stage look"),
+                        t("inspector.text.plain.stage", "Has the stage look"),
+                    ),
+                    (true, false) => (
+                        t("inspector.text.reset.stage", "Back to stage look"),
+                        t(
+                            "inspector.text.reset.stage.hint",
+                            "Give this text the stage look again; words you styled one by one keep theirs",
+                        ),
+                    ),
                 };
-                let back = egui::Button::new(t("inspector.text.reset", "Back to theme"));
-                let back = ui.add_enabled(!plain, back).hint(hint).reason(hint);
+                let back = ui.add_enabled(!plain, egui::Button::new(words)).hint(hint).reason(hint);
                 if back.clicked() {
-                    *style = TextStyle::default();
+                    *style = stage_look.unwrap_or_default();
+                    inspector.new_step = true;
                     ui.close();
                 }
             }
@@ -2754,6 +3502,24 @@ fn text_tab(ui: &mut egui::Ui, state: &mut HomeState, theme: &Theme) {
             }
         });
     });
+    // Start when the slide is shown, switched: the slide gets, or loses, exactly that action.
+    if let Some((timer, on)) = start_asked
+        && draft.slide.set_starts_timer(timer, on)
+    {
+        inspector.new_step = true;
+    }
+}
+
+/// Whether a text box already looks as Back to theme (on a slide) or Back to stage look (on a
+/// stage layout, whose box of that kind starts with `stage_look`) would make it. A slide's box
+/// keeps only what it changed from its theme's box, `base`. A stage layout's keeps its whole
+/// look (a box just added may keep only what it sets), so the two are compared as drawn over
+/// the box the stage editor starts from.
+fn has_plain_look(stage_look: Option<&TextStyle>, style: &TextStyle, base: &BoxStyle) -> bool {
+    match stage_look {
+        Some(look) => style.over(base) == look.over(base),
+        None => style.is_default(),
+    }
 }
 
 /// Puts the box's own value back in each setting a word can have.
@@ -2770,6 +3536,83 @@ const WEIGHT: f32 = 96.0;
 /// ([`ROWS_APART`]), so the whole tab fits a window of 1100 by 700 with words selected.
 const TEXT_ROWS_APART: f32 = 8.0;
 
+/// The Font menu, the one every editor's Text tab has (a song's slides, a theme, a stage
+/// layout). Its list is every font installed on this computer (`installed`), narrowed by the
+/// field above it, with `family` marked as the one set (or Mixed). With nothing typed in the
+/// field, the fonts chosen last (`recent`, as `recent_fonts::installed_now` finds them) come
+/// first, above a line; with anything typed they are left out, and the list is as it was. Return
+/// takes the first font left. Returns the menu's key, and the font chosen, if one was, for the
+/// caller to put at the top of the fonts chosen last.
+fn font_menu(
+    ui: &mut egui::Ui,
+    (family, mixed): (&str, bool),
+    width: f32,
+    installed: &[String],
+    recent: &[String],
+    search: &mut String,
+) -> (egui::Response, Option<String>) {
+    let shown = if mixed {
+        egui::RichText::new(t("inspector.font.mixed", "Mixed")).italics().color(DIM)
+    } else {
+        egui::RichText::new(family)
+    };
+    let mut picked = None;
+    let menu =
+        dropdown(ui, width, egui::ComboBox::from_id_salt("font family").selected_text(shown).height(360.0), |ui| {
+            // Type to narrow the list: the field has the keyboard as soon as the menu opens,
+            // and Return takes the first font left.
+            let field = ui.add(
+                egui::TextEdit::singleline(search)
+                    .hint_text(t("inspector.font.search", "Search fonts"))
+                    .desired_width(f32::INFINITY),
+            );
+            field.request_focus();
+            let typed = search.trim().to_lowercase();
+            // Fonts that start with what was typed come before those that only contain it.
+            let mut found: Vec<&String> =
+                installed.iter().filter(|name| name.to_lowercase().starts_with(&typed)).collect();
+            found.extend(installed.iter().filter(|name| {
+                let name = name.to_lowercase();
+                !name.starts_with(&typed) && name.contains(&typed)
+            }));
+            let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if enter
+                && !typed.is_empty()
+                && let Some(first) = found.first()
+            {
+                picked = Some((*first).clone());
+                search.clear();
+                ui.close();
+            }
+            ui.separator();
+            // With nothing typed, the fonts chosen last come first, above a line of their own.
+            if typed.is_empty() {
+                let chosen_last = recent_fonts::installed_now(recent, installed);
+                for name in &chosen_last {
+                    if ui.selectable_label(family == name.as_str(), name.as_str()).clicked() {
+                        picked = Some((*name).clone());
+                        search.clear();
+                        ui.close();
+                    }
+                }
+                if !chosen_last.is_empty() {
+                    ui.separator();
+                }
+            }
+            if found.is_empty() {
+                ui.label(egui::RichText::new(t("inspector.font.none", "No font has that in its name.")).color(DIM));
+            }
+            for name in found {
+                if ui.selectable_label(family == name.as_str(), name.as_str()).clicked() {
+                    picked = Some(name.clone());
+                    search.clear();
+                    ui.close();
+                }
+            }
+        });
+    (menu, picked)
+}
+
 /// The Text tab's rows for one look, their captions in a column `column` wide: Font with its
 /// Weight, Size, Style, Colour, Align, Effects, Spacing, Fitting and Words. What is set once
 /// opens from a key on its row as a panel over the rows ([`Panel`]), so the tab fits one screen
@@ -2780,88 +3623,47 @@ fn text_look(
     column: f32,
     wanted: &mut BoxStyle,
     base: &BoxStyle,
-    fonts: &[String],
+    fonts: FontLists<'_>,
     inspector: &mut InspectorState,
     (mix, words_picked): (sp_model::SpanMix, bool),
-) {
+) -> bool {
     let room = control_room(column);
+    let FontLists { installed, recent } = fonts;
     row(ui, column, t("inspector.row.font", "Font"), |ui| {
-        // The menu in a place of its own: its words cut short can make it a hair wider than it
-        // is asked to be, and Weight beside it stays where it is.
-        let font_menu = fixed(ui, room - WEIGHT - BETWEEN, |ui| {
-            egui::ComboBox::from_id_salt("font family")
-                .selected_text(if mix.font_family {
-                    egui::RichText::new(t("inspector.font.mixed", "Mixed")).italics().color(DIM)
-                } else {
-                    egui::RichText::new(wanted.font_family.as_str())
-                })
-                .width(room - WEIGHT - BETWEEN)
-                .height(360.0)
-                .wrap_mode(egui::TextWrapMode::Truncate)
-                .show_ui(ui, |ui| {
-                    // Type to narrow the list: the field has the keyboard as soon as the menu opens,
-                    // and Return takes the first font left.
-                    let search = ui.add(
-                        egui::TextEdit::singleline(&mut inspector.font_search)
-                            .hint_text(t("inspector.font.search", "Search fonts"))
-                            .desired_width(f32::INFINITY),
-                    );
-                    search.request_focus();
-                    let typed = inspector.font_search.trim().to_lowercase();
-                    // Fonts that start with what was typed come before those that only contain it.
-                    let mut found: Vec<&String> =
-                        fonts.iter().filter(|name| name.to_lowercase().starts_with(&typed)).collect();
-                    found.extend(fonts.iter().filter(|name| {
-                        let name = name.to_lowercase();
-                        !name.starts_with(&typed) && name.contains(&typed)
-                    }));
-                    let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
-                    if enter
-                        && !typed.is_empty()
-                        && let Some(first) = found.first()
-                    {
-                        wanted.font_family = (*first).clone();
-                        inspector.font_search.clear();
-                        ui.close();
-                    }
-                    ui.separator();
-                    if found.is_empty() {
-                        ui.label(
-                            egui::RichText::new(t("inspector.font.none", "No font has that in its name.")).color(DIM),
-                        );
-                    }
-                    for family in found {
-                        if ui.selectable_label(wanted.font_family == *family, family.as_str()).clicked() {
-                            wanted.font_family = family.clone();
-                            inspector.font_search.clear();
-                            ui.close();
-                        }
-                    }
-                })
-        });
-        font_menu
-            .response
-            .clone()
-            .hint(t("quickhelp.inspector.font", "Choose the font. Type in its list to find one."));
+        let (font_menu, picked) = font_menu(
+            ui,
+            (wanted.font_family.as_str(), mix.font_family),
+            room - WEIGHT - BETWEEN,
+            installed,
+            recent,
+            &mut inspector.font_search,
+        );
+        // A font chosen goes to the top of the fonts chosen last.
+        if let Some(font) = picked {
+            recent_fonts::chosen(recent, &font);
+            wanted.font_family = font;
+        }
+        let key = font_menu.id;
+        font_menu.hint(t("quickhelp.inspector.font", "Choose the font. Type in its list to find one."));
         // Testing aid: SOFTPRESENTER_CAPTURE_FONT_MENU=1 opens the font list once, for a capture.
         static MENU_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if std::env::var_os("SOFTPRESENTER_CAPTURE_FONT_MENU").is_some()
+        if crate::testing_aids::capture_set("SOFTPRESENTER_CAPTURE_FONT_MENU")
             && !MENU_OPENED.swap(true, std::sync::atomic::Ordering::Relaxed)
         {
-            egui::Popup::open_id(ui.ctx(), font_menu.response.id.with("popup"));
+            egui::Popup::open_id(ui.ctx(), key.with("popup"));
         }
         // Weight, beside the font it belongs to.
-        egui::ComboBox::from_id_salt("font weight")
-            .selected_text(weight_name(wanted.weight))
-            .width(WEIGHT)
-            .wrap_mode(egui::TextWrapMode::Truncate)
-            .show_ui(ui, |ui| {
+        dropdown(
+            ui,
+            WEIGHT,
+            egui::ComboBox::from_id_salt("font weight").selected_text(weight_name(wanted.weight)),
+            |ui| {
                 for (weight, (key, english)) in WEIGHTS {
                     ui.selectable_value(&mut wanted.weight, weight, t(key, english));
                 }
-            })
-            .response
-            .hint(t("inspector.row.weight", "Weight"));
+            },
+        )
+        .hint(t("inspector.row.weight", "Weight"));
     });
     row(ui, column, t("inspector.row.size", "Size"), |ui| {
         // Room for "Mixed" whatever the sizes are, so the field keeps one width.
@@ -2923,12 +3725,15 @@ fn text_look(
         salt: "text colour",
         room: swatch_room,
         count: 8,
-        none_too: false,
+        clear_hint: None,
         mixed: mix.fill.then_some(mix.other_fill).flatten(),
     };
     let ends = wanted.gradient.on().then_some((wanted.fill, wanted.gradient.to));
+    let mut recoloured = false;
     let colour = swatches_row(ui, column, t("inspector.row.colour", "Colour"), &colours, |ui, look| {
-        swatches(ui, look, &mut wanted.fill);
+        // Picked while the words have several colours, a colour is the words' even when it is
+        // the first one's: the controls show that one, so nothing else says it changed.
+        recoloured = swatches_picked(ui, look, &mut wanted.fill) && mix.fill;
         ramp_swatch(ui, side, &mut inspector.panel, Panel::TextGradient, ends);
     });
     let title = t("inspector.row.gradient", "Gradient");
@@ -3000,7 +3805,7 @@ fn text_look(
             );
             wanted.outline_width = width;
         });
-        let colours = Swatches { salt: "text outline", room, count: 8, none_too: false, mixed: None };
+        let colours = Swatches { salt: "text outline", room, count: 8, clear_hint: None, mixed: None };
         swatches_row(ui, column, captions[1], &colours, |ui, look| {
             swatches(ui, look, &mut wanted.outline_color);
         });
@@ -3196,7 +4001,13 @@ fn text_look(
         });
         // A band of colour behind each line: under its words, or across the box. (The colour of
         // the box itself is the tab's Behind row.)
-        let band = Swatches { salt: "band", room, count: 8, none_too: true, mixed: None };
+        let band = Swatches {
+            salt: "band",
+            room,
+            count: 8,
+            clear_hint: Some(t("inspector.swatch.none", "None")),
+            mixed: None,
+        };
         swatches_row(ui, column, captions[3], &band, |ui, look| {
             let mut colour = wanted.line_fill.on.then_some(wanted.line_fill.color);
             let was_on = wanted.line_fill.on;
@@ -3231,51 +4042,74 @@ fn text_look(
             });
         });
     });
+    recoloured
 }
 
-/// The Text tab's Behind row: the colour the box is filled with behind its words (none, the
-/// swatches, any colour), and last a ramp that opens the fill's gradient. It sets the box's
-/// own fill and gradient, the one colour a box has behind what it holds; the panel opens
-/// upward, over the rows above it.
+/// The Text tab's Behind row: the colour the box is filled with behind its words, the one row
+/// for a box's own colour ([`fill_row`]), with the ramp to its gradient. It sets the box's own
+/// fill and gradient, the one colour a box has behind what it holds; the panel opens upward,
+/// over the rows above it.
 fn behind_row(
     ui: &mut egui::Ui,
     column: f32,
     panel: &mut Option<Panel>,
     fill: &mut Option<Rgba>,
     gradient: &mut Option<sp_model::Gradient>,
+    clear_hint: &'static str,
 ) {
-    let room = control_room(column);
-    let (swatch_room, side) = room_before_ramp(room, 10, 18.0);
-    let look = Swatches { salt: "behind", room: swatch_room, count: 8, none_too: true, mixed: None };
-    let ends = fill.zip(gradient.filter(sp_model::Gradient::on)).map(|(fill, gradient)| (fill, gradient.to));
-    let behind = swatches_row(ui, column, t("inspector.row.behind", "Behind"), &look, |ui, look| {
-        // A colour chosen for a box that had none starts part see-through over what is behind
-        // it, as a new fill always has.
-        let had = fill.is_some();
-        if swatch_row(ui, look, fill)
-            && !had
-            && let Some(fill) = fill.as_mut()
-        {
-            fill.a = 160;
-        }
-        ramp_swatch(ui, side, panel, Panel::BehindGradient, ends);
-    });
-    let title = t("inspector.row.gradient", "Gradient");
-    panel_over(ui, panel, (Panel::BehindGradient, true), behind, title, |ui| {
-        // Drawing changes nothing: the gradient is written back only when a control changed it.
-        let mut look = gradient.unwrap_or_default();
-        let before = look;
-        gradient_panel(ui, "behind gradient", fill.is_some(), &mut look);
-        if look != before {
-            *gradient = look.on().then_some(look);
-        }
-    });
+    let caption = t("inspector.row.behind", "Behind");
+    fill_row(ui, column, (caption, clear_hint), panel, (fill, gradient), (true, true));
 }
 
-/// The Animation tab: how the object comes on and goes off, and the order clicks set the
-/// slide's builds going in. Each build's own rows stay while it has none, greyed.
+/// A number's unit, in faint words after its box and centred on it.
+fn unit_beside(ui: &mut egui::Ui, unit: &str) {
+    let font = FontId::proportional(12.0);
+    let words = ui.painter().layout_no_wrap(unit.to_owned(), font, crate::studio::TEXT_FAINT);
+    let (cell, _) = ui.allocate_exact_size(vec2(words.size().x, KEY), Sense::hover());
+    let at = pos2(cell.min.x, cell.center().y - words.size().y / 2.0);
+    ui.painter().galley(at, words, crate::studio::TEXT_FAINT);
+}
+
+/// How tall the line under a build's row is: room for two lines, whatever it says.
+const SAYS_TALL: f32 = 32.0;
+
+/// What a build does, in one sentence, for the line under its row. Without a build: that the
+/// object shows with the slide (coming in), or stays until the slide changes (going off).
+fn build_says(build: Option<sp_model::Build>, coming_in: bool) -> String {
+    let Some(build) = build else {
+        return if coming_in {
+            t("inspector.build.says.none.in", "Shows with the slide, at once.").to_owned()
+        } else {
+            t("inspector.build.says.none.out", "Stays until the slide changes.").to_owned()
+        };
+    };
+    let mut parts = vec![
+        match (coming_in, build.on_click) {
+            (true, true) => t("inspector.build.says.click", "On a click of Next"),
+            (true, false) => t("inspector.build.says.slide", "With the slide"),
+            (false, _) => t("inspector.build.says.out", "When Next is clicked"),
+        }
+        .to_owned(),
+    ];
+    if coming_in && build.by_paragraph {
+        parts.push(t("inspector.build.says.paragraphs", "a paragraph at a time").to_owned());
+    }
+    let time = crate::i18n::seconds(f64::from(build.seconds));
+    parts.push(tf("inspector.build.says.over", "over {time}", &[("time", &time)]));
+    if build.delay > 0.0 {
+        let time = crate::i18n::seconds(f64::from(build.delay));
+        parts.push(tf("inspector.build.says.after", "after {time}", &[("time", &time)]));
+    }
+    format!("{}.", parts.join(", "))
+}
+
+/// The Animation tab: two rows that are always the same, Comes on and Goes off, each an effect
+/// and the dots that open the rest of it in a panel over the rows ([`Panel`]), with a line
+/// under it saying what will happen; then the order clicks set the slide's builds going in.
+/// Nothing is greyed but the dots of a build that isn't there, and no row moves.
 fn build_tab(ui: &mut egui::Ui, state: &mut HomeState) {
     use sp_model::{Build, BuildEffect, Direction};
+    let panel = &mut state.inspector.panel;
     let Some(draft) = state.editing.as_mut() else { return };
     let order: Vec<String> = draft
         .slide
@@ -3298,129 +4132,134 @@ fn build_tab(ui: &mut egui::Ui, state: &mut HomeState) {
         return nothing_selected(ui);
     };
     let is_text = object.as_text().is_some();
-    let captions = [
-        t("inspector.build.in", "Comes on"),
-        t("inspector.build.starts", "When"),
-        t("inspector.build.timing", "Timing"),
-        t("inspector.build.delivery", "Text"),
-        t("inspector.build.out", "Goes off"),
-    ];
+    let captions = [t("inspector.build.in", "Comes on"), t("inspector.build.out", "Goes off")];
     let column = caption_column(ui, &captions);
     let room = control_room(column);
-    let [comes_on, when, timing, delivery, goes_off] = captions;
     for coming_in in [true, false] {
         let slot = if coming_in { &mut object.build_in } else { &mut object.build_out };
-        let on = slot.is_some();
-        // The rows show a build's usual settings while there is none.
-        let mut build = slot.unwrap_or(Build { on_click: !coming_in, ..Build::of(BuildEffect::Dissolve) });
-        let before = build;
+        let which = if coming_in { Panel::BuildIn } else { Panel::BuildOut };
+        let caption = captions[usize::from(!coming_in)];
         let mut effect = slot.map(|build| build.effect);
-        if !coming_in {
-            let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-            ui.painter().rect_filled(line, 0.0, crate::studio::LINE);
-        }
-        row(ui, column, if coming_in { comes_on } else { goes_off }, |ui| {
-            let half = ((room - BETWEEN) / 2.0).floor();
+        let drawn = row(ui, column, caption, |ui| {
             let mut options: Vec<(Option<BuildEffect>, &str)> = vec![(None, t("inspector.build.none", "None"))];
             options.extend(BuildEffect::ALL.iter().map(|effect| (Some(*effect), effect_name(*effect, coming_in))));
-            choice(
-                ui,
-                (
-                    if coming_in { "build in" } else { "build out" },
-                    t("quickhelp.inspector.build_effect", "How the box comes onto the slide, or leaves it."),
-                ),
-                half,
-                &mut effect,
-                &options,
-            );
-            // The side it flies from, or to: only a build that flies has one.
-            ui.add_enabled_ui(effect == Some(BuildEffect::Fly), |ui| {
-                let sides = [
-                    (Direction::FromLeft, t("inspector.build.side.left", "Left")),
-                    (Direction::FromRight, t("inspector.build.side.right", "Right")),
-                    (Direction::FromTop, t("inspector.build.side.top", "Top")),
-                    (Direction::FromBottom, t("inspector.build.side.bottom", "Bottom")),
-                ];
-                choice(
-                    ui,
-                    (
-                        if coming_in { "build in side" } else { "build out side" },
-                        t("quickhelp.inspector.build_side", "The side it flies in from, or out to."),
-                    ),
-                    half,
-                    &mut build.direction,
-                    &sides,
-                );
+            let salt = if coming_in { "build in" } else { "build out" };
+            let what = t("quickhelp.inspector.build_effect", "How the box comes onto the slide, or leaves it.");
+            choice(ui, (salt, what), room - KEY - BETWEEN, &mut effect, &options);
+            // The rest of it is behind the dots, which have nothing to open without an effect.
+            ui.add_enabled_ui(slot.is_some(), |ui| {
+                let hint = if coming_in {
+                    t("inspector.build.more.in", "Comes on: where from, when, how long")
+                } else {
+                    t("inspector.build.more.out", "Goes off: where to, how long")
+                };
+                more_key(ui, panel, which, hint, false)
+                    .reason(t("inspector.build.more.none", "Choose an effect first"));
             });
         });
-        if coming_in {
-            row(ui, column, when, |ui| {
-                ui.add_enabled_ui(on, |ui| {
+        // An effect chosen: a build with its usual settings, or the one there with the new
+        // effect. A build out always waits for a click; a build in keeps when it starts.
+        if effect != slot.map(|build| build.effect) {
+            *slot = effect.map(|effect| {
+                let was = slot.unwrap_or(Build::of(effect));
+                Build { effect, on_click: !coming_in || (slot.is_some() && was.on_click), ..was }
+            });
+        }
+        if slot.is_none() && *panel == Some(which) {
+            *panel = None;
+        }
+        // What will happen, in a place two lines high whatever it says.
+        let (place, _) = ui.allocate_exact_size(vec2(ui.available_width(), SAYS_TALL), Sense::hover());
+        let mut job = egui::text::LayoutJob::simple(
+            build_says(*slot, coming_in),
+            FontId::proportional(12.0),
+            crate::studio::TEXT_FAINT,
+            place.width(),
+        );
+        job.wrap.max_rows = 2;
+        let says = ui.ctx().fonts_mut(|fonts| fonts.layout_job(job));
+        ui.painter().galley(place.min, says, crate::studio::TEXT_FAINT);
+
+        panel_over(ui, panel, (which, false), drawn, caption, |ui| {
+            let Some(mut build) = *slot else { return };
+            let before = build;
+            let captions = [
+                if coming_in { t("inspector.build.from", "From") } else { t("inspector.build.to", "To") },
+                t("inspector.build.row.starts", "Starts"),
+                t("inspector.build.lasts", "Lasts"),
+                t("inspector.build.delay", "Delay"),
+                t("inspector.build.delivery", "Text"),
+            ];
+            let column = caption_column(ui, &captions);
+            let room = panel_room(column);
+            // The side it flies from, or to: only a build that flies has one.
+            if build.effect == BuildEffect::Fly {
+                row(ui, column, captions[0], |ui| {
+                    let sides = [
+                        (Direction::FromLeft, t("inspector.build.side.left", "Left")),
+                        (Direction::FromRight, t("inspector.build.side.right", "Right")),
+                        (Direction::FromTop, t("inspector.build.side.top", "Top")),
+                        (Direction::FromBottom, t("inspector.build.side.bottom", "Bottom")),
+                    ];
+                    let salt = if coming_in { "build in side" } else { "build out side" };
+                    let what = t("quickhelp.inspector.build_side", "The side it flies in from, or out to.");
+                    choice(ui, (salt, what), room, &mut build.direction, &sides);
+                });
+            }
+            if coming_in {
+                row(ui, column, captions[1], |ui| {
                     let starts = [
                         (false, t("inspector.build.with_slide", "With the slide")),
                         (true, t("inspector.build.on_click", "On a click of Next")),
                     ];
-                    choice(
-                        ui,
-                        (
-                            "build in start",
-                            t(
-                                "quickhelp.inspector.build_start",
-                                "Whether it comes with the slide or waits for the next click.",
-                            ),
-                        ),
-                        room,
-                        &mut build.on_click,
-                        &starts,
+                    let what = t(
+                        "quickhelp.inspector.build_start",
+                        "Whether it comes with the slide or waits for the next click.",
                     );
+                    choice(ui, ("build in start", what), room, &mut build.on_click, &starts);
                 });
+            }
+            let unit = t("inspector.build.unit", "seconds");
+            row(ui, column, captions[2], |ui| {
+                let what = t("quickhelp.inspector.build_seconds", "How long the build takes, in seconds.");
+                number(ui, &mut build.seconds, (NUMBER, what), |d| d.speed(0.05).range(0.0..=10.0).max_decimals(2));
+                unit_beside(ui, unit);
             });
-        }
-        row_tall(ui, column, timing, MINI, |ui| {
-            ui.add_enabled_ui(on, |ui| {
-                let each = mini_width(room, 4);
-                mini(
-                    ui,
-                    (each, t("quickhelp.inspector.build_seconds", "How long the build takes, in seconds.")),
-                    tk("inspector.build.seconds", "Seconds"),
-                    &mut build.seconds,
-                    |d| d.speed(0.05).range(0.0..=10.0).max_decimals(2),
-                );
-                mini(
-                    ui,
-                    (each, t("quickhelp.inspector.build_delay", "How long it waits before it starts, in seconds.")),
-                    tk("inspector.build.delay", "Delay"),
-                    &mut build.delay,
-                    |d| d.speed(0.05).range(0.0..=30.0).max_decimals(2),
-                );
+            row(ui, column, captions[3], |ui| {
+                let what = t("quickhelp.inspector.build_delay", "How long it waits before it starts, in seconds.");
+                number(ui, &mut build.delay, (NUMBER, what), |d| d.speed(0.05).range(0.0..=30.0).max_decimals(2));
+                unit_beside(ui, unit);
             });
-        });
-        if coming_in && is_text {
-            row(ui, column, delivery, |ui| {
-                ui.add_enabled_ui(on, |ui| {
-                    let key = word_key(ui, t("inspector.build.by_paragraph", "By paragraph"), build.by_paragraph, true);
-                    let hint = if build.on_click {
+            if coming_in && is_text {
+                row(ui, column, captions[4], |ui| {
+                    let words = t("inspector.build.by_paragraph", "By paragraph");
+                    let what = if build.on_click {
                         t("inspector.build.by_click", "Each click shows the next paragraph.")
                     } else {
                         t("inspector.build.by_time", "Each paragraph follows the last after its time in seconds.")
                     };
-                    if key.hint(hint).clicked() {
+                    if word_key(ui, words, build.by_paragraph, true).hint(what).clicked() {
                         build.by_paragraph = !build.by_paragraph;
                     }
                 });
-            });
-        }
-        if !coming_in {
-            ui.add_enabled_ui(on, |ui| {
-                let leaves = t("inspector.build.leaves", "Leaves when Next is clicked.");
-                line_of_words(ui, leaves, crate::studio::TEXT_FAINT);
-            });
-        }
-        if effect != slot.map(|build| build.effect) {
-            *slot = effect.map(|effect| Build { effect, on_click: !coming_in, ..slot.unwrap_or(Build::of(effect)) });
-        } else if on && build != before {
-            *slot = Some(build);
-        }
+                if build.by_paragraph {
+                    panel_note(
+                        ui,
+                        if build.on_click {
+                            t("inspector.build.by_click", "Each click shows the next paragraph.")
+                        } else {
+                            t("inspector.build.by_time", "Each paragraph follows the last after its time in seconds.")
+                        },
+                    );
+                }
+            }
+            if !coming_in {
+                panel_note(ui, t("inspector.build.leaves", "It leaves when Next is clicked."));
+            }
+            if build != before {
+                *slot = Some(build);
+            }
+        });
     }
     // The order clicks set the slide's builds going in: builds in first, then builds out.
     scope_line(ui, false, t("inspector.build.order", "Click order"), "");
@@ -3445,6 +4284,23 @@ mod tests {
     use super::*;
     use crate::editor::EditDraft;
 
+    #[test]
+    fn the_linked_song_title_has_the_same_name_as_on_stage() {
+        use crate::i18n::{Language, with_language};
+        for (language, expected) in [
+            (Language::English, "Song Title"),
+            (Language::German, "Liedtitel"),
+            (Language::Spanish, "Título de la canción"),
+            (Language::Russian, "Название песни"),
+            (Language::Ukrainian, "Назва пісні"),
+        ] {
+            with_language(language, || {
+                assert_eq!(link_name(sp_model::TextLink::SongTitle), expected);
+                assert_eq!(crate::stage::item_name(&sp_model::Role("song-title".to_owned())), expected);
+            });
+        }
+    }
+
     /// Lays the inspector out in a column as wide as the window's and gives the right edge of
     /// the widest control the frame holds.
     fn widest(state: &mut HomeState, theme: &Theme) -> f32 {
@@ -3458,7 +4314,7 @@ mod tests {
             };
             ctx.run_ui(raw, |ui| {
                 egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
-                    inspector(ui, state, theme);
+                    inspector(ui, state, theme, &[]);
                     widest = 0.0;
                     ui.ctx().viewport(|viewport| {
                         for (_, rects) in viewport.this_pass.widgets.layers() {
@@ -3527,13 +4383,124 @@ mod tests {
                 ..RawInput::default()
             };
             let output = ctx.run_ui(raw, |ui| {
-                egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| inspector(ui, state, theme));
+                egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| inspector(ui, state, theme, &[]));
             });
             words.clear();
             output.shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut words));
             output.drop_without_applying_deltas();
         }
         words
+    }
+
+    #[test]
+    fn clock_rows_are_shared_by_every_editor() {
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let theme = Theme::builtin();
+            // In every editor under Behind, where every link has its rows.
+            let assert_rows = |state: &mut HomeState, theme: &Theme, hours: &str| {
+                let words = words_drawn(state, theme);
+                let at = |word: &str| {
+                    words.iter().position(|said| said == word).unwrap_or_else(|| panic!("missing {word}: {words:?}"))
+                };
+                assert!(at("BEHIND") < at("SHOWS"), "{words:?}");
+                assert!(at("SHOWS") < at("HOURS") && at("HOURS") < at("SECONDS"), "{words:?}");
+                assert!(at("HOURS") < at(hours) && at(hours) < at("SECONDS"), "{words:?}");
+                assert!(at("SECONDS") < at("Off"), "{words:?}");
+            };
+            // The same rows in the four editors: slide, prop, theme and stage.
+            let mut state = editing_text(InspectorTab::Own, false, false);
+            for (link, hours) in
+                [(sp_model::TextLink::CLOCK, "Automatic"), (sp_model::TextLink::Clock { format: None }, "12-hour")]
+            {
+                state.editing.as_mut().unwrap().selected_object_mut().unwrap().link = Some(link);
+                assert_rows(&mut state, &theme, hours);
+                assert_eq!(state.editing.as_ref().unwrap().selected_object().unwrap().link, Some(link));
+            }
+
+            let mut prop = crate::props::Prop::new("Clock".to_owned());
+            prop.slide.objects[0].link = Some(sp_model::TextLink::CLOCK);
+            let mut draft = EditDraft::of_slide(prop.slide, 0);
+            draft.at.presentation = crate::props::PROP_SLOT;
+            draft.select_only(Some(draft.slide.objects[0].id));
+            state.editing = Some(draft);
+            assert_rows(&mut state, &theme, "Automatic");
+
+            let mut theme = theme;
+            let mut layout = theme.templates[0].as_slide("Words");
+            let mut clock = sp_model::Object::text(sp_model::Role("clock".to_owned()), "[Clock]");
+            clock.link = Some(sp_model::TextLink::CLOCK);
+            let id = clock.id;
+            layout.objects.push(clock);
+            theme.templates[0] = theme.templates[0].with_slide(&layout);
+            let mut draft = EditDraft::of_template(&theme.templates[0], 0);
+            draft.select_only(Some(id));
+            state.editing = Some(draft);
+            state.theme_edit = Some(crate::home::ThemeEdit::of(0, theme.clone()));
+            assert_rows(&mut state, &theme, "Automatic");
+
+            state.theme_edit = None;
+            state.stage_layouts = crate::stage::builtin_layouts();
+            let mut draft = crate::stage_editor::draft(&state, 0).unwrap();
+            let clock = draft.slide.objects.iter().find(|object| object.is_clock()).unwrap().id;
+            draft.select_only(Some(clock));
+            state.editing = Some(draft);
+            let stage_theme = crate::stage::editor_theme(&state.stage_layouts[0]);
+            assert_rows(&mut state, &stage_theme, "12-hour");
+            let draft = state.editing.as_mut().unwrap();
+            draft.add(crate::stage_editor::item_object(crate::stage::CLOCK));
+            assert_rows(&mut state, &stage_theme, "Automatic");
+
+            let draft = state.editing.as_mut().unwrap();
+            draft.add_text();
+            draft.selected_object_mut().unwrap().link = Some(sp_model::TextLink::CLOCK);
+            assert_rows(&mut state, &stage_theme, "Automatic");
+        });
+    }
+
+    /// The notes' Lines, and which words of the next slide a box shows, are the link's rows in
+    /// every editor: on a slide's box as on the stage's items, under Behind.
+    #[test]
+    fn the_notes_and_next_slide_links_have_their_rows_in_every_editor() {
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let theme = Theme::builtin();
+            let rows = |state: &mut HomeState, theme: &Theme, link: sp_model::TextLink, captions: &[&str]| {
+                let words = words_drawn(state, theme);
+                let at = |word: &str| words.iter().position(|said| said == word);
+                let (behind, shows) = (at("BEHIND").expect("Behind"), at("SHOWS").expect("Shows"));
+                assert!(behind < shows, "{link:?}: {words:?}");
+                for caption in captions {
+                    assert!(words[shows..].iter().any(|said| said == caption), "{link:?}: {caption} in {words:?}");
+                }
+            };
+            let cases = [
+                (sp_model::TextLink::Notes { lines: 2 }, &["LINES", "from the top"][..]),
+                (sp_model::TextLink::NOTES, &["LINES", "all of them"][..]),
+                (
+                    sp_model::TextLink::NextSlide { songs: StageWords::Main, bible: StageWords::All },
+                    &["SONGS", "Main language only", "BIBLE", "Every translation"][..],
+                ),
+            ];
+            // A slide's box.
+            let mut state = editing_text(InspectorTab::Own, false, false);
+            for (link, captions) in cases {
+                state.editing.as_mut().unwrap().selected_object_mut().unwrap().link = Some(link);
+                rows(&mut state, &theme, link, captions);
+            }
+            // The stage's items, made as Add makes them, with the same rows.
+            state.stage_layouts = vec![crate::stage::new_layout("Stage".to_owned())];
+            let stage_theme = crate::stage::editor_theme(&state.stage_layouts[0]);
+            for (item, link, captions) in [
+                (crate::stage::NOTES, sp_model::TextLink::Notes { lines: 2 }, cases[0].1),
+                (crate::stage::NEXT, cases[2].0, cases[2].1),
+            ] {
+                let mut draft = crate::stage_editor::draft(&state, 0).unwrap();
+                let mut object = crate::stage_editor::item_object(item);
+                object.link = Some(link);
+                draft.add(object);
+                state.editing = Some(draft);
+                rows(&mut state, &stage_theme, link, captions);
+            }
+        });
     }
 
     #[test]
@@ -3605,7 +4572,7 @@ mod tests {
                 ..RawInput::default()
             };
             let output = ctx.run_ui(raw, |ui| {
-                egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| inspector(ui, state, theme));
+                egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| inspector(ui, state, theme, &[]));
             });
             words.clear();
             output.shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut words));
@@ -3647,12 +4614,8 @@ mod tests {
         }
     }
 
-    const LANGUAGES: [crate::i18n::Language; 4] = [
-        crate::i18n::Language::English,
-        crate::i18n::Language::Spanish,
-        crate::i18n::Language::Russian,
-        crate::i18n::Language::Ukrainian,
-    ];
+    /// Every language the app speaks: the layout tests hold in each.
+    const LANGUAGES: [crate::i18n::Language; 5] = crate::i18n::Language::ALL;
 
     /// A slide being edited with a star added to it, picked alone or with the first text box.
     fn editing_shape(tab: InspectorTab, with_text: bool) -> HomeState {
@@ -3721,7 +4684,7 @@ mod tests {
             };
             ctx.run_ui(raw, |ui| {
                 egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
-                    inspector(ui, state, theme);
+                    inspector(ui, state, theme, &[]);
                     found.clear();
                     ui.ctx().viewport(|viewport| {
                         for (_, rects) in viewport.this_pass.widgets.layers() {
@@ -3750,8 +4713,14 @@ mod tests {
                     ("text", editing_text(InspectorTab::Own, false, false), vec![10, 11]),
                     // The Box tab has no colours on its rows.
                     ("text box", editing_text(InspectorTab::Box, false, false), vec![]),
-                    // Fill, To and Outline.
-                    ("shape", editing_shape(InspectorTab::Own, false), vec![10, 9, 6]),
+                    // Fill, ending in its ramp (Outline's colours are in its panel).
+                    ("shape", editing_shape(InspectorTab::Own, false), vec![11]),
+                    // Fill, and Outline's panel open under it: its colours and any colour.
+                    (
+                        "shape outline",
+                        with_panel(editing_shape(InspectorTab::Own, false), Panel::BoxOutline),
+                        vec![11, 9],
+                    ),
                     // Behind.
                     ("picture", editing_picture("cross.png", None), vec![10]),
                 ] {
@@ -3794,7 +4763,7 @@ mod tests {
                 ..RawInput::default()
             };
             let output = ctx.run_ui(raw, |ui| {
-                egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| inspector(ui, state, theme));
+                egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| inspector(ui, state, theme, &[]));
             });
             words.clear();
             output.shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut words));
@@ -3810,6 +4779,17 @@ mod tests {
             crate::i18n::with_language(language, || {
                 for (what, mut state) in [
                     ("text", editing_text(InspectorTab::Own, true, false)),
+                    ("linked timer", {
+                        let mut state = editing_text(InspectorTab::Own, false, false);
+                        let timer = crate::timers::Timer::new("Countdown".to_owned());
+                        let object = state.editing.as_mut().unwrap().selected_object_mut().unwrap();
+                        object.link = Some(sp_model::TextLink::Timer {
+                            id: Some(timer.id),
+                            format: TimerFormat::HoursMinutesSeconds,
+                        });
+                        state.timers.push(timer);
+                        state
+                    }),
                     ("text box", editing_text(InspectorTab::Box, false, false)),
                     ("animation", editing_text(InspectorTab::Animation, false, false)),
                     ("shape", editing_shape(InspectorTab::Own, false)),
@@ -3874,23 +4854,155 @@ mod tests {
         assert_eq!(state.editing.as_ref().and_then(|draft| draft.selected_object().cloned()), before);
     }
 
+    /// A text box on the Animation tab, with builds or without.
+    fn with_builds(built: bool) -> HomeState {
+        let mut state = editing_text(InspectorTab::Animation, false, false);
+        if let Some(object) = state.editing.as_mut().and_then(|draft| draft.selected_object_mut()) {
+            let fly = sp_model::Build {
+                on_click: true,
+                by_paragraph: true,
+                ..sp_model::Build::of(sp_model::BuildEffect::Fly)
+            };
+            object.build_in = built.then_some(fly);
+            object.build_out = built.then_some(sp_model::Build::of(sp_model::BuildEffect::Dissolve));
+        }
+        state
+    }
+
     #[test]
-    fn a_build_switched_on_moves_no_row() {
+    fn the_animation_tab_is_two_rows_that_never_move_in_any_language() {
         let theme = Theme::builtin();
-        let places = |built: bool| {
-            let mut state = editing_text(InspectorTab::Animation, false, false);
-            if let Some(object) = state.editing.as_mut().and_then(|draft| draft.selected_object_mut()) {
-                let dissolve = sp_model::Build::of(sp_model::BuildEffect::Dissolve);
-                object.build_in = built.then_some(dissolve);
+        for language in LANGUAGES {
+            crate::i18n::with_language(language, || {
+                // Comes on, Goes off and Click order, in the same places with builds or without.
+                let caption_places = |state: &mut HomeState| -> Vec<(String, i32, i32)> {
+                    let caption = |words: &str| words.chars().any(char::is_alphabetic) && words == words.to_uppercase();
+                    words_placed(state, &theme)
+                        .into_iter()
+                        .filter(|(words, across, _)| *across == 0 && caption(words))
+                        .collect()
+                };
+                let plain = caption_places(&mut with_builds(false));
+                let names: Vec<String> = plain.iter().map(|(words, ..)| words.clone()).collect();
+                let wanted = [
+                    t("inspector.build.in", "Comes on").to_uppercase(),
+                    t("inspector.build.out", "Goes off").to_uppercase(),
+                    t("inspector.build.order", "Click order").to_uppercase(),
+                ];
+                assert_eq!(names, wanted, "{language:?}");
+                assert_eq!(
+                    plain,
+                    caption_places(&mut with_builds(true)),
+                    "{language:?}: an effect chosen moves no row"
+                );
+                // Each panel opens over the rows and moves none; all of it is inside the column.
+                let closed = words_placed(&mut with_builds(true), &theme);
+                for panel in [Panel::BuildIn, Panel::BuildOut] {
+                    let mut state = with_panel(with_builds(true), panel);
+                    let open = words_placed(&mut state, &theme);
+                    for placed in &closed {
+                        assert!(open.contains(placed), "{language:?} {panel:?}: {placed:?} moved");
+                    }
+                    assert!(open.len() > closed.len(), "{language:?} {panel:?}: the panel has rows of its own");
+                    assert_eq!(state.inspector.panel, Some(panel), "{language:?}");
+                    for key in keys_drawn(&mut state, &theme) {
+                        assert!(key.max.x <= PANEL_WIDTH + 0.5, "{language:?} {panel:?}: {key:?} is past the column");
+                    }
+                }
+                // Without an effect the dots open nothing: a panel asked for is put away.
+                let mut state = with_panel(with_builds(false), Panel::BuildIn);
+                words_placed(&mut state, &theme);
+                assert_eq!(state.inspector.panel, None, "{language:?}");
+                // No words run past the column, with builds or without.
+                for built in [false, true] {
+                    for (said, place) in word_rects(&mut with_builds(built), &theme) {
+                        assert!(place.max.x <= PANEL_WIDTH + 0.5, "{language:?}: {said:?} ends at {place:?}");
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn the_unit_beside_lasts_and_delay_is_centred_on_the_numbers_box_in_every_language() {
+        let theme = Theme::builtin();
+        for language in LANGUAGES {
+            crate::i18n::with_language(language, || {
+                let mut state = with_panel(with_builds(true), Panel::BuildIn);
+                let words = word_rects(&mut state, &theme);
+                let unit = t("inspector.build.unit", "seconds");
+                let units: Vec<Rect> = words.iter().filter(|(said, _)| said == unit).map(|(_, place)| *place).collect();
+                assert_eq!(units.len(), 2, "{language:?}: beside Lasts and beside Delay: {words:?}");
+                // Each is level with the caption of its row, which is centred on the row's key.
+                for (caption, place) in
+                    [(t("inspector.build.lasts", "Lasts"), units[0]), (t("inspector.build.delay", "Delay"), units[1])]
+                {
+                    let row = words.iter().find(|(said, _)| *said == caption.to_uppercase()).map(|(_, place)| *place);
+                    let row = row.unwrap_or_else(|| panic!("{language:?}: {caption}"));
+                    let apart = (place.center().y - row.center().y).abs();
+                    assert!(apart <= 1.5, "{language:?} {caption}: the unit is {apart} off the row's middle");
+                    assert!(place.max.x <= PANEL_WIDTH + 0.5, "{language:?}: {place:?}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_builds_line_says_what_will_happen_and_its_panel_changes_the_same_fields() {
+        use sp_model::{Build, BuildEffect};
+        let theme = Theme::builtin();
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            assert_eq!(build_says(None, true), "Shows with the slide, at once.");
+            assert_eq!(build_says(None, false), "Stays until the slide changes.");
+            let dissolve = Build { seconds: 0.5, ..Build::of(BuildEffect::Dissolve) };
+            assert_eq!(
+                build_says(Some(Build { delay: 2.0, ..dissolve }), true),
+                "With the slide, over 0.5 s, after 2 s."
+            );
+            let by_click = Build { on_click: true, by_paragraph: true, ..dissolve };
+            assert_eq!(build_says(Some(by_click), true), "On a click of Next, a paragraph at a time, over 0.5 s.");
+            assert_eq!(
+                build_says(Some(Build { on_click: true, ..dissolve }), false),
+                "When Next is clicked, over 0.5 s."
+            );
+            // The tab draws those lines, and drawing changes nothing saved.
+            let mut state = with_builds(true);
+            let before = state.editing.as_ref().and_then(|draft| draft.selected_object().cloned());
+            let words = words_drawn(&mut state, &theme);
+            for line in ["On a click of Next, a paragraph at a time, over 0.6 s.", "When Next is clicked, over 0.6 s."]
+            {
+                assert!(words.iter().any(|said| said == line), "{line} in {words:?}");
             }
-            // The menu says which effect, and the click order lists it: every other word stays.
-            let mut words = words_placed(&mut state, &theme);
-            let order = words.iter().position(|(said, ..)| said.eq_ignore_ascii_case("Click order")).expect("order");
-            words.truncate(order + 1);
-            words.retain(|(said, ..)| said != "None" && said != "Dissolve");
-            words
-        };
-        crate::i18n::with_language(crate::i18n::Language::English, || assert_eq!(places(false), places(true)));
+            assert_eq!(state.editing.as_ref().and_then(|draft| draft.selected_object().cloned()), before);
+            // An effect chosen from Goes off's menu (the lower of the two that say None) makes a
+            // build that waits for a click; another effect keeps its settings; None takes it away.
+            let (ctx, mut time) = (crate::studio::tests::styled(), 0.0);
+            let mut state = with_builds(false);
+            let build_out = |state: &HomeState| {
+                state.editing.as_ref().and_then(|draft| draft.selected_object()).and_then(|object| object.build_out)
+            };
+            click_in(&ctx, &mut time, &mut state, &theme, "None");
+            click_in(&ctx, &mut time, &mut state, &theme, "Zoom");
+            assert_eq!(build_out(&state), Some(Build { on_click: true, ..Build::of(BuildEffect::Zoom) }));
+            if let Some(object) = state.editing.as_mut().and_then(|draft| draft.selected_object_mut()) {
+                object.build_out = object.build_out.map(|build| Build { seconds: 1.5, delay: 2.0, ..build });
+            }
+            click_in(&ctx, &mut time, &mut state, &theme, "Zoom");
+            click_in(&ctx, &mut time, &mut state, &theme, "Dissolve");
+            let kept = Build { on_click: true, seconds: 1.5, delay: 2.0, ..Build::of(BuildEffect::Dissolve) };
+            assert_eq!(build_out(&state), Some(kept), "another effect keeps how long it lasts and its delay");
+            click_in(&ctx, &mut time, &mut state, &theme, "Dissolve");
+            click_in(&ctx, &mut time, &mut state, &theme, "None");
+            assert_eq!(build_out(&state), None);
+        });
+        // What is saved is as it was: the same fields by the same names, read back the same.
+        let build = Build { on_click: true, by_paragraph: true, delay: 1.5, ..Build::of(BuildEffect::Fly) };
+        let written = serde_json::to_value(build).expect("written");
+        let mut fields: Vec<&str> = written.as_object().expect("an object").keys().map(String::as_str).collect();
+        fields.sort_unstable();
+        assert_eq!(fields, ["by_paragraph", "delay", "direction", "effect", "on_click", "seconds"]);
+        let read: Build = serde_json::from_value(written).expect("read");
+        assert_eq!(read, build);
     }
 
     /// One frame of the inspector for `state` in `ctx` with `events`, and where it drew `words`
@@ -3919,7 +5031,7 @@ mod tests {
             ..RawInput::default()
         };
         let output = ctx.run_ui(raw, |ui| {
-            egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| inspector(ui, state, theme));
+            egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| inspector(ui, state, theme, &[]));
         });
         let mut found = None;
         output.shapes.iter().for_each(|clipped| walk(&clipped.shape, words, &mut found));
@@ -3968,6 +5080,377 @@ mod tests {
         });
     }
 
+    /// The owner, 7 December: "used the round rectangle but coudnt make the edges sharp". A
+    /// rectangle, plain or rounded, has Corners under Shape, saying how round it is now as a
+    /// percentage of fully round ends; no other shape has the row.
+    #[test]
+    fn a_rectangle_has_corners_to_set_and_no_other_shape_has() {
+        use sp_model::Shape;
+        let theme = Theme::builtin();
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let drawn = |shape: Shape, corner: Option<f32>| {
+                let mut state = editing_shape(InspectorTab::Own, false);
+                if let Some(object) = state.editing.as_mut().and_then(|draft| draft.selected_object_mut()) {
+                    object.kind.set_shape(shape);
+                    if let Some(corner) = corner {
+                        object.kind.set_corner(corner);
+                    }
+                }
+                words_drawn(&mut state, &theme)
+            };
+            let has = |words: &[String], wanted: &str| words.iter().any(|said| said == wanted);
+            for (shape, corner, percent) in [
+                (Shape::Rectangle, None, "0%"),
+                // The usual corner, 12% of the shorter side, is 24% of the way to fully round.
+                (Shape::RoundedRect, None, "24%"),
+                (Shape::RoundedRect, Some(0.25), "50%"),
+                (Shape::RoundedRect, Some(Shape::CORNER_MOST), "100%"),
+            ] {
+                let words = drawn(shape, corner);
+                assert!(has(&words, "CORNERS"), "{shape:?} {corner:?}: {words:?}");
+                assert!(has(&words, percent), "{shape:?} {corner:?} says {percent}: {words:?}");
+            }
+            for shape in Shape::ALL.into_iter().filter(|shape| !shape.is_rectangle()) {
+                assert!(!has(&drawn(shape, None), "CORNERS"), "{shape:?}");
+            }
+            // The same row in every editor: a prop, a stage layout and a theme's template.
+            let rounded = |state: &mut HomeState| {
+                let draft = state.editing.as_mut().expect("editing");
+                draft.add_shape(Shape::RoundedRect);
+            };
+            for (editor, slot) in [("a prop", crate::props::PROP_SLOT), ("a stage layout", crate::stage::STAGE_SLOT)] {
+                let mut state = editing_shape(InspectorTab::Own, false);
+                state.editing.as_mut().expect("editing").at.presentation = slot;
+                rounded(&mut state);
+                let words = words_drawn(&mut state, &theme);
+                assert!(has(&words, "CORNERS") && has(&words, "24%"), "{editor}: {words:?}");
+            }
+            let draft = EditDraft::of_template(&theme.templates[0], 0);
+            let mut state = HomeState {
+                theme_edit: Some(crate::home::ThemeEdit::of(0, theme.clone())),
+                editing: Some(draft),
+                ..HomeState::default()
+            };
+            rounded(&mut state);
+            let words = words_drawn(&mut state, &theme);
+            assert!(has(&words, "CORNERS") && has(&words, "24%"), "a template: {words:?}");
+        });
+    }
+
+    /// A stage layout being edited, with a screen picture `object` added to it and picked on its
+    /// own tab, and the stage editor's theme.
+    fn editing_screen(object: sp_model::Object) -> (HomeState, Theme) {
+        let mut state = HomeState { stage_layouts: crate::stage::builtin_layouts(), ..HomeState::default() };
+        let theme = crate::stage::editor_theme(&state.stage_layouts[0]);
+        let mut draft = crate::stage_editor::draft(&state, 0).expect("a layout");
+        let id = object.id;
+        draft.add(object);
+        draft.select_only(Some(id));
+        state.editing = Some(draft);
+        (state, theme)
+    }
+
+    /// The screen picture picked in `state`.
+    fn screen_corner(state: &HomeState) -> f32 {
+        match state.editing.as_ref().and_then(|draft| draft.selected_object()).map(|object| &object.kind) {
+            Some(ObjectKind::Screen { corner, .. }) => *corner,
+            other => panic!("a screen picture: {other:?}"),
+        }
+    }
+
+    /// Corners is one control: a screen picture on a stage layout has a rectangle's Corners row,
+    /// a slider in percent of the most its box can round (half its shorter side), in place of a
+    /// number of slide pixels.
+    #[test]
+    fn a_screen_pictures_corners_are_a_rectangles_corners_slider() {
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            // 640 by 360: the most is 180 pixels.
+            let (mut state, theme) = editing_screen(sp_model::Object::screen(None));
+            let words = words_drawn(&mut state, &theme);
+            for wanted in ["CORNERS", "0%", "LABEL", "BEHIND"] {
+                assert!(words.iter().any(|said| said == wanted), "{wanted} in {words:?}");
+            }
+            // The same row as a rectangle's: its caption, then the slider and its percentage.
+            let mut rounded = editing_shape(InspectorTab::Own, false);
+            rounded.editing.as_mut().expect("editing").add_shape(sp_model::Shape::RoundedRect);
+            let sizes = |keys: Vec<Rect>| keys.iter().map(|key| key.size()).collect::<Vec<_>>();
+            let shape = sizes(row_keys(&mut rounded, &Theme::builtin(), "CORNERS"));
+            assert!(!shape.is_empty());
+            assert_eq!(sizes(row_keys(&mut state, &theme, "CORNERS")), shape);
+            for (corner, said) in [(90.0, "50%"), (180.0, "100%"), (400.0, "100%"), (24.0, "13%")] {
+                if let Some(ObjectKind::Screen { corner: set, .. }) =
+                    state.editing.as_mut().and_then(|draft| draft.selected_object_mut()).map(|object| &mut object.kind)
+                {
+                    *set = corner;
+                }
+                let words = words_drawn(&mut state, &theme);
+                assert!(words.iter().any(|w| w == said), "{corner} pixels say {said}: {words:?}");
+                assert_eq!(screen_corner(&state), corner, "drawing changes nothing");
+            }
+            // A percentage typed is that share of the most: 50% of 180 pixels.
+            let field = *row_keys(&mut state, &theme, "CORNERS").last().expect("the percentage");
+            let (ctx, mut time) = (crate::studio::tests::styled(), 0.0);
+            type_into(&ctx, &mut time, &mut state, &theme, field.center(), "50");
+            assert_eq!(screen_corner(&state), 90.0);
+        });
+    }
+
+    /// A stage layout saved by dev.33 or earlier keeps a screen picture's corners in slide pixels.
+    /// It reads, shows and draws exactly as before, and is written back the same, so every
+    /// version draws the same rounding.
+    #[test]
+    fn an_old_screen_pictures_pixel_corners_draw_as_before() {
+        let screen = sp_model::Uuid::from_u128(9);
+        let old = serde_json::json!({
+            "id": sp_model::Uuid::from_u128(7), "name": "Screen", "kind": "screen", "screen": screen,
+            "corner": 24.0, "frame": { "x": 1240.0, "y": 130.0, "w": 640.0, "h": 360.0 }
+        });
+        let object: sp_model::Object = serde_json::from_value(old).expect("an old screen picture");
+        // As a stage screen draws it: that screen's picture, clipped to the box's outline.
+        let drawn = |object: &sp_model::Object| {
+            let layout = &crate::stage::builtin_layouts()[0];
+            let slide = sp_model::Slide { template: Some(layout.id), ..sp_model::Slide::new(vec![object.clone()]) };
+            let shown = sp_render::vello::Scene::new();
+            let picture = sp_render::ScreenPicture { screen, scene: shown, width: 1920, height: 1080 };
+            let built = sp_render::with_screen_pictures(vec![picture], || {
+                let theme = crate::stage::theme_for(layout);
+                sp_render::build_scene(&mut sp_render::Fonts::bundled_only(), Some(&slide), &theme, 1920, 1080)
+            });
+            let encoding = built.scene.encoding();
+            (encoding.path_data.clone(), encoding.draw_data.clone())
+        };
+        let before = drawn(&object);
+        // The rounding is in what is drawn: sharp corners draw something else.
+        let mut sharp = object.clone();
+        if let ObjectKind::Screen { corner, .. } = &mut sharp.kind {
+            *corner = 0.0;
+        }
+        assert_ne!(drawn(&sharp), before);
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let (mut state, theme) = editing_screen(object.clone());
+            assert_eq!(screen_corner(&state).to_bits(), 24.0_f32.to_bits());
+            // Shown as 24 of the most, 180 pixels: 13%.
+            let words = words_drawn(&mut state, &theme);
+            assert!(words.iter().any(|said| said == "13%"), "{words:?}");
+            let shown = state.editing.as_ref().and_then(|draft| draft.selected_object().cloned()).expect("picked");
+            assert_eq!(shown, object, "drawing the inspector changes nothing");
+            assert_eq!(drawn(&shown), before, "it draws exactly as before");
+            // Written back in pixels, as it was read.
+            let draft = state.editing.as_ref().expect("editing");
+            let saved = crate::stage::with_slide(&state.stage_layouts[0], &draft.slide);
+            let kept = saved.objects.iter().find(|kept| kept.id == object.id).expect("kept");
+            assert_eq!(kept.kind, object.kind);
+            let written = serde_json::to_value(kept).expect("written");
+            assert_eq!(written["corner"], serde_json::json!(24.0), "{written}");
+        });
+    }
+
+    /// Opens More at the foot of the Text tab (the dots after Copy style and Paste style) and
+    /// clicks Back to stage look, which a stage layout's box has in place of Back to theme.
+    fn back_to_stage_look(state: &mut HomeState, theme: &Theme) {
+        let (_, x, y) =
+            words_placed(state, theme).into_iter().find(|(said, ..)| said == "Paste style").expect("Paste style");
+        let middle = y as f32 + 6.0;
+        let more = keys_drawn(state, theme)
+            .into_iter()
+            .filter(|key| key.min.x > x as f32 && key.min.y - 1.0 <= middle && middle <= key.max.y + 1.0)
+            .max_by(|a, b| a.min.x.total_cmp(&b.min.x))
+            .expect("More");
+        let (ctx, mut time) = (crate::studio::tests::styled(), 0.0);
+        click_point(&ctx, &mut time, state, theme, more.center());
+        assert!(frame_with((&ctx, &mut time), state, theme, vec![], "Back to theme").is_none());
+        click_in(&ctx, &mut time, state, theme, "Back to stage look");
+    }
+
+    /// The box picked on a stage layout: its words' look as the stage editor draws them, and
+    /// whether its Back to stage look is greyed, as the Text tab decides it (the box already has
+    /// the look its kind starts with).
+    fn stage_box_look(state: &HomeState, theme: &Theme) -> (BoxStyle, bool) {
+        let object = state.editing.as_ref().and_then(|draft| draft.selected_object()).expect("picked");
+        let style = object.text_style().expect("words");
+        let base = theme.templates[0].object_text_base(object).expect("its box");
+        let kind = crate::stage::starting_look(crate::stage::item_of(object), object.link.is_some());
+        (style.over(&base), has_plain_look(Some(&kind), style, &base))
+    }
+
+    /// Picks the object with this id in the draft being edited.
+    fn pick_object(state: &mut HomeState, id: sp_model::Uuid) {
+        state.editing.as_mut().expect("editing").select_only(Some(id));
+    }
+
+    /// The id of the first object of the draft being edited that shows this item.
+    fn item_id(state: &HomeState, item: &str) -> sp_model::Uuid {
+        let draft = state.editing.as_ref().expect("editing");
+        draft.slide.objects.iter().find(|object| crate::stage::item_of(object) == Some(item)).expect(item).id
+    }
+
+    /// Changes the look of the box picked, as the Text tab's rows would.
+    fn restyle(state: &mut HomeState, change: impl FnOnce(&mut TextStyle)) {
+        let object = state.editing.as_mut().and_then(|draft| draft.selected_object_mut()).expect("picked");
+        if let ObjectKind::Text { style, .. } = &mut object.kind {
+            change(style);
+        }
+    }
+
+    /// On a stage layout, More has Back to stage look, as a slide's box has Back to theme: it
+    /// gives the box the look its kind starts with (`stage::starting_look`), for an item its
+    /// look in the first built-in layout that shows it, so a built-in clock stays at 64 points on
+    /// the right and a timer stays green. A layout keeps each box's whole look, so a built-in box
+    /// left as it came, or one put back, saved and opened again, has that look, and its Back to
+    /// stage look is greyed.
+    #[test]
+    fn a_stage_boxs_more_menu_takes_it_back_to_the_look_of_its_kind() {
+        use sp_model::{Align, Rgba};
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let green = Rgba::rgb(120, 220, 140);
+            let mut state = HomeState { stage_layouts: crate::stage::builtin_layouts(), ..HomeState::default() };
+            let theme = crate::stage::editor_theme(&state.stage_layouts[0]);
+            state.editing = crate::stage_editor::draft(&state, 0);
+            // The layout's clock as it comes: 64 points, on the right, and already the clock's look.
+            let clock = item_id(&state, crate::stage::CLOCK);
+            pick_object(&mut state, clock);
+            let (drawn, plain) = stage_box_look(&state, &theme);
+            assert_eq!((drawn.size, drawn.align), (64.0, Align::Right));
+            assert!(plain, "a built-in clock has the clock's look");
+            // Made bigger and centred, Back to stage look gives it the clock's look again, as an
+            // undo step of its own.
+            restyle(&mut state, |style| (style.size, style.align) = (Some(100.0), Some(Align::Center)));
+            assert!(!stage_box_look(&state, &theme).1);
+            state.inspector.new_step = false;
+            back_to_stage_look(&mut state, &theme);
+            let (drawn, plain) = stage_box_look(&state, &theme);
+            assert_eq!((drawn.size, drawn.weight, drawn.fill, drawn.align), (64.0, 700, Rgba::WHITE, Align::Right));
+            assert!(plain);
+            assert!(state.inspector.new_step, "a step of its own for Undo");
+            // The timer, made white and bigger, is green again, 64 points, on the left.
+            let timer = item_id(&state, crate::stage::TIMER);
+            pick_object(&mut state, timer);
+            assert_eq!(stage_box_look(&state, &theme).0.fill, green);
+            restyle(&mut state, |style| (style.fill, style.size) = (Some(Rgba::WHITE), Some(90.0)));
+            back_to_stage_look(&mut state, &theme);
+            let (drawn, plain) = stage_box_look(&state, &theme);
+            assert_eq!((drawn.size, drawn.fill, drawn.align), (64.0, green, Align::Left));
+            assert!(plain);
+            // Saved, and opened again: each keeps its whole look, its kind's, so Back to stage
+            // look is greyed; and the stage draws them so.
+            let saved =
+                crate::stage::with_slide(&state.stage_layouts[0], &state.editing.as_ref().expect("editing").slide);
+            state.stage_layouts[0] = saved;
+            let theme = crate::stage::editor_theme(&state.stage_layouts[0]);
+            let stage = crate::stage::theme_for(&state.stage_layouts[0]);
+            state.editing = crate::stage_editor::draft(&state, 0);
+            for (item, fill, align) in
+                [(crate::stage::CLOCK, Rgba::WHITE, Align::Right), (crate::stage::TIMER, green, Align::Left)]
+            {
+                let id = item_id(&state, item);
+                pick_object(&mut state, id);
+                let object = state.editing.as_ref().and_then(|draft| draft.selected_object()).expect("picked");
+                let kept = object.text_style().expect("words").clone();
+                assert!(!kept.is_default(), "a stage layout keeps a box's whole look");
+                let (drawn, plain) = stage_box_look(&state, &theme);
+                assert_eq!((drawn.size, drawn.fill, drawn.align), (64.0, fill, align), "{item}");
+                assert!(plain, "{item}: {kept:?}");
+                let on_stage = stage.text_style(object.role.as_ref(), &kept).expect("drawn");
+                assert_eq!((on_stage.size, on_stage.fill, on_stage.align), (64.0, fill, align), "{item}");
+                // On a slide, only what the box changed is kept: there it is plain with nothing kept.
+                let base = theme.templates[0].object_text_base(object).expect("its box");
+                assert!(!has_plain_look(None, &kept, &base));
+                assert!(has_plain_look(None, &TextStyle::default(), &base));
+            }
+        });
+    }
+
+    /// A box added to a stage layout starts with the look of its kind, so its Back to stage
+    /// look is greyed from the start: a clock the clock's (64 points, on the right), a timer the
+    /// timer's (green), a box linked to the date the plain stage look at 72 points, and words of
+    /// the layout's own the plain stage look, as before. A clock added before, with the plain
+    /// stage look at 72 points and saved so, is drawn as it was, and Back to stage look gives
+    /// it the clock's look.
+    #[test]
+    fn a_box_added_to_a_stage_has_its_kinds_look_and_back_to_stage_look_greyed() {
+        use sp_model::{Align, Rgba};
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let green = Rgba::rgb(120, 220, 140);
+            let mut state = HomeState { stage_layouts: crate::stage::builtin_layouts(), ..HomeState::default() };
+            let theme = crate::stage::editor_theme(&state.stage_layouts[0]);
+            let mut draft = crate::stage_editor::draft(&state, 0).expect("a layout");
+            let clock = crate::stage_editor::item_object(crate::stage::CLOCK);
+            let timer = crate::stage_editor::item_object(crate::stage::TIMER);
+            let date = crate::stage_editor::linked_object(sp_model::TextLink::Date, "Date".to_owned());
+            let ids = [clock.id, timer.id, date.id];
+            [clock, timer, date].into_iter().for_each(|object| draft.add(object));
+            draft.add_text();
+            let words = draft.selected.expect("the words added");
+            state.editing = Some(draft);
+            let middle = sp_model::SlideRect { x: 560.0, y: 440.0, w: 800.0, h: 200.0 };
+            for (id, size, fill, align) in [
+                (ids[0], 64.0, Rgba::WHITE, Align::Right),
+                (ids[1], 64.0, green, Align::Left),
+                (ids[2], 72.0, Rgba::WHITE, Align::Center),
+                (words, 96.0, Rgba::WHITE, Align::Center),
+            ] {
+                pick_object(&mut state, id);
+                let object = state.editing.as_ref().and_then(|draft| draft.selected_object()).expect("picked");
+                if id != words {
+                    assert_eq!(object.frame, Some(middle), "in the middle of the stage, 800 by 200");
+                }
+                let before = object.text_style().cloned();
+                let (drawn, plain) = stage_box_look(&state, &theme);
+                assert_eq!((drawn.size, drawn.weight, drawn.fill, drawn.align), (size, 700, fill, align), "{id}");
+                assert!(plain, "{id}: Back to stage look is greyed on a box just added");
+                // Greyed, it does nothing.
+                back_to_stage_look(&mut state, &theme);
+                let object = state.editing.as_ref().and_then(|draft| draft.selected_object()).expect("picked");
+                assert_eq!(object.text_style().cloned(), before, "{id}");
+            }
+
+            // A layout saved before, with a clock and a date box added then (`stage.rs` reads the
+            // file so, and draws them as it did).
+            let file: Vec<sp_model::ThemeTemplate> =
+                serde_json::from_str(include_str!("testdata/stage-layouts-added-before.json")).expect("it reads");
+            state.stage_layouts = file.iter().map(crate::stage::normalized).collect();
+            let theme = crate::stage::editor_theme(&state.stage_layouts[0]);
+            state.editing = crate::stage_editor::draft(&state, 0);
+            let (clock, date) = (sp_model::Uuid::from_u128(0xe001), sp_model::Uuid::from_u128(0xe002));
+            // The clock: the plain stage look at 72 points, so Back to stage look is offered, and
+            // gives it the clock's look.
+            pick_object(&mut state, clock);
+            let (drawn, plain) = stage_box_look(&state, &theme);
+            assert_eq!((drawn.size, drawn.align), (72.0, Align::Center));
+            assert!(!plain);
+            back_to_stage_look(&mut state, &theme);
+            let (drawn, plain) = stage_box_look(&state, &theme);
+            assert_eq!((drawn.size, drawn.fill, drawn.align), (64.0, Rgba::WHITE, Align::Right));
+            assert!(plain);
+            // The date box has the look a new one has: greyed.
+            pick_object(&mut state, date);
+            let (drawn, plain) = stage_box_look(&state, &theme);
+            assert_eq!((drawn.size, drawn.align), (72.0, Align::Center));
+            assert!(plain);
+        });
+    }
+
+    /// Corners at 0 makes a rounded rectangle the plain one, and it is then called so, as one
+    /// made another from the list is; a name of its own is kept.
+    #[test]
+    fn a_rectangle_is_named_for_its_corners_until_it_has_a_name_of_its_own() {
+        use sp_model::Shape;
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let mut bar = sp_model::Object::shape(Shape::RoundedRect);
+            bar.name = crate::editor::shape_name(Shape::RoundedRect).to_owned();
+            bar.kind.set_corner(0.0);
+            follow_shape_name(&mut bar, Shape::RoundedRect);
+            assert_eq!(bar.name, "Rectangle");
+            bar.kind.set_corner(0.2);
+            follow_shape_name(&mut bar, Shape::Rectangle);
+            assert_eq!(bar.name, "Rounded Rect");
+            bar.name = "Lower third".to_owned();
+            bar.kind.set_corner(0.0);
+            follow_shape_name(&mut bar, Shape::RoundedRect);
+            assert_eq!(bar.name, "Lower third");
+        });
+    }
+
     #[test]
     fn a_shapes_own_tab_says_which_shape_and_a_slide_with_nothing_picked_has_its_panel() {
         let theme = Theme::builtin();
@@ -4001,6 +5484,95 @@ mod tests {
             assert!(state.editing.as_mut().is_some_and(EditDraft::undo), "Undo");
             assert_eq!(advance(&state), None);
         });
+    }
+
+    #[test]
+    fn the_song_slide_template_menu_offers_blank_first_and_applies_the_clicked_template() {
+        let theme = Theme::builtin();
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let (ctx, mut time) = (crate::studio::tests::styled(), 0.0);
+            let mut state = editing_text(InspectorTab::Own, false, false);
+            state.editing.as_mut().unwrap().select_only(None);
+            state.song_templates = crate::template_names(&theme);
+            let usual = "Usual (the theme picks)";
+            click_in(&ctx, &mut time, &mut state, &theme, usual);
+            let rows = ["Blank", "Two languages", "One language", "Bible", usual]
+                .map(|name| placed_in_menu(&ctx, &mut time, &mut state, &theme, name));
+            assert!(rows.windows(2).all(|pair| pair[0].y < pair[1].y), "{rows:?}");
+
+            click_point(&ctx, &mut time, &mut state, &theme, rows[0]);
+            let slide = &state.editing.as_ref().unwrap().slide;
+            assert_eq!(slide.template, Some(sp_model::BUILTIN_TEMPLATES[3].0));
+            assert_eq!(theme.template_for(slide).unwrap().name, "Blank");
+
+            click_in(&ctx, &mut time, &mut state, &theme, "Blank");
+            let second = placed_in_menu(&ctx, &mut time, &mut state, &theme, "Two languages");
+            click_point(&ctx, &mut time, &mut state, &theme, second);
+            assert_eq!(state.editing.as_ref().unwrap().slide.template, Some(theme.templates[0].id));
+        });
+    }
+
+    #[test]
+    fn what_a_template_leaves_out_fits_the_column_in_every_language() {
+        use crate::i18n::Language;
+        fn walk(shape: &egui::Shape, into: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => into.push((text.galley.text().to_owned(), text.visual_bounding_rect())),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, into)),
+                _ => {}
+            }
+        }
+        let theme = Theme::builtin();
+        let words = |name: &str| crate::left_out::LeftOut {
+            role: sp_model::Role(name.to_owned()),
+            name: name.to_owned(),
+            box_name: name.to_owned(),
+        };
+        let long = "The verse in the third language of the three the passage is read in";
+        for language in [Language::English, Language::Spanish, Language::Russian, Language::Ukrainian, Language::German]
+        {
+            crate::i18n::with_language(language, || {
+                let draft = EditDraft::of_template(&theme.templates[0], 0);
+                let theme_edit = Some(crate::home::ThemeEdit::of(0, theme.clone()));
+                let mut state = HomeState { editing: Some(draft), theme_edit, ..HomeState::default() };
+                state.template_left_out = vec![words("Spanish verse"), words(long)];
+                let ctx = crate::studio::tests::styled();
+                let mut texts = Vec::new();
+                for _ in 0..2 {
+                    let raw = RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(PANEL_WIDTH, 900.0))),
+                        ..RawInput::default()
+                    };
+                    let output = ctx.run_ui(raw, |ui| {
+                        egui::CentralPanel::default()
+                            .frame(Frame::NONE)
+                            .show(ui, |ui| inspector(ui, &mut state, &theme, &[]));
+                    });
+                    texts.clear();
+                    output.shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut texts));
+                    output.drop_without_applying_deltas();
+                }
+                let add = t("inspector.theme.left_out.add", "Add a Box");
+                let keys: Vec<Rect> = texts.iter().filter(|(said, _)| said == add).map(|(_, rect)| *rect).collect();
+                assert_eq!(keys.len(), 2, "{language:?}: a key for each, its words whole: {texts:?}");
+                // The keys stand one under the other at the column's right, clear of each other.
+                assert!((keys[0].max.x - keys[1].max.x).abs() < 0.5, "{language:?}: {keys:?}");
+                assert!(keys[1].min.y > keys[0].max.y + 4.0, "{language:?}: {keys:?}");
+                // The heading and a name that fits are whole; a name too long is cut short of its key.
+                let heading = t("inspector.theme.left_out", "Not shown with this template");
+                assert!(texts.iter().any(|(said, _)| said == heading), "{language:?}: {heading}");
+                assert!(texts.iter().any(|(said, _)| said == "Spanish verse"), "{language:?}");
+                let (_, cut) = texts.iter().find(|(said, _)| said == long).expect("the long name");
+                assert!(cut.max.x < keys[1].min.x, "{language:?}: {cut:?} and {:?}", keys[1]);
+                for (said, rect) in texts.iter().filter(|(said, _)| !said.is_empty()) {
+                    assert!(
+                        rect.max.x <= PANEL_WIDTH + 0.5,
+                        "{language:?}: \u{201c}{said}\u{201d} ends at {}",
+                        rect.max.x
+                    );
+                }
+            });
+        }
     }
 
     #[test]
@@ -4094,7 +5666,11 @@ mod tests {
         let mut state = editing_text(InspectorTab::Own, false, false);
         if let Some(draft) = state.editing.as_mut() {
             let mut object = sp_model::Object::shape(sp_model::Shape::Rectangle);
-            object.kind = ObjectKind::Image { file: file.to_owned(), fit: sp_model::ImageFit::Fit };
+            object.kind = ObjectKind::Image {
+                file: file.to_owned(),
+                file_name: crate::images::source_file_name(std::path::Path::new(file)),
+                fit: sp_model::ImageFit::Fit,
+            };
             object.gradient = gradient.flatten();
             let id = object.id;
             draft.add(object);
@@ -4127,18 +5703,152 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_boxs_colour_is_behind_it_with_gradient_rows_only_for_a_saved_gradient() {
+    fn an_old_picture_or_video_shows_the_bin_name_or_the_kind() {
+        use crate::i18n::{Language, with_language};
+        with_language(Language::English, || {
+            for (file, fallback) in [("ab83.png", "Picture"), ("ab83.mp4", "Video")] {
+                let object: sp_model::Object = serde_json::from_value(serde_json::json!({
+                    "id": sp_model::Uuid::nil(), "name": "Renamed object", "kind": "image", "file": file
+                }))
+                .unwrap();
+                let ObjectKind::Image { file, file_name, fit } = object.kind else { panic!("a picture or video") };
+                assert!(file_name.is_none());
+                assert_eq!(fit, sp_model::ImageFit::Fit);
+                assert_eq!(shown_file_name(&file, file_name.as_deref(), &[]), fallback);
+                let item = MediaItem::new("From the bin".to_owned(), file.clone().into());
+                assert_eq!(shown_file_name(&file, file_name.as_deref(), &[item]), "From the bin");
+            }
+        });
+    }
+
+    #[test]
+    fn clicking_the_file_name_asks_to_replace_that_object() {
+        let mut state = editing_picture("Sunday Morning.png", None);
+        let draft = state.editing.as_ref().unwrap();
+        let target = (draft.serial, draft.selected.unwrap());
+        click_words(&mut state, &Theme::builtin(), "Sunday Morning.png");
+        assert_eq!(state.replace_picture_request, Some(target));
+        assert!(!state.picture_request);
+    }
+
+    #[test]
+    fn the_file_name_is_a_framed_button_with_the_pointing_hand_and_says_it_can_be_clicked() {
+        let theme = Theme::builtin();
+        for language in LANGUAGES {
+            crate::i18n::with_language(language, || {
+                let mut state = editing_picture("Sunday Morning.png", None);
+                let ctx = crate::studio::tests::styled();
+                crate::quick_help::set_on(&ctx, true);
+                let name = "Sunday Morning.png";
+                let at = {
+                    let found = words_placed(&mut state, &theme);
+                    let (_, x, y) = found.iter().find(|(said, ..)| said == name).expect("the name is drawn");
+                    pos2(*x as f32 + 4.0, *y as f32 + 4.0)
+                };
+                // It takes clicks, and under the pointer it shows the hand and its hint.
+                let mut hand = None;
+                let mut hint = false;
+                for (step, events) in
+                    [vec![], vec![egui::Event::PointerMoved(at)], vec![], vec![], vec![]].into_iter().enumerate()
+                {
+                    let raw = RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(PANEL_WIDTH, 900.0))),
+                        events,
+                        time: Some(1.0 + step as f64),
+                        ..RawInput::default()
+                    };
+                    let output = ctx.run_ui(raw, |ui| {
+                        egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
+                            inspector(ui, &mut state, &theme, &[]);
+                        });
+                    });
+                    hand = Some(output.platform_output.cursor_icon);
+                    hint |= output
+                        .shapes
+                        .iter()
+                        .any(|clipped| shape_has_words(&clipped.shape, t("inspector.row.file.hint", "")));
+                    output.drop_without_applying_deltas();
+                }
+                assert_eq!(hand, Some(egui::CursorIcon::PointingHand), "{language:?}");
+                assert!(hint, "{language:?}: the hint shows on hover");
+                let senses_click = ctx.viewport(|viewport| {
+                    viewport.this_pass.widgets.layers().any(|(_, rects)| {
+                        rects.iter().any(|widget| widget.sense.senses_click() && widget.rect.contains(at))
+                    })
+                });
+                assert!(senses_click, "{language:?}");
+            });
+        }
+    }
+
+    /// True when the shape, or one in it, is text that holds `words`.
+    fn shape_has_words(shape: &egui::Shape, words: &str) -> bool {
+        match shape {
+            egui::Shape::Text(text) => text.galley.text().contains(words),
+            egui::Shape::Vec(shapes) => shapes.iter().any(|shape| shape_has_words(shape, words)),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn long_file_names_are_elided_inside_the_row_in_all_languages() {
+        fn drawn_name<'a>(shape: &'a egui::Shape, name: &str) -> Option<&'a egui::epaint::TextShape> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == name => Some(text),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| drawn_name(shape, name)),
+                _ => None,
+            }
+        }
+        let name = format!("{}.png", "Sunday morning — Велика неділя — ".repeat(6));
+        let theme = Theme::builtin();
+        for language in crate::i18n::Language::ALL {
+            crate::i18n::with_language(language, || {
+                let mut state = editing_picture(&name, None);
+                let ctx = crate::studio::tests::styled();
+                for _ in 0..2 {
+                    let raw = RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(PANEL_WIDTH, 900.0))),
+                        ..RawInput::default()
+                    };
+                    let output = ctx.run_ui(raw, |ui| {
+                        egui::CentralPanel::default()
+                            .frame(Frame::NONE)
+                            .show(ui, |ui| inspector(ui, &mut state, &theme, &[]));
+                    });
+                    let text = output.shapes.iter().find_map(|clipped| drawn_name(&clipped.shape, &name));
+                    let text = text.expect("the filename is drawn");
+                    assert!(text.galley.elided, "{language:?}");
+                    assert_eq!(text.galley.rows.len(), 1, "{language:?}");
+                    assert!(text.pos.x + text.galley.size().x <= PANEL_WIDTH, "{language:?}");
+                    output.drop_without_applying_deltas();
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_picture_boxs_colour_is_behind_it_with_a_gradient_ramp_only_for_a_saved_gradient() {
         let theme = Theme::builtin();
         crate::i18n::with_language(crate::i18n::Language::English, || {
             let has = |words: &[String], wanted: &str| words.iter().any(|said| said == wanted);
-            let words = words_drawn(&mut editing_picture("cross.png", Some(None)), &theme);
+            let mut plain = editing_picture("cross.png", Some(None));
+            let words = words_drawn(&mut plain, &theme);
             assert!(has(&words, "BEHIND") && !has(&words, "FILL"), "{words:?}");
             assert!(!has(&words, "GRADIENT") && !has(&words, "TO"), "{words:?}");
-            // One saved with a gradient, by an older build: its rows are there, so it can be
-            // changed or taken off.
+            // None, the eight colours and any colour.
+            assert_eq!(row_keys(&mut plain, &theme, "BEHIND").len(), 10);
+            // One saved with a gradient, by an older build: the ramp at the end of Behind opens
+            // the one gradient form, as a shape's Fill and a text box's Behind do, so it can be
+            // changed or taken off. No rows of its own.
             let saved = sp_model::Gradient { kind: sp_model::GradientKind::Linear, ..Default::default() };
-            let words = words_drawn(&mut editing_picture("cross.png", Some(Some(saved))), &theme);
-            assert!(has(&words, "BEHIND") && has(&words, "GRADIENT") && has(&words, "TO"), "{words:?}");
+            let mut with = editing_picture("cross.png", Some(Some(saved)));
+            let words = words_drawn(&mut with, &theme);
+            assert!(has(&words, "BEHIND") && !has(&words, "GRADIENT") && !has(&words, "TO"), "{words:?}");
+            assert_eq!(row_keys(&mut with, &theme, "BEHIND").len(), 11);
+            let words = words_drawn(&mut with_panel(with, Panel::BehindGradient), &theme);
+            for wanted in ["GRADIENT", "KIND", "ANGLE", "TO", "Linear Gradient"] {
+                assert!(has(&words, wanted), "{wanted} in {words:?}");
+            }
             // Its Box tab has no row for the colour, nor has a text box's: a text box's is the
             // Text tab's Behind.
             for mut state in
@@ -4168,12 +5878,16 @@ mod tests {
         let before = draft.selected_object().cloned().expect("picked");
         // The Shape menu's change, and a build chosen on Animation.
         if let Some(object) = draft.selected_object_mut() {
-            object.kind = ObjectKind::Shape { shape: sp_model::Shape::Triangle };
+            object.kind = ObjectKind::Shape { shape: sp_model::Shape::Triangle, corner: None };
             object.build_in = Some(sp_model::Build::of(sp_model::BuildEffect::Zoom));
         }
         draft.share_change(&theme, &before);
         for object in draft.slide.objects.iter().filter(|object| [first, second].contains(&object.id)) {
-            assert!(matches!(object.kind, ObjectKind::Shape { shape: sp_model::Shape::Triangle }), "{:?}", object.kind);
+            assert!(
+                matches!(object.kind, ObjectKind::Shape { shape: sp_model::Shape::Triangle, .. }),
+                "{:?}",
+                object.kind
+            );
             assert_eq!(object.build_in.map(|build| build.effect), Some(sp_model::BuildEffect::Zoom));
         }
         // With a shape among them, the Box tab has no Fill or Outline: they are the shape's own.
@@ -4195,7 +5909,7 @@ mod tests {
             };
             ctx.run_ui(raw, |ui| {
                 egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
-                    inspector(ui, state, theme);
+                    inspector(ui, state, theme, &[]);
                     keys.clear();
                     ui.ctx().viewport(|viewport| {
                         for (_, rects) in viewport.this_pass.widgets.layers() {
@@ -4241,30 +5955,24 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_boxs_gradient_set_to_none_moves_no_row() {
+    fn a_picture_boxs_gradient_set_to_none_moves_no_swatch() {
         let theme = Theme::builtin();
         let saved = sp_model::Gradient { kind: sp_model::GradientKind::Linear, ..Default::default() };
         for language in LANGUAGES {
             crate::i18n::with_language(language, || {
+                let behind = t("inspector.row.behind", "Behind").to_uppercase();
                 let mut state = editing_picture("cross.png", Some(Some(saved)));
-                let with = words_placed(&mut state, &theme);
-                // Gradient set to None, as its menu does, with the box still picked.
+                let with = row_keys(&mut state, &theme, &behind);
+                // Gradient set to its plain colour, as its menu does, with the box still picked.
                 if let Some(object) = state.editing.as_mut().and_then(|draft| draft.selected_object_mut()) {
                     object.gradient = None;
                 }
-                let without = words_placed(&mut state, &theme);
-                let gradient = t("inspector.row.gradient", "Gradient").to_uppercase();
-                assert!(without.iter().any(|(words, ..)| *words == gradient), "{language:?}: its row stays");
-                // Every caption is where it was (the menu itself now says another kind).
-                let captions = |all: &[(String, i32, i32)]| -> Vec<(String, i32, i32)> {
-                    let caption = |words: &str| words.chars().any(char::is_alphabetic) && words == words.to_uppercase();
-                    all.iter().filter(|(words, ..)| caption(words)).cloned().collect()
-                };
-                assert_eq!(captions(&with), captions(&without), "{language:?}");
-                // Picked again later, a box with no gradient has no rows for one.
+                // The ramp stays, and every swatch is where it was.
+                assert_eq!(row_keys(&mut state, &theme, &behind), with, "{language:?}");
+                assert_eq!(with.len(), 11, "{language:?}: with its ramp");
+                // Picked again later, a box with no gradient has no ramp.
                 let mut fresh = editing_picture("cross.png", Some(None));
-                let words = words_placed(&mut fresh, &theme);
-                assert!(!words.iter().any(|(words, ..)| *words == gradient), "{language:?}: {words:?}");
+                assert_eq!(row_keys(&mut fresh, &theme, &behind).len(), 10, "{language:?}");
             });
         }
     }
@@ -4302,6 +6010,110 @@ mod tests {
         for events in [vec![egui::Event::PointerMoved(at)], vec![press(true)], vec![press(false)], vec![]] {
             frame_with((ctx, time), state, theme, events, "");
         }
+    }
+
+    #[test]
+    fn start_when_the_slide_is_shown_is_the_slides_own_start_action_for_the_boxs_timer() {
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            use sp_model::{ClearWhat, ShowAction, TextLink, TimerDo};
+            let theme = Theme::builtin();
+            // The switch, by the words beside it (a click on them switches it too).
+            let label = "When the slide is shown";
+            let mut state = editing_text(InspectorTab::Own, false, false);
+            let (timer, second) =
+                (crate::timers::Timer::new("Countdown".to_owned()), crate::timers::Timer::new("Sermon".to_owned()));
+            let (id, other) = (timer.id, second.id);
+            state.timers.extend([timer, second]);
+            // A box with its own words has no such switch.
+            assert!(
+                frame_with((&crate::studio::tests::styled(), &mut 0.0), &mut state, &theme, vec![], label).is_none()
+            );
+            let draft = state.editing.as_mut().unwrap();
+            draft.selected_object_mut().unwrap().link =
+                Some(TextLink::Timer { id: Some(id), format: TimerFormat::Automatic });
+            // What the slide did already stays, in its order, whatever the switch does.
+            let had = vec![ShowAction::Clear { what: ClearWhat::Media }, ShowAction::Timer { id, act: TimerDo::Reset }];
+            draft.slide.actions.clone_from(&had);
+            let (ctx, mut time) = (crate::studio::tests::styled(), 0.0);
+            let actions = |state: &HomeState| state.editing.as_ref().unwrap().slide.actions.clone();
+            // The switch, by its words.
+            let switch = |state: &mut HomeState, ctx: &egui::Context, time: &mut f64| {
+                word_rects_in(ctx, time, state, &theme)
+                    .into_iter()
+                    .find(|(words, _)| words == label)
+                    .expect("the switch's words")
+                    .1
+            };
+            // It has a row of its own, named, under the Format row, whose list has the row's
+            // whole width again.
+            let row_of = |state: &mut HomeState, ctx: &egui::Context, time: &mut f64, caption: &str| {
+                word_rects_in(ctx, time, state, &theme)
+                    .into_iter()
+                    .find(|(words, _)| words == caption)
+                    .unwrap_or_else(|| panic!("the {caption} row"))
+                    .1
+            };
+            let format_row = row_of(&mut state, &ctx, &mut time, "FORMAT");
+            let own_row = row_of(&mut state, &ctx, &mut time, "AUTO-START");
+            let words = switch(&mut state, &ctx, &mut time);
+            assert!(own_row.min.y >= format_row.max.y, "under the Format row: {own_row:?} {format_row:?}");
+            assert!((words.center().y - own_row.center().y).abs() < 6.0, "the switch is on the row named for it");
+            assert!(words.min.x > own_row.max.x + 34.0, "the switch has its room between the name and its words");
+            let switch = |state: &mut HomeState, ctx: &egui::Context, time: &mut f64| switch(state, ctx, time).center();
+            let at = switch(&mut state, &ctx, &mut time);
+            click_point(&ctx, &mut time, &mut state, &theme, at);
+            let start = ShowAction::Timer { id, act: TimerDo::Start };
+            assert_eq!(actions(&state), [had.clone(), vec![start.clone()]].concat(), "on: exactly the Start is added");
+            assert!(state.inspector.new_step, "a step of its own for Undo");
+            // Shown for another timer, the switch is off: it says what the slide does, and keeps nothing.
+            let draft = state.editing.as_mut().unwrap();
+            draft.selected_object_mut().unwrap().link =
+                Some(TextLink::Timer { id: Some(other), format: TimerFormat::Automatic });
+            let at = switch(&mut state, &ctx, &mut time);
+            click_point(&ctx, &mut time, &mut state, &theme, at);
+            let start_other = ShowAction::Timer { id: other, act: TimerDo::Start };
+            assert_eq!(actions(&state), [had.clone(), vec![start.clone(), start_other]].concat());
+            click_point(&ctx, &mut time, &mut state, &theme, at);
+            assert_eq!(actions(&state), [had.clone(), vec![start]].concat(), "off: exactly that Start is taken off");
+            let draft = state.editing.as_mut().unwrap();
+            draft.selected_object_mut().unwrap().link =
+                Some(TextLink::Timer { id: Some(id), format: TimerFormat::Automatic });
+            let at = switch(&mut state, &ctx, &mut time);
+            click_point(&ctx, &mut time, &mut state, &theme, at);
+            assert_eq!(actions(&state), had, "and the first timer's");
+            // A prop's box that shows a timer has no such switch: a prop is no slide of a song.
+            state.editing.as_mut().unwrap().at.presentation = crate::props::PROP_SLOT;
+            assert!(frame_with((&ctx, &mut time), &mut state, &theme, vec![], label).is_none());
+        });
+    }
+
+    /// Every piece of words one frame of the inspector draws for `state` in `ctx`, with its room.
+    fn word_rects_in(ctx: &egui::Context, time: &mut f64, state: &mut HomeState, theme: &Theme) -> Vec<(String, Rect)> {
+        fn walk(shape: &egui::Shape, into: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    into.push((text.galley.text().to_owned(), Rect::from_min_size(text.pos, text.galley.size())))
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, into)),
+                _ => {}
+            }
+        }
+        let mut words = Vec::new();
+        for _ in 0..2 {
+            *time += 0.1;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(PANEL_WIDTH, 2400.0))),
+                time: Some(*time),
+                ..RawInput::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| inspector(ui, state, theme, &[]));
+            });
+            words.clear();
+            output.shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut words));
+            output.drop_without_applying_deltas();
+        }
+        words
     }
 
     #[test]
@@ -4401,6 +6213,153 @@ mod tests {
         });
     }
 
+    /// One form for a gradient everywhere: a shape's Fill ends with the same ramp as a text
+    /// box's Behind and the words' Colour, and it opens the same panel (Kind, Angle, To), not
+    /// rows of its own.
+    #[test]
+    fn a_shapes_fill_ends_with_the_ramp_to_the_one_gradient_panel() {
+        let theme = Theme::builtin();
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let (ctx, mut time) = (crate::studio::tests::styled(), 0.0);
+            let mut state = editing_shape(InspectorTab::Own, false);
+            let captions = captions_drawn(&mut state, &theme);
+            assert!(captions.iter().any(|caption| caption == "FILL"), "{captions:?}");
+            for gone in ["GRADIENT", "TO"] {
+                assert!(!captions.iter().any(|caption| caption == gone), "{gone} in {captions:?}");
+            }
+            let before = state.editing.as_ref().and_then(|draft| draft.selected_object().cloned()).expect("picked");
+            assert!(before.fill.is_some() && before.gradient.is_none(), "{before:?}");
+            // None, the eight colours, any colour, and last the ramp.
+            let keys = row_keys(&mut state, &theme, "FILL");
+            assert_eq!(keys.len(), 11, "{keys:?}");
+            click_point(&ctx, &mut time, &mut state, &theme, keys[10].center());
+            assert_eq!(state.inspector.panel, Some(Panel::BehindGradient));
+            let words = words_drawn(&mut state, &theme);
+            for wanted in ["GRADIENT", "KIND", "ANGLE", "TO"] {
+                assert!(words.iter().any(|said| said == wanted), "{wanted} in {words:?}");
+            }
+            // Opening it moves no row of the tab.
+            let placed = |state: &mut HomeState, caption: &str| {
+                words_placed(state, &theme).into_iter().find(|(said, ..)| said == caption).expect("drawn")
+            };
+            for caption in ["SHAPE", "FILL"] {
+                let closed = placed(&mut editing_shape(InspectorTab::Own, false), caption);
+                assert_eq!(placed(&mut state, caption), closed);
+            }
+            click_in(&ctx, &mut time, &mut state, &theme, "Color");
+            click_in(&ctx, &mut time, &mut state, &theme, "Linear Gradient");
+            let after = state.editing.as_ref().and_then(|draft| draft.selected_object().cloned()).expect("picked");
+            assert_eq!(after.gradient.map(|gradient| gradient.kind), Some(sp_model::GradientKind::Linear));
+            assert_eq!(after.fill, before.fill);
+        });
+    }
+
+    /// Types `typed` into the number field at `at` in the inspector drawn for `state` in `ctx`,
+    /// as a click on it, the keys and Return do.
+    fn type_into(
+        ctx: &egui::Context,
+        time: &mut f64,
+        state: &mut HomeState,
+        theme: &Theme,
+        at: egui::Pos2,
+        typed: &str,
+    ) {
+        click_point(ctx, time, state, theme, at);
+        frame_with((ctx, time), state, theme, vec![egui::Event::Text(typed.to_owned())], "");
+        frame_with((ctx, time), state, theme, vec![crate::studio::tests::key(egui::Key::Enter)], "");
+        frame_with((ctx, time), state, theme, vec![], "");
+    }
+
+    /// A shadow's angle and a gradient's take the same range, 0° to 359° (360° is 0° again);
+    /// an angle saved outside it by an earlier version is kept as it is until it is changed.
+    #[test]
+    fn a_shadows_angle_and_a_gradients_take_the_same_range() {
+        let theme = Theme::builtin();
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let shadow = |state: &HomeState| {
+                state.editing.as_ref().and_then(|draft| draft.selected_object()).and_then(|object| object.shadow)
+            };
+            // The Box tab's shadow, its panel open, as an earlier version could save it: 360°.
+            let mut state = editing_text(InspectorTab::Box, false, false);
+            if let Some(object) = state.editing.as_mut().and_then(|draft| draft.selected_object_mut()) {
+                object.shadow = Some(sp_model::Shadow { angle: 360.0, ..BOX_SHADOW });
+            }
+            let mut state = with_panel(state, Panel::BoxShadow);
+            let words = words_placed(&mut state, &theme);
+            assert!(words.iter().any(|(said, ..)| said == "360"), "{words:?}");
+            assert_eq!(shadow(&state).map(|look| look.angle), Some(360.0), "drawing changes nothing");
+            // Typed, 360 is the most it takes, as a gradient's angle.
+            let (_, x, y) = words.iter().find(|(said, ..)| said == "ANGLE").cloned().expect("the shadow's Angle");
+            let field = keys_drawn(&mut state, &theme)
+                .into_iter()
+                .filter(|key| key.min.y > y as f32 && (key.min.x - x as f32).abs() < 4.0)
+                .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
+                .expect("the Angle field");
+            let (ctx, mut time) = (crate::studio::tests::styled(), 0.0);
+            type_into(&ctx, &mut time, &mut state, &theme, field.center(), "360");
+            assert_eq!(shadow(&state).map(|look| look.angle), Some(ANGLE_MOST));
+            let mut shape = with_panel(editing_shape(InspectorTab::Own, false), Panel::BehindGradient);
+            if let Some(object) = shape.editing.as_mut().and_then(|draft| draft.selected_object_mut()) {
+                object.gradient =
+                    Some(sp_model::Gradient { kind: sp_model::GradientKind::Linear, ..Default::default() });
+            }
+            let field = row_keys(&mut shape, &theme, "ANGLE")[0];
+            let (ctx, mut time) = (crate::studio::tests::styled(), 0.0);
+            type_into(&ctx, &mut time, &mut shape, &theme, field.center(), "360");
+            let gradient = shape.editing.as_ref().and_then(|draft| draft.selected_object()).and_then(|o| o.gradient);
+            assert_eq!(gradient.map(|gradient| gradient.angle), Some(ANGLE_MOST));
+        });
+    }
+
+    /// The colour of the words the inspector's colour row is about, as it shows them: the picked
+    /// words' (their first character's), or the whole box's.
+    fn text_colour(state: &HomeState, theme: &Theme) -> Rgba {
+        let draft = state.editing.as_ref().expect("editing");
+        let object = draft.selected_object().expect("a box picked");
+        let ObjectKind::Text { text, style, spans } = &object.kind else { panic!("text") };
+        let base =
+            theme.template_for(&draft.slide).and_then(|t| t.text_style(object.role.as_ref(), &TextStyle::default()));
+        let box_look = style.over(&base.expect("a theme look"));
+        let (from, to) = match draft.selected_words() {
+            Some((_, from, to)) => (from, to),
+            None => (0, text.chars().count()),
+        };
+        let (look, mix) = sp_model::look_of_range(spans, from, to, &box_look);
+        assert!(!mix.fill, "every one of the words has that colour");
+        look.fill
+    }
+
+    #[test]
+    fn choosing_white_black_or_any_swatch_sets_exactly_that_text_colour() {
+        let theme = Theme::builtin();
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            for template_colour in [None, Some(Rgba { r: 200, g: 30, b: 30, a: 255 })] {
+                for (with_spans, select) in [(false, false), (true, false), (false, true), (true, true)] {
+                    let mut theme = theme.clone();
+                    if let Some(colour) = template_colour {
+                        for template in &mut theme.templates {
+                            for style in &mut template.boxes {
+                                style.fill = colour;
+                            }
+                        }
+                    }
+                    let (ctx, mut time) = (crate::studio::tests::styled(), 0.0);
+                    let mut state = editing_text(InspectorTab::Own, with_spans, select);
+                    // Several swatches in a row, white and black among them, and white again.
+                    for place in [0, 3, 0, 1, 4, 0, 5, 1, 0] {
+                        let keys = row_keys(&mut state, &theme, "COLOUR");
+                        click_point(&ctx, &mut time, &mut state, &theme, keys[place].center());
+                        let [r, g, b] = ROW_SWATCHES[place];
+                        let drawn = text_colour(&state, &theme);
+                        let what =
+                            format!("swatch {place}, template {template_colour:?}, spans {with_spans}, words {select}");
+                        assert_eq!([drawn.r, drawn.g, drawn.b], [r, g, b], "{what}");
+                    }
+                }
+            }
+        });
+    }
+
     /// The captions of the rows the inspector draws for `state`, top to bottom.
     fn captions_drawn(state: &mut HomeState, theme: &Theme) -> Vec<String> {
         let caption = |words: &str| words.chars().any(char::is_alphabetic) && words == words.to_uppercase();
@@ -4480,6 +6439,62 @@ mod tests {
         });
     }
 
+    /// The owner, 8 December: "all settings should be consistent across all slide or theme or
+    /// prop and so on". A shape's Outline, on its own tab, does what the Box tab's does: on at 4
+    /// points, the same dots and panel, the same eight colours, and a colour chosen with no line
+    /// draws one 4 points wide. Its row names it, so its switch says On or Off, not Outline again.
+    #[test]
+    fn a_shapes_outline_does_what_the_box_tabs_does_and_is_said_once() {
+        let theme = Theme::builtin();
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let stroke = |state: &HomeState| {
+                state.editing.as_ref().and_then(|draft| draft.selected_object()).and_then(|object| object.stroke)
+            };
+            for (what, mut state) in [
+                ("shape", editing_shape(InspectorTab::Own, false)),
+                ("box", editing_text(InspectorTab::Box, false, false)),
+            ] {
+                let (ctx, mut time) = (crate::studio::tests::styled(), 0.0);
+                assert_eq!(stroke(&state), None, "{what}");
+                // On the shape's tab the row's caption names it, and the switch says Off or On:
+                // Outline is said once there. Its dots are where they were either way.
+                let caption = if what == "shape" { "OUTLINE" } else { "EFFECTS" };
+                let keys = row_keys(&mut state, &theme, caption);
+                let said = |state: &mut HomeState, word: &str| {
+                    words_drawn(state, &theme).iter().filter(|said| said.as_str() == word).count()
+                };
+                if what == "shape" {
+                    assert_eq!((said(&mut state, "Outline"), said(&mut state, "Off")), (0, 1));
+                }
+                click_point(&ctx, &mut time, &mut state, &theme, keys[0].center());
+                assert_eq!(stroke(&state), Some(sp_model::StrokeLook { width: 4.0, color: Rgba::WHITE }), "{what}");
+                if what == "shape" {
+                    assert_eq!((said(&mut state, "Outline"), said(&mut state, "On")), (0, 1));
+                }
+                let dots = row_keys(&mut state, &theme, caption)[1];
+                assert!((dots.min.x - keys[1].min.x).abs() < 0.01, "{what}: the dots moved, {dots:?} from {keys:?}");
+                click_point(&ctx, &mut time, &mut state, &theme, keys[0].center());
+                assert_eq!(stroke(&state), None, "{what}: Outline again takes the line away");
+                // The dots beside it open the one panel: Width, and Colour with the eight
+                // colours and any colour.
+                let dots = row_keys(&mut state, &theme, caption)[1];
+                click_point(&ctx, &mut time, &mut state, &theme, dots.center());
+                assert_eq!(state.inspector.panel, Some(Panel::BoxOutline), "{what}");
+                let words = words_drawn(&mut state, &theme);
+                for wanted in ["WIDTH", "COLOUR"] {
+                    assert!(words.iter().any(|said| said == wanted), "{what}: {wanted} in {words:?}");
+                }
+                let colours = row_keys(&mut state, &theme, "COLOUR");
+                assert_eq!(colours.len(), 9, "{what}: {colours:?}");
+                // A colour chosen while there is no line draws one, 4 points wide.
+                click_point(&ctx, &mut time, &mut state, &theme, colours[3].center());
+                let [r, g, b] = ROW_SWATCHES[3];
+                let drawn = sp_model::StrokeLook { width: 4.0, color: Rgba { r, g, b, a: 255 } };
+                assert_eq!(stroke(&state), Some(drawn), "{what}");
+            }
+        });
+    }
+
     #[test]
     fn a_fill_saved_with_any_kind_of_box_is_kept_and_has_a_row_on_its_own_tab() {
         let theme = Theme::builtin();
@@ -4490,11 +6505,12 @@ mod tests {
             angle: 30.0,
         };
         crate::i18n::with_language(crate::i18n::Language::English, || {
+            // Each with the ramp to its gradient at the end of the row.
             for (what, state, rows) in [
                 ("text", editing_text(InspectorTab::Own, false, false), vec!["BEHIND"]),
-                ("shape", editing_shape(InspectorTab::Own, false), vec!["FILL", "GRADIENT", "TO"]),
-                ("picture", editing_picture("cross.png", None), vec!["BEHIND", "GRADIENT", "TO"]),
-                ("video", editing_picture("clip.mp4", None), vec!["BEHIND", "GRADIENT", "TO"]),
+                ("shape", editing_shape(InspectorTab::Own, false), vec!["FILL"]),
+                ("picture", editing_picture("cross.png", None), vec!["BEHIND"]),
+                ("video", editing_picture("clip.mp4", None), vec!["BEHIND"]),
             ] {
                 // As a file written by an earlier version has it: the fill and its gradient on
                 // the object, read back from the song's own form.
@@ -4515,7 +6531,14 @@ mod tests {
                     if tab == InspectorTab::Own {
                         for row in &rows {
                             assert!(captions.iter().any(|caption| caption == row), "{what}: {row} in {captions:?}");
+                            // None, the eight colours, any colour, and the ramp.
+                            assert_eq!(row_keys(&mut state, &theme, row).len(), 11, "{what}");
                         }
+                        // Its gradient's panel open: still nothing is changed by drawing.
+                        let mut open = with_panel(std::mem::take(&mut state), Panel::BehindGradient);
+                        let words = words_drawn(&mut open, &theme);
+                        assert!(words.iter().any(|said| said == "Linear Gradient"), "{what}: {words:?}");
+                        state = open;
                     }
                     let after = state.editing.as_ref().and_then(|draft| draft.selected_object().cloned());
                     assert_eq!(after.as_ref(), Some(&before), "{what} {tab:?}: drawing changes nothing");
@@ -4582,6 +6605,217 @@ mod tests {
         }
     }
 
+    /// Pair each painted value box with the text painted into it, using the galley's layout
+    /// bounds so a letter's ascenders and descenders do not affect the measurement.
+    fn assert_value_layout(ctx: &egui::Context, width: f32, state: &mut HomeState, theme: &Theme, case: &str) -> usize {
+        fn flatten<'a>(shape: &'a egui::Shape, into: &mut Vec<&'a egui::Shape>) {
+            if let egui::Shape::Vec(shapes) = shape {
+                for shape in shapes {
+                    flatten(shape, into);
+                }
+            } else {
+                into.push(shape);
+            }
+        }
+
+        let frame = || RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 1200.0))),
+            ..RawInput::default()
+        };
+        let mut controls = Vec::new();
+        let mut draw = |ui: &mut egui::Ui| {
+            crate::studio::edit_column(ui, state, |ui, state| {
+                inspector(ui, state, theme, &[]);
+            });
+            controls.clear();
+            ui.ctx().viewport(|viewport| {
+                for (_, widgets) in viewport.this_pass.widgets.layers() {
+                    controls.extend(widgets.iter().filter(|w| w.sense.senses_click()).map(|w| w.rect));
+                }
+            });
+        };
+        // A floating panel sizes itself before it paints.
+        ctx.run_ui(frame(), &mut draw).drop_without_applying_deltas();
+        let output = ctx.run_ui(frame(), draw);
+        // Name fields outside the object tabs use FIELD. The tab track shares WELL, so match
+        // the painted frame to an individual control's rectangle as well as checking the fill.
+        let value_box = |shape: &egui::Shape| match shape {
+            egui::Shape::Rect(shape)
+                if [WELL, CONTROL, FIELD].contains(&shape.fill)
+                    && shape.rect.height() >= KEY - 0.5
+                    && controls.contains(&shape.rect) =>
+            {
+                Some(shape.rect)
+            }
+            _ => None,
+        };
+        let mut shapes = Vec::new();
+        for clipped in &output.shapes {
+            flatten(&clipped.shape, &mut shapes);
+        }
+        let mut count = 0;
+        for (index, shape) in shapes.iter().enumerate() {
+            let Some(well) = value_box(shape) else { continue };
+            let values = shapes[index + 1..].iter().take_while(|shape| value_box(shape).is_none());
+            let mut left = f32::INFINITY;
+            // A shape's small picture before its name (the Shape row): an outline with no fill.
+            let mut picture: Option<Rect> = None;
+            for shape in values {
+                let outline = match shape {
+                    egui::Shape::Path(path) => path.closed && path.fill == Color32::TRANSPARENT,
+                    egui::Shape::Rect(rect) => rect.fill == Color32::TRANSPARENT && rect.stroke.width > 0.0,
+                    egui::Shape::Ellipse(ellipse) => ellipse.fill == Color32::TRANSPARENT,
+                    _ => false,
+                };
+                let bounds = shape.visual_bounding_rect();
+                if outline && well.contains_rect(bounds) && bounds.width() <= crate::icons::SHAPE_PICTURE.x + 2.0 {
+                    picture = Some(picture.map_or(bounds, |have| have.union(bounds)));
+                }
+                let egui::Shape::Text(text) = shape else { continue };
+                let bounds = text.galley.rect.translate(text.pos.to_vec2());
+                if well.contains(bounds.center()) {
+                    let offset = bounds.center().y - well.center().y;
+                    assert!(offset.abs() <= 0.5, "{case}: {:?} is {offset} points off centre", text.galley.text());
+                    left = left.min(bounds.left());
+                }
+            }
+            let inset = left - well.left();
+            // A value that starts with a picture has the picture at the inset, in its cell, and
+            // its words just after it.
+            if let Some(picture) = picture.filter(|picture| picture.left() < left) {
+                let cell = Rect::from_min_size(
+                    pos2(well.left() + VALUE_INSET, well.center().y - crate::icons::SHAPE_PICTURE.y / 2.0),
+                    crate::icons::SHAPE_PICTURE,
+                );
+                assert!(cell.expand(0.75).contains_rect(picture), "{case}: the picture {picture:?} in {cell:?}");
+                let after = left - cell.right();
+                assert!((0.0..=8.0).contains(&after), "{case}: the words are {after} after their picture");
+                count += 1;
+                continue;
+            }
+            assert!((inset - VALUE_INSET).abs() <= 0.5, "{case}: inset {inset} in {well:?}");
+            count += 1;
+        }
+        output.drop_without_applying_deltas();
+        count
+    }
+
+    #[test]
+    fn every_inspector_value_is_centred_and_inset_equally_in_every_language() {
+        let theme = Theme::builtin();
+        for language in LANGUAGES {
+            crate::i18n::with_language(language, || {
+                let ctx = crate::studio::tests::styled();
+                ctx.all_styles_mut(|style| {
+                    // Keep the fills recognisable in the draw list when a value is greyed or its
+                    // panel has just opened. The geometry is identical.
+                    style.visuals.disabled_alpha = 1.0;
+                    style.animation_time = 0.0;
+                });
+                for width in [1100.0, 1800.0] {
+                    let check = |case: &str, mut state: HomeState, minimum: usize| {
+                        let case = format!("{language:?}, {width} points, {case}");
+                        let count = assert_value_layout(&ctx, width, &mut state, &theme, &case);
+                        assert!(count >= minimum, "{case}: found {count} value boxes, expected at least {minimum}");
+                    };
+                    let text = || editing_text(InspectorTab::Own, false, false);
+                    let boxed = || editing_text(InspectorTab::Box, false, false);
+                    check("Text", text(), 8);
+                    check("Selected words", editing_text(InspectorTab::Own, true, true), 8);
+                    check("Box", boxed(), 6);
+                    check("Animation", with_builds(false), 2);
+                    for (panel, extra) in [
+                        (Panel::TextGradient, 2),
+                        (Panel::TextOutline, 1),
+                        (Panel::TextShadow, 4),
+                        (Panel::Spacing, 6),
+                        (Panel::Lines, 4),
+                        (Panel::BehindGradient, 2),
+                    ] {
+                        check(&format!("{panel:?}"), with_panel(text(), panel), 8 + extra);
+                    }
+                    for (panel, extra) in [(Panel::BoxOutline, 1), (Panel::BoxShadow, 4)] {
+                        check(&format!("{panel:?}"), with_panel(boxed(), panel), 6 + extra);
+                    }
+                    check("Build in", with_panel(with_builds(true), Panel::BuildIn), 6);
+                    check("Build out", with_panel(with_builds(true), Panel::BuildOut), 4);
+
+                    let mut linked = text();
+                    let timer = crate::timers::Timer::new("Countdown".to_owned());
+                    linked.editing.as_mut().unwrap().selected_object_mut().unwrap().link =
+                        Some(sp_model::TextLink::Timer {
+                            id: Some(timer.id),
+                            format: TimerFormat::HoursMinutesSeconds,
+                        });
+                    linked.timers.push(timer);
+                    check("Linked timer", linked, 9);
+
+                    // Its menu; its Fill's gradient and its Outline are in their panels.
+                    check("Shape", editing_shape(InspectorTab::Own, false), 1);
+                    for (panel, extra) in [(Panel::BehindGradient, 2), (Panel::BoxOutline, 1)] {
+                        let case = format!("Shape {panel:?}");
+                        check(&case, with_panel(editing_shape(InspectorTab::Own, false), panel), 1 + extra);
+                    }
+                    let mut rounded = editing_shape(InspectorTab::Own, false);
+                    rounded.editing.as_mut().unwrap().add_shape(sp_model::Shape::RoundedRect);
+                    check("Rounded rectangle", rounded, 2);
+                    check("Picture", editing_picture("picture.png", None), 2);
+                    check("Video", editing_picture("clip.mp4", None), 2);
+                    let fit = sp_model::ImageFit::Fit;
+                    for (case, kind, minimum) in [
+                        ("Web Page", ObjectKind::Web { url: "https://example.org".to_owned() }, 1),
+                        (
+                            "NDI Source",
+                            ObjectKind::Ndi {
+                                source: String::new(),
+                                scaling: fit,
+                                quality: sp_model::NdiQuality::Full,
+                                sound: false,
+                            },
+                            4,
+                        ),
+                        ("AirPlay", ObjectKind::Mirror { scaling: fit }, 1),
+                        ("Screen", ObjectKind::Screen { screen: None, corner: 0.0, label: "Main".to_owned() }, 3),
+                    ] {
+                        let mut state = editing_shape(InspectorTab::Own, false);
+                        state.editing.as_mut().unwrap().selected_object_mut().unwrap().kind = kind;
+                        state.ndi_available = true;
+                        check(case, state, minimum);
+                    }
+
+                    let mut slide = text();
+                    slide.editing.as_mut().unwrap().select_only(None);
+                    slide.song_templates.push((sp_model::Uuid::new_v4(), "Two languages".to_owned()));
+                    check("Slide", slide, 3);
+
+                    let mut template = text();
+                    template.theme_edit = Some(crate::home::ThemeEdit::of(0, theme.clone()));
+                    let mut draft = EditDraft::of_template(&theme.templates[0], 0);
+                    template.editing = Some(draft.clone());
+                    check("Theme slide", template, 1);
+
+                    let main = draft.slide.objects.iter().find(|object| object.role == Some(sp_model::Role::primary()));
+                    draft.select_only(Some(main.unwrap().id));
+                    let mut template = text();
+                    template.theme_edit = Some(crate::home::ThemeEdit::of(0, theme.clone()));
+                    template.editing = Some(draft);
+                    check("Holds", template, 8);
+
+                    for (item, minimum) in [(None, 1), (Some("timer"), 8), (Some("notes"), 8), (Some("now"), 9)] {
+                        let mut stage = text();
+                        stage.stage_layouts = vec![crate::stage::new_layout("Stage".to_owned())];
+                        let mut draft = crate::stage_editor::draft(&stage, 0).unwrap();
+                        if let Some(item) = item {
+                            draft.add(crate::stage_editor::item_object(item));
+                        }
+                        stage.editing = Some(draft);
+                        check(&format!("Stage {item:?}"), stage, minimum);
+                    }
+                }
+            });
+        }
+    }
+
     #[test]
     fn an_ndi_source_box_without_ndi_has_the_key_that_opens_the_install_window() {
         crate::i18n::with_language(crate::i18n::Language::English, || {
@@ -4615,6 +6849,430 @@ mod tests {
             });
             assert!(clicked, "the key is drawn");
             assert_eq!(download.shown_in(), Some(crate::ndi_download::Place::Home));
+        });
+    }
+
+    #[test]
+    fn the_shows_menu_is_as_tall_as_its_lines_and_no_taller_than_the_window_has_room() {
+        // Its own words and the nine simple links; then a separator, the timers' heading, the
+        // first one running, and each timer.
+        assert_eq!(shows_menu_lines(0), 13);
+        assert_eq!(shows_menu_lines(3), 16);
+        // A row of the menu: a control's height and the room under it, as the app's style has them.
+        let app_style = crate::studio::tests::styled().global_style();
+        let row = app_style.spacing.interact_size.y + app_style.spacing.item_spacing.y;
+        assert_eq!(row, 32.0, "the app's row");
+        // Sixteen lines in a window with the room: all in view, nothing to scroll.
+        assert_eq!(shows_menu_height(shows_menu_lines(3), row, 600.0), 16.0 * row);
+        // More lines than the window has room for: as tall as the room, and the list scrolls.
+        assert_eq!(shows_menu_height(shows_menu_lines(20), row, 600.0), 600.0);
+        // A window with hardly any room still shows four lines.
+        assert_eq!(shows_menu_height(shows_menu_lines(3), row, 10.0), SHOWS_LEAST);
+        assert_eq!(SHOWS_LEAST, 4.0 * row);
+    }
+
+    /// Where `words` is drawn in the inspector's open menu, in the frame after the last.
+    fn placed_in_menu(
+        ctx: &egui::Context,
+        time: &mut f64,
+        state: &mut HomeState,
+        theme: &Theme,
+        words: &str,
+    ) -> egui::Pos2 {
+        frame_with((ctx, time), state, theme, vec![], words).unwrap_or_else(|| panic!("{words} is in the open menu"))
+    }
+
+    #[test]
+    fn the_shows_menu_lists_every_timer_under_its_heading_without_scrolling() {
+        let theme = Theme::builtin();
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let (ctx, mut time) = (crate::studio::tests::styled(), 0.0);
+            let mut state = editing_text(InspectorTab::Own, false, false);
+            for name in ["Offering", "Sermon"] {
+                state.timers.push(crate::timers::Timer::new(name.into()));
+            }
+            let offering_id = state.timers[0].id;
+            click_in(&ctx, &mut time, &mut state, &theme, "Its own words");
+            // Nothing is scrolled: the last simple link, then the heading, then each timer are
+            // in view, each under the last.
+            let copyright = placed_in_menu(&ctx, &mut time, &mut state, &theme, "Copyright");
+            let heading = placed_in_menu(&ctx, &mut time, &mut state, &theme, "TIMERS");
+            let first = placed_in_menu(&ctx, &mut time, &mut state, &theme, "Timer: The first one running");
+            let offering = placed_in_menu(&ctx, &mut time, &mut state, &theme, "Timer: Offering");
+            let sermon = placed_in_menu(&ctx, &mut time, &mut state, &theme, "Timer: Sermon");
+            assert!(
+                copyright.y < heading.y && heading.y < first.y && first.y < offering.y && offering.y < sermon.y,
+                "{copyright:?} {heading:?} {first:?} {offering:?} {sermon:?}"
+            );
+            // The toolkit's own room for a new menu is put back.
+            assert_eq!(ctx.global_style().spacing.default_area_size, egui::Style::default().spacing.default_area_size);
+            // A timer chosen there links the box to it: the last line too, which is in view whole.
+            click_point(&ctx, &mut time, &mut state, &theme, sermon);
+            let link = state.editing.as_ref().and_then(|draft| draft.selected_object()).and_then(|object| object.link);
+            assert!(matches!(link, Some(sp_model::TextLink::Timer { id: Some(id), .. }) if id != offering_id));
+            click_in(&ctx, &mut time, &mut state, &theme, "Timer: Sermon");
+            let offering = placed_in_menu(&ctx, &mut time, &mut state, &theme, "Timer: Offering");
+            click_point(&ctx, &mut time, &mut state, &theme, offering);
+            let link = state.editing.as_ref().and_then(|draft| draft.selected_object()).and_then(|object| object.link);
+            assert_eq!(
+                link,
+                Some(sp_model::TextLink::Timer { id: Some(offering_id), format: sp_model::TimerFormat::Automatic })
+            );
+            // And the first one running, keeping the box's format.
+            if let Some(sp_model::TextLink::Timer { format, .. }) = state
+                .editing
+                .as_mut()
+                .and_then(|draft| draft.selected_object_mut())
+                .and_then(|object| object.link.as_mut())
+            {
+                *format = sp_model::TimerFormat::SecondsOnly;
+            }
+            click_in(&ctx, &mut time, &mut state, &theme, "Timer: Offering");
+            let first = placed_in_menu(&ctx, &mut time, &mut state, &theme, "Timer: The first one running");
+            click_point(&ctx, &mut time, &mut state, &theme, first);
+            let link = state.editing.as_ref().and_then(|draft| draft.selected_object()).and_then(|object| object.link);
+            assert_eq!(link, Some(sp_model::TextLink::Timer { id: None, format: sp_model::TimerFormat::SecondsOnly }));
+            // With no timers, the menu still offers the first one running, under the heading, as a
+            // stage's Timer item always has.
+            let (ctx, mut time) = (crate::studio::tests::styled(), 0.0);
+            let mut state = editing_text(InspectorTab::Own, false, false);
+            click_in(&ctx, &mut time, &mut state, &theme, "Its own words");
+            let copyright = placed_in_menu(&ctx, &mut time, &mut state, &theme, "Copyright");
+            let heading = placed_in_menu(&ctx, &mut time, &mut state, &theme, "TIMERS");
+            let first = placed_in_menu(&ctx, &mut time, &mut state, &theme, "Timer: The first one running");
+            assert!(copyright.y < heading.y && heading.y < first.y, "{copyright:?} {heading:?} {first:?}");
+            // The last line, in view whole: a click on it chooses it.
+            click_point(&ctx, &mut time, &mut state, &theme, first);
+            let link = state.editing.as_ref().and_then(|draft| draft.selected_object()).and_then(|object| object.link);
+            assert_eq!(link, Some(sp_model::TextLink::FIRST_TIMER));
+        });
+    }
+
+    /// Auto-start's row says its name and when the timer starts in full, in every language: the
+    /// caption isn't cut short, and neither are the words beside the switch.
+    #[test]
+    fn auto_start_names_itself_and_says_when_in_full_in_every_language() {
+        let theme = Theme::builtin();
+        for language in LANGUAGES {
+            crate::i18n::with_language(language, || {
+                let (ctx, mut time) = (crate::studio::tests::styled(), 0.0);
+                let mut state = editing_text(InspectorTab::Own, false, false);
+                let timer = crate::timers::Timer::new("Countdown".to_owned());
+                let id = timer.id;
+                state.timers.push(timer);
+                let object = state.editing.as_mut().unwrap().selected_object_mut().unwrap();
+                object.link =
+                    Some(sp_model::TextLink::Timer { id: Some(id), format: sp_model::TimerFormat::Automatic });
+                for _ in 0..2 {
+                    time += 0.1;
+                    words_at(&ctx, &mut state, &theme, time, Vec::new());
+                }
+                time += 0.1;
+                let drawn = words_at(&ctx, &mut state, &theme, time, Vec::new());
+                for words in [
+                    t("inspector.timer_start", "Auto-start").to_uppercase(),
+                    t("inspector.timer_start.when", "When the slide is shown").to_owned(),
+                ] {
+                    let said = drawn
+                        .iter()
+                        .find(|have| have.words == words)
+                        .unwrap_or_else(|| panic!("{language:?}: {words:?} isn't drawn"));
+                    assert!(!said.elided, "{language:?}: {words:?} was cut");
+                }
+            });
+        }
+    }
+
+    /// In a column too short for Auto-start's own row and the keys after it (the smallest
+    /// window), the switch is at the end of the Format row, named, so the tab is no taller for
+    /// it and those keys stay in sight; a format too long for the list beside it is named by its
+    /// pattern. Nothing is cut short in any language, and a click there switches it as well.
+    #[test]
+    fn in_a_short_window_auto_start_is_at_the_end_of_the_format_row() {
+        let theme = Theme::builtin();
+        for language in LANGUAGES {
+            crate::i18n::with_language(language, || {
+                let (ctx, mut time) = (crate::studio::tests::styled(), 0.0);
+                let mut state = editing_text(InspectorTab::Own, false, false);
+                let timer = crate::timers::Timer::new("Countdown".to_owned());
+                let id = timer.id;
+                state.timers.push(timer);
+                let format = sp_model::TimerFormat::MinutesSeconds;
+                let object = state.editing.as_mut().unwrap().selected_object_mut().unwrap();
+                object.link = Some(sp_model::TextLink::Timer { id: Some(id), format });
+                let mut draw = |state: &mut HomeState, high: f32, events: Vec<egui::Event>| {
+                    time += 0.1;
+                    words_at_high(&ctx, state, &theme, (time, high), events)
+                };
+                let (name, when) = (
+                    t("inspector.timer_start", "Auto-start"),
+                    t("inspector.timer_start.when", "When the slide is shown"),
+                );
+                let caption = t("inspector.row.timer_format", "Format").to_uppercase();
+                let copy = t("inspector.text.copy_style", "Copy style");
+                // Where words were drawn, whether in sight (inside their clipped area) and cut short.
+                let find = |drawn: &[Drawn], words: &str| {
+                    let have = drawn.iter().find(|have| have.words == words)?;
+                    Some((have.at, have.clip.shrink(6.0).contains(have.at), have.elided))
+                };
+                // From a tall column down to one that no longer shows the Format row: it has
+                // its own row while the keys after it are in sight with it, then goes to the
+                // Format row, and never back.
+                let (mut short, mut own_rows, mut keys_under) = (None, 0, 0.0);
+                for high in (300..=900).rev().step_by(6).map(|high| high as f32) {
+                    draw(&mut state, high, Vec::new());
+                    let drawn = draw(&mut state, high, Vec::new());
+                    let Some((format_row, true, _)) = find(&drawn, &caption) else { break };
+                    let (keys, keys_in_sight, _) = find(&drawn, copy).expect("Copy style");
+                    match find(&drawn, when) {
+                        Some((at, ..)) => {
+                            assert!(short.is_none(), "{language:?}: its own row again at {high}");
+                            assert!(at.y > format_row.y + KEY, "{language:?}: under the Format row");
+                            assert!(keys_in_sight, "{language:?}: its own row at {high} hides Copy style");
+                            own_rows += 1;
+                            keys_under = keys.y - format_row.y;
+                        }
+                        None if short.is_none() => short = Some((high, keys_in_sight)),
+                        None => {}
+                    }
+                }
+                assert!(own_rows > 0, "{language:?}: its own row in a tall column");
+                let (high, keys_in_sight) = short.unwrap_or_else(|| panic!("{language:?}: never on the Format row"));
+                assert!(keys_in_sight, "{language:?}: Copy style is still in sight at {high}");
+                draw(&mut state, high, Vec::new());
+                let drawn = draw(&mut state, high, Vec::new());
+                let (format_row, ..) = find(&drawn, &caption).expect("the Format row");
+                let (said, _, cut) = find(&drawn, name).unwrap_or_else(|| panic!("{language:?}: {name:?} isn't drawn"));
+                assert!((said.y - format_row.y).abs() < 6.0, "{language:?}: on the Format row");
+                assert!(!cut, "{language:?}: {name:?} was cut");
+                let pattern = timer_format_pattern(format).unwrap();
+                let listed = timer_format_options().iter().find(|(have, _)| *have == format).unwrap().1;
+                let (shown, _, cut) = find(&drawn, listed).or_else(|| find(&drawn, pattern)).expect("the format");
+                assert!(!cut && shown.x < said.x, "{language:?}: the format, whole, before it");
+                let (keys, ..) = find(&drawn, copy).expect("Copy style");
+                let row = KEY + TEXT_ROWS_APART;
+                assert!((keys_under - (keys.y - format_row.y) - row).abs() < 0.5, "{language:?}: no taller for it");
+                // Nor is the column of captions wider for a caption that isn't drawn: the rows'
+                // controls start where they do for a box of a prop, which has no Auto-start.
+                let shows = tf("inspector.link.timer", "Timer: {name}", &[("name", "Countdown")]);
+                let (with, ..) = find(&drawn, &shows).expect("the Shows row's value");
+                let song = state.editing.as_ref().unwrap().at.presentation;
+                state.editing.as_mut().unwrap().at.presentation = crate::props::PROP_SLOT;
+                draw(&mut state, high, Vec::new());
+                let (without, ..) = find(&draw(&mut state, high, Vec::new()), &shows).expect("the Shows row's value");
+                state.editing.as_mut().unwrap().at.presentation = song;
+                draw(&mut state, high, Vec::new());
+                assert!((with.x - without.x).abs() < 0.5, "{language:?}: the captions' column is no wider");
+                // Scrolled, in a column shorter still (so there is something to scroll), it
+                // stays in the Format row: the row never comes and goes with the scrolling.
+                let lower = high - 80.0;
+                let over = pos2(PANEL_WIDTH / 2.0, format_row.y.min(lower - 120.0));
+                let wheel = |down: f32| egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -down),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                };
+                draw(&mut state, lower, vec![egui::Event::PointerMoved(over)]);
+                let at_rest = find(&draw(&mut state, lower, Vec::new()), &caption).map(|(at, ..)| at.y);
+                for down in [30.0, 30.0, 40.0, 60.0, 0.0, 0.0] {
+                    let scrolled = draw(&mut state, lower, vec![wheel(down)]);
+                    assert!(find(&scrolled, when).is_none(), "{language:?}: its own row came with the scrolling");
+                }
+                let moved = find(&draw(&mut state, lower, Vec::new()), &caption).map(|(at, ..)| at.y);
+                assert!(moved != at_rest, "{language:?}: the column scrolled: {at_rest:?} {moved:?}");
+                for back in [-400.0, 0.0, 0.0] {
+                    draw(&mut state, lower, vec![wheel(back)]);
+                }
+                // A click on its name switches it: the slide starts the timer.
+                let press = |pressed| egui::Event::PointerButton {
+                    pos: said,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                for events in [vec![egui::Event::PointerMoved(said)], vec![press(true)], vec![press(false)], Vec::new()]
+                {
+                    draw(&mut state, high, events);
+                }
+                assert!(state.editing.as_ref().unwrap().slide.starts_timer(id), "{language:?}: switched on");
+            });
+        }
+    }
+
+    #[test]
+    fn every_timer_format_fits_the_inspector_in_every_language() {
+        let theme = Theme::builtin();
+        for language in LANGUAGES {
+            crate::i18n::with_language(language, || {
+                let (ctx, mut time) = (crate::studio::tests::styled(), 0.0);
+                let mut state = editing_text(InspectorTab::Own, false, false);
+                let timer = crate::timers::Timer::new("Countdown".to_owned());
+                let id = timer.id;
+                state.timers.push(timer);
+                let options = timer_format_options();
+                for (format, words) in options {
+                    let object = state.editing.as_mut().unwrap().selected_object_mut().unwrap();
+                    object.link = Some(sp_model::TextLink::Timer { id: Some(id), format });
+                    time += 0.1;
+                    let drawn = words_at(&ctx, &mut state, &theme, time, Vec::new());
+                    let selected = drawn.iter().find(|have| have.words == words).expect(words);
+                    assert!(!selected.elided, "{language:?}: selected format {words:?} was cut");
+                }
+
+                let selected = options.last().unwrap().1;
+                time += 0.1;
+                let drawn = words_at(&ctx, &mut state, &theme, time, Vec::new());
+                click_at(&ctx, &mut state, &theme, place(&drawn, selected), &mut time);
+                time += 0.1;
+                let drawn = words_at(&ctx, &mut state, &theme, time, Vec::new());
+                for (_, words) in options {
+                    let entries: Vec<_> = drawn.iter().filter(|have| have.words == words).collect();
+                    // The selected value is also painted on the button behind the open menu.
+                    assert!(entries.len() > usize::from(words == selected), "{language:?}: {words:?} missing");
+                    assert!(entries.iter().all(|have| !have.elided), "{language:?}: menu format {words:?} was cut");
+                }
+            });
+        }
+    }
+
+    /// A word a frame drew: where, and in what clipped area (an open menu has one of its own).
+    struct Drawn {
+        clip: Rect,
+        at: egui::Pos2,
+        words: String,
+        elided: bool,
+    }
+
+    /// The inspector drawn in a column as wide as the window's, with `events` sent at `time`:
+    /// each word it drew, in an open menu too.
+    fn words_at(
+        ctx: &egui::Context,
+        state: &mut HomeState,
+        theme: &Theme,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> Vec<Drawn> {
+        words_at_high(ctx, state, theme, (time, 900.0), events)
+    }
+
+    /// As [`words_at`], in a column `high` points high.
+    fn words_at_high(
+        ctx: &egui::Context,
+        state: &mut HomeState,
+        theme: &Theme,
+        (time, high): (f64, f32),
+        events: Vec<egui::Event>,
+    ) -> Vec<Drawn> {
+        fn walk(clip: Rect, shape: &egui::Shape, into: &mut Vec<Drawn>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let at = text.pos + text.galley.rect.center().to_vec2();
+                    into.push(Drawn { clip, at, words: text.galley.text().to_owned(), elided: text.galley.elided });
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(clip, shape, into)),
+                _ => {}
+            }
+        }
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(PANEL_WIDTH, high))),
+            time: Some(time),
+            events,
+            ..RawInput::default()
+        };
+        let output = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| inspector(ui, state, theme, &[]));
+        });
+        let mut drawn = Vec::new();
+        output.shapes.iter().for_each(|clipped| walk(clipped.clip_rect, &clipped.shape, &mut drawn));
+        output.drop_without_applying_deltas();
+        drawn
+    }
+
+    /// A click at `at`: the pointer moved there, pressed, let go, then a frame to settle.
+    fn click_at(ctx: &egui::Context, state: &mut HomeState, theme: &Theme, at: egui::Pos2, time: &mut f64) {
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [vec![egui::Event::PointerMoved(at)], vec![press(true)], vec![press(false)], Vec::new()] {
+            *time += 0.1;
+            words_at(ctx, state, theme, *time, events);
+        }
+    }
+
+    /// Where a frame drew `words` first (the key over an open menu, when both have them).
+    fn place(drawn: &[Drawn], words: &str) -> egui::Pos2 {
+        drawn.iter().find(|have| have.words == words).map(|have| have.at).expect(words)
+    }
+
+    /// The font the box picked in `state` has, as the Text tab's Font menu names it.
+    fn font_of(state: &HomeState, theme: &Theme) -> String {
+        let draft = state.editing.as_ref().expect("the Edit view");
+        let object = draft.selected_object().expect("a box picked");
+        let ObjectKind::Text { style, .. } = &object.kind else { panic!("a text box") };
+        let base = theme.text_style(object.role.as_ref(), &TextStyle::default()).expect("the theme has its look");
+        style.over(&base).font_family
+    }
+
+    #[test]
+    fn the_font_menu_lists_the_fonts_chosen_last_first_and_a_choice_goes_to_the_top() {
+        let theme = Theme::builtin();
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let mut state = editing_text(InspectorTab::Own, false, false);
+            state.fonts = Arc::new(["Arial", "Georgia", "SoftPresenter Sans", "Verdana"].map(str::to_owned).to_vec());
+            // Chosen last: Georgia, then a font that has since gone, then Arial.
+            state.recent_fonts = vec!["Georgia".to_owned(), "Gone".to_owned(), "Arial".to_owned()];
+            // The box is set in Arial, a name the menu's key has room to show whole.
+            let kind =
+                state.editing.as_mut().and_then(|draft| draft.selected_object_mut()).map(|object| &mut object.kind);
+            if let Some(ObjectKind::Text { style, .. }) = kind {
+                style.font_family = Some("Arial".to_owned());
+            }
+            assert_eq!(font_of(&state, &theme), "Arial");
+            let (ctx, mut time) = (crate::studio::tests::styled(), 0.0);
+            words_at(&ctx, &mut state, &theme, time, Vec::new());
+            time += 0.1;
+            let drawn = words_at(&ctx, &mut state, &theme, time, Vec::new());
+            // The menu's key opens the menu.
+            click_at(&ctx, &mut state, &theme, place(&drawn, "Arial"), &mut time);
+            // Open: in the menu, under its search field, the fonts chosen last at the top, the
+            // newest first and as the computer spells them; the one that has gone isn't shown;
+            // then every font, as before. (The menu is one clipped area of its own; what the
+            // inspector drew under it is in another.)
+            time += 0.1;
+            let drawn = words_at(&ctx, &mut state, &theme, time, Vec::new());
+            let search = drawn.iter().find(|have| have.words == "Search fonts").expect("the search field");
+            let in_menu = drawn.iter().find(|have| have.words == "Georgia").expect("Georgia in the menu").clip;
+            let mut listed: Vec<(f32, &str)> = drawn
+                .iter()
+                .filter(|have| have.clip == in_menu && have.at.y > search.at.y)
+                .map(|have| (have.at.y, have.words.as_str()))
+                .collect();
+            listed.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let listed: Vec<&str> = listed.iter().map(|(_, have)| *have).collect();
+            assert_eq!(listed, ["Georgia", "Arial", "Arial", "Georgia", "SoftPresenter Sans", "Verdana"]);
+            // A choice in the whole list is the box's font, and goes to the top of the fonts
+            // chosen last; the font that has gone stays kept.
+            click_at(&ctx, &mut state, &theme, place(&drawn, "Verdana"), &mut time);
+            assert_eq!(font_of(&state, &theme), "Verdana", "the box's font now");
+            assert_eq!(state.recent_fonts, ["Verdana", "Georgia", "Gone", "Arial"]);
+            // With words typed in the search field, the fonts chosen last are left out and the
+            // whole list is narrowed, as before; opening the menu keeps what was kept.
+            state.inspector.font_search = "ver".to_owned();
+            time += 0.1;
+            let drawn = words_at(&ctx, &mut state, &theme, time, Vec::new());
+            click_at(&ctx, &mut state, &theme, place(&drawn, "Verdana"), &mut time);
+            time += 0.1;
+            let drawn = words_at(&ctx, &mut state, &theme, time, Vec::new());
+            let words: Vec<&str> = drawn.iter().map(|have| have.words.as_str()).collect();
+            assert!(!words.contains(&"Georgia") && !words.contains(&"Arial"), "{words:?}");
+            let verdana = words.iter().filter(|have| **have == "Verdana").count();
+            assert_eq!(verdana, 2, "the key and the one font found: {words:?}");
+            assert_eq!(state.recent_fonts, ["Verdana", "Georgia", "Gone", "Arial"], "opening it changes nothing");
         });
     }
 }

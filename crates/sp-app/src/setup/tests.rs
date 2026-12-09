@@ -283,7 +283,7 @@ fn a_first_start_goes_through_the_five_steps_to_the_end() {
 }
 
 #[test]
-fn skip_changes_nothing_and_ready_says_what_is_missing() {
+fn skip_changes_nothing_but_the_bibles_and_ready_says_what_is_missing() {
     with_language(Language::English, || {
         let ctx = egui::Context::default();
         let env = env(System::Windows);
@@ -291,7 +291,6 @@ fn skip_changes_nothing_and_ready_says_what_is_missing() {
         for screen in &mut state.screens {
             screen.output = Output::Off;
         }
-        let rows = state.bible.rows.clone();
         assert!(press(&ctx, &mut state, &env, "Get Started"));
         for step in [Step::Languages, Step::Songs, Step::Bibles, Step::Screens] {
             assert_eq!(step_of(&state), step);
@@ -300,7 +299,11 @@ fn skip_changes_nothing_and_ready_says_what_is_missing() {
         assert_eq!(step_of(&state), Step::Ready);
         assert!(state.church_languages.is_empty() && state.free_songbooks.asks.is_empty());
         assert!(state.find_songs.asks.is_empty() && state.bible.wanted.is_empty());
-        assert_eq!(state.bible.rows, rows);
+        // Skip on Bibles, on a first start, took the recommended Bible on this computer for
+        // the languages the step started with (English): the King James alone, downloaded
+        // from nowhere (skip_on_bibles_takes_the_recommended_on_this_computer_on_a_first_start_only).
+        assert_eq!(state.bible.rows[0].bible, state.bible.shelf.position("kjv"));
+        assert_eq!(state.bible.rows.get(1).and_then(|row| row.bible), None);
         let words = draw(&ctx, &mut state, &env);
         // No screen chosen is the one thing Ready warns about, with Choose; no songs says so.
         assert!(said(&words, "No screen chosen yet: slides won\u{2019}t show anywhere until one is."), "{words:?}");
@@ -708,12 +711,205 @@ fn songs_found_are_ticked_and_come_in_with_bring_in_and_continue() {
             ..Default::default()
         });
         assert_eq!(ready::songs_line(&state).words, "3,313 songs from this computer, in 2 libraries");
-        // A download that failed turns the line amber, with Try Again.
+        // A download that failed turns the line amber; Try Again is there only for a songbook
+        // confirmed in this setup (try_again_asks_again_only_for_the_songbooks_confirmed).
         state.free_songbooks.problem = Some("Песнь Возрождения 3300 didn\u{2019}t download.".to_owned());
         assert_eq!(ready::songs_line(&state).mark, ready::Mark::Care);
         state.setup = Some(Setup::opened_at("ready"));
-        assert!(said(&draw(&ctx, &mut state, &env), "Try Again"));
+        assert!(said(&draw(&ctx, &mut state, &env), "didn\u{2019}t download."));
     });
+}
+
+/// The middle of the key `key` on the line of Ready's list that says `line`.
+fn key_on_line(words: &[(String, Rect)], line: &str, key: &str) -> egui::Pos2 {
+    let y = place(words, line).center().y;
+    words
+        .iter()
+        .filter(|(text, _)| text == key)
+        .map(|(_, at)| at.center())
+        .min_by(|a, b| (a.y - y).abs().total_cmp(&(b.y - y).abs()))
+        .unwrap_or_else(|| panic!("no {key:?} beside {line:?}: {words:?}"))
+}
+
+#[test]
+fn try_again_asks_again_only_for_the_songbooks_confirmed() {
+    use crate::free_songbooks::Ask;
+    with_language(Language::English, || {
+        let ctx = egui::Context::default();
+        let env = env(System::Windows);
+        let failed = "Christian Hymns wasn\u{2019}t installed: the connection dropped part way.";
+        // A first start whose Songs step was skipped: its recommended songbook was ticked but
+        // never confirmed. A songbook's download failed all the same (asked for elsewhere).
+        let mut state = home("retry-skipped");
+        state.setup = Some(Setup::opened_at("songs"));
+        draw(&ctx, &mut state, &env);
+        assert_eq!(state.setup.as_ref().unwrap().shared.ticked, ["christian-hymns"]);
+        assert!(press(&ctx, &mut state, &env, "Skip"));
+        state.free_songbooks.problem = Some(failed.to_owned());
+        state.setup.as_mut().unwrap().step = Step::Ready;
+        let words = draw(&ctx, &mut state, &env);
+        // Said in amber, with Change rather than Try Again: nothing the person asked for is
+        // there to ask for again.
+        assert_eq!(ready::songs_line(&state).mark, ready::Mark::Care);
+        assert!(said(&words, failed) && !said(&words, "Try Again"), "{words:?}");
+        press_at(&ctx, &mut state, &env, key_on_line(&words, failed, "Change"));
+        assert_eq!(step_of(&state), Step::Songs);
+        assert!(state.free_songbooks.asks.is_empty(), "nothing is installed unasked");
+        // Confirmed with Continue, it is asked for. When its download fails, Try Again asks
+        // for it again, and not for one ticked later and never confirmed.
+        let mut state = home("retry-confirmed");
+        state.setup = Some(Setup::opened_at("songs"));
+        draw(&ctx, &mut state, &env);
+        assert!(press(&ctx, &mut state, &env, "Continue"));
+        assert_eq!(state.free_songbooks.asks, [Ask::Install("christian-hymns")]);
+        state.free_songbooks.asks.clear();
+        state.free_songbooks.problem = Some(failed.to_owned());
+        state.setup.as_mut().unwrap().step = Step::Songs;
+        draw(&ctx, &mut state, &env);
+        assert!(press(&ctx, &mut state, &env, "Worship Songs"));
+        assert!(state.setup.as_ref().unwrap().shared.ticked.contains(&"worship-songs"));
+        assert!(press(&ctx, &mut state, &env, "Skip"));
+        state.setup.as_mut().unwrap().step = Step::Ready;
+        let words = draw(&ctx, &mut state, &env);
+        assert!(said(&words, failed), "{words:?}");
+        assert!(press(&ctx, &mut state, &env, "Try Again"));
+        assert_eq!(state.free_songbooks.asks, [Ask::Install("christian-hymns")], "only the one confirmed");
+        assert!(state.free_songbooks.problem.is_none(), "asking again takes back what went wrong");
+        // Once it is on its way again, there is nothing to try again.
+        state.free_songbooks.asks.clear();
+        state.free_songbooks.known.busy.insert("christian-hymns", None);
+        state.free_songbooks.problem = Some(failed.to_owned());
+        assert!(!said(&draw(&ctx, &mut state, &env), "Try Again"));
+    });
+}
+
+#[test]
+fn songs_from_this_computer_that_did_not_all_come_in_are_said_on_ready() {
+    use crate::find_songs::{Brought, Phase};
+    with_language(Language::English, || {
+        let ctx = egui::Context::default();
+        let env = env(System::Windows);
+        // Songs found on this computer came in, but not all: what did, then what went wrong, as
+        // the notices said it (a first start's backdrop hides them), in amber.
+        let mut state = home("import-wrong");
+        state.find_songs.phase = Phase::Done;
+        state.find_songs.brought = Some(Brought {
+            came: 3313,
+            from: vec![("Песнь Возрождения".to_owned(), 3301), ("Hymns".to_owned(), 12)],
+            failed: true,
+            ..Default::default()
+        });
+        state.find_songs.import_ended(true, None);
+        let line = ready::songs_line(&state);
+        assert_eq!(line.mark, ready::Mark::Care);
+        assert_eq!(
+            line.words,
+            "3,313 songs from this computer, in 2 libraries. Something went wrong, so it stopped before every song had come in. Report or Request\u{2026} can send us what happened."
+        );
+        // On Ready its key is Change, back to Songs: nothing is brought in or downloaded unasked.
+        state.setup = Some(Setup::opened_at("ready"));
+        let words = draw(&ctx, &mut state, &env);
+        let start = "3,313 songs from this computer, in 2 libraries. Something went wrong";
+        assert!(said(&words, start) && !said(&words, "Try Again"), "{words:?}");
+        press_at(&ctx, &mut state, &env, key_on_line(&words, start, "Change"));
+        assert_eq!(step_of(&state), Step::Songs);
+        assert!(state.find_songs.asks.is_empty() && state.free_songbooks.asks.is_empty());
+        // A songbook confirmed on Songs and not here yet changes nothing of that: no songbook
+        // failed, so the line still has Change, not Try Again.
+        draw(&ctx, &mut state, &env);
+        assert!(press(&ctx, &mut state, &env, "Continue"));
+        assert_eq!(state.free_songbooks.asks, [crate::free_songbooks::Ask::Install("christian-hymns")]);
+        state.free_songbooks.asks.clear();
+        assert!(state.free_songbooks.problem.is_none());
+        state.setup.as_mut().unwrap().step = Step::Ready;
+        let words = draw(&ctx, &mut state, &env);
+        assert!(said(&words, start) && !said(&words, "Try Again"), "{words:?}");
+        // Bringing them in couldn't start: why, alone.
+        let mut state = home("import-refused");
+        state.find_songs.phase = Phase::Found;
+        state.find_songs.add(source("Hymns", 12));
+        state.find_songs.import_refused("Songs are being brought in already.");
+        assert_eq!(ready::songs_line(&state).words, "Songs are being brought in already.");
+        // And a songbook that didn't download as well: both, the songs from this computer first.
+        state.free_songbooks.problem = Some("Christian Hymns wasn\u{2019}t installed: no connection.".to_owned());
+        let line = ready::songs_line(&state);
+        assert_eq!(
+            (line.words.as_str(), line.mark),
+            (
+                "Songs are being brought in already. Christian Hymns wasn\u{2019}t installed: no connection.",
+                ready::Mark::Care
+            )
+        );
+    });
+}
+
+/// Draws the setup once more, after `draw` has given it its sizes, and gives each text drawn with
+/// whether its lines were cut short and where it was drawn, and every filled rectangle (the cards).
+fn cut_short(ctx: &egui::Context, state: &mut HomeState, env: &Env) -> (Vec<(String, bool, Rect)>, Vec<Rect>) {
+    draw(ctx, state, env);
+    let show = Show::new(Vec::new());
+    let input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 700.0))),
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(input, |ui| {
+        let mut commands = Vec::new();
+        setup_ui_in(ui.ctx(), &show, state, &mut commands, env);
+    });
+    output.textures_delta.clear();
+    let mut found = Vec::new();
+    let mut cards = Vec::new();
+    for clipped in &output.shapes {
+        match &clipped.shape {
+            egui::Shape::Text(text) => {
+                let at = text.galley.rect.translate(text.pos.to_vec2());
+                found.push((text.galley.text().to_owned(), text.galley.elided, at));
+            }
+            egui::Shape::Rect(rect) if rect.fill.a() > 0 => cards.push(rect.rect),
+            _ => {}
+        }
+    }
+    (found, cards)
+}
+
+#[test]
+fn an_import_that_stopped_part_way_is_said_whole_on_ready_in_every_language() {
+    use crate::find_songs::{Brought, Phase};
+    for language in EVERY_LANGUAGE {
+        with_language(language, || {
+            for system in SYSTEMS {
+                for again in [false, true] {
+                    let what = format!("{language:?} {system:?} again={again}");
+                    let ctx = egui::Context::default();
+                    let mut state = home("import-whole");
+                    state.setup_done = again;
+                    state.find_songs.phase = Phase::Done;
+                    state.find_songs.brought = Some(Brought {
+                        came: 4372,
+                        from: (0..6).map(|n| (format!("Library {n}"), 700)).collect(),
+                        failed: true,
+                        ..Default::default()
+                    });
+                    state.find_songs.import_ended(true, None);
+                    state.setup = Some(Setup::opened_at("ready"));
+                    let line = ready::songs_line(&state).words;
+                    assert!(line.ends_with(crate::find_songs::import_failed_words()), "{what}: {line}");
+                    let (drawn, cards) = cut_short(&ctx, &mut state, &env(system));
+                    let shown = drawn.iter().find(|(text, _, _)| *text == line);
+                    let Some((_, cut, at)) = shown else { panic!("{what}: Ready doesn't show {line:?}: {drawn:?}") };
+                    assert!(!cut, "{what}: Ready cuts {line:?} short");
+                    // Its own card is the smallest one round its words' middle, and holds them
+                    // whole, however many lines the system's fonts make of them.
+                    let card = cards
+                        .iter()
+                        .filter(|card| card.contains(at.center()))
+                        .min_by(|a, b| a.area().total_cmp(&b.area()))
+                        .unwrap_or_else(|| panic!("{what}: no card round {line:?}"));
+                    assert!(card.expand(0.5).contains_rect(*at), "{what}: {line:?} at {at:?} passes its card {card:?}");
+                }
+            }
+        });
+    }
 }
 
 /// The states Ready is checked in: how reports stand, a download that failed, songs brought
@@ -744,6 +940,56 @@ fn ready_cases() -> Vec<ReadyCase> {
         ("SoftProjector\u{2019}s keys and the end mark", Some(standing(false)), |state| {
             state.keys.set_style(crate::key_table::KeyStyle::SoftProjector);
             state.end_mark = true;
+        }),
+        // The longest Songs lines: songs from this computer that didn't all come in, and a
+        // songbook that didn't download as well.
+        ("an import went wrong", Some(standing(true)), |state| {
+            state.find_songs.phase = crate::find_songs::Phase::Done;
+            state.find_songs.brought = Some(crate::find_songs::Brought {
+                came: 4372,
+                from: (0..6).map(|n| (format!("Library {n}"), 700)).collect(),
+                failed: true,
+                ..Default::default()
+            });
+            let problems: Vec<String> =
+                (1..=5).map(|n| format!("Песнь Возрождения {n}.sps: its latest changes may be missing")).collect();
+            state.find_songs.import_ended(true, crate::find_songs::problems_words(&problems).as_deref());
+        }),
+        ("an import and a songbook went wrong", Some(standing(false)), |state| {
+            state.find_songs.import_refused("Couldn\u{2019}t start looking: the system refused a thread.");
+            state.free_songbooks.problem = Some(
+                "Песнь Возрождения 3300 couldn\u{2019}t be downloaded: the connection dropped part way. Try again later."
+                    .to_owned(),
+            );
+        }),
+        // The tips (on a first start) naming a click with SoftProjector's Esc, and a double-click
+        // with the Standard keys' Esc.
+        ("One Click with SoftProjector\u{2019}s keys", Some(standing(false)), |state| {
+            state.keys.set_style(crate::key_table::KeyStyle::SoftProjector);
+            state.choose_slide_click(crate::key_table::SlideClick::One);
+        }),
+        ("a double-click with the Standard keys", Some(standing(true)), |state| {
+            state.choose_slide_click(crate::key_table::SlideClick::Double);
+        }),
+        // Bibles skipped on a first start, the two longest names on this computer said as the
+        // recommended ones.
+        ("the recommended Bibles", Some(standing(true)), |state| {
+            let mut names: Vec<(usize, usize)> = state
+                .bible
+                .shelf
+                .bibles
+                .iter()
+                .enumerate()
+                .map(|(at, bible)| (bible.name.chars().count(), at))
+                .collect();
+            names.sort();
+            let longest: Vec<usize> = names.iter().rev().take(2).map(|(_, at)| *at).collect();
+            state.bible.rows[0].bible = longest.first().copied();
+            state.bible.rows[1].bible = longest.get(1).copied();
+            let mut setup = Setup::opened_at("ready");
+            setup.skipped.push(Step::Bibles);
+            setup.bibles.recommended = Some(vec!["ru".to_owned(), "uk".to_owned()]);
+            state.setup = Some(setup);
         }),
         ("a Bible failed to download", Some(standing(true)), |state| {
             let offered = crate::bible::OFFERED.iter().find(|bible| state.bible.shelf.position(bible.id).is_none());
@@ -819,7 +1065,9 @@ fn every_step_fits_a_window_of_1100_by_700_with_nothing_to_scroll() {
                         state.setup_done = again;
                         state.church_languages = vec!["ru".to_owned(), "uk".to_owned()];
                         prepare(&mut state);
-                        state.setup = Some(Setup::opened_at("ready"));
+                        if state.setup.is_none() {
+                            state.setup = Some(Setup::opened_at("ready"));
+                        }
                         let env = Env { reports, ..env(system) };
                         let words = draw(&ctx, &mut state, &env);
                         check_fit(&ctx, &words, &format!("{language:?} {system:?} again={again} Ready, {case}"));
@@ -1166,6 +1414,54 @@ fn coming_from_softprojector_changes_the_keys_only_at_the_end_and_only_when_answ
 }
 
 #[test]
+fn the_tips_name_the_click_that_will_show_a_slide() {
+    use crate::key_table::{KeyStyle, SlideClick};
+    with_language(Language::English, || {
+        let env = env(System::Windows);
+        // Every key layout, Show a slide with as it was left in Settings (following the layout,
+        // or chosen), and every answer to "Coming from SoftProjector?", on a first start: the
+        // tips say the click the window will have once the setup is finished, and Esc as the
+        // layout will have it.
+        for style in [KeyStyle::SoftPresenter, KeyStyle::SoftProjector] {
+            for chosen in [None, Some(SlideClick::One), Some(SlideClick::Double)] {
+                for answer in [None, Some(true), Some(false)] {
+                    let what = format!("{style:?}, {chosen:?} chosen, answered {answer:?}");
+                    let ctx = egui::Context::default();
+                    let mut state = home("tips");
+                    state.keys.set_style(style);
+                    state.slide_click_chosen = chosen;
+                    state.setup = Some(Setup::opened_at("ready"));
+                    draw(&ctx, &mut state, &env);
+                    state.setup.as_mut().unwrap().from_softprojector = answer;
+                    let words = draw(&ctx, &mut state, &env);
+                    let tips = words
+                        .iter()
+                        .map(|(text, _)| text.as_str())
+                        .find(|text| text.contains("a slide to put it on screen"))
+                        .unwrap_or_else(|| panic!("{what}: no tips: {words:?}"))
+                        .to_owned();
+                    assert!(press(&ctx, &mut state, &env, "Start Using SoftPresenter"), "{what}");
+                    let click = if state.slide_click() == SlideClick::One { "Click" } else { "Double-click" };
+                    let esc = if state.keys.style == KeyStyle::SoftProjector { "hide the words" } else { "clear" };
+                    let wanted = format!("{click} a slide to put it on screen, Space for the next, Esc to {esc}.");
+                    assert!(tips.starts_with(&wanted), "{what}: the tips say {tips:?}, not {wanted:?}");
+                }
+            }
+        }
+        // The two that say one and not the other: SoftProjector's keys with One Click chosen,
+        // and the Standard keys with a double-click chosen, each left as it was.
+        assert!(
+            ready::tips_words(SlideClick::One, true)
+                .starts_with("Click a slide to put it on screen, Space for the next, Esc to hide the words.")
+        );
+        assert!(
+            ready::tips_words(SlideClick::Double, false)
+                .starts_with("Double-click a slide to put it on screen, Space for the next, Esc to clear.")
+        );
+    });
+}
+
+#[test]
 fn opened_again_and_continued_through_it_still_changes_nothing() {
     with_language(Language::English, || {
         let ctx = egui::Context::default();
@@ -1209,6 +1505,122 @@ fn opened_again_and_continued_through_it_still_changes_nothing() {
         let choice = &state.setup.as_ref().unwrap().bibles;
         assert_eq!((choice.top.as_deref(), choice.below.as_deref()), (Some("kjv"), None));
         crate::songbooks::set_church_languages(&[]);
+    });
+}
+
+/// The Bible page's two rows, as the short names of their Bibles.
+fn rows_of(state: &HomeState) -> (Option<String>, Option<String>) {
+    let id = |row: usize| {
+        state.bible.rows.get(row).and_then(|row| row.bible).map(|at| state.bible.shelf.bibles[at].id.clone())
+    };
+    (id(0), id(1))
+}
+
+fn bible_name(state: &HomeState, id: &str) -> String {
+    let at = state.bible.shelf.position(id).expect("the Bible is on the shelf");
+    state.bible.shelf.bibles[at].name.clone()
+}
+
+#[test]
+fn skip_on_bibles_takes_the_recommended_on_this_computer_on_a_first_start_only() {
+    with_language(Language::English, || {
+        let ctx = egui::Context::default();
+        let env = env(System::Mac);
+        let some = |id: &str| Some(id.to_owned());
+        // Skips the Bibles step of a setup opened there for a church showing `languages`, and
+        // gives what Ready's Bibles line says.
+        let skip = |state: &mut HomeState, languages: &[&str]| {
+            state.church_languages = languages.iter().map(|code| (*code).to_owned()).collect();
+            state.setup = Some(Setup::opened_at("bibles"));
+            draw(&ctx, state, &env);
+            assert!(press(&ctx, state, &env, "Skip"));
+            assert_eq!(step_of(state), Step::Screens);
+            assert!(state.bible.wanted.is_empty(), "nothing is downloaded");
+            state.setup.as_mut().unwrap().step = Step::Ready;
+            let words = draw(&ctx, state, &env);
+            let line = ready::bibles_ready_line(state).words;
+            let shown = words.iter().find(|(text, _)| text.starts_with(&line)).map(|(text, _)| text.clone());
+            shown.unwrap_or_else(|| panic!("Ready doesn't say {line:?}: {words:?}"))
+        };
+        // A first start, an English church: the King James alone, the recommended one.
+        let mut state = home("skip-bibles-en");
+        let said_now = skip(&mut state, &["en"]);
+        assert_eq!(rows_of(&state), (some("kjv"), None));
+        assert_eq!(said_now, format!("{} (the recommended)", bible_name(&state, "kjv")));
+        // Back to Languages, a second chosen and passed: the Bible page still has the King James
+        // alone, which is no longer what those languages recommend, so Ready doesn't say so.
+        assert!(press(&ctx, &mut state, &env, "Languages"));
+        assert!(press(&ctx, &mut state, &env, "Русский"));
+        assert!(press(&ctx, &mut state, &env, "Continue"));
+        state.setup.as_mut().unwrap().step = Step::Ready;
+        let words = draw(&ctx, &mut state, &env);
+        assert!(said(&words, &bible_name(&state, "kjv")) && !said(&words, "(the recommended)"), "{words:?}");
+        // English on top, Russian below: the King James on top, the Synodal below.
+        let mut state = home("skip-bibles-en-ru");
+        let said_now = skip(&mut state, &["en", "ru"]);
+        assert_eq!(rows_of(&state), (some("kjv"), some("syn")));
+        let both = format!("{} on top, {} below", bible_name(&state, "kjv"), bible_name(&state, "syn"));
+        assert_eq!(said_now, format!("{both} (the recommended)"));
+        // Ukrainian on top, English below: the Ukrainian Bible is a download, so the King James
+        // is the one, alone.
+        let mut state = home("skip-bibles-uk-en");
+        assert!(bibles::recommended(&bibles::every(&state.bible.shelf, false), "uk").is_none());
+        skip(&mut state, &["uk", "en"]);
+        assert_eq!(rows_of(&state), (some("kjv"), None));
+        // Ukrainian alone: no Bible of it on this computer, so nothing changes or is said.
+        let mut state = home("skip-bibles-uk");
+        let rows = state.bible.rows.clone();
+        let said_now = skip(&mut state, &["uk"]);
+        assert_eq!(state.bible.rows, rows);
+        assert!(!said_now.contains("recommended"), "{said_now}");
+        // Passed with a choice of its own first, a Skip after it changes nothing.
+        let mut state = home("skip-bibles-passed");
+        state.setup = Some(Setup::opened_at("bibles"));
+        draw(&ctx, &mut state, &env);
+        state.setup.as_mut().unwrap().bibles.only("web");
+        assert!(press(&ctx, &mut state, &env, "Continue"));
+        assert_eq!(rows_of(&state), (some("web"), None));
+        assert!(press(&ctx, &mut state, &env, "Back"));
+        assert!(press(&ctx, &mut state, &env, "Skip"));
+        assert_eq!(rows_of(&state), (some("web"), None));
+        state.setup.as_mut().unwrap().step = Step::Ready;
+        assert!(!said(&draw(&ctx, &mut state, &env), "(the recommended)"));
+        // A first start on a computer set up before there was a setup: its Bible page is the
+        // church's own (here the World English on top and the Synodal below, or the Synodal
+        // alone), and Skip leaves it, whatever the languages recommend.
+        let mut state = home("skip-bibles-set-up-before");
+        assert!(bibles::as_a_new_install_leaves_it(&state.bible), "a new install's Bible page");
+        state.bible.rows[0].bible = state.bible.shelf.position("web");
+        state.bible.rows[1].bible = state.bible.shelf.position("syn");
+        assert!(!bibles::as_a_new_install_leaves_it(&state.bible));
+        let rows = state.bible.rows.clone();
+        let said_now = skip(&mut state, &["en"]);
+        assert_eq!(state.bible.rows, rows, "the church's own Bible page is kept");
+        assert!(!said_now.contains("recommended"), "{said_now}");
+        let mut state = home("skip-bibles-one-before");
+        state.bible.rows[1].bible = None;
+        assert!(!bibles::as_a_new_install_leaves_it(&state.bible), "one translation, chosen");
+        let rows = state.bible.rows.clone();
+        skip(&mut state, &["en"]);
+        assert_eq!(state.bible.rows, rows);
+        // Even a Bible page saved as a new install shows it (the Synodal and the King James) is
+        // the church's own: a Russian church on an English computer keeps both.
+        let mut state = home("skip-bibles-saved-before");
+        state.bible.set_up_before = true;
+        assert!(!bibles::as_a_new_install_leaves_it(&state.bible));
+        let rows = state.bible.rows.clone();
+        let said_now = skip(&mut state, &["en"]);
+        assert_eq!(state.bible.rows, rows);
+        assert!(!said_now.contains("recommended"), "{said_now}");
+        // Opened again, Skip changes nothing, whatever the languages recommend.
+        let mut state = home("skip-bibles-again");
+        state.setup_done = true;
+        state.bible.rows[0].bible = state.bible.shelf.position("bsb");
+        state.bible.rows[1].bible = state.bible.shelf.position("web");
+        let rows = state.bible.rows.clone();
+        let said_now = skip(&mut state, &["en"]);
+        assert_eq!(state.bible.rows, rows);
+        assert!(!said_now.contains("recommended"), "{said_now}");
     });
 }
 
@@ -1269,6 +1681,112 @@ fn a_bible_that_fails_to_download_leaves_the_bible_page_as_it_was_and_says_so() 
         assert!(state.bible.wanted_failed.is_empty());
         assert_eq!(state.bible.rows[0].bible, state.bible.shelf.position("kjv"));
         assert_eq!(state.bible.rows[1].bible, None, "one on this computer leaves one translation at once");
+    });
+}
+
+#[test]
+fn the_bibles_preview_is_read_off_the_window_and_drawn_when_it_comes() {
+    with_language(Language::English, || {
+        let ctx = egui::Context::default();
+        let env = env(System::Mac);
+        let mut state = home("bible-preview");
+        // The setup is drawn first on the step before, so the card is in place (a window's first
+        // drawing of it only works out its size).
+        state.setup = Some(Setup::opened_at("songs"));
+        draw(&ctx, &mut state, &env);
+        let kjv = state.bible.shelf.position("kjv").expect("the King James is built in");
+        let read = |state: &HomeState| state.bible.shelf.reader(kjv).is_some_and(|reader| reader.loaded.is_some());
+        assert!(!read(&state), "nothing has read it yet");
+        // One drawing of the Bibles step: an English church's one translation, the King James,
+        // is chosen, and its John 3:16 is asked for on a thread of its own. The window hasn't
+        // read the Bible, the picture waits, empty, with its caption, and the window asks to be
+        // drawn again shortly, to take the verse (no thread can wake it).
+        state.setup.as_mut().expect("the setup is open").step = Step::Bibles;
+        let show = Show::new(Vec::new());
+        let frame = |state: &mut HomeState| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 700.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let mut commands = Vec::new();
+                setup_ui_in(ui.ctx(), &show, state, &mut commands, &env);
+            });
+            output.textures_delta.clear();
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    texts.push((text.galley.text().to_owned(), text.visual_bounding_rect()));
+                }
+            }
+            texts
+        };
+        // Whether the Bibles step asked to be drawn again in the drawing before the last (egui
+        // keeps the callers of the drawing before).
+        let asked = |ctx: &egui::Context| {
+            ctx.repaint_causes().iter().any(|cause| cause.file.replace('\\', "/").ends_with("setup/bibles.rs"))
+        };
+        let once = frame(&mut state);
+        let top = state.setup.as_ref().and_then(|setup| setup.bibles.top.clone());
+        assert_eq!(top.as_deref(), Some("kjv"), "the King James is chosen");
+        assert!(!read(&state), "the window's thread didn't read the Bible");
+        frame(&mut state);
+        assert!(asked(&ctx), "the window is drawn again shortly while the Bible is read");
+        assert!(!once.iter().any(|(text, _)| text == "John 3:16"), "the verse waits: {once:?}");
+        assert!(said(&once, "John 3:16, as passages will show.") && !said(&once, "once downloaded"), "{once:?}");
+        let waiting = place(&once, "John 3:16, as passages will show.");
+        // It comes: drawn, in the same place, and kept on the shelf for the Bible page.
+        let began = std::time::Instant::now();
+        let words = loop {
+            let words = draw(&ctx, &mut state, &env);
+            if words.iter().any(|(text, _)| text == "John 3:16") {
+                break words;
+            }
+            assert!(began.elapsed() < std::time::Duration::from_secs(30), "John 3:16 never came: {words:?}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(read(&state), "the Bible read is kept on the shelf");
+        assert_eq!(place(&words, "John 3:16, as passages will show."), waiting, "nothing moved when it came");
+        // Come, the step asks for no more drawings.
+        frame(&mut state);
+        frame(&mut state);
+        assert!(!asked(&ctx), "nothing is waited for any more");
+        // Kept: no thread is asked for it again.
+        assert!(state.setup.as_ref().is_some_and(|setup| setup.bibles.reading.is_empty()));
+    });
+}
+
+#[test]
+fn a_bible_whose_reading_went_wrong_is_waited_for_no_longer() {
+    with_language(Language::English, || {
+        // The thread reading a Bible for the picture panics: its hold marks the reading done,
+        // with nothing read.
+        let reading = bibles::Reading::default();
+        let done = bibles::ReadingDone(reading.clone());
+        let ended = std::thread::spawn(move || {
+            let _done = done;
+            panic!("a Bible that couldn't be read (a test)");
+        })
+        .join();
+        assert!(ended.is_err(), "the thread panicked");
+        assert!(matches!(reading.0.get(), Some((None, None))), "{reading:?}");
+        // The step takes that as a Bible it can't show (named, as one still to come is), and
+        // stops asking to be drawn again.
+        let ctx = egui::Context::default();
+        let env = env(System::Mac);
+        let mut state = home("bible-read-panics");
+        state.setup = Some(Setup::opened_at("songs"));
+        draw(&ctx, &mut state, &env);
+        let setup = state.setup.as_mut().expect("the setup is open");
+        assert_eq!(setup.bibles.top.as_deref(), Some("kjv"));
+        setup.bibles.reading.insert("kjv".to_owned(), reading);
+        setup.step = Step::Bibles;
+        let words = draw(&ctx, &mut state, &env);
+        assert!(!words.iter().any(|(text, _)| text == "John 3:16"), "{words:?}");
+        assert!(said(&words, "John 3:16 shows here once it is downloaded"), "{words:?}");
+        let asked = ctx.repaint_causes().iter().any(|cause| cause.file.replace('\\', "/").ends_with("setup/bibles.rs"));
+        assert!(!asked, "nothing is waited for");
+        assert!(state.setup.as_ref().is_some_and(|setup| setup.bibles.reading.is_empty()));
     });
 }
 

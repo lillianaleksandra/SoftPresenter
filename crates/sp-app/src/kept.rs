@@ -94,6 +94,48 @@ impl<K, V: PartialEq + std::fmt::Debug> Kept<K, V> {
 pub struct SongList {
     pub total: usize,
     pub shown: Vec<usize>,
+    /// How many of `total` are songs ([`is_song`]): with some that are and some that aren't,
+    /// the left column offers to list one kind.
+    pub songs: usize,
+}
+
+/// Which of a library's presentations the left column lists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ListKind {
+    /// Every presentation.
+    #[default]
+    All,
+    /// Those that are songs ([`is_song`]).
+    Songs,
+    /// Those that aren't: pictures, pages of a PDF, a presentation file's slides, slides with
+    /// no words to sing yet.
+    Other,
+}
+
+impl ListKind {
+    pub const ALL: [ListKind; 3] = [ListKind::All, ListKind::Songs, ListKind::Other];
+
+    /// Whether a presentation that is a song (`song`), or isn't, is listed.
+    pub fn lists(self, song: bool) -> bool {
+        match self {
+            ListKind::All => true,
+            ListKind::Songs => song,
+            ListKind::Other => !song,
+        }
+    }
+}
+
+/// True for a presentation that is a song: one with words to sing on a slide (in the main
+/// language's box or the translation's, shown: [`sp_model::Slide::has_song_words`]), or with
+/// something only a song has: an author or a CCLI number, an order to sing it in, or the song
+/// catalog it came from. Pictures, a PDF's pages, a presentation file's slides (their text boxes
+/// hold no song's words), blank slides and a presentation whose boxes for words are still
+/// empty are not (the owner, 6 December 2026).
+pub fn is_song(presentation: &sp_model::Presentation) -> bool {
+    !presentation.copyright.is_empty()
+        || presentation.catalog.is_some()
+        || !presentation.arrangements.is_empty()
+        || presentation.slides().any(|(_, slide)| slide.has_song_words())
 }
 
 /// The order a library's songs are listed in.
@@ -131,7 +173,10 @@ impl SongOrder {
         let song = |at: &usize| show.presentations().get(*at);
         match self {
             SongOrder::Listed => {}
-            SongOrder::AZ => songs.sort_by_cached_key(|at| song(at).map(|song| song.title.to_lowercase())),
+            // By the alphabets' own order (Ё with Е, Ґ after Г, Ñ after N, á with a…).
+            SongOrder::AZ => {
+                songs.sort_by_cached_key(|at| song(at).map(|song| crate::catalog::alphabet_key(&song.title)));
+            }
             SongOrder::Longest => {
                 songs.sort_by_cached_key(|at| std::cmp::Reverse(song(at).map_or(0, |song| song.slide_count())));
             }
@@ -140,15 +185,13 @@ impl SongOrder {
 }
 
 /// What the song list was made from: the songs, the library shown (its songs by key, `None`
-/// for All Songs), what was typed in the filter, and the order chosen.
-pub type SongListFrom = (u64, Option<Vec<String>>, String, SongOrder);
+/// for All Songs), what was typed in the filter, the order chosen, and the kind listed.
+pub type SongListFrom = (u64, Option<Vec<String>>, String, SongOrder, ListKind);
 
 /// The lists the window keeps.
 #[derive(Default)]
 pub struct Lists {
     pub songs: SongsSeen,
-    /// The library search (Command-F): the songs found for what was typed.
-    pub search: Kept<(u64, String), Found>,
     pub song_list: Kept<SongListFrom, SongList>,
     /// The playlist in front, in the left column: for each item, the song it names (by place)
     /// and the library that song is in.
@@ -161,12 +204,6 @@ pub struct Lists {
     /// songs listed use it (Settings › Groups), by the songs' epoch.
     pub group_uses: Kept<u64, Vec<usize>>,
 }
-
-/// The songs a library search finds, best first, each by its place with the line of its words
-/// that matched (none when its title did).
-/// Songs found: each by its place among the show's presentations, the slide found (its first
-/// for a title), and the line of its words that has what was typed (none for a title).
-pub type Found = Vec<(usize, usize, Option<String>)>;
 
 /// For each item of a playlist: the song it names, by its place, and the library that song is
 /// in.

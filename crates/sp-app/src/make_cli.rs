@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use sp_model::{ClearWhat, ShowAction, TimerDo};
 
+use crate::clock::TimeForm;
 use crate::control::{Reply, find};
 
 /// Splits `words … KEYWORD more words` at the last KEYWORD.
@@ -52,35 +53,13 @@ pub fn parse_length(typed: &str) -> Result<u32, String> {
 }
 
 /// A time of day as typed: `10:30`, `22:30`, `10:30pm`, `9am`.
-pub fn parse_time_of_day(typed: &str) -> Result<(u8, u8, u8), String> {
-    let bad = || format!("{typed} isn't a time of day: say 10:30, 22:30 or 10:30pm.");
-    let lower = typed.trim().to_lowercase();
-    let (clock, after_noon) = match (lower.strip_suffix("pm"), lower.strip_suffix("am")) {
-        (Some(clock), _) => (clock.trim().to_owned(), Some(true)),
-        (_, Some(clock)) => (clock.trim().to_owned(), Some(false)),
-        _ => (lower.clone(), None),
-    };
-    let parts: Vec<u32> = clock.split(':').map(|p| p.parse::<u32>().map_err(|_| bad())).collect::<Result<_, _>>()?;
-    let (mut hour, minute, second) = match parts.as_slice() {
-        [hour] => (*hour, 0, 0),
-        [hour, minute] => (*hour, *minute, 0),
-        [hour, minute, second] => (*hour, *minute, *second),
-        _ => return Err(bad()),
-    };
-    match after_noon {
-        Some(_) if !(1..=12).contains(&hour) => return Err(bad()),
-        Some(true) if hour != 12 => hour += 12,
-        Some(false) if hour == 12 => hour = 0,
-        _ => {}
-    }
-    if hour > 23 || minute > 59 || second > 59 {
-        return Err(bad());
-    }
-    Ok((hour as u8, minute as u8, second as u8))
+fn parse_time_of_day(typed: &str, form: &TimeForm) -> Result<(u8, u8, u8), String> {
+    form.parse_time_of_day(typed, None)
+        .ok_or_else(|| format!("{typed} isn't a time of day: say 10:30, 22:30 or 10:30pm."))
 }
 
 /// A timer's kind from `countdown 5:00`, `to 10:30`, or `up [to 20:00]`.
-fn parse_kind(words: &[String]) -> Result<crate::timers::Kind, String> {
+fn parse_kind(words: &[String], form: &TimeForm) -> Result<crate::timers::Kind, String> {
     use crate::timers::Kind;
     let usage = "countdown M:SS | to HH:MM | up [to M:SS]";
     match words.first().map(|w| w.to_lowercase()).as_deref() {
@@ -89,7 +68,7 @@ fn parse_kind(words: &[String]) -> Result<crate::timers::Kind, String> {
             Ok(Kind::Countdown { seconds: parse_length(length)? })
         }
         Some("to" | "until") => {
-            let (hour, minute, second) = parse_time_of_day(&words[1..].join(""))?;
+            let (hour, minute, second) = parse_time_of_day(&words[1..].join(" "), form)?;
             Ok(Kind::CountdownTo { hour, minute, second })
         }
         Some("up" | "elapsed") => {
@@ -104,11 +83,13 @@ fn parse_kind(words: &[String]) -> Result<crate::timers::Kind, String> {
     }
 }
 
-pub(crate) fn kind_words(kind: &crate::timers::Kind) -> String {
+pub(crate) fn kind_words(kind: &crate::timers::Kind, form: &TimeForm) -> String {
     use crate::timers::Kind;
     match kind {
         Kind::Countdown { seconds } => format!("counts down from {}:{:02}", seconds / 60, seconds % 60),
-        Kind::CountdownTo { hour, minute, .. } => format!("counts down to {hour:02}:{minute:02}"),
+        Kind::CountdownTo { hour, minute, second } => {
+            format!("counts down to {}", form.time_of_day(*hour, *minute, *second))
+        }
         Kind::Elapsed { end: Some(end), .. } => format!("counts up to {}:{:02}", end / 60, end % 60),
         Kind::Elapsed { end: None, .. } => "counts up".to_owned(),
     }
@@ -182,11 +163,12 @@ impl crate::App {
         let result = match word.as_str() {
             // `timer new NAME countdown 5:00 | to 10:30 | up [to M:SS]`
             "new" => {
+                let form = self.running.as_ref().map(|r| r.home_state.clock.known()).cloned().unwrap_or_default();
                 // The name is the words before the first place the rest reads as a kind, so a
                 // timer may have "to" or "up" in its name ("Walk to Church countdown 5:00").
                 let usage = "timer new NAME countdown M:SS | to HH:MM | up [to M:SS]";
-                match (1..words.len()).find(|at| parse_kind(&words[*at..]).is_ok()) {
-                    Some(at) => self.timer_new(&words[..at].join(" "), &words[at..]),
+                match (1..words.len()).find_map(|at| parse_kind(&words[at..], &form).ok().map(|kind| (at, kind))) {
+                    Some((at, kind)) => self.timer_new(&words[..at].join(" "), kind),
                     None => {
                         // Say what was wrong with the last kind typed, if there was one.
                         let keywords = ["countdown", "down", "to", "until", "up", "elapsed"];
@@ -194,7 +176,9 @@ impl crate::App {
                             .iter()
                             .rposition(|w| keywords.contains(&w.to_lowercase().as_str()))
                             .filter(|at| *at > 0);
-                        Err(last.and_then(|at| parse_kind(&words[at..]).err()).unwrap_or_else(|| usage.to_owned()))
+                        Err(last
+                            .and_then(|at| parse_kind(&words[at..], &form).err())
+                            .unwrap_or_else(|| usage.to_owned()))
                     }
                 }
             }
@@ -231,17 +215,17 @@ impl crate::App {
         find(kind, &names(state), typed)
     }
 
-    fn timer_new(&mut self, name: &str, kind: &[String]) -> Result<Reply, String> {
-        let kind = parse_kind(kind)?;
+    fn timer_new(&mut self, name: &str, kind: crate::timers::Kind) -> Result<Reply, String> {
         let state = &mut self.running.as_mut().ok_or("The app isn't ready.")?.home_state;
         if state.timers.iter().any(|t| t.name.eq_ignore_ascii_case(name)) {
             return Err(format!("There is a timer called {name} already."));
         }
         let mut timer = crate::timers::Timer::new(name.to_owned());
         timer.kind = kind;
+        timer.reset(crate::timers::seconds_into_day());
         state.timers.push(timer);
         state.timers_changed = true;
-        Ok(Reply::done(format!("Made the timer {name}: it {}.", kind_words(&kind))))
+        Ok(Reply::done(format!("Made the timer {name}: it {}.", kind_words(&kind, state.clock.known()))))
     }
 
     fn timer_rename(&mut self, old: &str, new: &str) -> Result<Reply, String> {
@@ -253,11 +237,12 @@ impl crate::App {
 
     fn timer_set(&mut self, words: &[String]) -> Result<Reply, String> {
         let usage = "timer set NAME countdown M:SS | to HH:MM | up [to M:SS] | overrun on|off | name NEW";
+        let form = self.running.as_ref().map(|r| r.home_state.clock.known()).cloned().unwrap_or_default();
         // As for timer new: the first place the rest reads as a setting.
         let reads = |rest: &[String]| match rest.first().map(|w| w.to_lowercase()).as_deref() {
             Some("overrun") => matches!(rest.get(1).map(|w| w.to_lowercase()).as_deref(), Some("on" | "off")),
             Some("name") => rest.len() > 1,
-            _ => parse_kind(rest).is_ok(),
+            _ => parse_kind(rest, &form).is_ok(),
         };
         let at = (1..words.len()).find(|at| reads(&words[*at..])).ok_or(usage)?;
         let index = self.with_named("timer", &words[..at].join(" "), |state| {
@@ -286,10 +271,10 @@ impl crate::App {
                 format!("is now called {}", new.trim())
             }
             _ => {
-                let kind = parse_kind(rest)?;
+                let kind = parse_kind(rest, &form)?;
                 state.timers[index].kind = kind;
-                state.timers[index].run = crate::timers::Run::default();
-                kind_words(&kind)
+                state.timers[index].reset(crate::timers::seconds_into_day());
+                kind_words(&kind, state.clock.known())
             }
         };
         state.timers_changed = true;
@@ -447,7 +432,7 @@ impl crate::App {
                     return Err(format!("{} isn't a picture.", path.display()));
                 }
                 let imported = crate::images::import(path)?;
-                let object = sp_model::Object::image(imported.file, imported.name, imported.width, imported.height);
+                let object = imported.object();
                 prop.slide = sp_model::Slide::new(vec![object]);
                 "a picture".to_owned()
             }
@@ -877,7 +862,8 @@ impl crate::App {
         }
     }
 
-    /// `media-playlist new|add|remove|follow|delete …`; `None` for another word.
+    /// `media-playlist new|add|remove|items|off|on|seconds|item-seconds|follow|delete …`; `None`
+    /// for another word.
     pub(crate) fn ctl_media_playlist_make(&mut self, args: &[String]) -> Option<Result<Reply, String>> {
         let word = args.get(1)?.to_lowercase();
         let words = args.get(2..).unwrap_or_default();
@@ -906,6 +892,24 @@ impl crate::App {
                     )),
                 }
             }
+            "items" if !words.is_empty() => self.media_playlist_listed(&words.join(" ")),
+            "off" | "on" => match split_at_word(words, "in") {
+                (items, Some(list)) if !items.is_empty() => self.media_playlist_switch(items, &list, word == "off"),
+                _ => Err(format!(
+                    "media-playlist {word} ITEM… in PLAYLIST   (media bin items by name; quote names with spaces)"
+                )),
+            },
+            "seconds" => match words {
+                [name @ .., seconds] if !name.is_empty() => self.media_playlist_seconds(&name.join(" "), &[], seconds),
+                _ => Err("media-playlist seconds PLAYLIST N|usual   (how long it shows each picture)".to_owned()),
+            },
+            "item-seconds" => match words {
+                [rest @ .., seconds] => match split_at_word(rest, "in") {
+                    (items, Some(list)) if !items.is_empty() => self.media_playlist_seconds(&list, items, seconds),
+                    _ => Err("media-playlist item-seconds ITEM… in PLAYLIST N|usual".to_owned()),
+                },
+                [] => Err("media-playlist item-seconds ITEM… in PLAYLIST N|usual".to_owned()),
+            },
             "follow" => match words {
                 [name @ .., folder] if !name.is_empty() => self.media_playlist_follow(&name.join(" "), folder),
                 _ => Err("media-playlist follow PLAYLIST FOLDER|off".to_owned()),
@@ -961,6 +965,141 @@ impl crate::App {
         } else {
             format!("Took out of {list}: {}.", done.join(", "))
         }))
+    }
+
+    /// `media-playlist items NAME`: what is in it, in the order it plays, with what is switched
+    /// off and how long each picture is shown, and each video with a time of its own.
+    fn media_playlist_listed(&mut self, name: &str) -> Result<Reply, String> {
+        let at = self.with_named("media playlist", name, |state| {
+            state.media_playlists.iter().map(|p| p.name.clone()).collect()
+        })?;
+        let state = &self.running.as_ref().ok_or("The app isn't ready.")?.home_state;
+        let playlist = &state.media_playlists[at];
+        let (mut lines, mut items) = (Vec::new(), Vec::new());
+        for place in crate::media::playlist_places(&playlist.files, self.show.media()) {
+            let item = &self.show.media()[place];
+            let (video, off) = (crate::media::is_video(&item.path), playlist.is_off(&item.path));
+            // A picture's time (its own, or the playlist's); a video's own, without which it
+            // plays to its end.
+            let own = playlist.own_seconds(&item.path);
+            let seconds = if video { own } else { Some(playlist.picture_seconds(&item.path)) };
+            let time = match seconds {
+                Some(seconds) if video => format!("{seconds} s, or to its end"),
+                Some(seconds) => format!("{seconds} s"),
+                None => "to its end".to_owned(),
+            };
+            lines.push(format!("{}  {time}{}", item.name, if off { "  (off)" } else { "" }));
+            items.push(serde_json::json!({
+                "name": item.name, "id": item.id, "kind": if video { "video" } else { "picture" },
+                "off": off, "seconds": seconds, "own_seconds": own,
+            }));
+        }
+        let seconds = playlist.seconds.unwrap_or(crate::media::PICTURE_SECONDS);
+        let text = format!("{}: each picture {seconds} s\n{}", playlist.name, crate::control::numbered(&lines));
+        Ok(Reply::with(text, serde_json::json!({"playlist": playlist.name, "seconds": seconds, "items": items})))
+    }
+
+    /// `media-playlist off|on ITEM… in NAME`: switches items of it off (passed over when it
+    /// plays, and still in it) or on again.
+    fn media_playlist_switch(&mut self, items: &[String], list: &str, off: bool) -> Result<Reply, String> {
+        let at = self.with_named("media playlist", list, |state| {
+            state.media_playlists.iter().map(|p| p.name.clone()).collect()
+        })?;
+        let mut picked = Vec::new();
+        for typed in items {
+            let index = crate::control::find_media(self.show.media(), typed)?;
+            picked.push((self.show.media()[index].path.clone(), self.show.media()[index].name.clone()));
+        }
+        let state = &mut self.running.as_mut().ok_or("The app isn't ready.")?.home_state;
+        let playlist = &mut state.media_playlists[at];
+        let list = playlist.name.clone();
+        if let Some((_, name)) = picked.iter().find(|(path, _)| !playlist.has(path)) {
+            return Err(format!("{name} isn't in the media playlist {list}."));
+        }
+        let done: Vec<String> =
+            picked.into_iter().filter(|(path, _)| playlist.set_off(path, off)).map(|(_, name)| name).collect();
+        if done.is_empty() {
+            return Err(format!("Nothing changed: {} in {list} already.", if off { "off" } else { "on" }));
+        }
+        state.media_playlists_changed = true;
+        Ok(Reply::done(if off {
+            format!("Off in {list} (passed over when it plays): {}.", done.join(", "))
+        } else {
+            format!("On again in {list}: {}.", done.join(", "))
+        }))
+    }
+
+    /// `media-playlist seconds NAME N|usual` (how long the playlist shows each picture) and
+    /// `media-playlist item-seconds ITEM… in NAME N|usual` (pictures and videos with a time of
+    /// their own; `usual` gives a picture the playlist's time again and has a video play to its
+    /// end).
+    fn media_playlist_seconds(&mut self, list: &str, items: &[String], typed: &str) -> Result<Reply, String> {
+        let longest = crate::media::LONGEST_PICTURE;
+        let seconds = match typed.parse::<u32>() {
+            _ if typed.eq_ignore_ascii_case("usual") => None,
+            Ok(seconds) if (1..=longest).contains(&seconds) => Some(seconds),
+            _ => {
+                return Err(format!(
+                    "An item's time is a whole number of seconds from 1 to {longest}, or usual, not {typed}."
+                ));
+            }
+        };
+        let at = self.with_named("media playlist", list, |state| {
+            state.media_playlists.iter().map(|p| p.name.clone()).collect()
+        })?;
+        let mut picked = Vec::new();
+        for typed in items {
+            let index = crate::control::find_media(self.show.media(), typed)?;
+            let item = &self.show.media()[index];
+            picked.push((item.path.clone(), item.name.clone()));
+        }
+        let state = &mut self.running.as_mut().ok_or("The app isn't ready.")?.home_state;
+        let playlist = &mut state.media_playlists[at];
+        let list = playlist.name.clone();
+        if let Some((_, name)) = picked.iter().find(|(path, _)| !playlist.has(path)) {
+            return Err(format!("{name} isn't in the media playlist {list}."));
+        }
+        if picked.is_empty() {
+            playlist.seconds = seconds;
+            state.media_playlists_changed = true;
+            let seconds = seconds.unwrap_or(crate::media::PICTURE_SECONDS);
+            return Ok(Reply::done(format!("{list} shows each picture for {seconds} seconds.")));
+        }
+        let usual = playlist.seconds.unwrap_or(crate::media::PICTURE_SECONDS);
+        let names = |video: bool| -> Vec<String> {
+            let of_kind = picked.iter().filter(|(path, _)| crate::media::is_video(path) == video);
+            of_kind.map(|(_, name)| name.clone()).collect()
+        };
+        let (pictures, videos) = (names(false), names(true));
+        for (path, _) in &picked {
+            playlist.set_own_seconds(path, seconds);
+        }
+        state.media_playlists_changed = true;
+        // Said for each kind picked: a video's time is the most it is shown.
+        let mut said = Vec::new();
+        match seconds {
+            Some(seconds) => {
+                if !pictures.is_empty() {
+                    said.push(format!("In {list}, shown for {seconds} seconds: {}.", pictures.join(", ")));
+                }
+                if !videos.is_empty() {
+                    let names = videos.join(", ");
+                    said.push(format!(
+                        "In {list}, shown for {seconds} seconds, or to its end if that comes first: {names}."
+                    ));
+                }
+            }
+            None => {
+                if !pictures.is_empty() {
+                    let names = pictures.join(", ");
+                    said.push(format!("In {list}, shown for the playlist's {usual} seconds again: {names}."));
+                }
+                if !videos.is_empty() {
+                    said.push(format!("In {list}, played to its end again: {}.", videos.join(", ")));
+                }
+            }
+        }
+        Ok(Reply::done(said.join(" ")))
     }
 
     fn media_playlist_follow(&mut self, name: &str, folder: &str) -> Result<Reply, String> {
@@ -1054,11 +1193,17 @@ mod tests {
         assert!(parse_length("5:75").is_err());
         assert!(parse_length("0").is_err());
         assert!(parse_length("soon").is_err());
-        assert_eq!(parse_time_of_day("10:30").unwrap(), (10, 30, 0));
-        assert_eq!(parse_time_of_day("10:30pm").unwrap(), (22, 30, 0));
-        assert_eq!(parse_time_of_day("12am").unwrap(), (0, 0, 0));
-        assert_eq!(parse_time_of_day("12:15pm").unwrap(), (12, 15, 0));
-        assert!(parse_time_of_day("25:00").is_err());
-        assert!(parse_time_of_day("13pm").is_err());
+        assert_eq!(parse_time_of_day("10:30", &TimeForm::default()).unwrap(), (10, 30, 0));
+        assert_eq!(parse_time_of_day("10:30pm", &TimeForm::default()).unwrap(), (22, 30, 0));
+        assert_eq!(parse_time_of_day("12am", &TimeForm::default()).unwrap(), (0, 0, 0));
+        assert_eq!(parse_time_of_day("12:15pm", &TimeForm::default()).unwrap(), (12, 15, 0));
+        let twelve = TimeForm { twelve: true, ..TimeForm::default() };
+        let words = ["to", "11:00", "pm"].map(str::to_owned);
+        let kind = parse_kind(&words, &twelve).unwrap();
+        assert_eq!(kind, crate::timers::Kind::CountdownTo { hour: 23, minute: 0, second: 0 });
+        assert_eq!(kind_words(&kind, &twelve), "counts down to 11:00 PM");
+        assert_eq!(kind_words(&kind, &TimeForm::default()), "counts down to 23:00");
+        assert!(parse_time_of_day("25:00", &TimeForm::default()).is_err());
+        assert!(parse_time_of_day("13pm", &TimeForm::default()).is_err());
     }
 }

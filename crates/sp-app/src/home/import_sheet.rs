@@ -30,14 +30,26 @@ pub fn pictures_line() -> &'static str {
     )
 }
 
+/// A file chosen for import, with the playlist and name requested for it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportFile {
+    pub path: PathBuf,
+    pub playlist: Option<crate::PlaylistSpot>,
+    pub name: Option<String>,
+}
+
 /// A presentation file waiting to be told how to come in, and what can be done with it. What can
 /// be done is worked out where the files are looked at (so the sheet itself is only drawn), and
 /// what was kept is how this kind of file came in last time, if it ever has.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AskImport {
     pub path: PathBuf,
-    /// The other presentation files chosen with it, asked about one at a time after it.
-    pub later: Vec<PathBuf>,
+    /// The playlist it was dropped on, which its slides go into too.
+    pub playlist: Option<crate::PlaylistSpot>,
+    pub name: Option<String>,
+    /// The other presentation files chosen with it (each with the playlist it was dropped on),
+    /// asked about one at a time after it.
+    pub later: Vec<ImportFile>,
     /// The file can be read straight into slides.
     pub slides_ok: bool,
     /// An app on this computer can open the file to draw it.
@@ -51,7 +63,9 @@ pub struct AskImport {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportAnswer {
     pub path: PathBuf,
-    pub later: Vec<PathBuf>,
+    pub playlist: Option<crate::PlaylistSpot>,
+    pub name: Option<String>,
+    pub later: Vec<ImportFile>,
     pub how: Option<ImportAs>,
 }
 
@@ -139,8 +153,23 @@ impl AskImport {
 /// One card: a title and one line (or the reason it can't be used), ringed when it is the one
 /// Enter takes, marked "Last time" when it is what was kept. Says whether it was clicked.
 fn card(ui: &mut egui::Ui, at: Pos2, title: &str, line: &str, ringed: bool, last: bool, usable: bool) -> bool {
-    let size = vec2(222.0, 112.0);
-    let rect = Rect::from_min_size(at, size);
+    card_in(ui, Rect::from_min_size(at, vec2(222.0, 112.0)), title, line, ringed, last, usable, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+/// A card as [`card`] draws it, in a place and at a size of the caller's (the New window's),
+/// saying what it does (`hint`) where the sheet's controls each do.
+pub(super) fn card_in(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    title: &str,
+    line: &str,
+    ringed: bool,
+    last: bool,
+    usable: bool,
+    hint: Option<&str>,
+) -> bool {
+    let size = rect.size();
     let id = ui.scope_id().with(("import card", title));
     let response = ui.interact(rect, id, if usable { Sense::click() } else { Sense::hover() });
     let fill = if usable && response.hovered() { HOVER } else { CARD };
@@ -164,7 +193,10 @@ fn card(ui: &mut egui::Ui, at: Pos2, title: &str, line: &str, ringed: bool, last
     let words = ui.painter().layout(line.to_owned(), egui::FontId::proportional(12.0), body, size.x - 28.0);
     ui.painter().with_clip_rect(rect.shrink(1.0)).galley(rect.min + vec2(14.0, 35.0), words, body);
     if usable {
-        response.clicked()
+        match hint {
+            Some(hint) => response.hint(hint).clicked(),
+            None => response.clicked(),
+        }
     } else {
         response.greyed(line);
         false
@@ -172,7 +204,7 @@ fn card(ui: &mut egui::Ui, at: Pos2, title: &str, line: &str, ringed: bool, last
 }
 
 /// The frame every sheet here has.
-fn frame() -> Frame {
+pub(super) fn frame() -> Frame {
     Frame::new().fill(PANEL).stroke(Stroke::new(1.0, LINE)).corner_radius(14.0).inner_margin(egui::Margin {
         left: 18,
         right: 18,
@@ -182,7 +214,7 @@ fn frame() -> Frame {
 }
 
 /// The title row: the title, and a close key on the right. Says whether it was closed.
-fn title_row(ui: &mut egui::Ui, title: &str) -> bool {
+pub(super) fn title_row(ui: &mut egui::Ui, title: &str) -> bool {
     let mut closed = false;
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(title).font(crate::studio::semibold(15.0)).color(TEXT));
@@ -217,7 +249,7 @@ fn foot_row(ui: &mut egui::Ui, words: &str, key: &str) -> bool {
 }
 
 /// Takes the key if it was pressed this frame, so nothing under the sheet sees it.
-fn take(ui: &egui::Ui, key: egui::Key) -> bool {
+pub(super) fn take(ui: &egui::Ui, key: egui::Key) -> bool {
     ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, key))
 }
 
@@ -273,7 +305,8 @@ pub fn ask_import_sheet(ui: &mut egui::Ui, state: &mut HomeState) {
         if let Some(how) = how {
             state.remember_import(crate::deck::kind_of(&ask.path), how);
         }
-        state.import_answer = Some(ImportAnswer { path: ask.path, later: ask.later, how });
+        state.import_answer =
+            Some(ImportAnswer { path: ask.path, playlist: ask.playlist, name: ask.name, later: ask.later, how });
     } else if cancelled {
         // The rest of the files chosen with it are let go too.
         state.ask_import = None;
@@ -331,5 +364,7 @@ pub fn slides_sheet(ui: &mut egui::Ui, state: &mut HomeState) {
     if chosen.is_some() || cancelled {
         state.slides_sheet = false;
         state.slides_choice = chosen;
+        // An import, not the New window's: named after its files, into the library only.
+        state.new_files = None;
     }
 }

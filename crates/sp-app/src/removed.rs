@@ -37,6 +37,8 @@ pub struct RemovedItems {
     pub playlist: usize,
     pub name: String,
     pub items: Vec<(usize, Item)>,
+    pub live_item: Option<usize>,
+    pub chosen: Option<usize>,
 }
 
 /// Something deleted, as it was, with its place in its list.
@@ -276,7 +278,7 @@ impl Removed {
                     true
                 } else {
                     let gone = take_again(&mut state.messages, |have| have.id == message.id).is_some();
-                    if state.message_live.is_some_and(|(live, _)| live == message.id) {
+                    if state.message_live.as_ref().is_some_and(|(live, _)| live.id == message.id) {
                         state.message_live = None;
                     }
                     gone
@@ -399,7 +401,12 @@ fn redo_items(state: &mut HomeState, removed: &RemovedItems, back: bool) -> bool
             return false;
         }
         if removed.playlist == state.services.current {
-            state.item_picks.places = removed.items.iter().map(|(at, _)| *at).collect();
+            // Each item put back pushes those from its place down, the earliest first.
+            let places: Vec<usize> = removed.items.iter().map(|(at, _)| *at).collect();
+            state.items_moved(|place| Some(place_after_putting_back(place, &places)));
+            state.live_item = state.live_item.or(removed.live_item);
+            state.services.chosen = state.services.chosen.or(removed.chosen);
+            state.item_picks.places = places;
             state.item_picks.anchor = state.item_picks.places.first().copied();
             state.item_picks.made_in(&state.services);
         }
@@ -410,9 +417,18 @@ fn redo_items(state: &mut HomeState, removed: &RemovedItems, back: bool) -> bool
         }
         let places: Vec<usize> = removed.items.iter().map(|(at, _)| *at).collect();
         state.services.remove_items(removed.playlist, &places);
+        if removed.playlist == state.services.current {
+            state.items_moved(|place| crate::service::place_after_taking_out(place, &places));
+        }
         state.item_picks = crate::home::ItemPicks::default();
     }
     true
+}
+
+/// Where an item at `place` is once items were put back at `put` (the places they have now, in
+/// order, as [`crate::service::Services::put_back`] puts them, the earliest first).
+fn place_after_putting_back(place: usize, put: &[usize]) -> usize {
+    put.iter().fold(place, |place, at| if place >= *at { place + 1 } else { place })
 }
 
 /// The deletes Undo covers, each keeping what went for the app's history. The window's menus,
@@ -422,14 +438,26 @@ impl HomeState {
     /// deleted, so nothing is asked, and nothing is said. Nothing on the screens changes, even
     /// when the item taken out is the one on screen. Returns what went.
     pub fn take_out_items(&mut self, playlist: usize, places: &[usize]) -> Vec<(usize, Item)> {
+        let chosen = self.services.chosen;
         let items = self.services.remove_items(playlist, places);
         if items.is_empty() {
             return items;
         }
         let name = self.services.list.get(playlist).map_or_else(String::new, |list| list.name.clone());
-        self.removed.push(Removed::Items(RemovedItems { playlist, name, items: items.clone() }));
+        let was_taken = |at: &usize| playlist == self.services.current && items.iter().any(|(place, _)| place == at);
+        self.removed.push(Removed::Items(RemovedItems {
+            playlist,
+            name,
+            items: items.clone(),
+            live_item: self.live_item.filter(was_taken),
+            chosen: chosen.filter(was_taken),
+        }));
         if playlist == self.services.current {
             self.item_picks = crate::home::ItemPicks::default();
+            // What names an item by its place follows it (the other copy of a song taken out
+            // is still known as itself); what named one taken out names none.
+            let taken: Vec<usize> = items.iter().map(|(at, _)| *at).collect();
+            self.items_moved(|place| crate::service::place_after_taking_out(place, &taken));
         }
         items
     }
@@ -446,7 +474,7 @@ impl HomeState {
         true
     }
 
-    /// Deletes a song library (its songs stay in All Songs). True when it went.
+    /// Deletes a song library (its presentations stay in All Presentations). True when it went.
     pub fn delete_library(&mut self, id: sp_model::Uuid) -> bool {
         let Some(at) = self.libraries.iter().position(|library| library.id == id) else { return false };
         let library = self.libraries.remove(at);
@@ -485,7 +513,7 @@ impl HomeState {
     pub fn delete_message(&mut self, at: usize) -> Option<crate::messages::Message> {
         (at < self.messages.len()).then(|| {
             let message = self.messages.remove(at);
-            if self.message_live.is_some_and(|(live, _)| live == message.id) {
+            if self.message_live.as_ref().is_some_and(|(live, _)| live.id == message.id) {
                 self.message_live = None;
             }
             self.messages_changed = true;
@@ -517,7 +545,7 @@ impl HomeState {
         let open = self.editing.as_ref().filter(|_| editing_props).map(|draft| draft.at.slide);
         let open_id = open.and_then(|open| self.props.get(open)).map(|prop| prop.id);
         let prop = self.props.remove(at);
-        self.props_live.retain(|(live, _)| *live != prop.id);
+        self.props_live.retain(|(live, _)| live.id != prop.id);
         self.props_changed = true;
         if editing_props {
             if self.props.is_empty() {
@@ -684,8 +712,8 @@ mod tests {
     fn a_message_or_prop_deleted_comes_off_the_screens_and_stays_off_when_put_back() {
         let mut state = three_of_each();
         let now = std::time::Instant::now();
-        state.message_live = Some((state.messages[0].id, now));
-        state.props_live = vec![(state.props[0].id, now)];
+        state.message_live = Some((state.messages[0].clone(), now));
+        state.props_live = vec![(state.props[0].clone(), now)];
         state.delete_message(0);
         state.delete_prop(0);
         assert!(state.message_live.is_none() && state.props_live.is_empty());
@@ -694,5 +722,101 @@ mod tests {
         }
         assert_eq!(state.messages[0].name, "One");
         assert!(state.message_live.is_none() && state.props_live.is_empty(), "back in the list, not on screen");
+    }
+
+    /// A song in the playlist twice (Alpha, Beta, Alpha), on screen from its second copy, with a
+    /// theme version on for it: the first copy taken out, put back by Undo, taken out again by
+    /// Redo, and the items moved about, the second stays the one on screen and the one the version
+    /// is on for. The copy on screen taken out itself is on screen from no item; the other copy is
+    /// then taken for it, as for a song put on screen from the library.
+    #[test]
+    fn the_copy_of_a_song_on_screen_stays_itself_as_the_other_is_taken_out_put_back_or_moved() {
+        use crate::running::{self, Do, End, Here, Situation, Stop};
+        use crate::versions::Showing;
+        let mut state = HomeState::default();
+        for (key, title) in [("a", "Alpha"), ("b", "Beta"), ("a", "Alpha")] {
+            state.services.add(Item::song(key, title));
+        }
+        (state.services.chosen, state.live_item) = (Some(1), Some(2));
+        let alphas = |state: &HomeState| -> Vec<usize> {
+            let items = &state.services.front().items;
+            (0..items.len()).filter(|at| matches!(&items[*at], Item::Song { key, .. } if key == "a")).collect()
+        };
+        let on_screen = |state: &HomeState| state.item_on_screen(&alphas(state));
+        let version = Uuid::from_u128(4);
+        let here = Showing { song: 0, item: Some(2) };
+        state.version_switch.use_version(Some(version), false, Some(here));
+        state.version_switch.slide_on(here, None);
+        // The first copy taken out: the second is at 1 now, and still on screen in the version.
+        state.take_out_items(0, &[0]);
+        assert_eq!((on_screen(&state), state.services.chosen), (Some(1), Some(0)));
+        assert!(state.version_switch.lights(1, version));
+        // Undo puts it back where it was; Redo takes it out again.
+        let step = state.removed.pop().expect("kept for Undo");
+        assert!(step.redo(&mut state, true));
+        assert_eq!((alphas(&state), on_screen(&state)), (vec![0, 2], Some(2)));
+        assert!(state.version_switch.lights(2, version));
+        assert!(step.redo(&mut state, false));
+        assert_eq!(on_screen(&state), Some(1));
+        // Moved: Alpha (on screen) up above Beta, and back down with Move Down.
+        assert!(state.move_items_with(|services| services.move_item(1, 0)));
+        assert_eq!((on_screen(&state), state.version_switch.lights(0, version)), (Some(0), true));
+        assert!(state.move_items_with(|services| services.nudge(0, false)));
+        assert_eq!((on_screen(&state), state.version_switch.lights(1, version)), (Some(1), true));
+        // Another copy put in above it, after Beta (the open item), as Add to Playlist does: the
+        // new one is open, and the one on screen is still itself, a place further down.
+        state.services.chosen = Some(0);
+        crate::studio::add_items(&mut state, 0, vec![Item::song("a", "Alpha")]);
+        assert_eq!((alphas(&state), state.services.chosen), (vec![1, 2], Some(1)));
+        assert_eq!(on_screen(&state), Some(2));
+        assert!(state.version_switch.lights(2, version));
+        assert_eq!(state.notices.take_newest().as_deref(), Some("Added Alpha to Service again."));
+        // The copy on screen taken out: on screen from no item now, and the open one (the other
+        // copy) is taken for it.
+        state.take_out_items(0, &[2]);
+        assert_eq!((state.live_item, on_screen(&state)), (None, Some(1)));
+
+        // The second Alpha is the sixth and last item, and is both open and on screen.
+        state.services.list[0].items = vec![
+            Item::song("b", "Beta"),
+            Item::song("a", "Alpha"),
+            Item::song("c", "Gamma"),
+            Item::song("d", "Delta"),
+            Item::song("e", "Epsilon"),
+            Item::song("a", "Alpha"),
+        ];
+        (state.services.chosen, state.live_item) = (Some(5), Some(5));
+        state.take_out_items(0, &[5]);
+        assert_eq!((on_screen(&state), state.services.chosen), (Some(1), None));
+        let step = state.removed.pop().expect("kept for Undo");
+        assert!(step.redo(&mut state, true));
+        assert_eq!((state.live_item, state.services.chosen), (Some(5), Some(5)));
+        let stops = [1, 0, 2, 3, 4, 0].map(|at| Stop::Song { at, slides: true });
+        let next = |state: &HomeState| {
+            running::step(
+                &Situation {
+                    stops: &stops,
+                    titles: &[],
+                    open: state.services.chosen,
+                    here: Here::Item(on_screen(state).unwrap()),
+                    at_end: true,
+                    at_start: false,
+                    continuous: true,
+                    picked: None,
+                    showing: true,
+                },
+                true,
+            )
+        };
+        assert_eq!(next(&state), Do::Stay(End::Playlist { last: true }));
+        assert!(step.redo(&mut state, false));
+        assert_eq!((state.live_item, state.services.chosen), (None, None));
+
+        // A click on a slide in the first Alpha makes it open and live before Undo.
+        (state.live_item, state.services.chosen) = (Some(1), Some(1));
+        assert!(step.redo(&mut state, true));
+        assert_eq!(alphas(&state), [1, 5]);
+        assert_eq!((state.live_item, state.services.chosen, on_screen(&state)), (Some(1), Some(1), Some(1)));
+        assert_eq!(next(&state), Do::Start { item: 2, last: false });
     }
 }

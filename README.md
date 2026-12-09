@@ -16,7 +16,7 @@ Website: [softpresenter.com](https://softpresenter.com)
 
 - **Free.** No licence fee, no account, no subscription.
 - **Two languages on every slide.** The main language and its translation, for churches that sing in Russian or Ukrainian and English side by side.
-- **The Bible done right.** Type a reference in English, Russian or Ukrainian, and the translations line up verse by verse, even where they number verses differently.
+- **The Bible done right.** Type a reference in English, Russian, Ukrainian, German or Spanish, and the translations line up verse by verse, even where they number verses differently.
 - **Light on the computer.** Built to run well on a modest laptop; the screens never wait for the operator's window.
 - **Works with your stream.** NDI, Blackmagic DeckLink, stage screens, and a screen laid out as a lower third.
 - **Brings your songs and slides with you.** SoftProjector, text, ChordPro, Word, and PowerPoint files as editable slides or as pictures.
@@ -50,8 +50,8 @@ Website: [softpresenter.com](https://softpresenter.com)
   </tr>
 </table>
 
-**Works with:** NDI, Blackmagic DeckLink, AirPlay from an iPhone, iPad or Mac (unofficial), Canva Sync and
-VoxLive captions, each optional.
+**Works with:** NDI, Blackmagic DeckLink, AirPlay from an iPhone, iPad or Mac (unofficial), Canva Sync,
+VoxLive captions and TimelyChurch, each optional.
 
 ## Who it's for
 
@@ -71,7 +71,9 @@ under Settings › About › What's new. In short:
 
 - **Songs and slides.** Groups (Verse, Chorus, Bridge), arrangements, one-key jumps, playlists
   with headers, and a slide editor with text, shapes, pictures and video. Words can be styled
-  inside one box (a bold reference, an italic line, one word in a colour). SoftPresenter Sans,
+  inside one box (a bold reference, an italic line, one word in a colour), and you type them on
+  the slide as the screens will show them. A slide can run a macro or start a timer when it goes
+  on screen, and a timer's box shows the parts of the time you choose. SoftPresenter Sans,
   with Latin, Cyrillic and Greek, is built in, so slides look the same on every computer. A
   song's last slide can end with a mark (`*  *  *`), under each language when a translation
   shows, and part names follow the app's language.
@@ -81,20 +83,34 @@ under Settings › About › What's new. In short:
 - **Bible.** Four Bibles come with the app and seventy-seven more, in 29 languages, install from
   its Bibles window; up to four translations on one slide, and book names in English, Russian,
   Ukrainian and German.
-- **Media.** Pictures and videos behind the words or on their own, and an announcements layer
-  that loops by itself. Video the Mac plays goes to the screens without being copied. A web page,
+- **Media.** Pictures and videos behind the words or on their own, laid out in rows in the media
+  bin, and an announcements layer that loops by itself, passing over the items you turn off and
+  showing each picture for its own time. One whose file can't be reached stays in
+  the bin, marked Missing, with Locate… to find it. Video the Mac plays goes to the screens
+  without being copied. A web page,
   an NDI source or an AirPlay screen goes on a slide as a box that fills it, behind the words.
 - **Screens.** Any number of audience screens on displays, in windows, over NDI or out of a
-  DeckLink card, each with its own look and theme; stage screens with layouts you design.
+  DeckLink card, each with its own look and theme; stage screens with layouts you design, which
+  can show a song in both languages or only one.
   VoxLive captions can be left off any screen, such as the livestream.
 - **Remote Control.** Run the show from a computer or tablet on the church's network: switched
   on in Settings, the app serves a page over HTTPS behind a password
-  ([docs/remote-api.md](docs/remote-api.md)).
+  ([docs/remote-api.md](docs/remote-api.md)). A program, such as a button panel's, can pair with
+  a one-time code from `sp remote pair` and then only runs the show.
+- **TimelyChurch.** A church on TimelyChurch's Growth or Pro plan connects in Settings ›
+  Integrations › TimelyChurch with a pairing code an administrator makes there. The next four
+  weeks of setlists and service plans come in as playlists, with their songs and translations,
+  and follow the changes made in TimelyChurch; SoftPresenter tells TimelyChurch which songs were
+  shown, for its song use report.
 - **Quick Help.** The ? at the top right switches it on: then pointing at anything says what it
   does. Off, hover hints stay out of the way.
-- **Languages.** SoftPresenter itself speaks English, Spanish, Russian, Ukrainian and German.
-- **Ask for what's missing.** Settings › Integrations › Request an Integration sends what you
-  would like connected, with no account and nothing about you.
+- **Languages.** SoftPresenter itself speaks English, Spanish, Russian, Ukrainian and German,
+  and its What's new comes in each of them from 0.9.0-dev.30 on.
+  Search finds a word with or without ё or its accents, and A–Z follows each alphabet.
+- **Report a problem or ask for something.** Settings › About › Report or Request… tells the
+  project what isn't working, an idea, or an app or device to connect, with no account and
+  nothing about you. It can add the computer's details and a cleaned log, and See What's Sent
+  shows all of it first.
 
 ## A service from start to finish
 
@@ -104,14 +120,17 @@ under Settings › About › What's new. In short:
    display, where you work, is never filled; on a Mac with one display, the screen opens in a
    window. Later, the Screens window (Option-Command-1) changes them and adds more, including
    screens sent over NDI. Identify Screens shows each screen's name on it.
-2. **Bring in the songs.** New Song (Command-N) takes the words pasted in: a line in square
+2. **Bring in the songs.** New Presentation (Command-N) takes the words pasted in: a line in square
    brackets starts a group, a blank line starts a new slide, and a line with only `--`
    separates the main language from the translation. Songs you already have come in with
    File › Import Songs, or by dropping their files on the window: text (see
    [the format](#song-text-files)), ChordPro, rich text, Word, lyric-service files, and whole
    libraries from SoftProjector and other presentation software, keeping each song's groups
-   and arrangements. Settings › Song files › Find songs on this computer looks for the songbooks and
-   song files already on the computer and brings in the ones you tick.
+   and arrangements (and, from other presentation software, the pictures and videos behind its
+   words). A song written in two languages (English with Russian or Ukrainian) comes in with each
+   slide's translation on the same slide. Settings › Song files › Find songs on this computer
+   looks for the songbooks and song files already on the computer and brings in the ones you
+   tick.
 3. **Build the running order.** Make a playlist with the + beside PLAYLISTS (say "Sunday
    Morning"), drag songs into it in order (the find box keeps its search, so you can drag one
    after another), and add headers to group them. Sermon and notice
@@ -123,7 +142,7 @@ under Settings › About › What's new. In short:
    verse; nothing goes on screen until you click a verse or press Enter on the one picked. Pick
    a second translation for the next row, and add the passage to the playlist with one click.
 5. **Add pictures and videos.** Drop them on the window to put them in the media bin. For a
-   loop before the service, group them in a media playlist and choose Play This Playlist, or
+   loop before the service, group them in a media playlist and press Play in its view, or
    right-click a song, picture or video and choose Play on Announcements Layer.
 6. **Choose what the stage sees.** In the Stage tab, give each stage screen a layout: Words and
    Next, Words Only, Words and Notes, Clock and Timer, or one you design.
@@ -251,7 +270,7 @@ status` instead of `sp status`.
 | C, X, Z | jump to Chorus 1, 2, 3 |
 | B, N, M | jump to Bridge 1, 2, 3 |
 | P, T, I, E, O | Pre-chorus, Tag, Intro, Ending, Outro |
-| Cmd+N | new song |
+| Cmd+N | new presentation |
 | / or Cmd+F | find a song (title or words) or a Bible passage or verse; after a drag from the results, the keys run the slides again and / (or a click in the box) searches again |
 | Cmd+, | Settings |
 | Option+Cmd+1 | Screens |
@@ -312,9 +331,7 @@ complete enough for a large Sunday service, simple enough for a volunteer, light
 old laptop, and open to scripts and AI. First on the list: bringing playlists and media across
 from a church's existing software, and fixing a slide's words from the Service view. After that
 come the whole app in a browser (Remote Control's API is in place; its fuller page is still
-being designed) with a phone remote. Planned with
-[TimelyChurch](https://timelychurch.com): setlists planned there for a service arriving in
-SoftPresenter by themselves. Windows already runs Sunday services beside the Mac, and Linux is
+being designed) with a phone remote. Windows already runs Sunday services beside the Mac, and Linux is
 newer; a first release that isn't a pre-release, on all three, is the other big step.
 
 The full plan, about 170 features with their size and how much each matters on a Sunday, is in
@@ -390,6 +407,20 @@ one at the desk and nothing of the desktop's own session used, and says which of
 runs passed (about three minutes; the script's first lines say what it needs). The last line
 runs the copy's own unit test, which `cargo test --workspace` leaves out (the copy is not a
 workspace crate).
+
+## Support SoftPresenter
+
+SoftPresenter is free and open source, and it stays that way. It is built and tested in spare time,
+on real church services. If it serves your church, you can help keep it going through
+[GitHub Sponsors](https://github.com/sponsors/esraell), once a month or once.
+
+What sponsorship pays for:
+
+- **Code signing for Mac and Windows**, so installing it no longer shows an "unverified developer" warning.
+- **The servers** that deliver updates and receive problem reports.
+- **Test machines**: older Macs and Windows PCs, so it keeps working on the computers churches already have.
+
+Not able to give? Telling another church about it, reporting a problem or translating helps just as much.
 
 ## Contributing, security and conduct
 

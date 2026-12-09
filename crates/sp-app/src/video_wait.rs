@@ -37,8 +37,7 @@ pub fn limit() -> Duration {
     // Testing aid: SOFTPRESENTER_VIDEO_WAIT=<ms> makes the screens keep what they showed for at
     // most that many milliseconds while a new video's first picture is still to come, instead
     // of LIMIT, so a test sees what happens at the limit without waiting ten seconds.
-    std::env::var("SOFTPRESENTER_VIDEO_WAIT")
-        .ok()
+    crate::testing_aids::var("SOFTPRESENTER_VIDEO_WAIT")
         .and_then(|ms| ms.trim().parse::<u64>().ok())
         .map_or(LIMIT, Duration::from_millis)
 }
@@ -134,6 +133,51 @@ impl FirstPicture {
     }
 }
 
+/// The wait for a web page box's first picture as it goes on the screens: VoxLive's captions,
+/// whose live page (it can start a paid translation) is opened anew each time they go on (it is
+/// closed as they leave every screen). Until the page has drawn, the screens keep what they
+/// showed, so the transition goes from it to the captions themselves, rather than to an empty
+/// slide the captions then jump into; for at most the same limit as a video's first picture.
+/// `None`, no wait, for a page that has drawn already.
+pub fn web_page_going_on(has_picture: bool, now: Instant, limit: Duration) -> Option<FirstPicture> {
+    (!has_picture).then(|| FirstPicture::new(now, limit))
+}
+
+/// What the operator is told, naming the video, when its first picture hasn't come within
+/// `limit`: the screens went on without it. On a Mac it says too that macOS may be asking
+/// whether the app can open its folder: a file in a folder SoftPresenter hasn't been allowed
+/// into yet waits until that question is answered, and nothing else says why. The same words
+/// each time, so the notice can be taken back by them.
+pub fn not_started(name: &str, limit: Duration) -> String {
+    let seconds = limit.as_secs_f64().round().max(1.0) as u64;
+    let mut text = format!(
+        "{name}: {}",
+        crate::i18n::tn(
+            "notices.media.video_not_started",
+            seconds,
+            "this video hasn\u{2019}t started after {n} second, so the screens went on without it. It will \
+             show as soon as it starts.",
+            "this video hasn\u{2019}t started after {n} seconds, so the screens went on without it. It will \
+             show as soon as it starts.",
+            &[],
+        )
+    );
+    if cfg!(target_os = "macos") {
+        text.push(' ');
+        text.push_str(crate::i18n::t(
+            "notices.media.video_not_started_mac",
+            "If macOS is asking whether SoftPresenter can open this video\u{2019}s folder, choose OK.",
+        ));
+    }
+    text
+}
+
+/// Whether a web page box's wait is over before the limit: it has drawn, or it couldn't be
+/// loaded (no network, a refused address), so it never will.
+pub fn web_page_ready(has_picture: bool, failed: bool) -> bool {
+    has_picture || failed
+}
+
 /// The wait for a file lined up to follow the video on a layer (a followed folder's new file,
 /// or a file written over in it) to give its first picture. Nothing is held for it on the
 /// screens: the video playing goes on, and the file takes over at the end of a pass once its
@@ -194,6 +238,28 @@ impl LinedUp {
 mod tests {
     use super::*;
 
+    /// A video that hadn't started said so, and nothing more, while on a Mac its folder was
+    /// waiting for an answer macOS was asking for.
+    #[test]
+    fn a_video_not_started_names_it_and_on_a_mac_says_macos_may_be_asking() {
+        let one = not_started("Loop.mp4", Duration::from_millis(800));
+        assert!(
+            one.starts_with(
+                "Loop.mp4: this video hasn\u{2019}t started after 1 second, so the screens went on without it. It \
+                 will show as soon as it starts."
+            ),
+            "{one}"
+        );
+        let ten = not_started("Loop.mp4", LIMIT);
+        assert!(ten.contains("after 10 seconds"), "{ten}");
+        assert_eq!(
+            ten.contains("If macOS is asking whether SoftPresenter can open"),
+            cfg!(target_os = "macos"),
+            "{ten}"
+        );
+        assert_eq!(not_started("Loop.mp4", LIMIT), ten, "the same words each time, to be taken back by");
+    }
+
     const SECOND: Duration = Duration::from_secs(1);
 
     /// Looks at the wait every 20 ms (as the window's loop does while a video opens) from
@@ -223,6 +289,31 @@ mod tests {
         assert_eq!(after[0].1, Change::Came);
         assert!(!wait.keeps() && !wait.overdue());
         assert_eq!(wait.due(began + 5 * SECOND), None, "nothing more to look for");
+    }
+
+    /// VoxLive's captions put on screen, their live page just opened: the screens keep what they
+    /// showed until the page has drawn (then go to it: the fade goes to the captions), for at
+    /// most a video's limit; a page that has drawn already isn't waited for, and one that
+    /// couldn't be loaded ends the wait at once.
+    #[test]
+    fn a_web_page_box_going_on_waits_for_its_first_picture() {
+        let began = Instant::now();
+        let mut wait = web_page_going_on(false, began, LIMIT).expect("a page with no picture is waited for");
+        assert!(wait.keeps(), "the screens keep what they showed");
+        let at = |ms| began + Duration::from_millis(ms);
+        assert_eq!(wait.look(web_page_ready(false, false), at(800)), Change::Nothing);
+        assert!(wait.keeps());
+        assert_eq!(wait.look(web_page_ready(true, false), at(1200)), Change::Came, "its first picture");
+        assert!(!wait.keeps());
+        // One kept running, which has drawn: on at once.
+        assert!(web_page_going_on(true, began, LIMIT).is_none());
+        // One that couldn't be loaded: the screens go on without it at once.
+        let mut failed = web_page_going_on(false, began, LIMIT).expect("waited for");
+        assert_eq!(failed.look(web_page_ready(false, true), at(300)), Change::Came);
+        // One that never draws: the same limit as a video's, then on without it.
+        let mut never = web_page_going_on(false, began, limit()).expect("waited for");
+        assert_eq!(never.look(false, began + limit()), Change::GaveUp);
+        assert!(!never.keeps());
     }
 
     /// The slow first open seen on the PC (about 15 s) with the limit at ten: the screens keep
@@ -286,7 +377,7 @@ mod tests {
     #[test]
     fn the_limit_is_ten_seconds() {
         assert_eq!(LIMIT, Duration::from_secs(10));
-        if std::env::var_os("SOFTPRESENTER_VIDEO_WAIT").is_none() {
+        if !crate::testing_aids::set("SOFTPRESENTER_VIDEO_WAIT") {
             assert_eq!(limit(), LIMIT);
         }
     }

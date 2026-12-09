@@ -326,8 +326,7 @@ pub fn base() -> String {
     // Testing aid: SOFTPRESENTER_SONGBOOK_URL=<address> fetches the free songbooks from there (a
     // local test server, where plain http is allowed) instead of the site that shares them; each
     // file must still have the size and checksum this version expects.
-    std::env::var("SOFTPRESENTER_SONGBOOK_URL")
-        .ok()
+    crate::testing_aids::var("SOFTPRESENTER_SONGBOOK_URL")
         .filter(|url| !url.is_empty())
         .unwrap_or_else(|| DOWNLOADS.to_owned())
 }
@@ -855,6 +854,20 @@ pub fn setup_closed(picked: &Picked, view: &mut View) {
     }
 }
 
+/// Of the songbooks the setup's Songs step confirmed (`confirmed`), those neither installed,
+/// on their way nor asked for: what the setup's Try Again asks for again.
+pub fn setup_to_retry(confirmed: &[&'static str], view: &View) -> Vec<&'static str> {
+    confirmed.iter().copied().filter(|id| !view.known.here(id) && !view.asks.contains(&Ask::Install(id))).collect()
+}
+
+/// The setup's Try Again: the songbooks confirmed that didn't come ([`setup_to_retry`]) are
+/// asked for again, and nothing else.
+pub fn setup_retry(confirmed: &[&'static str], view: &mut View) {
+    for id in setup_to_retry(confirmed, view) {
+        view.install(id);
+    }
+}
+
 /// The songbooks as the setup's Songs step lists them: every one offered, those of the church's
 /// languages (`languages`, from [`church_languages_offered`]) first, a language at a time.
 pub fn in_setup_order(languages: &[&'static str]) -> Vec<&'static Offered> {
@@ -1077,7 +1090,7 @@ mod tests {
     }
 
     fn song(title: &str, words: &str) -> Presentation {
-        sp_model::import_song_text(title, words)
+        sp_model::import_song_text(title, words, sp_model::SongTextMode::AsWritten).0
     }
 
     #[test]

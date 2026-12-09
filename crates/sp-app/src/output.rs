@@ -56,10 +56,14 @@ pub struct Frame {
     pub version: Option<Uuid>,
     /// When false the output is black whatever the slide is.
     pub enabled: bool,
-    /// How the picture before gives way to this one.
+    /// How a new slide goes on: its own transition, else its song's, else [`Frame::usual`]
+    /// (`slide_transition`).
     pub transition: sp_model::Transition,
     /// How the media before gives way to this, when only the media changed.
     pub media_transition: sp_model::Transition,
+    /// The transition set for everything: how whatever has none of its own goes on (a message,
+    /// a prop or the copyright line over the same slide, an announcement).
+    pub usual: sp_model::Transition,
     /// The slide after the one on screen, for stage screens.
     pub next: Option<Arc<Slide>>,
     /// The song on screen's title and the slide's group, for stage screens.
@@ -81,6 +85,43 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// This frame with everything taken off it: no slide, no picture or video behind, no page,
+    /// no NDI picture; the theme stays, so the screens show its background (or black). What the
+    /// screens are left with when what was on them made their thread panic twice (see `run`).
+    fn emptied(&self) -> Frame {
+        Frame {
+            media: None,
+            video: None,
+            slide_video: Vec::new(),
+            ndi: Vec::new(),
+            slide: None,
+            next: None,
+            build_step: 0,
+            end_mark: None,
+            voxlive: false,
+            ..self.clone()
+        }
+    }
+
+    /// The frame the screens are sent while they wait for a page that has just gone on them to
+    /// draw (VoxLive's captions, opened anew each time): the slide they showed (`held`, the
+    /// frame last sent), with its pages, pictures and VoxLive's flag, so they go from it to the
+    /// page as from one slide to another once it has drawn; but the screens switched on or off,
+    /// the words hidden or shown, and the media, as they are now (`self`), so what the operator
+    /// does meanwhile reaches the room at once.
+    pub fn held_for_page(self, held: &Frame) -> Frame {
+        Frame {
+            media: self.media,
+            video: self.video,
+            media_fit: self.media_fit,
+            enabled: self.enabled,
+            media_transition: self.media_transition,
+            usual: self.usual,
+            words_hidden: self.words_hidden,
+            ..held.clone()
+        }
+    }
+
     /// True while a video plays, as the media or in a box on the slide.
     fn plays_video(&self) -> bool {
         self.video.is_some() || !self.slide_video.is_empty() || !self.ndi.is_empty()
@@ -128,17 +169,76 @@ fn going_on(was: &Frame, now: &Frame) -> GoingOn {
         (None, None) => false,
         _ => true,
     };
+    // The one place the way on is chosen: what has a transition of its own goes on by it, and
+    // everything else by the one set for everything.
     let look = if words {
-        // Only the words go, or come back: they dissolve, in the usual time, whatever the
-        // slide's own transition, so the background behind them never moves.
-        sp_model::Transition::default()
-    } else if !new_slide && new_media {
+        words_look()
+    } else if new_slide {
+        // Another slide (a clear, a Bible passage, VoxLive's captions): its own, its song's, or
+        // the one set.
+        now.transition
+    } else if new_media {
         // Only the media changed: it gives way by the media's own transition.
         now.media_transition
     } else {
-        now.transition
+        // The same slide and media: what is over them changed (a message, a prop, the copyright
+        // line), which has no transition of its own, so the slide's own isn't played again.
+        now.usual
     };
     GoingOn { new_slide, words, new_media, look }
+}
+
+/// How the words go, or come back (Hide the Words, Show Again), and the end of a song's mark
+/// comes, goes or takes another look: they dissolve, in the usual time, whatever is set, so the
+/// background behind them never moves. Kept so on purpose: whether these follow the transition
+/// set too is the design session's call.
+fn words_look() -> sp_model::Transition {
+    sp_model::Transition::default()
+}
+
+/// An announcement with its linked text filled in, as a slide's is: the time, the date, a
+/// timer's time, the stage message, its own label and notes. The song on screen's title, group
+/// and next slide are not the announcement's, so those show nothing; nor does a box's own
+/// placeholder (`[Clock]`, `[Timer]`).
+pub(crate) fn filled_announcement(
+    shown: Announcement,
+    timers: &[crate::timers::Timer],
+    stage_message: Option<&str>,
+    clock: crate::clock::Reading,
+) -> Announcement {
+    let values = crate::links::Values { timers, stage_message, clock, ..crate::links::Values::default() };
+    let has_layout_links = crate::links::layout_links(&shown.slide, &shown.theme);
+    match crate::links::fill(&shown.slide, &values) {
+        std::borrow::Cow::Borrowed(_) if !has_layout_links => shown,
+        filled => {
+            let mut filled = filled.into_owned();
+            if has_layout_links {
+                crate::links::fill_layout(&mut filled, &shown.theme, &values);
+            }
+            Announcement { slide: Arc::new(filled), ..shown }
+        }
+    }
+}
+
+/// True when linked text on the slide (`slide`, with `next` after it), a prop or the
+/// Announcements layer shows the time or a timer, so the audience screens are drawn again each
+/// second (see `Output::links_tick`).
+fn audience_links_tick(
+    slide: Option<&Slide>,
+    next: Option<&Slide>,
+    props: &[Slide],
+    announcement: Option<&Slide>,
+) -> bool {
+    let ticks = |slide: &Slide| crate::links::ticks(slide, next);
+    slide.is_some_and(ticks)
+        || props.iter().any(ticks)
+        || announcement.is_some_and(|shown| crate::links::ticks(shown, None))
+}
+
+/// How a new announcement goes on over what is there: by the transition set for everything,
+/// as everything with none of its own does.
+fn announcement_look(frame: &Frame) -> sp_model::Transition {
+    frame.usual
 }
 
 /// The slide as an audience screen draws it, and the Program preview's picture of one: as far
@@ -163,6 +263,7 @@ pub(crate) fn drawn_slide(
     let (built, moving) = of.built(theme, clock);
     let filled = crate::links::fill(&built, values);
     let mut drawn = filled.into_owned();
+    crate::links::fill_layout(&mut drawn, theme, values);
     drawn.words_hidden = words_hidden;
     // The mark comes once every build on the slide has played: after the last lines a click
     // brings, never over words still coming in.
@@ -198,20 +299,62 @@ pub(crate) fn copyright_shown(copyright: Option<&str>, slides: bool, words_hidde
     copyright.filter(|_| slides && !words_hidden).map(crate::props::copyright_slide)
 }
 
-/// What is shown over the slides: a message on the audience screens; the stage message and the
-/// timers on the stage screens.
+/// What is shown over the slides, and the timers that linked text can read.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Overlay {
     /// The message's words, tokens and all (they are filled in as it is drawn), and its look.
     pub message: Option<(String, crate::messages::Look)>,
     pub stage_message: Option<String>,
     pub timers: Vec<crate::timers::Timer>,
+    pub clock_12: bool,
     /// The props on screen, in the order they were put on.
     pub props: Vec<Slide>,
     /// The copyright line of the song on screen, when it is to be shown.
     pub copyright: Option<String>,
     /// A test pattern shown on the audience screens in place of everything else.
     pub test_pattern: Option<crate::props::TestPattern>,
+}
+
+impl Overlay {
+    /// This with what a take-off takes off gone (see `Restarts`): the message, the props and the
+    /// copyright line. The timers, the stage message and a test pattern stay: no layer the
+    /// window then clears covers them, the stage screens read the first two for their own
+    /// words, and the window sends its overlay again only when it has changed, so a countdown
+    /// and a note for the stage taken with the rest would be gone from the stage for good.
+    fn emptied(self) -> Overlay {
+        Overlay { message: None, props: Vec::new(), copyright: None, ..self }
+    }
+
+    pub(crate) fn clears_props_from(&self, previous: &Self) -> bool {
+        previous.props.iter().any(|prop| !self.props.iter().any(|live| live.id == prop.id))
+    }
+
+    /// The audience overlay for a frame. A linked timer is filled in only as part of the
+    /// prop that shows it.
+    pub(crate) fn audience_layer(
+        &self,
+        look: &crate::screens::Look,
+        values: &crate::links::Values,
+        slide_shown: bool,
+        words_hidden: bool,
+    ) -> Option<Slide> {
+        let message = self.message.as_ref().filter(|_| look.messages).map(|(text, look)| {
+            let into_day = crate::timers::seconds_into_day();
+            let words = crate::messages::fill_in(text, &self.timers, Instant::now(), into_day, values.clock);
+            crate::messages::slide(&words, *look)
+        });
+        let mut under: Vec<Slide> = if look.props {
+            self.props.iter().map(|prop| crate::links::fill(prop, values).into_owned()).collect()
+        } else {
+            Vec::new()
+        };
+        under.extend(copyright_shown(self.copyright.as_deref(), slide_shown, words_hidden));
+        let mut over = crate::props::overlay(&under, message.as_ref())?;
+        if !look.voxlive {
+            over.objects.retain(|object| !crate::is_voxlive_box(object));
+        }
+        Some(over)
+    }
 }
 
 pub enum OutputMsg {
@@ -230,8 +373,16 @@ pub enum OutputMsg {
     Resized(Uuid, u32, u32),
     /// The textures the live preview is drawn into, for the window to show while a video plays.
     PreviewTargets(Vec<wgpu::Texture>),
-    /// Draw the current frame again: a window was uncovered or asked to be redrawn.
+    /// Draw the current frame again, at once (a fade under way ends): something the screens
+    /// show has changed, or a window asked to be redrawn.
     Redraw,
+    /// A screen's window was uncovered: a picture it was given while covered may not have
+    /// reached it. Drawn as `Output::uncovered` says, which never cuts a fade short.
+    Uncovered,
+    /// A picture or a font the screens didn't have yet has been read, on the reader's own thread
+    /// (`sp_render::draw_kept_only`): what was drawn without it is drawn again with it, as
+    /// `Output::picture_read` says, which never cuts a fade short.
+    PictureRead,
     /// Send a screen over NDI under this name, at this many pictures a second, or stop with
     /// `None`. Sent again with another name or rate, the source starts again with them.
     SetNdi {
@@ -349,6 +500,84 @@ struct NdiReadback {
     /// When the copy was asked for (after the drawing it copies), for the NDI sources'
     /// per-minute line: how long it took to come back.
     asked: Instant,
+}
+
+/// How long an NDI picture copied back from the GPU is waited for with nothing said of it,
+/// before it is looked for in its buffer: sent if it is there, and waited for on if it is not
+/// (`after_unanswered`). While one is waited for, no newer picture is drawn for NDI or
+/// DeckLink, so a copy done but never said to be held both still until the app was started
+/// again.
+///
+/// One comes back in 9 ms on an M4 Pro Mac, and the slowest in a Sunday's 131 minutes took 27 ms.
+/// A computer drawing in software takes up to a second and a half over one drawing of the
+/// operator's window, and a copy handed to the GPU behind that waits for it: given up sooner,
+/// a slow computer's pictures would count as lost when they were only late. Two seconds is
+/// past that, and short enough that pictures standing still are moving again before anyone
+/// has gone looking for why. The one way an answer is known to go missing (see
+/// `readback_unanswered`) is found at once, and never waits this long.
+const READBACK_GIVEN_UP_AFTER: Duration = Duration::from_secs(2);
+
+/// How often at most the log says that a copy back from the GPU was no longer waited for.
+const UNANSWERED_SAID_EVERY: Duration = Duration::from_secs(1);
+
+/// Why an NDI picture's copy back from the GPU is no longer waited for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unanswered {
+    /// Its answer was let go without being given, so none can come. The graphics library does
+    /// that (wgpu-core 30.0.2, `Device::configure_surface`): setting a window's surface up
+    /// waits for the GPU, which finishes the copies asked for and takes their answers to give;
+    /// if another thread handed the GPU work meanwhile the set-up fails ("Failed to wait for
+    /// GPU to come idle") and the answers it took are dropped, not given. The copy itself is
+    /// done, and in its buffer. A window resized while a video played over NDI met it.
+    Dropped,
+    /// Nothing was said of it within `READBACK_GIVEN_UP_AFTER`.
+    TooLong,
+}
+
+/// Whether to stop waiting for the answer to a copy back from the GPU that has said nothing
+/// yet, and why. `coming` is whether anything still holds the answer to give (looked at
+/// before the answer itself, so one given between the two looks is never taken for one that
+/// went unsaid); `waited` is how long ago the copy was asked for.
+fn readback_unanswered(coming: bool, waited: Duration) -> Option<Unanswered> {
+    if !coming {
+        Some(Unanswered::Dropped)
+    } else if waited >= READBACK_GIVEN_UP_AFTER {
+        Some(Unanswered::TooLong)
+    } else {
+        None
+    }
+}
+
+/// What becomes of a copy back from the GPU whose answer is no longer waited for, by why and
+/// by whether the picture is in its buffer all the same (`there`): handed over as one that came
+/// back (`Some(true)`), counted lost (`Some(false)`), or waited for on (`None`). One whose answer
+/// was dropped and isn't there can never come. One nothing was said of for two seconds that
+/// isn't there is still being copied, by a GPU only slow with it: given up, every copy would be
+/// given up the same way on a computer that slow, and NDI would never show a new picture.
+fn after_unanswered(why: Unanswered, there: bool) -> Option<bool> {
+    match (why, there) {
+        (_, true) => Some(true),
+        (Unanswered::Dropped, false) => Some(false),
+        (Unanswered::TooLong, false) => None,
+    }
+}
+
+/// The log's line for a copy back from the GPU whose answer was no longer waited for: why, how
+/// long after it was asked for, whether the picture was in its buffer after all (`there`), and
+/// how many more went the same way since the line was last written.
+fn unanswered_words(why: Unanswered, waited: Duration, there: bool, more: u32) -> String {
+    let ms = waited.as_millis();
+    let what = match why {
+        Unanswered::Dropped => format!("The answer to an NDI picture's copy back from the GPU was dropped, {ms} ms on"),
+        Unanswered::TooLong => format!("Nothing was said of an NDI picture's copy back from the GPU in {ms} ms"),
+    };
+    let then = match after_unanswered(why, there) {
+        Some(true) => "the picture was there, and was sent",
+        Some(false) => "the picture was not there: given up, and drawn again",
+        None => "the picture was not there yet: still waited for",
+    };
+    let again = if more > 0 { format!(" ({more} more since the last such line)") } else { String::new() };
+    format!("{what}; {then}{again}")
 }
 
 /// How soon the idle output thread looks at the GPU again while it still holds memory the
@@ -563,6 +792,82 @@ impl PretendSlow {
         let (count, after) = asked.split_once('@').unwrap_or((asked, "0"));
         let after = Duration::try_from_secs_f32(after.trim().parse().ok()?).ok()?;
         Some(PretendSlow { left: count.trim().parse().ok()?, after })
+    }
+}
+
+/// Testing aid: SOFTPRESENTER_OUTPUT_PANIC=PLACE, PLACE:TIMES or either with @SLIDES (several
+/// with `;` between) makes the screens' thread panic at a place in its work, as a fault nobody
+/// has found yet would: `draw` (as a drawing of every screen begins), `fade` (as a step of a
+/// fade begins), `fade-cache` (as the fade's first pictures are cached), `ndi` (as the pictures
+/// for NDI and DeckLink are about to be drawn), `present`
+/// (with a window's next picture in hand, before it is shown), `readback` (with copies for NDI
+/// and DeckLink on their way back from the GPU), `shutdown` (as the thread is told the app is
+/// closing) or `restart` (as it starts over after a panic; `slow-restart` makes starting over
+/// take three seconds longer instead); once, or the next TIMES times it
+/// comes there; from the start, or only once that many new slides have been put on screen, so
+/// a test chooses the moment by the slide it shows. See `run` for what must come of each.
+#[derive(Debug, PartialEq, Eq)]
+struct PretendPanic {
+    place: PanicPlace,
+    left: u32,
+    /// How many new slides are still to come before it acts.
+    slides: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanicPlace {
+    Draw,
+    Fade,
+    FadeCache,
+    Ndi,
+    Present,
+    Readback,
+    Shutdown,
+    Restart,
+    /// Not a panic: starting over takes three seconds longer, so a test can ask for something
+    /// meanwhile.
+    SlowRestart,
+}
+
+impl PretendPanic {
+    /// What the switch asks for, each place it names; nothing if any part of it is anything
+    /// else.
+    fn parse_all(asked: &str) -> Vec<PretendPanic> {
+        asked.split(';').map(PretendPanic::parse).collect::<Option<Vec<_>>>().unwrap_or_default()
+    }
+
+    /// One place of the switch; `None` for anything else.
+    fn parse(asked: &str) -> Option<PretendPanic> {
+        let (what, slides) = asked.split_once('@').unwrap_or((asked, "0"));
+        let (place, times) = what.split_once(':').unwrap_or((what, "1"));
+        let place = match place.trim() {
+            "draw" => PanicPlace::Draw,
+            "fade" => PanicPlace::Fade,
+            "fade-cache" => PanicPlace::FadeCache,
+            "ndi" => PanicPlace::Ndi,
+            "present" => PanicPlace::Present,
+            "readback" => PanicPlace::Readback,
+            "shutdown" => PanicPlace::Shutdown,
+            "restart" => PanicPlace::Restart,
+            "slow-restart" => PanicPlace::SlowRestart,
+            _ => return None,
+        };
+        let left = times.trim().parse().ok().filter(|times| *times > 0)?;
+        Some(PretendPanic { place, left, slides: slides.trim().parse().ok()? })
+    }
+
+    /// A new slide was put on screen.
+    fn new_slide(&mut self) {
+        self.slides = self.slides.saturating_sub(1);
+    }
+
+    /// Whether the thread, come to this place, is to panic now.
+    fn takes(&mut self, place: PanicPlace) -> bool {
+        let takes = place == self.place && self.slides == 0 && self.left > 0;
+        if takes {
+            self.left -= 1;
+        }
+        takes
     }
 }
 
@@ -820,6 +1125,85 @@ impl PretendLost {
     }
 }
 
+/// Testing aid: SOFTPRESENTER_NDI_NEVER_BACK=N (or N:held) has nothing ever said of the next N
+/// NDI pictures copied back from the GPU for a source somebody is watching, though the copies
+/// are made. With a count alone the answer is taken and let go without being given, as the
+/// graphics library does when a surface's set-up loses its race (see `Unanswered::Dropped`);
+/// with `:held` it is kept, never given, for good, as nothing known does, to see the limit
+/// (`READBACK_GIVEN_UP_AFTER`). Pictures drawn while nobody is known to be watching do not
+/// use the count up.
+#[derive(Debug, PartialEq)]
+struct PretendNeverBack {
+    left: u32,
+    held: bool,
+}
+
+/// Testing aid: SOFTPRESENTER_NDI_SAMPLE=X,Y,W,H (or several, with `;` between) has the log say
+/// of every picture handed to the NDI sources and DeckLink outputs how bright each of those
+/// parts of it is (the mean of its red, green and blue, 0 to 255), in NDI's pixels: a test
+/// reads there what a screen was sent, picture by picture, through a fade.
+#[derive(Debug, PartialEq)]
+struct NdiSample(Vec<[usize; 4]>);
+
+impl NdiSample {
+    /// What the switch asks for; `None` unless every part is four whole numbers with a width
+    /// and a height.
+    fn parse(asked: &str) -> Option<NdiSample> {
+        let part = |part: &str| -> Option<[usize; 4]> {
+            let numbers: Vec<usize> = part.split(',').map(|n| n.trim().parse().ok()).collect::<Option<_>>()?;
+            <[usize; 4]>::try_from(numbers).ok().filter(|[_, _, w, h]| *w > 0 && *h > 0)
+        };
+        asked.split(';').map(part).collect::<Option<Vec<_>>>().filter(|parts| !parts.is_empty()).map(NdiSample)
+    }
+
+    /// How bright each part of a picture `width` wide is, in order (a part outside it: 0).
+    fn means(&self, rgba: &[u8], width: usize) -> Vec<f64> {
+        let part = |[x, y, w, h]: &[usize; 4]| {
+            let (mut sum, mut count) = (0u64, 0u64);
+            for row in rgba.chunks_exact(width.max(1) * 4).skip(*y).take(*h) {
+                for pixel in row.as_chunks::<4>().0.iter().skip(*x).take(*w) {
+                    sum += u64::from(pixel[0]) + u64::from(pixel[1]) + u64::from(pixel[2]);
+                    count += 3;
+                }
+            }
+            if count == 0 { 0.0 } else { sum as f64 / count as f64 }
+        };
+        self.0.iter().map(part).collect()
+    }
+}
+
+/// What becomes of the answer to one copy back from the GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    Given,
+    /// Testing aid: SOFTPRESENTER_NDI_NEVER_BACK (see `PretendNeverBack`).
+    Dropped,
+    /// Testing aid: SOFTPRESENTER_NDI_NEVER_BACK (see `PretendNeverBack`).
+    Held,
+}
+
+impl PretendNeverBack {
+    /// What the switch asks for; `None` for anything but a count, or a count and `held`.
+    fn parse(asked: &str) -> Option<PretendNeverBack> {
+        let (count, held) = match asked.split_once(':') {
+            Some((count, how)) if how.trim() == "held" => (count, true),
+            Some(_) => return None,
+            None => (asked, false),
+        };
+        Some(PretendNeverBack { left: count.trim().parse().ok()?, held })
+    }
+
+    /// What becomes of the answer to the next copy for a source somebody is watching, which
+    /// uses one of the count up.
+    fn takes(&mut self) -> Answer {
+        if self.left == 0 {
+            return Answer::Given;
+        }
+        self.left -= 1;
+        if self.held { Answer::Held } else { Answer::Dropped }
+    }
+}
+
 /// Whether the NDI pictures are to be drawn because receivers came or went. Only when
 /// receivers have come to a source since it was last drawn for (`drawn_for` has each source
 /// with its count of arrivals then: a source whose receivers left and came back between two
@@ -949,6 +1333,18 @@ pub struct LivePreview {
     /// Why a screen is not showing what it was asked to, as [`Undrawn`]'s number; 0 when every
     /// screen is.
     undrawn: std::sync::atomic::AtomicU8,
+    /// How many times what was on screen was taken off because it made the screens' thread
+    /// panic twice (see `run`): the window says so each time it goes up.
+    taken_off: std::sync::atomic::AtomicU32,
+    /// What was last taken off (see [`TakenOff`]). Written before `taken_off` goes up.
+    taken_off_what: Mutex<TakenOff>,
+    /// The screens' thread draws no more (see `hold`): it keeps its windows and sources as they
+    /// are until the app closes.
+    stopped: std::sync::atomic::AtomicBool,
+    /// The app is closing: `OutputHandle::shutdown` says so before it asks the thread to stop,
+    /// so a thread that panics from then on is not started again to wait for a message that
+    /// was taken already.
+    closing: std::sync::atomic::AtomicBool,
 }
 
 /// Wakes the operator's window (from the output thread) to show a new live preview.
@@ -978,8 +1374,184 @@ fn preview_size_of(targets: &[wgpu::Texture]) -> Option<(u32, u32)> {
     targets.first().map(|texture| (texture.width(), texture.height()))
 }
 
+/// What the screens' thread took off because it could not draw it (see `Restarts`), layer by
+/// layer: the slide (the frame it was in, for its slide and version), the media (the same frame,
+/// for its picture and video), the announcement, the props and the message. Both sides go by
+/// it, each for a layer only while that very thing is still what the layer holds:
+///
+/// - The window clears a layer only while what it last sent for it is still what was taken off
+///   (`layers`). A slide shown, a video started or a message put on meanwhile is the
+///   operator's, and stays.
+/// - The thread leaves what was taken off off when it is sent again (`leave_off_show` and the
+///   others), until something else is sent in its place: the window sends the whole frame
+///   again for any change (a video started, the words hidden, a message put on), and that
+///   would put the slide the screens could not draw back on them before the window has
+///   cleared it.
+#[derive(Clone, Default)]
+struct TakenOff {
+    slide: Option<Frame>,
+    media: Option<Frame>,
+    announcement: Option<Uuid>,
+    props: Vec<Uuid>,
+    message: Option<(String, crate::messages::Look)>,
+}
+
+/// What the window last sent of what is on screen, for [`TakenOff::layers`].
+#[derive(Default)]
+struct LastSent {
+    frame: Option<Frame>,
+    announcement: Option<Uuid>,
+    overlay: Overlay,
+}
+
+/// Whether two frames show the same slide (in the same theme version); never true of no slide.
+fn same_slide(one: &Frame, other: &Frame) -> bool {
+    one.slide.is_some() && one.slide.as_deref() == other.slide.as_deref() && one.version == other.version
+}
+
+/// Whether two frames show the same media (picture and video); never true of no media.
+fn same_media(one: &Frame, other: &Frame) -> bool {
+    let picture = match (&one.media, &other.media) {
+        (Some(one), Some(other)) => one.same(other),
+        (None, None) => true,
+        _ => false,
+    };
+    let video = match (&one.video, &other.video) {
+        (Some(one), Some(other)) => one.same(other),
+        (None, None) => true,
+        _ => false,
+    };
+    (one.media.is_some() || one.video.is_some()) && picture && video
+}
+
+impl TakenOff {
+    /// What is on screen now, to be taken off.
+    fn of(frame: &Frame, announcement: Option<&Announcement>, overlay: &Overlay) -> TakenOff {
+        TakenOff {
+            slide: frame.slide.is_some().then(|| frame.clone()),
+            media: (frame.media.is_some() || frame.video.is_some()).then(|| frame.clone()),
+            announcement: announcement.map(|announcement| announcement.slide.id),
+            props: overlay.props.iter().map(|prop| prop.id).collect(),
+            message: overlay.message.clone(),
+        }
+    }
+
+    /// The layers the window clears: those whose last-sent content is still what was taken
+    /// off. (Props are one layer: while any prop taken off is still among those sent, it is
+    /// cleared.)
+    fn layers(&self, sent: &LastSent) -> Vec<sp_engine::Layer> {
+        use sp_engine::Layer;
+        let frame = sent.frame.as_ref();
+        let mut layers = Vec::new();
+        if self.slide.as_ref().zip(frame).is_some_and(|(taken, sent)| same_slide(taken, sent)) {
+            layers.push(Layer::Slides);
+        }
+        if self.media.as_ref().zip(frame).is_some_and(|(taken, sent)| same_media(taken, sent)) {
+            layers.push(Layer::Media);
+        }
+        if self.announcement.is_some() && self.announcement == sent.announcement {
+            layers.push(Layer::Announcements);
+        }
+        if sent.overlay.props.iter().any(|prop| self.props.contains(&prop.id)) {
+            layers.push(Layer::Props);
+        }
+        if self.message.is_some() && self.message == sent.overlay.message {
+            layers.push(Layer::Messages);
+        }
+        layers
+    }
+
+    /// A frame the window sent: the slide and the media taken off are left off it, each until
+    /// a frame comes with another (or none) in its place. True when something was left off.
+    fn leave_off_show(&mut self, frame: &mut Frame) -> bool {
+        let mut left = false;
+        if let Some(taken) = &self.slide {
+            if same_slide(taken, frame) {
+                frame.slide = None;
+                frame.slide_video.clear();
+                frame.end_mark = None;
+                frame.voxlive = false;
+                left = true;
+            } else {
+                self.slide = None;
+            }
+        }
+        if let Some(taken) = &self.media {
+            if same_media(taken, frame) {
+                frame.media = None;
+                frame.video = None;
+                left = true;
+            } else {
+                self.media = None;
+            }
+        }
+        left
+    }
+
+    /// An announcement the window sent (or none): as `leave_off_show`.
+    fn leave_off_announcement(&mut self, announcement: &mut Option<Announcement>) -> bool {
+        if self.announcement.is_none() {
+            return false;
+        }
+        if announcement.as_ref().map(|announcement| announcement.slide.id) == self.announcement {
+            *announcement = None;
+            return true;
+        }
+        self.announcement = None;
+        false
+    }
+
+    /// What the window sent to show over the slides: as `leave_off_show`, prop by prop and for
+    /// the message; the copyright line of a slide that is left off is left off with it.
+    fn leave_off_overlay(&mut self, overlay: &mut Overlay) -> bool {
+        let sent: Vec<Uuid> = overlay.props.iter().map(|prop| prop.id).collect();
+        self.props.retain(|taken| sent.contains(taken));
+        let before = overlay.props.len();
+        overlay.props.retain(|prop| !self.props.contains(&prop.id));
+        let mut left = overlay.props.len() != before;
+        if self.message.is_some() {
+            if overlay.message == self.message {
+                overlay.message = None;
+                left = true;
+            } else {
+                self.message = None;
+            }
+        }
+        if self.slide.is_some() && overlay.copyright.take().is_some() {
+            left = true;
+        }
+        left
+    }
+}
+
+/// True when nothing that a take-off takes off is on screen: no slide, no media, no announcement,
+/// no prop, no message (what `Frame::emptied` and `Overlay::emptied` leave). A panic then can't
+/// be made by what a take-off could remove, and is counted towards the hold (see `Restarts`).
+/// The stage message, the timers and a test pattern stay through a take-off, so they don't
+/// count here either: a fault of theirs would otherwise be taken off for ever and never held.
+fn nothing_on(frame: &Frame, announcement: Option<&Announcement>, overlay: &Overlay) -> bool {
+    let Frame { slide, media, video, slide_video, ndi, voxlive, .. } = frame;
+    let Overlay { message, props, copyright, stage_message: _, test_pattern: _, timers: _, clock_12: _ } = overlay;
+    slide.is_none()
+        && media.is_none()
+        && video.is_none()
+        && slide_video.is_empty()
+        && ndi.is_empty()
+        && !voxlive
+        && announcement.is_none()
+        && message.is_none()
+        && props.is_empty()
+        && copyright.is_none()
+}
+
+/// What is said in the log when something taken off is sent again and left off.
+const LEFT_OFF: &str = "What the screens took off was sent to them again, and is left off until something else is \
+                        shown in its place.";
+
 pub struct OutputHandle {
     tx: Sender<OutputMsg>,
+    /// What was last sent of what is on screen.
+    sent: Mutex<LastSent>,
     thread: Option<JoinHandle<()>>,
     ndi_status: NdiStatuses,
     decklink_status: decklink::Statuses,
@@ -1004,18 +1576,46 @@ impl OutputHandle {
         let wake = tx.clone();
         // The NDI sources tell the thread when their receivers come and go, on the same channel.
         let from_ndi = tx.clone();
+        // Testing aid: SOFTPRESENTER_UNCOVER_EVERY=MS tells the screens every MS milliseconds that
+        // a screen's window was uncovered, as when other windows come and go over it (over a quiet
+        // run's, behind everything, on a computer running other tests), so what that does to a
+        // fade under way can be seen without moving a window.
+        let uncover_every =
+            crate::testing_aids::var("SOFTPRESENTER_UNCOVER_EVERY").and_then(|ms| ms.trim().parse().ok());
+        if let Some(every) = uncover_every.filter(|ms: &u64| *ms > 0).map(Duration::from_millis) {
+            crate::applog::event(
+                "output",
+                &format!("Testing aid: a screen's window is said to be uncovered every {} ms.", every.as_millis()),
+            );
+            let uncover = tx.clone();
+            let _ = std::thread::Builder::new().name("uncover aid".to_owned()).spawn(move || {
+                loop {
+                    std::thread::sleep(every);
+                    if uncover.send(OutputMsg::Uncovered).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
         let thread = std::thread::Builder::new()
             .name("output".to_owned())
             .spawn(move || {
                 // The screens never wait for the disk to take a log line.
                 crate::applog::never_wait_on_this_thread();
                 sp_render::draw_kept_only(move || {
-                    let _ = wake.send(OutputMsg::Redraw);
+                    let _ = wake.send(OutputMsg::PictureRead);
                 });
                 run(device, queue, theme, (from_ndi, rx), status, shared, waker)
             })
             .map_err(|e| format!("could not start the output thread: {e}"))?;
-        Ok(OutputHandle { tx, thread: Some(thread), ndi_status, decklink_status, live_preview })
+        Ok(OutputHandle {
+            tx,
+            sent: Default::default(),
+            thread: Some(thread),
+            ndi_status,
+            decklink_status,
+            live_preview,
+        })
     }
 
     /// Which live preview texture holds the newest picture, and how many have been drawn.
@@ -1042,7 +1642,28 @@ impl OutputHandle {
 
     /// Never blocks. Returns false when the thread has ended and the message went nowhere.
     pub fn send(&self, msg: OutputMsg) -> bool {
+        // Noted, for what is cleared here should the screens take it off (`taken_off_layers`).
+        if matches!(msg, OutputMsg::Show(_) | OutputMsg::Announcement(_) | OutputMsg::Overlay(_)) {
+            let mut sent = self.sent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &msg {
+                OutputMsg::Show(frame) => sent.frame = Some(frame.clone()),
+                OutputMsg::Announcement(announcement) => {
+                    sent.announcement = announcement.as_ref().map(|announcement| announcement.slide.id);
+                }
+                OutputMsg::Overlay(overlay) => sent.overlay = overlay.clone(),
+                _ => {}
+            }
+        }
         self.tx.send(msg).is_ok()
+    }
+
+    /// The layers to clear in the window now that the screens have taken off what they could
+    /// not draw (`taken_off` has gone up): those that still hold what was taken off (see
+    /// [`TakenOff`]).
+    pub fn taken_off_layers(&self) -> Vec<sp_engine::Layer> {
+        let taken = self.live_preview.taken_off_what.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sent = self.sent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        taken.layers(&sent)
     }
 
     /// What a screen's NDI output is doing now. `Off` while it is still starting.
@@ -1063,13 +1684,24 @@ impl OutputHandle {
         }
     }
 
-    /// True once the thread has stopped, which it only does on shutdown or a fatal error.
+    /// True once the screens draw no more: the thread has ended, or it panicked too often and
+    /// only holds its windows and sources as they are (see `hold`).
     pub fn is_finished(&self) -> bool {
-        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+        self.live_preview.stopped.load(std::sync::atomic::Ordering::Acquire)
+            || self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// How many times what was on screen has been taken off because the screens could not draw
+    /// it (see `run`).
+    pub fn taken_off(&self) -> u32 {
+        self.live_preview.taken_off.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Stops the thread and waits for it.
     pub fn shutdown(mut self) {
+        // Said first, and not in the message: a thread that panics while it stops must not be
+        // started again, or this would wait for it for good.
+        self.live_preview.closing.store(true, std::sync::atomic::Ordering::Release);
         let _ = self.tx.send(OutputMsg::Shutdown);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -1093,6 +1725,29 @@ pub struct Announcement {
 }
 
 impl Announcement {
+    pub(crate) fn shows_on(&self, look: &crate::screens::Look) -> bool {
+        look.announcements && (self.on_slide_screens || !look.slides)
+    }
+
+    #[cfg(test)]
+    fn for_screen(&self, look: &crate::screens::Look) -> Option<Self> {
+        self.for_screen_using(look, &mut VoxliveFree::default())
+    }
+
+    /// The announcement as a screen with this look shows it. `plain` keeps the VoxLive-free
+    /// slide and theme, so a screen that leaves VoxLive out reuses them at every draw instead of
+    /// copying them again (which would also miss `plain_theme`'s cache).
+    fn for_screen_using(&self, look: &crate::screens::Look, plain: &mut VoxliveFree) -> Option<Self> {
+        if !self.shows_on(look) {
+            return None;
+        }
+        let mut shown = self.clone();
+        if !look.voxlive {
+            (shown.slide, shown.theme) = plain.of(&self.slide, &self.theme);
+        }
+        Some(shown)
+    }
+
     /// The name the video's pictures are shown under, if one plays.
     fn video_name(&self) -> Option<&str> {
         self.video.as_ref().map(|(name, _)| name.as_str())
@@ -1102,6 +1757,46 @@ impl Announcement {
     /// from (FFmpeg taking it over) is not a new announcement.
     fn same_picture(&self, other: &Announcement) -> bool {
         Arc::ptr_eq(&self.slide, &other.slide) && Arc::ptr_eq(&self.theme, &other.theme)
+    }
+}
+
+type SlideAndTheme = (Arc<Slide>, Arc<Theme>);
+
+/// An announcement's slide and theme with VoxLive's live display boxes left out, made once for
+/// the slide and theme it was made from.
+#[derive(Default)]
+struct VoxliveFree {
+    made: Option<(SlideAndTheme, SlideAndTheme)>,
+}
+
+impl VoxliveFree {
+    fn of(&mut self, slide: &Arc<Slide>, theme: &Arc<Theme>) -> (Arc<Slide>, Arc<Theme>) {
+        if let Some(((from_slide, from_theme), (plain_slide, plain_theme))) = &self.made
+            && Arc::ptr_eq(from_slide, slide)
+            && Arc::ptr_eq(from_theme, theme)
+        {
+            return (plain_slide.clone(), plain_theme.clone());
+        }
+        let (mut plain_slide, mut plain_theme) = (slide.clone(), theme.clone());
+        // Keep the announcement's layout and stacking intact while omitting its captions.
+        let hide_captions = |objects: &mut [sp_model::Object]| {
+            for object in objects.iter_mut().filter(|object| crate::is_voxlive_box(object)) {
+                object.hidden = true;
+            }
+        };
+        if crate::shows_voxlive_display(&plain_slide.objects) {
+            hide_captions(&mut Arc::make_mut(&mut plain_slide).objects);
+        }
+        if let Some(template) = plain_theme.template_for(&plain_slide)
+            && crate::shows_voxlive_display(&template.objects)
+        {
+            let id = template.id;
+            if let Some(template) = Arc::make_mut(&mut plain_theme).all_templates_mut().find(|t| t.id == id) {
+                hide_captions(&mut template.objects);
+            }
+        }
+        self.made = Some(((slide.clone(), theme.clone()), (plain_slide.clone(), plain_theme.clone())));
+        (plain_slide, plain_theme)
     }
 }
 
@@ -1174,6 +1869,15 @@ struct NdiFade {
     built: u64,
 }
 
+/// A drawing of the screens whose windows are still to be drawn (`Output::windows_behind`):
+/// whether it shows a new picture, and how far a fade it cuts short had got. With them, what a
+/// window will show first in this drawing is known before it is drawn (`Output::window_fades`).
+#[derive(Clone, Copy)]
+struct Behind {
+    new_picture: bool,
+    amount: Option<f32>,
+}
+
 /// What a fade drew, for the log line it ends with: when it began, its steps in the windows,
 /// whether any window's were from textures, and how many drawings went to NDI and DeckLink.
 #[derive(Clone, Copy)]
@@ -1222,6 +1926,15 @@ struct Target {
     close_mark: Arc<sp_render::CloseMark>,
     /// How many times the X as it is now couldn't be shown (see `CLOSE_TRIES`).
     close_tries: u8,
+    /// The window was uncovered while a fade was under way: it is shown again the picture it
+    /// has (see `Output::uncovered`).
+    uncovered: bool,
+    /// Testing aid: SOFTPRESENTER_OUTPUT_PANIC's `present` (see `PretendPanic`): the thread
+    /// panics with this window's next picture in hand.
+    pretend_panic: bool,
+    /// The window's next picture has been taken from the window system and not yet shown: a
+    /// panic then lets it go, and the log says so (see `run`).
+    picture_in_hand: bool,
 }
 
 impl Target {
@@ -1392,7 +2105,7 @@ fn hold_next_texture_once() {
     static ASKED: std::sync::OnceLock<Option<(Duration, Instant)>> = std::sync::OnceLock::new();
     static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let asked = ASKED.get_or_init(|| {
-        let asked = std::env::var("SOFTPRESENTER_HOLD_WINDOW_PICTURE").ok()?;
+        let asked = crate::testing_aids::var("SOFTPRESENTER_HOLD_WINDOW_PICTURE")?;
         held_picture(&asked).map(|(hold, after)| (hold, Instant::now() + after))
     });
     if let Some((hold, at)) = asked
@@ -1451,23 +2164,60 @@ pub(crate) fn configure(
     for attempt in 1..=TRIES {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         surface.configure(device, config);
-        let Some(error) = pollster::block_on(scope.pop()) else { return true };
+        let Some(error) = pollster::block_on(scope.pop()) else {
+            if attempt > 1 {
+                set_up_raced(attempt - 1, true, (config.width, config.height));
+            }
+            return true;
+        };
         let raced = error.to_string().contains("come idle");
         if raced && attempt < TRIES {
             std::thread::sleep(Duration::from_millis(2));
             continue;
         }
         if raced {
-            crate::applog::event(
-                "output",
-                "A window's surface met other work on the GPU as it was set up; trying again",
-            );
+            set_up_raced(attempt, false, (config.width, config.height));
         } else {
             set_up_problem(&error.to_string());
         }
         return false;
     }
     false
+}
+
+/// Says that tries at setting a window's surface up met other work on the GPU (see
+/// `configure`): how many, at what size, and whether a later try worked. Every try that meets
+/// it is a moment at which the graphics library drops the answers to the copies back from the
+/// GPU that finished meanwhile (see `Unanswered::Dropped`), so each is in the log, where a
+/// set-up that worked at its second try used to leave no trace. A window being dragged meets
+/// it many times a second: each kind (worked, or not) is written at most once a second, the
+/// next line saying how many tries there were since.
+fn set_up_raced(tries: u32, worked: bool, size: (u32, u32)) {
+    const EVERY: Duration = Duration::from_secs(1);
+    // What was said of the set-ups that worked and of those that did not, each with the tries
+    // not yet written.
+    static SAID: Mutex<[(crate::applog::Sparing, u32); 2]> =
+        Mutex::new([(crate::applog::Sparing::new(EVERY), 0), (crate::applog::Sparing::new(EVERY), 0)]);
+    let Ok(mut said) = SAID.lock() else { return };
+    let (said, unsaid) = &mut said[usize::from(worked)];
+    if said.told(Instant::now()).is_some() {
+        crate::applog::event("output", &set_up_raced_words(tries, worked, size, std::mem::take(unsaid)));
+    } else {
+        *unsaid = unsaid.saturating_add(tries);
+    }
+}
+
+/// The log's line for `set_up_raced`: `earlier` is how many more tries met other work since
+/// the line was last written.
+fn set_up_raced_words(tries: u32, worked: bool, size: (u32, u32), earlier: u32) -> String {
+    let times = if tries == 1 { "1 try".to_owned() } else { format!("{tries} tries") };
+    let then = if worked { "the next try worked" } else { "trying again" };
+    let more =
+        if earlier > 0 { format!(" ({earlier} more such tries since the last such line)") } else { String::new() };
+    format!(
+        "A window's surface ({}x{}) met other work on the GPU as it was set up, {times} over; {then}{more}",
+        size.0, size.1
+    )
 }
 
 /// Says that a window's surface could not be set up, and why. A set-up that keeps failing the
@@ -1515,6 +2265,8 @@ struct Output {
     /// When the transition under way began, and which it is. Every window follows this one
     /// clock, so they stay in step.
     fading: Option<(Instant, sp_model::Transition)>,
+    /// A fade's sides are being painted, which can happen before its clock starts.
+    caching_fade: bool,
     /// Whether a fade draws each slide once into a texture and then only blends (see
     /// `cache_sides`); false draws both slides again at every step, as it always did.
     fade_cache: bool,
@@ -1522,6 +2274,9 @@ struct Output {
     steady: Vec<Steady>,
     /// What the fade under way has drawn so far, for the log line each fade ends with.
     fade_drawn: Option<FadeDrawn>,
+    /// A screen's window was uncovered, or a picture or a font was read, while a fade was under
+    /// way: every screen is drawn again once it has ended (see `uncovered`, `picture_read`).
+    draw_when_faded: bool,
     /// Blends the textures of a cached fade (see `Draw`).
     blend: sp_render::FadeBlend,
     /// The NDI sources that are switched on, and the texture their picture is drawn into.
@@ -1568,6 +2323,13 @@ struct Output {
     ndi_lost_trouble: crate::applog::Lasting,
     /// Testing aid: SOFTPRESENTER_NDI_LOSE (see `PretendLost`).
     pretend_lost: Option<PretendLost>,
+    /// Testing aid: SOFTPRESENTER_NDI_NEVER_BACK (see `PretendNeverBack`).
+    pretend_never_back: Option<PretendNeverBack>,
+    /// Testing aid: SOFTPRESENTER_NDI_SAMPLE (see `NdiSample`).
+    ndi_sample: Option<NdiSample>,
+    /// What the log was told of the copies back from the GPU no longer waited for: those whose
+    /// picture was not there, and those whose picture was (see `ndi_unanswered`).
+    ndi_unanswered_said: [crate::applog::Sparing; 2],
     ndi_status: NdiStatuses,
     /// The screens played out of DeckLink cards, which are given the NDI pictures as if always
     /// watched (see `output/decklink.rs`), and what each is doing, for the window.
@@ -1590,6 +2352,8 @@ struct Output {
     /// Themes without their background colour and picture, for see-through screens, each with
     /// the theme it was made from (see `plain_theme`).
     plain_themes: Vec<(Arc<Theme>, Arc<Theme>)>,
+    /// The announcement without VoxLive's boxes, for screens that leave them out.
+    voxlive_free: std::cell::RefCell<VoxliveFree>,
     /// The stage screens with the layout each is drawn with, and whether they are on.
     stage: Vec<(Uuid, Arc<Theme>)>,
     stage_on: bool,
@@ -1611,6 +2375,8 @@ struct Output {
     /// How the next new picture fades in: the slides' transition, or the media's when only the
     /// media changed.
     look: sp_model::Transition,
+    /// After repeated panics during fades, use cuts for the rest of this run.
+    cuts_only: bool,
     /// An NDI picture that could not be drawn: said in the log once while it lasts, not for
     /// every picture. (Each window has its own.)
     ndi_trouble: crate::applog::Lasting,
@@ -1623,6 +2389,16 @@ struct Output {
     /// Testing aids: pictures to give up as if the GPU were too slow, and when the thread
     /// started.
     pretend_slow: Option<PretendSlow>,
+    /// Testing aid: SOFTPRESENTER_OUTPUT_PANIC (see `PretendPanic`).
+    pretend_panic: Vec<PretendPanic>,
+    /// What was taken off, and is left off while it is sent again (see [`TakenOff`]).
+    taken_off: TakenOff,
+    /// A drawing of every screen has run to its end since the thread started (or started
+    /// over): a panic before one has is most likely made by what is on screen (see `Restarts`).
+    drew_whole: bool,
+    /// Just started over (see `start_again`): a video's picture is taken before the first
+    /// drawing, so a paused one is on the screens from that drawing on.
+    started_again: bool,
     started: Instant,
     /// How often and how long the screens are drawn, and how many video pictures came, for the log.
     timing: crate::applog::Timing,
@@ -1652,10 +2428,11 @@ struct Output {
     preview_fade: Option<Fade>,
     /// The audience screen the live preview is drawn as, when the operator looks at one.
     preview_screen: Option<Uuid>,
-    /// True in a drawing of every screen until the windows other than the stage's are drawn:
-    /// meanwhile a stage screen's picture of one of them is made from the frame, not taken from
-    /// the window, which still holds the last drawing's.
-    windows_behind: bool,
+    /// Set in a drawing of the screens until the windows other than the stage's are drawn:
+    /// meanwhile a stage screen's picture of one of them is not taken from the window as it
+    /// is, which still holds the last drawing's, but is what the window will show first in
+    /// this drawing (see `screen_pictures`).
+    windows_behind: Option<Behind>,
     /// What draws the windows' X, one for each format of window (see `add_surface`), and when
     /// an X that couldn't be shown is tried again.
     close_marks: Vec<Arc<sp_render::CloseMark>>,
@@ -1665,21 +2442,361 @@ struct Output {
     blitters: Vec<(wgpu::TextureFormat, Arc<wgpu::util::TextureBlitter>)>,
 }
 
+/// The current picture and screen settings that determine which output pictures move.
+struct ScreenMotion<'a> {
+    frame: &'a Frame,
+    dark: &'a [Uuid],
+    stage: &'a [(Uuid, Arc<Theme>)],
+    stage_on: bool,
+    test_pattern: bool,
+    identify: &'a [(Uuid, Arc<Slide>, sp_model::Rgba)],
+    looks: &'a [(Uuid, crate::screens::Look)],
+    themes: &'a [(Uuid, Arc<Theme>)],
+    has_video_picture: bool,
+    announcement: Option<&'a Announcement>,
+    props: &'a [Slide],
+    targets: &'a [Target],
+    ndi_fades: &'a [NdiFade],
+}
+
+impl ScreenMotion<'_> {
+    /// Whether a playing video or a web page's new picture changes the screen.
+    fn shows_video(&self, id: Uuid) -> bool {
+        self.shows_playing(id, true)
+    }
+
+    /// Whether the screen moves at a video's steady pace. Web pages such as VoxLive's captions
+    /// draw as their contents change.
+    fn shows_steady_video(&self, id: Uuid) -> bool {
+        self.shows_playing(id, false)
+    }
+
+    fn shows_playing(&self, id: Uuid, pages: bool) -> bool {
+        if self.dark.contains(&id) {
+            return false;
+        }
+        if let Some((_, layout)) = self.stage.iter().find(|(have, _)| *have == id) {
+            // A stage layout's own videos are among the slide's (see `sync_slide_video`).
+            return self.stage_on
+                && (boxes_play(self.frame.slide_video.iter().map(|(name, _)| name.as_str()), pages)
+                    || !self.frame.ndi.is_empty()
+                    || layout.templates.first().is_some_and(|t| {
+                        crate::stage::sources(t).iter().any(|screen| self.shows_playing(*screen, pages))
+                    }));
+        }
+        let look = screen_look(self.looks, id);
+        // Black, a test pattern, or a key made from the picture of its fill (drawn with it).
+        if look.key_of.is_some() || self.test_pattern || !self.frame.enabled {
+            return false;
+        }
+        // A screen being identified is drawn whole.
+        if self.identify.iter().any(|(have, ..)| *have == id) {
+            return true;
+        }
+        // A web page box drawn now: its page is among the live pictures (see `App::refresh_output`).
+        let live_web_box = |object: &sp_model::Object, captions: bool| {
+            let sp_model::ObjectKind::Web { url } = &object.kind else { return false };
+            if object.hidden || (!captions && crate::web_costs(url)) {
+                return false;
+            }
+            let place = object.frame.unwrap_or(sp_model::WHOLE_SLIDE);
+            let key = sp_render::web_key(url, place.w, place.h);
+            self.frame.slide_video.iter().any(|(file, _)| *file == key)
+        };
+        let slide_has_page = |slide: &Slide, layout: Option<&sp_model::ThemeTemplate>, captions| {
+            slide.objects.iter().any(|object| live_web_box(object, captions))
+                || layout.is_some_and(|layout| {
+                    layout.objects.iter().any(|object| {
+                        live_web_box(object, captions) && !slide.objects.iter().any(|own| own.id == object.id)
+                    })
+                })
+        };
+        let live_pages = pages && self.frame.slide_video.iter().any(|(name, _)| sp_render::is_web_key(name));
+        // The boxes are on the slide (or its layout): a screen that doesn't show it now (its
+        // layer left out, or VoxLive's captions while it leaves them out) doesn't change with
+        // them, so a live display's pictures aren't drawn again for it.
+        let in_slide = slide_shown(&look, self.frame)
+            && (!self.frame.ndi.is_empty()
+                || boxes_play(self.frame.slide_video.iter().map(|(name, _)| name.as_str()), false)
+                || (live_pages
+                    && self.frame.slide.as_ref().is_some_and(|slide| {
+                        let theme = screen_theme(self.themes, id, &self.frame.theme);
+                        let layout = self
+                            .frame
+                            .version
+                            .and_then(|version| theme.version_template_for(slide, version))
+                            .or_else(|| theme.template_for(slide));
+                        slide_has_page(slide, layout, true)
+                    })));
+        // Props and announcements can show web pages on a screen that leaves the slide out. Pages
+        // only: they never set a steady pace (`boxes_play`).
+        let overlay_pages = live_pages && !in_slide;
+        let in_props =
+            overlay_pages && look.props && self.props.iter().any(|prop| slide_has_page(prop, None, look.voxlive));
+        let announced = self.announcement.filter(|shown| shown.shows_on(&look)).is_some_and(|shown| {
+            shown.video.is_some()
+                || (overlay_pages && slide_has_page(&shown.slide, shown.theme.template_for(&shown.slide), look.voxlive))
+        });
+        let playing = Playing {
+            behind: self.frame.video.is_some() || self.has_video_picture,
+            in_boxes: in_slide || in_props,
+            announced,
+        };
+        changes_with_video(&look, look.see_through.is_some(), playing)
+    }
+
+    /// Whether a stage screen's layout shows a picture of a screen whose window is fading.
+    fn follows_fade(&self, id: Uuid) -> bool {
+        let fading = |screen: &Uuid| self.targets.iter().any(|target| target.id == *screen && target.fade.is_some());
+        let layout = self.stage.iter().find(|(have, _)| *have == id).filter(|_| self.stage_on);
+        layout
+            .and_then(|(_, layout)| layout.templates.first())
+            .is_some_and(|template| crate::stage::sources(template).iter().any(fading))
+    }
+
+    /// Whether to draw again when a playing video or web page gives a new picture, or a fade
+    /// takes a step.
+    fn ndi_moves(&self, id: Uuid) -> bool {
+        self.shows_video(id) || self.ndi_fades.iter().any(|fade| fade.of == id) || self.follows_fade(id)
+    }
+
+    /// Whether another picture is due at a steady pace. The NDI source uses this to judge
+    /// the wait for the next picture.
+    fn ndi_moves_steadily(&self, id: Uuid) -> bool {
+        self.shows_steady_video(id) || self.ndi_fades.iter().any(|fade| fade.of == id) || self.follows_fade(id)
+    }
+}
+
+fn screen_look(looks: &[(Uuid, crate::screens::Look)], id: Uuid) -> crate::screens::Look {
+    looks.iter().find(|(have, _)| *have == id).map_or_else(crate::screens::Look::default, |(_, look)| *look)
+}
+
 fn run(
     device: wgpu::Device,
     queue: wgpu::Queue,
     theme: Arc<Theme>,
     (from_ndi, rx): (Sender<OutputMsg>, Receiver<OutputMsg>),
-    (ndi_status, decklink_status): (NdiStatuses, decklink::Statuses),
+    statuses: (NdiStatuses, decklink::Statuses),
     live_preview: Arc<LivePreview>,
     waker: Option<Waker>,
 ) {
-    let mut painter = match Painter::new(&device) {
+    // The operator's window makes a painter of its own as the app starts, which fails the same
+    // way and ends the start with a message; here the log has been told.
+    let Some(painter) = screens_painter(&device, &queue) else { return };
+    let mut output = Output::new(device, queue, painter, theme, from_ndi, statuses, live_preview, waker);
+    // The thread's work is done in `serve`, which comes back when the app closes. A panic in it
+    // (a fault in the drawing, in the graphics library, in anything it calls) used to end the
+    // thread, and with it every screen, NDI source and DeckLink output until the app was
+    // started again. It is caught here instead, once for the whole of `serve` and not for each
+    // pass, so a run in which nothing goes wrong enters it once and pays nothing for each
+    // picture. The receiver stays here, outside: whatever the window sends meanwhile waits in
+    // it, and sending never fails or waits. See `Output::start_again` for what is made again
+    // and what is kept, and `Restarts` for what is done after which panic.
+    let mut restarts = Restarts::default();
+    loop {
+        let Err(_panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(&mut output, &rx))) else {
+            return;
+        };
+        // The panic itself is in the log already, with its words and its place, and in the
+        // crash report (the hook in `applog::start`); here only what was done about it.
+        //
+        // The app is closing: the thread is not started again (the message that says so may be
+        // the very one it panicked on, and no other will come). The sources are still stopped.
+        if output.live_preview.closing.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| output.stop_ndi()));
+            return;
+        }
+        let after = restarts.another(
+            Instant::now(),
+            output.drew_whole,
+            output.shows_nothing(),
+            output.caching_fade || output.fading.is_some(),
+        );
+        // Whether a window's next picture was in hand (taken from the window system and not yet
+        // shown): it was let go as the thread unwound, and the window's surface is set up again
+        // for it (see `Output::start_again`).
+        let in_hand = output.targets.iter().filter(|target| target.picture_in_hand).count();
+        if after == After::Held {
+            crate::applog::problem("output", &restarts_over_words());
+            return hold(&mut output, &rx);
+        }
+        let take_off = after != After::Again;
+        let cuts_only = restarts.fade_panics >= 2;
+        let switched_to_cuts = cuts_only && !output.cuts_only;
+        let began = Instant::now();
+        let again = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| output.start_again(take_off, cuts_only)));
+        if !matches!(again, Ok(true)) {
+            crate::applog::problem(
+                "output",
+                "The screens stopped on an error and could not be started again. They keep what they show; \
+                 restart SoftPresenter to bring them back.",
+            );
+            return hold(&mut output, &rx);
+        }
+        if switched_to_cuts {
+            crate::applog::event("output", "The screens switched to cuts only after two panics during fades.");
+        }
+        crate::applog::problem(
+            "output",
+            &restarted_words(
+                after,
+                began.elapsed(),
+                (output.targets.len(), in_hand),
+                output.ndi.len(),
+                output.decklink.len(),
+            ),
+        );
+        // The operator is told, once, that what was on screen has been taken off, and the window
+        // which of what it sent that was: it clears those layers on its side.
+        if after == After::TakenOff {
+            *output.live_preview.taken_off_what.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                output.taken_off.clone();
+            output.live_preview.taken_off.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if let Some(wake) = &output.waker {
+                wake();
+            }
+        }
+        // What is on screen now is drawn everywhere, with whatever the window asked for
+        // meanwhile, as one drawing: the thread asks itself, behind what has queued up.
+        let _ = output.from_ndi.send(OutputMsg::Redraw);
+    }
+}
+
+/// The screens' thread draws no more: it panicked with nothing on screen as often as
+/// [`RESTARTS_MOST`] allows, or could not start over. It is not ended: ending it would let go of
+/// every window's surface, every NDI source and every DeckLink output, and the room, the stream
+/// and the switcher would lose their picture at once. Held, each keeps the last picture it was
+/// given (an NDI source and a DeckLink output go on sending theirs, from threads of their own)
+/// until the app is closed and started again, which the window asks for. Meanwhile it only lets
+/// go of what the window takes away (a screen hidden or switched off, a source or an output
+/// stopped), and stops the sources when the app closes; nothing is drawn.
+fn hold(output: &mut Output, rx: &Receiver<OutputMsg>) {
+    output.live_preview.stopped.store(true, std::sync::atomic::Ordering::Release);
+    if let Some(wake) = &output.waker {
+        wake();
+    }
+    for msg in rx {
+        let closing = matches!(msg, OutputMsg::Shutdown);
+        // Each is caught by itself: whatever goes wrong letting one thing go, the rest is kept.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
+            OutputMsg::Shutdown => output.stop_ndi(),
+            OutputMsg::RemoveSurface(id) => output.targets.retain(|target| target.id != id),
+            OutputMsg::SetNdi { id, name: None, .. } => {
+                output.ndi.retain(|(have, _)| *have != id);
+                output.ndi_sound.retain(|(have, _)| *have != id);
+                if let Ok(mut shared) = output.ndi_status.lock() {
+                    shared.retain(|(have, _)| *have != id);
+                }
+            }
+            OutputMsg::SetDeckLink { id, wanted: None } => output.stop_decklink(id),
+            _ => {}
+        }));
+        if closing {
+            return;
+        }
+    }
+}
+
+/// How many panics of the screens' thread with nothing on screen, within [`RESTARTS_WITHIN`],
+/// stop it drawing for good: the third does (see `hold`).
+const RESTARTS_MOST: usize = 3;
+const RESTARTS_WITHIN: Duration = Duration::from_secs(60);
+
+/// What is done after a panic of the screens' thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum After {
+    /// It starts over and draws what is on screen again.
+    Again,
+    /// It starts over with what was on screen taken off, and the operator is told.
+    TakenOff,
+    /// It starts over, with nothing on screen as before.
+    StillOff,
+    /// It draws no more (see `hold`).
+    Held,
+}
+
+/// What the screens' thread does after each panic (see `run`).
+///
+/// - A panic with something on screen: it starts over and draws what is on screen again. A
+///   fault that came from a moment's bad luck is over with that, and nobody in the room sees
+///   more than a fade cut short; a slide that stays up for an hour may see several.
+/// - A panic after it started over and before one drawing of every screen ran to its end: what
+///   is on screen most likely makes it, and would make it again at once, so it starts over
+///   with the slide, the media, the announcement and the props taken off, leaving the theme's
+///   background, and the operator is told. The next thing shown goes on as usual. So does a
+///   third panic within [`RESTARTS_WITHIN`], whatever came between (a video with a bad picture
+///   in every loop, a show stepping on by itself), so it never goes round without end.
+/// - A panic with nothing on screen can't be made by what is on screen: only these are counted,
+///   and the third within [`RESTARTS_WITHIN`] stops the drawing. No slide, however bad, takes
+///   the outputs down.
+#[derive(Default)]
+struct Restarts {
+    /// It has started over before.
+    started_over: bool,
+    /// Every panic lately, and those with nothing on screen.
+    lately: Vec<Instant>,
+    nothing_lately: Vec<Instant>,
+    /// Panics during fades, even if the screens drew again or the faults were minutes apart.
+    fade_panics: u8,
+}
+
+impl Restarts {
+    /// Notes a panic now and says what is to be done: `drew` is whether a drawing of every
+    /// screen has run to its end since the thread started or started over, `nothing` whether
+    /// nothing is on screen, and `fading` whether a fade was under way.
+    fn another(&mut self, now: Instant, drew: bool, nothing: bool, fading: bool) -> After {
+        self.fade_panics = self.fade_panics.saturating_add(u8::from(fading));
+        let recent = |at: &Instant| now.saturating_duration_since(*at) < RESTARTS_WITHIN;
+        self.lately.retain(recent);
+        self.lately.push(now);
+        let again_at_once = std::mem::replace(&mut self.started_over, true) && !drew;
+        if nothing {
+            self.nothing_lately.retain(recent);
+            self.nothing_lately.push(now);
+            return if self.nothing_lately.len() >= RESTARTS_MOST { After::Held } else { After::StillOff };
+        }
+        self.nothing_lately.clear();
+        if again_at_once || self.lately.len() >= RESTARTS_MOST { After::TakenOff } else { After::Again }
+    }
+}
+
+/// What the log says when the screens' thread has started again: `windows` is how many windows
+/// it has, and how many of them had their next picture in hand at the panic.
+fn restarted_words(after: After, took: Duration, windows: (usize, usize), ndi: usize, decklink: usize) -> String {
+    let shown = match after {
+        After::TakenOff => {
+            "what was on screen was taken off, since it stopped them again before it was drawn, and the operator \
+             is told; the next thing shown goes on as usual"
+        }
+        After::StillOff => "nothing was on screen; if this goes on they stop drawing and keep what they show",
+        After::Again | After::Held => "what is on screen is drawn again everywhere",
+    };
+    let (windows, in_hand) = windows;
+    format!(
+        "The screens stopped on an error (the crash line before this one says which) and were started again in \
+         {:.0} ms, with {windows} windows ({in_hand} with a picture in hand at the error, each set up again), \
+         {ndi} NDI sources and {decklink} DeckLink outputs: {shown}.",
+        took.as_secs_f64() * 1000.0
+    )
+}
+
+/// What the log says when the screens draw no more. (The window says the output has stopped.)
+fn restarts_over_words() -> String {
+    format!(
+        "The screens stopped on an error {RESTARTS_MOST} times within {} seconds with nothing on screen, and are \
+         not started again. They keep what they show; restart SoftPresenter to bring them back.",
+        RESTARTS_WITHIN.as_secs()
+    )
+}
+
+/// The screens' painter, readied for video: made as the thread starts, and again each time it
+/// starts over (see `Output::start_again`). `None`, with the log told, where it can't be made.
+fn screens_painter(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Painter> {
+    let mut painter = match Painter::new(device) {
         Ok(painter) => painter,
-        // The operator's window makes a painter of its own as the app starts, which fails the
-        // same way and ends the start with a message; this is for the log.
         Err(e) => {
-            return crate::applog::problem("output", &format!("The screens cannot draw on this computer: {e}"));
+            crate::applog::problem("output", &format!("The screens cannot draw on this computer: {e}"));
+            return None;
         }
     };
     // Videos the system plays reach the GPU through a small compute pass, and the planes FFmpeg
@@ -1687,11 +2804,11 @@ fn run(
     // picture comes. So is all else a video's first picture would be the first to need, up to
     // the size FFmpeg gives the screens' videos (1080p).
     #[cfg(target_os = "macos")]
-    if let Err(e) = painter.prepare_texture_copy(&device) {
+    if let Err(e) = painter.prepare_texture_copy(device) {
         crate::applog::problem("output", &format!("Videos the system plays can't be drawn on this computer: {e}"));
     }
     let preparing = Instant::now();
-    match painter.prepare_video(&device, &queue, 1920, 1080) {
+    match painter.prepare_video(device, queue, 1920, 1080) {
         Ok(()) => crate::applog::event(
             "output",
             &format!("The screens' painter was readied for a 1920 x 1080 video in {:?}", preparing.elapsed()),
@@ -1699,109 +2816,157 @@ fn run(
         Err(e) => crate::applog::problem("output", &format!("The screens' painter couldn't be readied for video: {e}")),
     }
     // Testing aid: SOFTPRESENTER_OUTPUT_ROOM (see `output_room`).
-    if let Some(room) = std::env::var("SOFTPRESENTER_OUTPUT_ROOM").ok().as_deref().and_then(output_room) {
+    if let Some(room) = crate::testing_aids::var("SOFTPRESENTER_OUTPUT_ROOM").as_deref().and_then(output_room) {
         painter.keep_scratch_at(Some(room));
     }
-    let mut output = Output {
-        painter,
-        fonts: Fonts::new(),
-        frame: Frame {
-            media: None,
-            video: None,
-            media_fit: sp_model::ImageFit::Fill,
-            slide_video: Vec::new(),
-            ndi: Vec::new(),
-            slide: None,
-            theme,
-            version: None,
-            enabled: true,
-            transition: sp_model::Transition::of(sp_model::TransitionKind::Cut),
-            media_transition: sp_model::Transition::of(sp_model::TransitionKind::Cut),
-            next: None,
-            about: crate::stage::About::default(),
-            build_step: 0,
-            words_hidden: false,
-            end_mark: None,
-            voxlive: false,
-        },
-        targets: Vec::new(),
-        fading: None,
-        ndi: Vec::new(),
-        ndi_silent: Vec::new(),
-        ndi_sound: Vec::new(),
-        from_ndi,
-        ndi_target: None,
-        ndi_pending: Vec::new(),
-        ndi_buffers: Vec::new(),
-        ndi_dirty: None,
-        ndi_put_off: false,
-        ndi_drawn_for: Vec::new(),
-        ndi_shown: Vec::new(),
-        ndi_fades: Vec::new(),
-        ndi_fade_owed: false,
-        ndi_fade_due: None,
-        ndi_after_fade: None,
-        video_moves: 0,
-        ndi_lost: Lost::default(),
-        ndi_lost_trouble: crate::applog::Lasting::default(),
-        // Testing aid: SOFTPRESENTER_NDI_LOSE (see `PretendLost`).
-        pretend_lost: std::env::var("SOFTPRESENTER_NDI_LOSE").ok().as_deref().and_then(PretendLost::parse),
-        ndi_status,
-        decklink: Vec::new(),
-        decklink_status,
-        identify: Vec::new(),
-        identify_since: Instant::now(),
-        identify_theme: Arc::new(Theme::builtin()),
-        end_mark_left_out: None,
-        dark: Vec::new(),
-        stage: Vec::new(),
-        stage_on: true,
-        looks: Vec::new(),
-        themes: Vec::new(),
-        plain_themes: Vec::new(),
-        slide_on: Instant::now(),
-        step_at: Instant::now(),
-        overlay: Overlay::default(),
-        video_picture: None,
-        video_texture: None,
-        #[cfg(target_os = "macos")]
-        video_import: None,
-        announcement: None,
-        look: sp_model::Transition::of(sp_model::TransitionKind::Cut),
-        ndi_trouble: crate::applog::Lasting::default(),
-        ndi_state: Shown::default(),
-        preview_state: Shown::default(),
-        round: Round::default(),
-        pretend_slow: std::env::var("SOFTPRESENTER_GPU_TOO_SLOW").ok().as_deref().and_then(PretendSlow::parse),
-        fade_cache: fade_cache_wanted(),
-        steady: Vec::new(),
-        fade_drawn: None,
-        blend: sp_render::FadeBlend::new(&device),
-        started: Instant::now(),
-        timing: crate::applog::Timing::new("screen drawings"),
-        video_pictures: 0,
-        ticked_second: 0,
-        held: Held::new(Instant::now()),
-        live_preview,
-        waker,
-        preview_targets: Vec::new(),
-        previewed_at: Instant::now(),
-        video_moved_at: Instant::now(),
-        video_came_at: None,
-        ndi_seen: 0,
-        ndi_visible_seen: Vec::new(),
-        preview_shown: None,
-        preview_fade: None,
-        preview_screen: None,
-        windows_behind: false,
-        close_marks: Vec::new(),
-        close_again_at: None,
-        blitters: Vec::new(),
-        device,
-        queue,
-    };
+    Some(painter)
+}
 
+impl Output {
+    /// The screens' state as the thread starts: nothing on screen, no window, no source.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        painter: Painter,
+        theme: Arc<Theme>,
+        from_ndi: Sender<OutputMsg>,
+        (ndi_status, decklink_status): (NdiStatuses, decklink::Statuses),
+        live_preview: Arc<LivePreview>,
+        waker: Option<Waker>,
+    ) -> Output {
+        Output {
+            painter,
+            fonts: Fonts::new(),
+            frame: Frame {
+                media: None,
+                video: None,
+                media_fit: sp_model::ImageFit::Fill,
+                slide_video: Vec::new(),
+                ndi: Vec::new(),
+                slide: None,
+                theme,
+                version: None,
+                enabled: true,
+                transition: sp_model::Transition::of(sp_model::TransitionKind::Cut),
+                media_transition: sp_model::Transition::of(sp_model::TransitionKind::Cut),
+                usual: sp_model::Transition::default(),
+                next: None,
+                about: crate::stage::About::default(),
+                build_step: 0,
+                words_hidden: false,
+                end_mark: None,
+                voxlive: false,
+            },
+            targets: Vec::new(),
+            fading: None,
+            caching_fade: false,
+            ndi: Vec::new(),
+            ndi_silent: Vec::new(),
+            ndi_sound: Vec::new(),
+            from_ndi,
+            ndi_target: None,
+            ndi_pending: Vec::new(),
+            ndi_buffers: Vec::new(),
+            ndi_dirty: None,
+            ndi_put_off: false,
+            ndi_drawn_for: Vec::new(),
+            ndi_shown: Vec::new(),
+            ndi_fades: Vec::new(),
+            ndi_fade_owed: false,
+            ndi_fade_due: None,
+            ndi_after_fade: None,
+            video_moves: 0,
+            ndi_lost: Lost::default(),
+            ndi_lost_trouble: crate::applog::Lasting::default(),
+            // Testing aid: SOFTPRESENTER_NDI_LOSE (see `PretendLost`).
+            pretend_lost: crate::testing_aids::var("SOFTPRESENTER_NDI_LOSE").as_deref().and_then(PretendLost::parse),
+            // Testing aid: SOFTPRESENTER_NDI_NEVER_BACK (see `PretendNeverBack`).
+            pretend_never_back: crate::testing_aids::var("SOFTPRESENTER_NDI_NEVER_BACK")
+                .as_deref()
+                .and_then(PretendNeverBack::parse),
+            // Testing aid: SOFTPRESENTER_NDI_SAMPLE (see `NdiSample`).
+            ndi_sample: crate::testing_aids::var("SOFTPRESENTER_NDI_SAMPLE").as_deref().and_then(NdiSample::parse),
+            ndi_unanswered_said: [UNANSWERED_SAID_EVERY; 2].map(crate::applog::Sparing::new),
+            ndi_status,
+            decklink: Vec::new(),
+            decklink_status,
+            identify: Vec::new(),
+            identify_since: Instant::now(),
+            identify_theme: Arc::new(Theme::builtin()),
+            end_mark_left_out: None,
+            dark: Vec::new(),
+            stage: Vec::new(),
+            stage_on: true,
+            looks: Vec::new(),
+            themes: Vec::new(),
+            plain_themes: Vec::new(),
+            voxlive_free: Default::default(),
+            slide_on: Instant::now(),
+            step_at: Instant::now(),
+            overlay: Overlay { clock_12: true, ..Overlay::default() },
+            video_picture: None,
+            video_texture: None,
+            #[cfg(target_os = "macos")]
+            video_import: None,
+            announcement: None,
+            look: sp_model::Transition::of(sp_model::TransitionKind::Cut),
+            cuts_only: false,
+            ndi_trouble: crate::applog::Lasting::default(),
+            ndi_state: Shown::default(),
+            preview_state: Shown::default(),
+            round: Round::default(),
+            // Testing aid: SOFTPRESENTER_GPU_TOO_SLOW (see `PretendSlow`).
+            pretend_slow: crate::testing_aids::var("SOFTPRESENTER_GPU_TOO_SLOW")
+                .as_deref()
+                .and_then(PretendSlow::parse),
+            // Testing aid: SOFTPRESENTER_OUTPUT_PANIC (see `PretendPanic`).
+            pretend_panic: crate::testing_aids::var("SOFTPRESENTER_OUTPUT_PANIC")
+                .as_deref()
+                .map(PretendPanic::parse_all)
+                .unwrap_or_default(),
+            taken_off: TakenOff::default(),
+            drew_whole: false,
+            started_again: false,
+            fade_cache: fade_cache_wanted(),
+            steady: Vec::new(),
+            fade_drawn: None,
+            draw_when_faded: false,
+            blend: sp_render::FadeBlend::new(&device),
+            started: Instant::now(),
+            timing: crate::applog::Timing::new("screen drawings"),
+            video_pictures: 0,
+            ticked_second: 0,
+            held: Held::new(Instant::now()),
+            live_preview,
+            waker,
+            preview_targets: Vec::new(),
+            previewed_at: Instant::now(),
+            video_moved_at: Instant::now(),
+            video_came_at: None,
+            ndi_seen: 0,
+            ndi_visible_seen: Vec::new(),
+            preview_shown: None,
+            preview_fade: None,
+            preview_screen: None,
+            windows_behind: None,
+            close_marks: Vec::new(),
+            close_again_at: None,
+            blitters: Vec::new(),
+            device,
+            queue,
+        }
+    }
+}
+
+/// The screens' thread's work, until the app closes (or the window's side has gone).
+fn serve(output: &mut Output, rx: &Receiver<OutputMsg>) {
     output.held.begin(Instant::now(), output.totals());
+    // Started over: the video's picture now is taken before the drawing the thread asked itself
+    // for, which then shows it (the player lends it again: see `Output::start_again`).
+    if std::mem::take(&mut output.started_again) {
+        output.take_video_picture();
+    }
     loop {
         // Each time round is a pass of its own, as is the work after each wait below: one held
         // up is written to the log with where its time went.
@@ -1956,6 +3121,11 @@ fn run(
             // Drawing waits for the screen's next refresh, which paces the fade and the builds.
             if output.fading.is_some() {
                 output.step_fade();
+                // A window was uncovered during the fade: now that it has ended, every screen
+                // is drawn again (see `Output::uncovered`).
+                if output.fading.is_none() && std::mem::take(&mut output.draw_when_faded) {
+                    output.draw(false);
+                }
                 // With no window to wait for (only NDI or DeckLink fade), a pause paces the
                 // steps, as a covered window's does.
                 if output.targets.is_empty() {
@@ -1979,6 +3149,7 @@ fn run(
         // Take everything that has queued up, so a burst of changes costs one draw.
         let mut next = Some(first);
         let mut new_picture = false;
+        let mut props_cleared = false;
         // Whether NDI receivers came or went, and whether that is all these messages say.
         let (mut receivers_changed, mut nothing_else) = (false, true);
         // Whether the live preview now looks at another screen, whether that or the NDI receivers
@@ -1987,6 +3158,9 @@ fn run(
         // Whether a window passed over has been given its next picture: it is shown what it
         // is owed, and nothing is drawn for that.
         let mut window_came = false;
+        // Whether a screen's window was uncovered (see `Output::uncovered`), and whether a picture
+        // or a font was read (see `Output::picture_read`).
+        let (mut uncovered, mut picture_read) = (false, false);
         while let Some(msg) = next {
             // The live preview's textures made again at another size (the operator's window
             // draws at another scale) ask for the preview alone, as another screen to look at
@@ -2005,10 +3179,15 @@ fn run(
                         | OutputMsg::PreviewScreen(_)
                         | OutputMsg::CloseButton { .. }
                         | OutputMsg::NextPictureCame
+                        | OutputMsg::Uncovered
+                        | OutputMsg::PictureRead
                 );
             ndi_or_preview |= matches!(msg, OutputMsg::NdiReceivers | OutputMsg::PreviewScreen(_));
             match msg {
-                OutputMsg::Show(frame) => {
+                OutputMsg::Show(mut frame) => {
+                    if output.taken_off.leave_off_show(&mut frame) {
+                        crate::applog::event("output", LEFT_OFF);
+                    }
                     let now = Instant::now();
                     // The next slide's pictures are read meanwhile, so it goes on at once.
                     if let Some(next) = frame.next.as_deref() {
@@ -2021,9 +3200,12 @@ fn run(
                         // Another slide: a mark left out is said again should it come back.
                         output.end_mark_left_out = None;
                         // Builds that start with the slide wait for its transition to end.
-                        output.slide_on = now + Duration::from_secs_f32(frame.transition.duration());
+                        let seconds = if output.cuts_only { 0.0 } else { frame.transition.duration() };
+                        output.slide_on = now + Duration::from_secs_f32(seconds);
                         output.step_at = now;
                         new_picture = true;
+                        // Testing aid: SOFTPRESENTER_OUTPUT_PANIC (see `PretendPanic`).
+                        output.pretend_panic.iter_mut().for_each(PretendPanic::new_slide);
                     } else if frame.build_step > output.frame.build_step {
                         // A click build is drawn moving on the slide already there, not faded to.
                         output.step_at = now;
@@ -2083,6 +3265,8 @@ fn run(
                     output.held.since(Part::Setup, For::Window(id), setting_up);
                 }
                 OutputMsg::Redraw => {}
+                OutputMsg::Uncovered => uncovered = true,
+                OutputMsg::PictureRead => picture_read = true,
                 OutputMsg::SetNdi { id, name, rate } => output.set_ndi(id, name, rate),
                 OutputMsg::NdiSilent(silent) => {
                     output.ndi_silent = silent;
@@ -2095,7 +3279,10 @@ fn run(
                     output.targets.retain(|target| target.id != id);
                     output.held.since(Part::Setup, For::Window(id), letting_go);
                 }
-                OutputMsg::Announcement(announcement) => {
+                OutputMsg::Announcement(mut announcement) => {
+                    if output.taken_off.leave_off_announcement(&mut announcement) {
+                        crate::applog::event("output", LEFT_OFF);
+                    }
                     // A video that stops playing on the layer goes back to its still (unless a
                     // box on the slide plays the same file).
                     let was = output.announcement.as_ref().and_then(Announcement::video_name).map(str::to_owned);
@@ -2113,14 +3300,21 @@ fn run(
                         _ => false,
                     };
                     output.announcement = announcement;
-                    // A new announcement dissolves in over what is there, and gets all its tries.
+                    // A new announcement goes on over what is there by the transition set, and
+                    // gets all its tries.
                     if !same {
                         output.round.new_picture();
-                        output.look = sp_model::Transition::default();
+                        output.look = announcement_look(&output.frame);
                         new_picture = true;
                     }
                 }
-                OutputMsg::Overlay(overlay) => output.overlay = overlay,
+                OutputMsg::Overlay(mut overlay) => {
+                    if output.taken_off.leave_off_overlay(&mut overlay) {
+                        crate::applog::event("output", LEFT_OFF);
+                    }
+                    props_cleared |= overlay.clears_props_from(&output.overlay);
+                    output.overlay = overlay;
+                }
                 OutputMsg::Looks(looks) => output.looks = looks,
                 OutputMsg::Themes(themes) => {
                     // A screen's own theme given another look for the end of a song's mark
@@ -2132,7 +3326,7 @@ fn run(
                     output.themes = themes;
                     if mark_looks_new {
                         output.round.new_picture();
-                        output.look = sp_model::Transition::default();
+                        output.look = words_look();
                         new_picture = true;
                     }
                 }
@@ -2182,24 +3376,8 @@ fn run(
                 }
                 OutputMsg::NextPictureCame => window_came = true,
                 OutputMsg::Shutdown => {
-                    // The app is closing: each NDI source finishes the picture it is sending
-                    // and is taken down before the program goes (see `NdiOutput::stop`). The
-                    // sound stops being handed to them first.
-                    output.ndi_sound.clear();
-                    let stopping = Instant::now();
-                    let (names, sources): (Vec<String>, Vec<NdiOutput>) =
-                        output.ndi.drain(..).map(|(_, ndi)| (ndi.name().to_owned(), ndi)).unzip();
-                    if !sources.is_empty() {
-                        // Together, two seconds at most in all, however many there are.
-                        NdiOutput::stop_all(sources);
-                        let took = stopping.elapsed().as_secs_f64() * 1000.0;
-                        for name in names {
-                            crate::applog::event(
-                                "ndi",
-                                &format!("NDI \"{name}\" was stopped before closing, in {took:.0} ms"),
-                            );
-                        }
-                    }
+                    output.panic_aid(PanicPlace::Shutdown);
+                    output.stop_ndi();
                     return;
                 }
             }
@@ -2226,7 +3404,23 @@ fn run(
             if ndi_or_preview && ndi_count_needs_drawing(&output.ndi_seen(), &output.ndi_drawn_for, owed) {
                 output.draw_ndi();
             }
+            // (A picture read with no fade under way has every screen drawn whole, which an
+            // uncovered window then needs no more.)
+            let whole = picture_read && output.fading.is_none();
+            if picture_read {
+                output.picture_read();
+            }
+            if uncovered && !whole {
+                output.uncovered();
+            }
         } else {
+            if props_cleared {
+                // The old scenes and fade textures include the prop's resolved timer text.
+                // Replace them in a whole drawing, even if a Show in this batch asked to fade.
+                output.look = sp_model::Transition::of(sp_model::TransitionKind::Cut);
+                output.round.new_picture();
+                new_picture = true;
+            }
             output.draw(new_picture);
         }
         // A last slide drawn without the end of a song's mark (or one of its two), in whichever
@@ -2256,6 +3450,13 @@ struct Playing {
     in_boxes: bool,
     /// One plays on the Announcements layer, which this screen shows.
     announced: bool,
+}
+
+/// Whether the boxes on a slide play something, by the names their pictures are shown under
+/// (`Frame::slide_video`): a video always; a web page box's page (`sp_render::is_web_key`) only
+/// with `pages`, as a page draws only when what it shows changes, not at a steady pace.
+fn boxes_play<'a>(names: impl IntoIterator<Item = &'a str>, pages: bool) -> bool {
+    names.into_iter().any(|name| pages || !sp_render::is_web_key(name))
 }
 
 /// Whether an audience screen with this look (see-through or not) shows a playing video.
@@ -2343,7 +3544,8 @@ impl Output {
     /// Says in the log, for each NDI source that has had a hitch since this last looked (a new
     /// picture sent more than two pictures' times after the one before while pictures were
     /// moving, which somebody watching could see), what held it up: on the source's thread,
-    /// and on this one then. At most one line every few seconds for each source (see
+    /// and on this one then; as a problem when it stood still half a second or more, otherwise
+    /// as an event. At most one line every few seconds for each source (see
     /// `NdiOutput::hitch_to_tell`); otherwise one atomic load per source.
     fn tell_ndi_hitches(&self, now: Instant) {
         for (_, ndi) in &self.ndi {
@@ -2357,7 +3559,10 @@ impl Output {
             let then = self
                 .held
                 .then(hitch.at.checked_sub(hitch.gap).unwrap_or(hitch.at), hitch.at, |what| self.step_for(what));
-            crate::applog::problem(
+            // A freeze is a problem; a stutter shorter than that is an event
+            // (`sp_ndi::TROUBLE_FROM`).
+            let say = if hitch.trouble() { crate::applog::problem } else { crate::applog::event };
+            say(
                 "ndi",
                 &format!(
                     "NDI \"{}\" stood still: {} between two new pictures, up to {}, while pictures were moving and \
@@ -2434,7 +3639,7 @@ impl Output {
         };
         let configured = configure(&self.device, &surface, &config);
         // Testing aid: SOFTPRESENTER_SLOW_PRESENT (see `slow_present`).
-        let slow = std::env::var("SOFTPRESENTER_SLOW_PRESENT").ok().and_then(|asked| slow_present(&asked, &name));
+        let slow = crate::testing_aids::var("SOFTPRESENTER_SLOW_PRESENT").and_then(|asked| slow_present(&asked, &name));
         if let Some(slow) = slow {
             crate::applog::event(
                 "output",
@@ -2451,6 +3656,40 @@ impl Output {
             let _ = tell.send(OutputMsg::NextPictureCame);
         };
         let next = NextPicture::new(Arc::new(surface), slow, came);
+        let (blitter, close_mark) = self.window_tools(format);
+        // A screen has one window: a new one takes the old one's place.
+        self.targets.retain(|target| target.id != id);
+        self.targets.push(Target {
+            id,
+            name,
+            blitter,
+            pass: None,
+            texture: target_texture(&self.device, config.width, config.height),
+            next,
+            config,
+            shown: None,
+            fade: None,
+            configured,
+            trouble: crate::applog::Lasting::default(),
+            state: Shown::default(),
+            passed_over: None,
+            passed_over_said: false,
+            uncovered: false,
+            pretend_panic: false,
+            picture_in_hand: false,
+            close: None,
+            close_shown: None,
+            close_mark,
+            close_tries: 0,
+        });
+    }
+
+    /// What copies a painted picture into a window of this format, and what draws its X: made
+    /// with the first window of the format, and shared by the others.
+    fn window_tools(
+        &mut self,
+        format: wgpu::TextureFormat,
+    ) -> (Arc<wgpu::util::TextureBlitter>, Arc<sp_render::CloseMark>) {
         // What draws the X over the window's picture (see `close_button`): made with the first
         // window of each format, as it is set up, never as the X first shows (making it holds
         // the thread as long as setting a window up does).
@@ -2475,28 +3714,150 @@ impl Output {
                 blitter
             }
         };
-        // A screen has one window: a new one takes the old one's place.
-        self.targets.retain(|target| target.id != id);
-        self.targets.push(Target {
-            id,
-            name,
-            blitter,
-            pass: None,
-            texture: target_texture(&self.device, config.width, config.height),
-            next,
-            config,
-            shown: None,
-            fade: None,
-            configured,
-            trouble: crate::applog::Lasting::default(),
-            state: Shown::default(),
-            passed_over: None,
-            passed_over_said: false,
-            close: None,
-            close_shown: None,
-            close_mark,
-            close_tries: 0,
-        });
+        (blitter, close_mark)
+    }
+
+    /// Starts the screens over after a panic on their thread (see `run`), saying whether it
+    /// could. A panic may have left anything the drawing writes to half done, so all of that is
+    /// made anew, as when the thread first started: the painter and its shaders, the fonts
+    /// laid out, every texture painted into, the fades and the pictures they run between, the
+    /// slides kept over a video, the copies on their way back from the GPU for NDI and
+    /// DeckLink, the video's texture, and what the log and the operator were last told. A fade
+    /// under way is lost: the screens then show the picture it was going to, whole.
+    ///
+    /// Kept, because a panic here can't have broken them and making them again would show:
+    /// - the graphics device and queue, which the operator's window shares (its preview's
+    ///   textures and every window's surface belong to them, so this thread can't swap them
+    ///   for others); one that is lost says so by itself (`set_device_lost_callback`);
+    /// - each window's surface, with the thread that asks for its pictures and any picture it
+    ///   is owed (`NextPicture`): the window goes on showing the picture it has until the next
+    ///   is drawn. The surface is set up again before that (`configured` is false): a panic
+    ///   with the window's next picture in hand lets that picture go without giving it back
+    ///   to the window system, which then, on DirectX 12, hands the pictures out one behind,
+    ///   so the window would show the slide before after every cut; setting the surface up
+    ///   again puts that right, as it does a size set while the thread unwound;
+    /// - the NDI sources and DeckLink outputs, which run on threads of their own: receivers and
+    ///   switchers never see them go;
+    /// - what is on screen and how each screen shows it (the frame, the layers over it, the
+    ///   looks, themes and stage layouts, the screens switched off or naming themselves), all
+    ///   of it plain values the window sent. With `take_off`, the slide, the media, the
+    ///   announcement and the props are taken off instead (see `Restarts`).
+    ///
+    /// What the message in hand at the panic was doing is not done again: a window whose
+    /// surface was being taken in is lost, and stays as it was until its screen is switched
+    /// off and on; a slide being taken in is not on the screens.
+    ///
+    /// Everything that can fail is done before anything is moved over, so a panic in here
+    /// leaves the windows and the sources where they were, for `hold` to keep.
+    fn start_again(&mut self, take_off: bool, cuts_only: bool) -> bool {
+        self.panic_aid(PanicPlace::Restart);
+        if self.panic_due(PanicPlace::SlowRestart) {
+            crate::applog::event("output", "Testing aid: starting the screens over waits three seconds");
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        let Some(painter) = screens_painter(&self.device, &self.queue) else { return false };
+        let mut fresh = Output::new(
+            self.device.clone(),
+            self.queue.clone(),
+            painter,
+            self.frame.theme.clone(),
+            self.from_ndi.clone(),
+            (self.ndi_status.clone(), self.decklink_status.clone()),
+            self.live_preview.clone(),
+            self.waker.clone(),
+        );
+        fresh.cuts_only = cuts_only;
+        // What is drawn for each window, made anew.
+        let made: Vec<_> = self
+            .targets
+            .iter()
+            .map(|window| {
+                let (blitter, close_mark) = fresh.window_tools(window.config.format);
+                (blitter, close_mark, target_texture(&self.device, window.config.width, window.config.height))
+            })
+            .collect();
+        // From here on nothing fails: values are only moved.
+        //
+        // A lock held as the thread unwound is marked poisoned, and would never be read again.
+        self.ndi_status.clear_poison();
+        self.decklink_status.clear_poison();
+        // Should the panic have come between noting that the window is to be woken for a new
+        // preview and waking it, it would never be woken again: the next picture wakes it.
+        self.live_preview.wake_pending.store(false, std::sync::atomic::Ordering::Release);
+        // What is on screen, or nothing. (Taken off, the window is told, and clears the same
+        // layers on its side: `HomeState::output_took_off`.)
+        if take_off {
+            fresh.taken_off = TakenOff::of(&self.frame, self.announcement.as_ref(), &self.overlay);
+            fresh.frame = self.frame.emptied();
+            fresh.overlay = std::mem::take(&mut self.overlay).emptied();
+        } else {
+            fresh.taken_off = std::mem::take(&mut self.taken_off);
+            fresh.frame = self.frame.clone();
+            fresh.overlay = std::mem::take(&mut self.overlay);
+            fresh.announcement = self.announcement.take();
+        }
+        fresh.looks = std::mem::take(&mut self.looks);
+        fresh.themes = std::mem::take(&mut self.themes);
+        fresh.stage = std::mem::take(&mut self.stage);
+        fresh.stage_on = self.stage_on;
+        fresh.dark = std::mem::take(&mut self.dark);
+        fresh.identify = std::mem::take(&mut self.identify);
+        fresh.identify_since = self.identify_since;
+        // The builds already played stay played.
+        fresh.slide_on = self.slide_on;
+        fresh.step_at = self.step_at;
+        fresh.end_mark_left_out = self.end_mark_left_out;
+        // The operator's preview: its textures are the window's.
+        fresh.preview_targets = std::mem::take(&mut self.preview_targets);
+        fresh.preview_screen = self.preview_screen;
+        // The sources and outputs, with the sound they are handed.
+        fresh.ndi = std::mem::take(&mut self.ndi);
+        fresh.ndi_silent = std::mem::take(&mut self.ndi_silent);
+        fresh.ndi_sound = std::mem::take(&mut self.ndi_sound);
+        fresh.decklink = std::mem::take(&mut self.decklink);
+        // Testing aids keep their counts and their clock: one that was to act once has acted.
+        fresh.pretend_lost = self.pretend_lost.take();
+        fresh.pretend_never_back = self.pretend_never_back.take();
+        fresh.pretend_slow = self.pretend_slow.take();
+        fresh.pretend_panic = std::mem::take(&mut self.pretend_panic);
+        fresh.started = self.started;
+        // The windows: each surface as it is, with the thread that asks for its pictures.
+        for (window, (blitter, close_mark, texture)) in std::mem::take(&mut self.targets).into_iter().zip(made) {
+            let Target { id, name, next, config, passed_over, passed_over_said, close, .. } = window;
+            fresh.targets.push(Target {
+                id,
+                name,
+                blitter,
+                pass: None,
+                texture,
+                next,
+                config,
+                shown: None,
+                fade: None,
+                configured: false,
+                trouble: crate::applog::Lasting::default(),
+                state: Shown::default(),
+                passed_over,
+                passed_over_said,
+                uncovered: false,
+                pretend_panic: false,
+                picture_in_hand: false,
+                close,
+                close_shown: None,
+                close_mark,
+                close_tries: 0,
+            });
+        }
+        // A video behind the slide lends the picture it shows now once more: its texture was
+        // this thread's, and a video that is paused or on its last picture gives no new one.
+        if let Some(video) = &fresh.frame.video {
+            video.lend_again();
+        }
+        fresh.started_again = true;
+        // What the panic may have left half done goes, with whatever letting it go may do.
+        let old = std::mem::replace(self, fresh);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(old)));
+        true
     }
 
     fn resize(&mut self, id: Uuid, w: u32, h: u32) {
@@ -2615,31 +3976,19 @@ impl Output {
         // A screen's look can leave layers out, and its own theme lays the words out its way.
         let look = self.look_of(id);
         let theme = screen_theme(&self.themes, id, &frame.theme);
-        // A message shows over whatever is on the audience screens.
-        let message = self.overlay.message.as_ref().filter(|_| look.messages).map(|(text, look)| {
-            let words =
-                crate::messages::fill_in(text, &self.overlay.timers, Instant::now(), crate::timers::seconds_into_day());
-            crate::messages::slide(&words, *look)
-        });
-        // Props and the message share the layer over the slide.
         let values = crate::links::Values {
             timers: &self.overlay.timers,
+            clock: crate::clock::Reading::now(self.overlay.clock_12),
             title: frame.about.title.as_deref(),
             group: frame.about.group.as_deref(),
             next: frame.next.as_deref(),
             stage_message: self.overlay.stage_message.as_deref(),
             copyright: self.overlay.copyright.as_deref(),
         };
-        let mut under: Vec<Slide> = if look.props {
-            self.overlay.props.iter().map(|prop| crate::links::fill(prop, &values).into_owned()).collect()
-        } else {
-            Vec::new()
-        };
         // The slide, unless the look leaves it out (its layer, or VoxLive's captions); the
         // copyright line goes with its words.
         let slide_shown = slide_shown(&look, frame);
-        under.extend(copyright_shown(self.overlay.copyright.as_deref(), slide_shown, frame.words_hidden));
-        let over = crate::props::overlay(&under, message.as_ref()).map(Arc::new);
+        let over = self.overlay.audience_layer(&look, &values, slide_shown, frame.words_hidden).map(Arc::new);
         // The slide as far as its builds have got, with its linked text filled in; in the
         // version that is on, when this screen's theme has it for the slide's kind; without its
         // words while they are hidden; with the end of a song's mark when it is due. (A stage
@@ -2649,56 +3998,35 @@ impl Output {
             drawn_slide(slide, &theme, frame.version, clock, &values, frame.words_hidden, frame.end_mark)
         });
         let media = self.video_picture.clone().or_else(|| frame.media.clone());
-        let announcement =
-            self.announcement.clone().filter(|shown| look.announcements && (shown.on_slide_screens || !look.slides));
+        let announcement = self
+            .announcement
+            .as_ref()
+            .and_then(|shown| shown.for_screen_using(&look, &mut self.voxlive_free.borrow_mut()))
+            .map(|shown| filled_announcement(shown, &self.overlay.timers, values.stage_message, values.clock));
         (media.filter(|_| look.media), slide, over, theme, announcement)
     }
 
-    /// Whether a screen's picture changes when a playing video gives a new picture: the video
-    /// is behind its words or in a box on its slide, in its announcements, or (for a stage
-    /// screen) in a screen's picture it shows. When unsure, true: a picture drawn that did not
-    /// change costs time, one not drawn that did is wrong on the screen.
-    fn shows_video(&self, id: Uuid) -> bool {
-        if self.dark.contains(&id) {
-            return false;
+    fn screen_motion(&self) -> ScreenMotion<'_> {
+        ScreenMotion {
+            frame: &self.frame,
+            dark: &self.dark,
+            stage: &self.stage,
+            stage_on: self.stage_on,
+            test_pattern: self.overlay.test_pattern.is_some(),
+            identify: &self.identify,
+            looks: &self.looks,
+            themes: &self.themes,
+            has_video_picture: self.video_picture.is_some(),
+            announcement: self.announcement.as_ref(),
+            props: &self.overlay.props,
+            targets: &self.targets,
+            ndi_fades: &self.ndi_fades,
         }
-        if let Some((_, layout)) = self.stage.iter().find(|(have, _)| *have == id) {
-            // A stage layout's own videos are among the slide's (see `sync_slide_video`).
-            return self.stage_on
-                && (!self.frame.slide_video.is_empty()
-                    || !self.frame.ndi.is_empty()
-                    || layout
-                        .templates
-                        .first()
-                        .is_some_and(|t| crate::stage::sources(t).iter().any(|screen| self.shows_video(*screen))));
-        }
-        // Black, a test pattern, or a key made from the picture of its fill (drawn with it).
-        if self.key_of(id).is_some() || self.overlay.test_pattern.is_some() || !self.frame.enabled {
-            return false;
-        }
-        // A screen being identified is drawn whole.
-        if self.identify.iter().any(|(have, ..)| *have == id) {
-            return true;
-        }
-        let look = self.look_of(id);
-        let playing = Playing {
-            behind: self.frame.video.is_some() || self.video_picture.is_some(),
-            // The boxes are on the slide (or its layout): a screen that doesn't show it now (its
-            // layer left out, or VoxLive's captions while it leaves them out) doesn't change
-            // with them, so a live display's pictures aren't drawn again for it.
-            in_boxes: (!self.frame.slide_video.is_empty() || !self.frame.ndi.is_empty())
-                && slide_shown(&look, &self.frame),
-            announced: self
-                .announcement
-                .as_ref()
-                .is_some_and(|shown| shown.video.is_some() && (shown.on_slide_screens || !look.slides)),
-        };
-        changes_with_video(&look, self.see_through(id).is_some(), playing)
     }
 
     /// How an audience screen shows the show: its own look, or every layer.
     fn look_of(&self, id: Uuid) -> crate::screens::Look {
-        self.looks.iter().find(|(have, _)| *have == id).map_or_else(crate::screens::Look::default, |(_, look)| *look)
+        screen_look(&self.looks, id)
     }
 
     /// How a screen is see-through, if it is: an audience screen that asks to be, and is not a
@@ -2937,6 +4265,9 @@ impl Output {
     /// `windows` are the windows a step of the fade has just painted: one that shows the very
     /// picture at NDI's size has it copied back from its own texture, with nothing painted again.
     fn send_ndi_of(&mut self, frame: &Frame, changed: NdiChange, which: Which, windows: &[usize]) {
+        if !self.ndi.is_empty() || !self.decklink.is_empty() {
+            self.panic_aid(PanicPlace::Ndi);
+        }
         self.finish_ndi();
         if self.ndi.is_empty() && self.decklink.is_empty() {
             return;
@@ -2971,7 +4302,7 @@ impl Output {
         // one it had is out of date. (Said for every such picture; the source acts on it once.)
         let mut forget = ndi_out_of_date(&seen, changed);
         if which != Which::All {
-            forget.retain(|id| which.takes(self.ndi_moves(*id), self.is_stage(*id)));
+            forget.retain(|id| which.takes(self.screen_motion().ndi_moves(*id), self.is_stage(*id)));
         }
         // A picture still on its way back from the GPU does not go to a source nobody is
         // watching any more, which would throw it away. It was newer than the one the source
@@ -3034,14 +4365,14 @@ impl Output {
                 break;
             }
             // Its picture is the one its sources are sending.
-            if !which.takes(self.ndi_moves(group.of), self.is_stage(group.of)) {
+            if !which.takes(self.screen_motion().ndi_moves(group.of), self.is_stage(group.of)) {
                 continue;
             }
             // A fade that is only beginning (the windows are still to be drawn, and its clock
             // to be started) is drawn by its first step, in this same pass: what the sources
             // have until then is the picture it fades from.
             let fading = self.ndi_fades.iter().position(|fade| fade.of == group.of);
-            if fading.is_some() && self.windows_behind {
+            if fading.is_some() && self.windows_behind.is_some() {
                 continue;
             }
             // A see-through screen's picture is painted on clear, and goes with its alpha; its
@@ -3110,10 +4441,25 @@ impl Output {
             self.queue.submit([encoder.finish()]);
             let done: Arc<Mutex<Option<bool>>> = Arc::default();
             let flag = done.clone();
-            buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-                if let Ok(mut flag) = flag.lock() {
-                    *flag = Some(result.is_ok());
+            // Testing aid: SOFTPRESENTER_NDI_NEVER_BACK (see `PretendNeverBack`).
+            let watched = |id: &Uuid| self.ndi.iter().any(|(have, ndi)| have == id && ndi.receivers() > Some(0));
+            let answer = match self.pretend_never_back.as_mut() {
+                Some(never) if group.fills.iter().chain(&group.keys).any(watched) => never.takes(),
+                _ => Answer::Given,
+            };
+            if answer != Answer::Given {
+                crate::applog::event("output", "Testing aid: nothing will be said of this NDI picture's copy back");
+            }
+            // The answer holds `flag` until it is given, or let go: nothing else does, which is
+            // how an answer dropped without being given is told (see `readback_unanswered`).
+            buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| match answer {
+                Answer::Given => {
+                    if let Ok(mut flag) = flag.lock() {
+                        *flag = Some(result.is_ok());
+                    }
                 }
+                Answer::Dropped => {}
+                Answer::Held => std::mem::forget(flag),
             });
             let asked = self.held.since(Part::Readback, For::Ndi(group.of), reading_back);
             let ids = group.fills.into_iter().chain(group.keys.iter().copied()).collect();
@@ -3193,6 +4539,29 @@ impl Output {
         }
     }
 
+    /// An NDI picture's copy back from the GPU whose answer is no longer waited for (see
+    /// `readback_unanswered`), looked for in its buffer (`after_unanswered`): `Some(true)` when
+    /// the picture is there all the same, to be handed over as one that came back;
+    /// `Some(false)` when its answer was dropped and it is not, and counts as lost, its buffer
+    /// not used again; `None` when it is still being copied, and is waited for on, its answer
+    /// with it. Said in the log with how long it had been waited for, at most once a second for
+    /// each of there and not there, the next line saying how many more there were.
+    fn ndi_unanswered(&mut self, readback: &NdiReadback, why: Unanswered) -> Option<bool> {
+        let waited = readback.asked.elapsed();
+        // The buffer itself says whether the copy is in it, whatever became of the answer.
+        let there = readback.buffer.slice(..).get_mapped_range().is_ok();
+        if let Some(more) = self.ndi_unanswered_said[usize::from(there)].told(Instant::now()) {
+            let words = unanswered_words(why, waited, there, more);
+            // Nobody saw anything of an answer dropped whose picture was sent at once.
+            if there && why == Unanswered::Dropped {
+                crate::applog::event("output", &words);
+            } else {
+                crate::applog::problem("output", &words);
+            }
+        }
+        after_unanswered(why, there)
+    }
+
     /// Tells the NDI sources among `ids` that somebody is watching (or whose count isn't known)
     /// what became of a picture meant for them, for their per-minute line. Never waits.
     fn ndi_note(&self, ids: &[Uuid], what: sp_ndi::Before) {
@@ -3227,6 +4596,7 @@ impl Output {
         if self.ndi_pending.is_empty() {
             return;
         }
+        self.panic_aid(PanicPlace::Readback);
         let polling = Instant::now();
         let _ = self.device.poll(wgpu::PollType::Poll);
         self.held.since(Part::Poll, For::Nothing, polling);
@@ -3239,8 +4609,18 @@ impl Output {
         let mut lost: Vec<Uuid> = Vec::new();
         for readback in std::mem::take(&mut self.ndi_pending) {
             let locking = Instant::now();
+            // Whether its answer can still come, looked at before the answer itself.
+            let coming = Arc::strong_count(&readback.done) > 1;
             let mut done = readback.done.lock().ok().and_then(|done| *done);
             self.held.since(Part::Locks, For::Nothing, locking);
+            // One nothing will be said of, or nothing was said of for too long, is looked for
+            // in its buffer: sent if it is there; lost if its answer was dropped; waited for on
+            // if it is only still being copied.
+            if done.is_none()
+                && let Some(why) = readback_unanswered(coming, readback.asked.elapsed())
+            {
+                done = self.ndi_unanswered(&readback, why);
+            }
             // Testing aid: SOFTPRESENTER_NDI_LOSE (see `PretendLost`).
             let watched = |id: &Uuid| self.ndi.iter().any(|(have, ndi)| have == id && ndi.receivers() > Some(0));
             if done == Some(true)
@@ -3266,8 +4646,9 @@ impl Output {
                             ndi.note(came_back);
                             // Whether another picture follows this one by itself: said to the
                             // source, which then doesn't take the operator's rest on a slide
-                            // for a picture that stood still.
-                            sources.push((ndi, sent, moving || self.ndi_moves(*id)));
+                            // (or a web page box waiting for its next words) for a picture that
+                            // stood still.
+                            sources.push((ndi, sent, moving || self.screen_motion().ndi_moves_steadily(*id)));
                         } else {
                             ndi.forget_as(self.see_through(*id).is_some());
                         }
@@ -3291,6 +4672,18 @@ impl Output {
                             }
                             Arc::new(pixels)
                         };
+                        // Testing aid: SOFTPRESENTER_NDI_SAMPLE (see `NdiSample`).
+                        if let Some(sample) = &self.ndi_sample {
+                            let means: Vec<String> =
+                                sample.means(&pixels, w as usize).iter().map(|mean| format!("{mean:.3}")).collect();
+                            for id in &readback.ids {
+                                let whose = if self.is_stage(*id) { "stage screen" } else { "audience screen" };
+                                crate::applog::event(
+                                    "output",
+                                    &format!("Testing aid: the NDI picture of the {whose} {id} is {}", means.join(" ")),
+                                );
+                            }
+                        }
                         let handing = Instant::now();
                         rows = handing - copying;
                         for (ndi, sent, moves) in sources {
@@ -3344,10 +4737,47 @@ impl Output {
     }
 
     /// Draws the current frame everywhere. A new picture fades in over the one on screen when
-    /// the frame asks for a dissolve; anything else (a resize, an uncovered window) is drawn
-    /// at once.
+    /// the frame asks for a dissolve; anything else (a resize, a screen's look changed) is drawn
+    /// at once, ending a fade under way. (An uncovered window is drawn this way only while no
+    /// fade is under way: see `uncovered`.)
     fn draw(&mut self, new_picture: bool) {
         self.draw_with(new_picture, Which::All);
+    }
+
+    /// The app is closing: each NDI source finishes the picture it is sending and is taken down
+    /// before the program goes (see `NdiOutput::stop`). The sound stops being handed to them
+    /// first.
+    fn stop_ndi(&mut self) {
+        self.ndi_sound.clear();
+        let stopping = Instant::now();
+        let (names, sources): (Vec<String>, Vec<NdiOutput>) =
+            self.ndi.drain(..).map(|(_, ndi)| (ndi.name().to_owned(), ndi)).unzip();
+        if !sources.is_empty() {
+            // Together, two seconds at most in all, however many there are.
+            NdiOutput::stop_all(sources);
+            let took = stopping.elapsed().as_secs_f64() * 1000.0;
+            for name in names {
+                crate::applog::event("ndi", &format!("NDI \"{name}\" was stopped before closing, in {took:.0} ms"));
+            }
+        }
+    }
+
+    /// Testing aid: SOFTPRESENTER_OUTPUT_PANIC (see `PretendPanic`). Without the switch there
+    /// is nothing to look at.
+    fn panic_aid(&mut self, place: PanicPlace) {
+        if self.panic_due(place) {
+            panic!("Testing aid: the screens' thread panics here ({place:?}), as SOFTPRESENTER_OUTPUT_PANIC asks");
+        }
+    }
+
+    /// True when nothing is on screen (see `nothing_on`).
+    fn shows_nothing(&self) -> bool {
+        nothing_on(&self.frame, self.announcement.as_ref(), &self.overlay)
+    }
+
+    /// Whether the testing aid is to panic at this place now (see `panic_aid`).
+    fn panic_due(&mut self, place: PanicPlace) -> bool {
+        self.pretend_panic.iter_mut().any(|aid| aid.takes(place))
     }
 
     /// Draws what a new picture of a playing video changes, and nothing else: a screen that
@@ -3374,7 +4804,9 @@ impl Output {
     /// Draws the screens: all of them, or just those `which` takes.
     fn draw_with(&mut self, new_picture: bool, which: Which) {
         let started = Instant::now();
+        let whole = which == Which::All;
         self.draw_now(new_picture, which);
+        self.drew_whole |= whole;
         self.timing.add(started.elapsed());
         // How each NDI source's pictures went out is its own line, from its own thread.
         let (videos, screens, ndi) = (self.video_pictures, self.targets.len(), self.ndi.len());
@@ -3500,7 +4932,28 @@ impl Output {
         true
     }
 
+    /// Whether a drawing of the screens starts a fade in a window, from what the window shows
+    /// (or, cutting a fade short, from what `fade_start` gives): a new picture does, with a look
+    /// that takes time, over a picture shown before. Stage screens change at once: the people
+    /// on stage need the words now. So does a key with no fill to follow, which is black; a key
+    /// in a window is shown with its fill's, and keeps nothing of its own.
+    fn window_fades(&self, index: usize, new_picture: bool) -> bool {
+        let Some(target) = self.targets.get(index) else { return false };
+        let at_once = self.is_stage(target.id) || self.key_of(target.id).is_some();
+        new_picture
+            && self.look.duration() > 0.0
+            && !at_once
+            && self.window_fill(target.id).is_none()
+            && (target.fade.is_some() || target.shown.is_some())
+    }
+
     fn draw_now(&mut self, new_picture: bool, which: Which) {
+        if self.cuts_only {
+            self.look = sp_model::Transition::of(sp_model::TransitionKind::Cut);
+        }
+        if which == Which::All {
+            self.panic_aid(PanicPlace::Draw);
+        }
         // A drawing of the screens a video changes says nothing of the others.
         if which == Which::All {
             self.round.begin();
@@ -3509,16 +4962,21 @@ impl Output {
         }
         // Cheap copies: the picture and the slide are shared, not duplicated.
         let frame = self.frame.clone();
-        self.windows_behind = true;
         // A whole drawing is made for anything that could change a slide: the slides kept over
-        // a video are made again from what is shown now.
+        // a video are made again from what is shown now. It is the drawing a window uncovered
+        // during a fade was owed, too.
         if which == Which::All {
             self.steady.clear();
+            self.draw_when_faded = false;
         }
         // How far a fade already under way has got, before the clock is started again.
         let amount = self.fading.map(|(started, look)| fade_amount(started, look.duration()));
+        self.windows_behind = Some(Behind { new_picture, amount });
         // The NDI and DeckLink pictures fade as the windows do: a new picture's fades are set
-        // up here, and its steps draw them (`fade_step`); what changes at once is drawn now.
+        // up here, and its steps draw them (`fade_step`); what changes at once is drawn now. A
+        // stage screen's is: its own words are the new ones, and its picture of a screen whose
+        // window is about to fade is the one that fade starts from (`screen_pictures`), which
+        // the fade's steps then take through the mix, as they do a stage screen's window.
         let ndi_fading = which == Which::All && self.begin_ndi_fades(&frame, new_picture, amount);
         self.send_ndi_of(&frame, NdiChange::Any, which, &[]);
         self.capture(&frame);
@@ -3535,7 +4993,7 @@ impl Output {
             };
             if !clock_started && self.is_stage(id) {
                 self.set_fading((fading || ndi_fading).then(|| (Instant::now(), self.look)));
-                self.windows_behind = false;
+                self.windows_behind = None;
                 clock_started = true;
             }
             // A key in a window is shown when its fill's window is, from that picture, fade
@@ -3545,14 +5003,13 @@ impl Output {
                 (target.shown, target.fade) = (None, None);
                 continue;
             }
-            if !which.takes(self.shows_video(id), self.is_stage(id)) && self.targets[index].up_to_date() {
+            if !which.takes(self.screen_motion().shows_video(id), self.is_stage(id)) && self.targets[index].up_to_date()
+            {
                 continue;
             }
             let steady = if which == Which::All { None } else { self.steady_scene(id, &frame, w, h) };
             let scene = steady.unwrap_or_else(|| self.scene_for(id, &frame, w, h));
-            // Stage screens change at once: the people on stage need the words now. So does a
-            // key with no fill to follow, which is black.
-            let at_once = self.is_stage(id) || self.key_of(id).is_some();
+            let fades = self.window_fades(index, new_picture);
             // What the next fade starts from: the last whole picture, or for a fade cut short,
             // one of its two whole pictures.
             let target = &mut self.targets[index];
@@ -3565,7 +5022,7 @@ impl Output {
                 None => target.shown.take(),
             };
             match before {
-                Some(from) if new_picture && self.look.duration() > 0.0 && !at_once => {
+                Some(from) if fades => {
                     let see_through = self.see_through(id).is_some();
                     let sides = Sides { from: &from, painted: painted.as_ref(), to: &scene };
                     let cache = self.cache_sides(For::Window(id), see_through, sides, w, h);
@@ -3583,9 +5040,9 @@ impl Output {
         if !clock_started {
             self.set_fading((fading || ndi_fading).then(|| (Instant::now(), self.look)));
         }
-        self.windows_behind = false;
+        self.windows_behind = None;
         // The preview follows, fading if the screens do.
-        if which == Which::All || self.shows_video(self.preview_screen.unwrap_or(Uuid::nil())) {
+        if which == Which::All || self.screen_motion().shows_video(self.preview_screen.unwrap_or(Uuid::nil())) {
             self.draw_live_preview(&frame, new_picture);
         }
         if fading || ndi_fading {
@@ -3687,13 +5144,17 @@ impl Output {
         {
             return None;
         }
-        self.cache_with(what, |painter, device, queue| {
+        self.caching_fade = true;
+        self.panic_aid(PanicPlace::FadeCache);
+        let cached = self.cache_with(what, |painter, device, queue| {
             let old = match painted.filter(|painted| (painted.width(), painted.height()) == (w, h)) {
                 Some(painted) => painter.cache_copy(device, queue, painted)?,
                 None => painter.cache_whole(device, queue, from, w, h)?,
             };
             Ok((old, painter.cache_whole(device, queue, to, w, h)?))
-        })
+        });
+        self.caching_fade = false;
+        cached
     }
 
     /// Has the painter draw pictures into textures, as `paint` has it draw a picture: a GPU
@@ -3753,8 +5214,8 @@ impl Output {
     /// (SOFTPRESENTER_CAPTURE_OUTPUT_AFTER seconds, 3 if not given).
     fn capture(&mut self, frame: &Frame) {
         static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-        let Some(path) = std::env::var_os("SOFTPRESENTER_CAPTURE_OUTPUT") else { return };
-        let after = std::env::var("SOFTPRESENTER_CAPTURE_OUTPUT_AFTER").ok().and_then(|s| s.parse().ok());
+        let Some(path) = crate::testing_aids::capture_var("SOFTPRESENTER_CAPTURE_OUTPUT") else { return };
+        let after = crate::testing_aids::capture_var("SOFTPRESENTER_CAPTURE_OUTPUT_AFTER").and_then(|s| s.parse().ok());
         let started = *STARTED.get_or_init(Instant::now);
         // Taken once something is on screen.
         let showing = frame.slide.is_some() || frame.media.is_some() || self.announcement.is_some();
@@ -3768,11 +5229,11 @@ impl Output {
         // The first screen's picture, as its window shows it (its look, its identify marks).
         // Testing aid: SOFTPRESENTER_CAPTURE_OUTPUT_STAGE=1 takes the first stage screen's, with
         // its pictures of other screens as their windows hold them.
-        let stage = std::env::var_os("SOFTPRESENTER_CAPTURE_OUTPUT_STAGE").is_some();
+        let stage = crate::testing_aids::capture_set("SOFTPRESENTER_CAPTURE_OUTPUT_STAGE");
         let first = self.targets.iter().find(|target| !stage || self.is_stage(target.id));
         let id = first.map_or(Uuid::nil(), |target| target.id);
         let behind = self.windows_behind;
-        self.windows_behind = behind && !stage;
+        self.windows_behind = behind.filter(|_| !stage);
         let scene = self.scene_for(id, frame, w, h);
         self.windows_behind = behind;
         let capturing = Instant::now();
@@ -3958,11 +5419,32 @@ impl Output {
                 || self.overlay.props.iter().any(|prop| sp_render::scrolls(prop, &self.frame.theme)))
     }
 
-    /// True when linked text on the audience screens shows the time or a timer.
+    /// True when linked text on the audience screens shows the time or a timer (a box showing
+    /// the next slide too, where that slide has a box showing a timer): on the slide, a prop or
+    /// the Announcements layer.
     fn links_tick(&self) -> bool {
+        let slide = self.frame.slide.as_deref();
+        let next = self.frame.next.as_deref();
+        let layouts_tick = slide.is_some_and(|slide| {
+            crate::links::layout_ticks(slide, &self.frame.theme, self.frame.version, next)
+                || self
+                    .themes
+                    .iter()
+                    .any(|(_, theme)| crate::links::layout_ticks(slide, theme, self.frame.version, next))
+        });
+        let announcement_ticks = self
+            .announcement
+            .as_ref()
+            .is_some_and(|shown| crate::links::layout_ticks(&shown.slide, &shown.theme, None, None));
         self.frame.enabled
-            && (self.frame.slide.as_deref().is_some_and(crate::links::ticks)
-                || self.overlay.props.iter().any(crate::links::ticks))
+            && (layouts_tick
+                || announcement_ticks
+                || audience_links_tick(
+                    slide,
+                    self.frame.next.as_deref(),
+                    &self.overlay.props,
+                    self.announcement.as_ref().map(|shown| &*shown.slide),
+                ))
     }
 
     /// True for a stage screen.
@@ -3972,8 +5454,12 @@ impl Output {
 
     /// For a stage screen, what each screen its layout's screen pictures show is showing now:
     /// that screen's window's own picture (in a fade, the mix it shows), or, for a screen with
-    /// no window (on NDI only, or off) or whose window this drawing has still to draw, its
-    /// picture made from the frame. Never a stage screen's: no screen shows itself.
+    /// no window (on NDI only, or off), its picture made from the frame. A window this drawing
+    /// has still to draw (`windows_behind`; only a stage screen sent over NDI or DeckLink is
+    /// drawn before the windows) gives what it will show first: the picture its fade starts
+    /// from, when this drawing starts one there, so that the fade's steps take the stage's
+    /// picture on from it and never back to it; with no fade, the picture made from the frame.
+    /// Never a stage screen's: no screen shows itself.
     fn screen_pictures(&mut self, id: Uuid, frame: &Frame) -> Vec<sp_render::ScreenPicture> {
         let Some(template) = self.stage.iter().find(|(have, _)| *have == id).and_then(|(_, l)| l.templates.first())
         else {
@@ -3987,16 +5473,24 @@ impl Output {
             if self.is_stage(screen) {
                 continue;
             }
-            let window = self.targets.iter().find(|target| target.id == screen).filter(|_| !self.windows_behind);
-            let shown = window.and_then(|target| {
+            let behind = self.windows_behind;
+            let window = self.targets.iter().position(|target| target.id == screen);
+            let window =
+                window.filter(|index| behind.is_none_or(|behind| self.window_fades(*index, behind.new_picture)));
+            let shown = window.and_then(|index| {
+                let target = &self.targets[index];
                 let (w, h) = (target.config.width, target.config.height);
-                let scene = match (&target.fade, self.fading) {
-                    (Some(fade), Some((started, look))) => {
+                let scene = match (&target.fade, behind, self.fading) {
+                    // Still to be drawn, and about to fade: from where the window's fade will.
+                    (Some(fade), Some(behind), _) => {
+                        fade_start(&fade.from, &fade.to, behind.amount.unwrap_or(1.0), behind.new_picture).clone()
+                    }
+                    (Some(fade), None, Some((started, look))) => {
                         let amount = fade_amount(started, look.duration());
                         fade.mixed(look, amount, w, h)
                     }
-                    (Some(fade), None) => fade.from.clone(),
-                    (None, _) => target.shown.clone()?,
+                    (Some(fade), None, None) => fade.from.clone(),
+                    (None, ..) => target.shown.clone()?,
                 };
                 Some((scene, w, h))
             });
@@ -4014,22 +5508,16 @@ impl Output {
 
     /// The stage screens' windows whose layouts show a picture of a screen that is fading.
     fn stage_following_fades(&self) -> Vec<usize> {
-        (0..self.targets.len()).filter(|&index| self.follows_fade(self.targets[index].id)).collect()
+        let motion = self.screen_motion();
+        (0..self.targets.len()).filter(|&index| motion.follows_fade(self.targets[index].id)).collect()
     }
 
-    /// Whether a stage screen's layout shows a picture of a screen whose window is fading.
-    fn follows_fade(&self, id: Uuid) -> bool {
-        let fading = |screen: &Uuid| self.targets.iter().any(|target| target.id == *screen && target.fade.is_some());
-        let layout = self.stage.iter().find(|(have, _)| *have == id).filter(|_| self.stage_on);
-        layout
-            .and_then(|(_, layout)| layout.templates.first())
-            .is_some_and(|template| crate::stage::sources(template).iter().any(fading))
-    }
-
-    /// Whether the picture drawn for a screen on NDI moves by itself: it shows a playing video,
-    /// it is fading, or (a stage screen) it shows a picture of a screen that is.
-    fn ndi_moves(&self, id: Uuid) -> bool {
-        self.shows_video(id) || self.ndi_fades.iter().any(|fade| fade.of == id) || self.follows_fade(id)
+    /// Whether a stage screen sent over NDI or DeckLink shows a picture of a screen whose window
+    /// is fading.
+    fn stage_follows_on_ndi(&self) -> bool {
+        (self.ndi.iter().map(|(id, _)| *id))
+            .chain(self.decklink.iter().map(|(id, _)| *id))
+            .any(|id| self.screen_motion().follows_fade(id))
     }
 
     /// Whether a window holds, at NDI's size, the very picture the NDI sources are sent for
@@ -4141,7 +5629,10 @@ impl Output {
     /// fade is never held up for NDI twice). True when the fade's last step, which draws the
     /// whole new pictures, was drawn for them, so nothing more is owed once the fade is over.
     fn step_ndi_fade(&mut self, amount: f32, moved: bool, windows: &[usize]) -> bool {
-        if self.ndi_fades.is_empty() {
+        // With no picture of theirs fading, a stage screen's may still show a picture of a
+        // screen whose window is: it is owed the steps as well. (Not the last one, when the
+        // window's fade is over: the whole picture is drawn for it after the fade.)
+        if self.ndi_fades.is_empty() && !self.stage_follows_on_ndi() {
             return false;
         }
         let now = Instant::now();
@@ -4168,8 +5659,10 @@ impl Output {
     /// Ends the fades of the NDI pictures with the windows': each picture is now the one it
     /// faded to. Unless the last step drew that (`whole`), the sources are owed it: with the
     /// next picture of a playing video, or, when nothing moves, at their next picture's time.
-    fn end_ndi_fades(&mut self, whole: bool) {
-        if self.ndi_fades.is_empty() {
+    /// `followed` says a stage screen on NDI or DeckLink showed a picture of a screen whose
+    /// window was fading: it is owed the whole picture even when no picture of theirs faded.
+    fn end_ndi_fades(&mut self, whole: bool, followed: bool) {
+        if self.ndi_fades.is_empty() && !followed {
             return;
         }
         for NdiFade { of, fade, .. } in std::mem::take(&mut self.ndi_fades) {
@@ -4231,6 +5724,7 @@ impl Output {
     /// The step itself, as part of the drawing under way.
     fn fade_step(&mut self) {
         let Some((started, look)) = self.fading else { return };
+        self.panic_aid(PanicPlace::Fade);
         let amount = fade_amount(started, look.duration());
         let cached = self.targets.iter().any(|target| target.fade.as_ref().is_some_and(|fade| fade.cache.is_some()))
             || self.ndi_fades.iter().any(|fading| fading.fade.cache.is_some());
@@ -4268,9 +5762,7 @@ impl Output {
         let following = self.stage_following_fades();
         // A stage screen on NDI or DeckLink that shows such a picture is owed it whole once the
         // fade is over: its last step is not known to it as one.
-        let followed_on_ndi = (self.ndi.iter().map(|(id, _)| *id))
-            .chain(self.decklink.iter().map(|(id, _)| *id))
-            .any(|id| self.follows_fade(id));
+        let followed_on_ndi = self.stage_follows_on_ndi();
         // The windows whose step was painted, whose pictures NDI may be given as they are.
         let mut stepped = Vec::new();
         for index in 0..self.targets.len() {
@@ -4355,7 +5847,7 @@ impl Output {
                 );
             }
             self.set_fading(None);
-            self.end_ndi_fades(whole);
+            self.end_ndi_fades(whole, followed_on_ndi);
             // An NDI picture that could not be drawn as the fade began, or during it, had no
             // drawing to be tried again in: a fade's steps give NDI nothing more once one of
             // its pictures could not be drawn, and the time set for another try is dropped
@@ -4461,6 +5953,10 @@ impl Output {
             }
         };
         let until = self.windows_until();
+        // Testing aid: SOFTPRESENTER_OUTPUT_PANIC's `present` (see `PretendPanic`).
+        if painted.is_ok() && self.panic_due(PanicPlace::Present) {
+            self.targets[index].pretend_panic = true;
+        }
         let Output { device, queue, targets, round, held, .. } = self;
         let target = &mut targets[index];
         if let Err(e) = painted {
@@ -4485,6 +5981,71 @@ impl Output {
         true
     }
 
+    /// A screen's window was uncovered (`OutputMsg::Uncovered`): a picture it was given while it
+    /// was covered may never have reached it (macOS shows none of a covered window's pictures).
+    /// With no fade under way every screen is drawn again, as for any change. While one is under
+    /// way that would cut it short, in every window and on NDI, for something nobody watching has
+    /// any part in: it was cut so whenever another window came or went over a screen's. Instead
+    /// the windows it runs in are shown its next step anyway, every other window is shown again
+    /// the picture it has (`show_windows_again`), and every screen is drawn again once it ends.
+    fn uncovered(&mut self) {
+        if self.fading.is_none() {
+            self.draw(false);
+            return;
+        }
+        for target in &mut self.targets {
+            target.uncovered = true;
+        }
+        self.show_windows_again();
+        self.draw_when_faded = true;
+    }
+
+    /// A picture or a font the screens didn't have yet has been read (`OutputMsg::PictureRead`):
+    /// a screen drawn meanwhile without it (a theme's picture is read the first time a slide
+    /// needs it) is to be drawn with it. With no fade under way every screen is drawn again, as
+    /// for any change. While one is under way that would cut it short, in every window and on
+    /// NDI and DeckLink: the first slide showing a theme's picture cut on instead of dissolving,
+    /// as the slides after it do. Instead the fade goes on to the new picture drawn again with
+    /// it, as it goes on to a playing video's newest picture (the sides a cached fade drew
+    /// before are let go), and every screen is drawn again once it has ended.
+    fn picture_read(&mut self) {
+        if self.fading.is_none() {
+            self.draw(false);
+            return;
+        }
+        let frame = self.frame.clone();
+        for index in 0..self.targets.len() {
+            if self.targets[index].fade.is_none() {
+                continue;
+            }
+            let (id, w, h) = {
+                let target = &self.targets[index];
+                (target.id, target.config.width, target.config.height)
+            };
+            let fresh = self.scene_for(id, &frame, w, h);
+            if let Some(fade) = self.targets[index].fade.as_mut() {
+                fade.cache = None;
+                fade.to = fresh;
+            }
+        }
+        let (w, h) = NDI_SIZE;
+        for at in 0..self.ndi_fades.len() {
+            let fresh = self.scene_for(self.ndi_fades[at].of, &frame, w, h);
+            let fade = &mut self.ndi_fades[at].fade;
+            fade.cache = None;
+            fade.to = fresh;
+        }
+        if self.preview_fade.is_some() {
+            let (w, h) = self.preview_size();
+            let fresh = self.scene_for(self.preview_screen.unwrap_or(Uuid::nil()), &frame, w, h);
+            if let Some(fade) = self.preview_fade.as_mut() {
+                fade.cache = None;
+                fade.to = fresh;
+            }
+        }
+        self.draw_when_faded = true;
+    }
+
     /// Shows again, in each window that is owed it, the picture it already has: one copy into
     /// the window, nothing painted. A window is owed it when its X is to look different from
     /// the X it shows (see `close_button`), or when it was passed over, its next picture not
@@ -4494,14 +6055,16 @@ impl Output {
     /// cut the slide before, until something else was drawn. Not in a window that is fading,
     /// whose steps show it; nor in one with no picture painted yet, which shows it with its
     /// first. An X that couldn't be shown is tried again a few times, a moment apart; a window
-    /// still waiting for its next picture is shown when that comes (its thread says so).
+    /// still waiting for its next picture is shown when that comes (its thread says so). A
+    /// window uncovered during a fade is owed it too (see `uncovered`).
     fn show_windows_again(&mut self) {
         self.close_again_at = None;
         let until = self.windows_until();
         for index in 0..self.targets.len() {
+            let uncovered = std::mem::take(&mut self.targets[index].uncovered);
             let target = &self.targets[index];
             let close_due = target.close != target.close_shown && target.close_tries < CLOSE_TRIES;
-            if !(close_due || target.passed_over.is_some()) || target.fade.is_some() {
+            if !(close_due || uncovered || target.passed_over.is_some()) || target.fade.is_some() {
                 continue;
             }
             // A key shows its fill's picture as a key; any other window its own picture, solid
@@ -4775,6 +6338,18 @@ fn show_in_window_timed(
                 return false;
             }
         };
+        let given =
+            matches!(next, Some(wgpu::CurrentSurfaceTexture::Success(_) | wgpu::CurrentSurfaceTexture::Suboptimal(_)));
+        target.picture_in_hand = given;
+        // Testing aid: SOFTPRESENTER_OUTPUT_PANIC's `present` (see `PretendPanic`): with what the
+        // window system gave in hand (the window's next picture, where it gives one; a window
+        // that is covered is given none), which is let go as the thread unwinds.
+        if std::mem::take(&mut target.pretend_panic) {
+            let picture = if given { "with a window picture" } else { "without a window picture" };
+            panic!(
+                "Testing aid: the screens' thread panics here (Present), {picture}, as SOFTPRESENTER_OUTPUT_PANIC asks"
+            );
+        }
         let Some(next) = next else {
             target.configured = false;
             return false;
@@ -4797,6 +6372,7 @@ fn show_in_window_timed(
                 queue.submit([encoder.finish()]);
                 let presenting = held.since(Part::Blit, window, after);
                 queue.present(frame);
+                target.picture_in_hand = false;
                 held.since(Part::Present, window, presenting);
                 // Said once each time the X comes, so a test of it can see it reached the window.
                 if target.close_shown.is_none() && target.close.is_some() {
@@ -4874,7 +6450,7 @@ fn screen_theme(themes: &[(Uuid, Arc<Theme>)], screen: Uuid, slide_theme: &Arc<T
 static CAPTURE_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn capture_wanted() -> bool {
-    std::env::var_os("SOFTPRESENTER_CAPTURE_OUTPUT").is_some()
+    crate::testing_aids::capture_set("SOFTPRESENTER_CAPTURE_OUTPUT")
         && !CAPTURE_DONE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -4897,6 +6473,7 @@ mod tests {
             enabled: true,
             transition,
             media_transition: sp_model::Transition::of(sp_model::TransitionKind::Cut),
+            usual: sp_model::Transition::default(),
             next: None,
             about: crate::stage::About::default(),
             build_step: show.build_step(),
@@ -4907,7 +6484,228 @@ mod tests {
     }
 
     fn no_values() -> crate::links::Values<'static> {
-        crate::links::Values { timers: &[], title: None, group: None, next: None, stage_message: None, copyright: None }
+        crate::links::Values::default()
+    }
+
+    /// A text box linked to `link`, with the words a box linked before keeps.
+    fn linked(link: sp_model::TextLink, words: &str) -> sp_model::Object {
+        let mut object = sp_model::Object::text(sp_model::Role::primary(), words);
+        object.link = Some(link);
+        object
+    }
+
+    #[test]
+    fn a_box_showing_the_next_slide_ticks_where_that_slide_shows_a_timer() {
+        let timer = crate::timers::Timer::new("Sermon".to_owned());
+        let shows_timer = sp_model::TextLink::Timer { id: Some(timer.id), format: sp_model::TimerFormat::Automatic };
+        let next = Slide::new(vec![
+            sp_model::Object::text(sp_model::Role::primary(), "Two"),
+            linked(shows_timer, "[Timer: Sermon]"),
+        ]);
+        let plain_next = Slide::new(vec![sp_model::Object::text(sp_model::Role::primary(), "Two")]);
+        let showing_next = Slide::new(vec![linked(sp_model::TextLink::NEXT_SLIDE, "[Next Slide]")]);
+        // On the slide, or on a prop.
+        assert!(audience_links_tick(Some(&showing_next), Some(&next), &[], None));
+        assert!(audience_links_tick(None, Some(&next), std::slice::from_ref(&showing_next), None));
+        assert!(!audience_links_tick(
+            Some(&showing_next),
+            Some(&plain_next),
+            std::slice::from_ref(&showing_next),
+            None
+        ));
+        assert!(!audience_links_tick(Some(&showing_next), None, &[], None));
+        // On the Announcements layer, the time or a timer.
+        let announced = Slide::new(vec![linked(shows_timer, "[Timer]")]);
+        assert!(audience_links_tick(None, None, &[], Some(&announced)));
+        assert!(!audience_links_tick(None, None, &[], Some(&plain_next)));
+    }
+
+    #[test]
+    fn the_announcements_layer_fills_in_its_linked_text() {
+        let mut timer = crate::timers::Timer::new("Sermon".to_owned());
+        timer.kind = crate::timers::Kind::Countdown { seconds: 25 * 60 };
+        let shows_timer = sp_model::TextLink::Timer { id: Some(timer.id), format: sp_model::TimerFormat::Automatic };
+        let slide = Slide::new(vec![
+            sp_model::Object::text(sp_model::Role::primary(), "Welcome"),
+            linked(shows_timer, "[Timer: Sermon]"),
+            linked(sp_model::TextLink::CLOCK, "[Clock]"),
+            linked(sp_model::TextLink::SongTitle, "[Song Title]"),
+        ]);
+        let shown = Announcement {
+            slide: Arc::new(slide),
+            theme: Arc::new(Theme::builtin()),
+            video: None,
+            on_slide_screens: true,
+        };
+        let filled = filled_announcement(shown.clone(), &[timer], None, Default::default());
+        let words: Vec<&str> = filled.slide.objects.iter().filter_map(sp_model::Object::as_text).collect();
+        assert_eq!(words[..2], ["Welcome", "25:00"]);
+        assert_eq!(words[2].matches(':').count(), 1, "the time of day: {words:?}");
+        assert_eq!(words[3], "", "not the song on screen's title");
+        assert!(Arc::ptr_eq(&filled.theme, &shown.theme));
+        // A timer deleted shows nothing, as on a slide.
+        let filled = filled_announcement(shown, &[], None, Default::default());
+        assert_eq!(filled.slide.objects[1].as_text(), Some(""));
+        // One with nothing linked is handed back as it is.
+        let plain = Announcement {
+            slide: Arc::new(Slide::new(vec![sp_model::Object::text(sp_model::Role::primary(), "Hi")])),
+            theme: Arc::new(Theme::builtin()),
+            video: None,
+            on_slide_screens: true,
+        };
+        assert!(Arc::ptr_eq(&filled_announcement(plain.clone(), &[], None, Default::default()).slide, &plain.slide));
+    }
+
+    #[test]
+    fn clocks_draw_their_format_on_slides_props_announcements_and_themes() {
+        use sp_model::{ClockFormat, ClockHours, Object, Role, TextLink};
+        let time = chrono::NaiveTime::from_hms_opt(15, 4, 5).unwrap();
+        let theme = Theme::builtin();
+        for (hours, twelve, minutes, seconds) in [
+            (ClockHours::Automatic, true, "3:04", "3:04:05"),
+            (ClockHours::Automatic, false, "15:04", "15:04:05"),
+            (ClockHours::TwelveHour, false, "3:04", "3:04:05"),
+            (ClockHours::TwentyFourHour, true, "15:04", "15:04:05"),
+        ] {
+            let clock = crate::clock::Reading { time, twelve };
+            let values = crate::links::Values { clock, ..Default::default() };
+            for (seconds, expected) in [(false, minutes), (true, seconds)] {
+                let mut object = Object::text(Role::primary(), "[Clock]");
+                object.link = Some(TextLink::Clock { format: Some(ClockFormat { hours, seconds }) });
+                let slide = Slide::new(vec![object.clone()]);
+                let read: Slide = serde_json::from_str(&serde_json::to_string(&slide).unwrap()).unwrap();
+                assert_eq!(read, slide);
+                let drawn = |slide: &Slide, theme: &Theme| {
+                    drawn_slide(slide, theme, None, sp_model::BuildClock::settled(0), &values, false, None)
+                };
+                assert_eq!(drawn(&read, &theme).objects[0].as_text(), Some(expected), "reloaded slide");
+
+                let overlay = Overlay { props: vec![slide.clone()], ..Default::default() };
+                let prop = overlay.audience_layer(&crate::screens::Look::default(), &values, true, false).unwrap();
+                assert_eq!(prop.objects[0].as_text(), Some(expected), "prop");
+
+                let shown = Announcement {
+                    slide: Arc::new(slide),
+                    theme: Arc::new(theme.clone()),
+                    video: None,
+                    on_slide_screens: true,
+                };
+                let shown = filled_announcement(shown, &[], None, clock);
+                assert_eq!(shown.slide.objects[0].as_text(), Some(expected), "announcement");
+
+                let mut theme = theme.clone();
+                let mut layout = theme.templates[0].as_slide("Words");
+                layout.objects.push(object.clone());
+                theme.templates[0] = theme.templates[0].with_slide(&layout);
+                let theme = Theme::from_json(&theme.to_json()).unwrap();
+                let mut song = Slide::new(vec![Object::text(Role::primary(), "Song")]);
+                song.template = Some(theme.templates[0].id);
+                assert!(crate::links::layout_ticks(&song, &theme, None, None));
+                let drawn = drawn(&song, &theme);
+                let layer = sp_render::layout_objects(&drawn, &theme).unwrap();
+                let clock_box = layer.objects.iter().find(|o| o.id == object.id).unwrap();
+                assert_eq!(clock_box.as_text(), Some(expected), "theme");
+                assert_eq!(clock_box.link, object.link, "theme round trip");
+            }
+        }
+    }
+
+    #[test]
+    fn showing_the_live_slide_takes_its_edits_once() {
+        use sp_engine::{Command, SlideRef};
+        let song = sp_model::parse_song_text("Song", "First words\n\nNext words\n");
+        let mut show = sp_engine::Show::new(vec![Arc::new(song)]);
+        let click = Command::GoTo(SlideRef { presentation: 0, slide: 0 });
+        let enter = Command::GoToStep { presentation: 0, step: 0 };
+        let frame = |show: &sp_engine::Show| frame_of(show, sp_model::Transition::default());
+        show.apply(click);
+        let shown = frame(&show);
+
+        let mut edited = show.presentations()[0].with_slide_text(0, "Current words", "").unwrap();
+        let link = sp_model::TextLink::Timer { id: Some(Uuid::from_u128(1)), format: sp_model::TimerFormat::Automatic };
+        edited.groups[0].slides[0].objects[0].link = Some(link);
+        assert!(!show.edit_presentation(0, Arc::new(edited), false).slides);
+        assert_eq!(frame(&show).slide, shown.slide, "editing leaves the live frame alone");
+
+        assert!(show.apply(click).slides);
+        let current = frame(&show);
+        let slide = current.slide.as_deref().unwrap();
+        assert_eq!(slide.texts()[0].1, "Current words");
+        assert_eq!(slide.objects[0].link.as_ref(), Some(&link));
+        assert!(going_on(&shown, &current).new_slide);
+        for command in [click, enter] {
+            let changes = show.apply(command);
+            assert!(changes.reselected && !changes.slides, "nothing new to send");
+            let going = going_on(&current, &frame(&show));
+            assert!(!going.new_slide && !going.words && !going.new_media, "{going:?}");
+        }
+        let edited = show.presentations()[0].with_slide_text(0, "Words for Enter", "").unwrap();
+        assert!(!show.edit_presentation(0, Arc::new(edited), false).slides);
+        assert!(show.apply(enter).slides);
+        assert_eq!(frame(&show).slide.unwrap().texts()[0].1, "Words for Enter");
+    }
+
+    #[test]
+    fn showing_a_song_again_resolves_its_current_theme_version_even_after_clear() {
+        use crate::{service, versions};
+        use sp_engine::{Command, Layer, SlideRef};
+        let mut theme = Theme::builtin();
+        let version = sp_model::Version { id: Uuid::from_u128(2), name: "Evening".to_owned() };
+        assert!(theme.add_version(&version, &[0, 1]));
+        let theme = Arc::new(theme);
+        let known = [version.clone()];
+        let song = sp_model::parse_song_text("Song", "First words\n\nNext words\n");
+        let mut show = sp_engine::Show::new(vec![Arc::new(song)]);
+        let mut services = service::Services::default();
+        services.list[0].items.push(service::Item::song("song", "Song"));
+        let mut switch = versions::Switch::default();
+        let click = Command::GoTo(SlideRef { presentation: 0, slide: 0 });
+        let here = versions::Showing { song: 0, item: Some(0) };
+        let frame = |show: &sp_engine::Show, switch: &versions::Switch| Frame {
+            theme: theme.clone(),
+            version: switch.version(),
+            ..frame_of(show, sp_model::Transition::default())
+        };
+        let template = |frame: &Frame| {
+            drawn_slide(
+                frame.slide.as_deref().unwrap(),
+                &frame.theme,
+                frame.version,
+                sp_model::BuildClock::settled(frame.build_step),
+                &no_values(),
+                frame.words_hidden,
+                frame.end_mark,
+            )
+            .template
+        };
+        show.apply(click);
+        assert!(!switch.follow(here, &services, &known));
+        let usual = frame(&show, &switch);
+        let asked = Some(service::ShowWith { version: version.id, keep: false });
+        assert!(services.set_show_with(0, asked));
+        assert_eq!(template(&frame(&show, &switch)), template(&usual));
+        assert!(show.apply(click).reselected);
+        assert!(switch.follow(here, &services, &known));
+        let changed = frame(&show, &switch);
+        assert_ne!(template(&usual), template(&changed));
+        assert_eq!(template(&changed), Some(theme.versions[0].templates[1].id));
+        assert!(going_on(&usual, &changed).new_slide);
+        let other = Command::GoTo(SlideRef { presentation: 0, slide: 1 });
+        assert!(show.apply(other).slides);
+        assert!(!switch.follow(here, &services, &known));
+        assert_eq!(template(&frame(&show, &switch)), template(&changed));
+
+        // Change the setting again, clear, and show the same slide without opening another item.
+        assert!(services.set_show_with(0, None));
+        assert!(show.apply(Command::Clear(Layer::Slides)).slides);
+        assert!(show.apply(click).slides);
+        assert!(switch.follow(here, &services, &known));
+        assert_eq!(template(&frame(&show, &switch)), template(&usual));
+        assert!(show.apply(Command::Clear(Layer::Slides)).slides);
+        assert!(services.set_show_with(0, asked));
+        assert!(show.apply(click).slides);
+        assert!(switch.follow(here, &services, &known));
+        assert_eq!(template(&frame(&show, &switch)), template(&changed));
     }
 
     #[test]
@@ -4937,26 +6735,64 @@ mod tests {
         assert_eq!(next.look, push);
     }
 
-    /// A show of a song and the VoxLive item made from a fake VoxLive screen (its address is
-    /// never opened here), and the frame the app sends for it as it stands: with VoxLive's
-    /// flag as `App::voxlive_on_screen` sets it, and the transition `refresh_output` gives.
-    fn voxlive_show() -> (sp_engine::Show, impl Fn(&sp_engine::Show) -> Frame) {
-        let fake = crate::voxlive::Screen {
+    /// A made-up VoxLive screen (its address is never opened here).
+    fn fake_voxlive_screen() -> crate::voxlive::Screen {
+        crate::voxlive::Screen {
             id: "abc2345".to_owned(),
             name: "Spanish".to_owned(),
             language: "es".to_owned(),
             mode: "captions".to_owned(),
             url: "https://voxlive.app/listen/grace/screen/abc2345".to_owned(),
             ..Default::default()
-        };
+        }
+    }
+
+    /// A show of a song and the VoxLive item made from a fake VoxLive screen (its address is
+    /// never opened here), and the frame the app sends for it as it stands: with VoxLive's
+    /// flag as `App::voxlive_on_screen` sets it, and the transition `refresh_output` gives.
+    fn voxlive_show() -> (sp_engine::Show, impl Fn(&sp_engine::Show) -> Frame) {
         let song = sp_model::parse_song_text("Psalm", "The first verse\n\nThe second verse\n");
-        let show = sp_engine::Show::new(vec![Arc::new(song), Arc::new(crate::voxlive::item(&[fake]))]);
+        let show = sp_engine::Show::new(vec![Arc::new(song), Arc::new(crate::voxlive::item(&[fake_voxlive_screen()]))]);
         let usual = sp_model::Transition::of(sp_model::TransitionKind::Dissolve);
         let frame = move |show: &sp_engine::Show| Frame {
             voxlive: crate::voxlive_captions(show, 1, None),
             ..frame_of(show, crate::slide_transition(show, usual))
         };
         (show, frame)
+    }
+
+    #[test]
+    fn while_voxlives_page_loads_the_room_still_goes_dark_hides_the_words_and_drops_the_media() {
+        use sp_engine::{Command, SlideRef};
+        let (mut show, frame) = voxlive_show();
+        let media = Picture::from_rgba(1, 1, vec![9, 9, 9, 255]);
+        assert!(media.is_some());
+        show.apply(Command::GoTo(SlideRef { presentation: 0, slide: 0 }));
+        let verse = Frame { media: media.clone(), ..frame(&show) };
+        // VoxLive's card clicked, its new page still to draw: the screens keep the verse.
+        show.apply(Command::GoTo(SlideRef { presentation: 1, slide: 0 }));
+        let captions = Frame { media: media.clone(), ..frame(&show) };
+        assert!(captions.voxlive);
+        let held = captions.clone().held_for_page(&verse);
+        assert!(held.slide == verse.slide && !held.voxlive, "the verse, as it was");
+        let going = going_on(&verse, &held);
+        assert!(!going.new_slide && !going.words && !going.new_media, "nothing changes yet: {going:?}");
+        // The audience output switched off meanwhile: the room goes dark at once.
+        let off = Frame { enabled: false, ..captions.clone() }.held_for_page(&held);
+        assert!(!off.enabled && off.slide == verse.slide);
+        assert!(going_on(&held, &off).new_slide, "dark now, not when the page has drawn");
+        // The words hidden meanwhile: they go at once.
+        let hidden = Frame { words_hidden: true, ..captions.clone() }.held_for_page(&held);
+        let going = going_on(&held, &hidden);
+        assert!(going.words && !going.new_slide && hidden.slide == verse.slide, "{going:?}");
+        // The media cleared meanwhile: it goes at once.
+        let cleared = Frame { media: None, ..captions.clone() }.held_for_page(&held);
+        let going = going_on(&held, &cleared);
+        assert!(going.new_media && !going.new_slide, "{going:?}");
+        // The page drawn: the captions take the verse's place, as another slide.
+        let drawn = Frame { media: None, ..captions };
+        let going = going_on(&cleared, &drawn);
+        assert!(going.new_slide && drawn.voxlive, "{going:?}");
     }
 
     #[test]
@@ -5000,6 +6836,95 @@ mod tests {
         assert!(!slide_shown(&lobby, &verse) && !slide_shown(&lobby, &captions));
     }
 
+    /// Whatever goes on screen with no transition of its own goes on by the one set (here a
+    /// slow Push, not the Dissolve once fixed in places): a Bible passage, VoxLive's captions, a
+    /// clear, a message over a song whose own transition is another kind, and an announcement.
+    /// A song with a transition of its own keeps it for its slides.
+    #[test]
+    fn every_kind_goes_on_by_the_transition_set() {
+        use sp_engine::{Command, Layer, SlideRef};
+        use sp_model::{Transition, TransitionKind};
+        let usual = Transition { seconds: 1.5, ..Transition::of(TransitionKind::Push) };
+        let own = Transition::of(TransitionKind::Reveal);
+        let mut song = sp_model::parse_song_text("Song", "One\n\nTwo\n");
+        song.transition = Some(own);
+        // A passage has no transition of its own, as `bible::build_passage` makes it.
+        let passage = sp_model::parse_song_text("Passage", "Words written for this test\n");
+        assert_eq!(passage.transition, None);
+        let item = crate::voxlive::item(&[fake_voxlive_screen()]);
+        let mut show = sp_engine::Show::new(vec![Arc::new(song), Arc::new(passage), Arc::new(item)]);
+        // As `App::refresh_output` sends it.
+        let sent = |show: &sp_engine::Show| Frame {
+            usual,
+            voxlive: crate::voxlive_captions(show, 2, None),
+            ..frame_of(show, crate::slide_transition(show, usual))
+        };
+        show.apply(Command::GoTo(SlideRef { presentation: 0, slide: 0 }));
+        let song = sent(&show);
+        show.apply(Command::GoTo(SlideRef { presentation: 1, slide: 0 }));
+        let passage = sent(&show);
+        let going = going_on(&song, &passage);
+        assert!(going.new_slide && going.look == usual, "a passage: {going:?}");
+        show.apply(Command::GoTo(SlideRef { presentation: 2, slide: 0 }));
+        let captions = sent(&show);
+        assert!(captions.voxlive);
+        let going = going_on(&passage, &captions);
+        assert!(going.new_slide && going.look == usual, "VoxLive's captions: {going:?}");
+        show.apply(Command::Clear(Layer::Slides));
+        let cleared = sent(&show);
+        assert!(cleared.slide.is_none());
+        let going = going_on(&captions, &cleared);
+        assert!(going.new_slide && going.look == usual, "a clear: {going:?}");
+        // The song's slides keep its own transition.
+        show.apply(Command::GoTo(SlideRef { presentation: 0, slide: 1 }));
+        let song_again = sent(&show);
+        assert_eq!(going_on(&cleared, &song_again).look, own, "the song's own");
+        // A message (or a prop) put over it: the app sends the same frame again with the
+        // overlay, and it goes on by the one set, not by the song's own Reveal.
+        let going = going_on(&song_again, &song_again.clone());
+        assert!(!going.new_slide && !going.words && !going.new_media, "{going:?}");
+        assert_eq!(going.look, usual, "a message over the song");
+        // An announcement, too.
+        assert_eq!(announcement_look(&song_again), usual);
+        // The words hidden still dissolve, as they did (the design session's call).
+        show.apply(Command::HideWords);
+        assert_eq!(going_on(&song_again, &sent(&show)).look, words_look());
+        assert_eq!(words_look(), Transition::default());
+    }
+
+    /// "What the room sees" (the Program preview, looking at no one screen) shows VoxLive's
+    /// captions only as the room's screen does (the first audience screen going out): with the
+    /// room's screen switched to leave them out, a stream that shows them (and has the live
+    /// page opened) doesn't put them in the operator's window.
+    #[test]
+    fn the_program_preview_leaves_voxlive_out_when_no_room_screen_shows_it() {
+        use crate::screens::{Look, Output, Screen, room_look, voxlive_wanted};
+        use sp_engine::{Command, SlideRef};
+        let (mut show, frame) = voxlive_show();
+        show.apply(Command::GoTo(SlideRef { presentation: 0, slide: 0 }));
+        let verse = frame(&show);
+        show.apply(Command::GoTo(SlideRef { presentation: 1, slide: 0 }));
+        let captions = frame(&show);
+        let main = Screen::new("Main".to_owned(), Output::Display("HDMI".to_owned()));
+        let stream = Screen::new("Stream".to_owned(), Output::Ndi("Stream".to_owned()));
+        let main_off = Screen { look: Look { voxlive: false, ..Look::default() }, ..main.clone() };
+        let screens = [main_off.clone(), stream.clone()];
+        assert!(voxlive_wanted(&screens, &[]), "the live page runs, for the stream");
+        assert!(!slide_shown(&room_look(&screens), &captions), "but the room's preview leaves it out");
+        assert!(slide_shown(&room_look(&screens), &verse), "and shows a verse as ever");
+        // The room's screen shows them: so does the preview, and its look is the usual one
+        // (nothing is sent for it).
+        assert!(slide_shown(&room_look(&[main.clone(), stream.clone()]), &captions));
+        assert!(room_look(&[main.clone(), stream.clone()]).is_default());
+        // No audience screen going out: none in the preview either.
+        let switched_off = Screen { on: false, ..main.clone() };
+        assert!(!slide_shown(&room_look(&[switched_off]), &captions));
+        assert!(!slide_shown(&room_look(&[]), &captions));
+        // A key shows its fill's picture: the room is the next screen going out.
+        let key = Screen { look: Look { key_of: Some(main_off.id), ..Look::default() }, ..main.clone() };
+        assert!(!slide_shown(&room_look(&[key, main_off]), &captions));
+    }
+
     #[test]
     fn switching_a_screens_voxlive_captions_while_they_are_up_takes_effect_at_once() {
         use sp_engine::{Command, SlideRef};
@@ -5015,6 +6940,71 @@ mod tests {
         assert!(!slide_shown(&look, &captions), "switched off: gone");
         look.voxlive = true;
         assert!(slide_shown(&look, &captions), "switched on: back");
+    }
+
+    #[test]
+    fn a_screen_can_leave_voxlive_out_of_a_prop_and_keep_its_free_page_and_words() {
+        let captions = sp_model::Object::web("https://voxlive.app/listen/grace/screen/abc2345".to_owned());
+        let free_page = sp_model::Object::web("https://example.com/clock".to_owned());
+        let words = sp_model::Object::text(sp_model::Role::primary(), "Welcome");
+        let overlay = Overlay {
+            props: vec![Slide::new(vec![captions.clone(), free_page.clone(), words.clone()])],
+            ..Default::default()
+        };
+        let mut look = crate::screens::Look::default();
+        let shown = |look: &crate::screens::Look| overlay.audience_layer(look, &no_values(), false, false).unwrap();
+        assert_eq!(shown(&look).objects, [captions, free_page.clone(), words.clone()]);
+        look.voxlive = false;
+        assert_eq!(shown(&look).objects, [free_page, words]);
+    }
+
+    #[test]
+    fn a_screen_can_leave_voxlive_out_of_an_announcement_and_its_layout() {
+        let captions = sp_model::Object::web("https://voxlive.app/listen/grace/screen/abc2345".to_owned());
+        let free_page = sp_model::Object::web("https://example.com/clock".to_owned());
+        let mut slide = Slide::new(vec![captions.clone(), free_page.clone()]);
+        let mut theme = Theme::builtin();
+        slide.template = Some(theme.templates[0].id);
+        theme.templates[0].objects.extend([captions.clone(), free_page.clone()]);
+        // The layout and slide have their own boxes, so the renderer draws both sets.
+        for object in &mut theme.templates[0].objects {
+            object.id = Uuid::new_v4();
+        }
+        let shown =
+            Announcement { slide: Arc::new(slide), theme: Arc::new(theme), video: None, on_slide_screens: true };
+        let mut look = crate::screens::Look::default();
+        for captions_shown in [true, false] {
+            look.voxlive = captions_shown;
+            let drawn = shown.for_screen(&look).unwrap();
+            let layout = sp_render::layout_objects(&drawn.slide, &drawn.theme).unwrap();
+            assert_eq!(!drawn.slide.objects[0].hidden, captions_shown);
+            assert_eq!(drawn.slide.objects[1], free_page);
+            assert_eq!(layout.objects.len(), if captions_shown { 2 } else { 1 });
+            assert_eq!(layout.objects.last().unwrap().kind, free_page.kind);
+        }
+    }
+
+    #[test]
+    fn a_screen_without_voxlive_reuses_the_announcement_it_made_at_the_last_draw() {
+        let captions = sp_model::Object::web("https://voxlive.app/listen/grace/screen/abc2345".to_owned());
+        let mut slide = Slide::new(vec![captions.clone()]);
+        let mut theme = Theme::builtin();
+        slide.template = Some(theme.templates[0].id);
+        theme.templates[0].objects.push(captions);
+        let shown =
+            Announcement { slide: Arc::new(slide), theme: Arc::new(theme), video: None, on_slide_screens: true };
+        let look = crate::screens::Look { voxlive: false, ..Default::default() };
+        let mut plain = VoxliveFree::default();
+        let first = shown.for_screen_using(&look, &mut plain).unwrap();
+        let second = shown.for_screen_using(&look, &mut plain).unwrap();
+        assert!(Arc::ptr_eq(&first.slide, &second.slide));
+        assert!(Arc::ptr_eq(&first.theme, &second.theme));
+        assert!(!Arc::ptr_eq(&first.slide, &shown.slide), "the captions are left out of a copy");
+        assert!(first.slide.objects[0].hidden);
+        // A different announcement is made again.
+        let other = Announcement { slide: Arc::new((*shown.slide).clone()), ..shown.clone() };
+        let third = other.for_screen_using(&look, &mut plain).unwrap();
+        assert!(!Arc::ptr_eq(&first.slide, &third.slide));
     }
 
     #[test]
@@ -5654,6 +7644,441 @@ mod tests {
         assert_eq!([0, 1, 0, 1, 0, 1].map(|place| first.takes(place)), [true, false, true, false, false, false]);
     }
 
+    /// As it was, a copy nothing was ever said of was waited for until the app was started
+    /// again, and no newer picture was drawn for NDI or DeckLink meanwhile.
+    #[test]
+    fn a_copy_back_nothing_is_said_of_is_not_waited_for_without_end() {
+        // Asked for a moment ago, its answer still to come: waited for, as long as a slow
+        // computer may take over it.
+        assert_eq!(readback_unanswered(true, Duration::from_millis(15)), None);
+        assert_eq!(readback_unanswered(true, Duration::from_millis(1500)), None);
+        // Its answer let go without being given: none can come, however lately it was asked for.
+        assert_eq!(readback_unanswered(false, Duration::ZERO), Some(Unanswered::Dropped));
+        assert_eq!(readback_unanswered(false, Duration::from_secs(9)), Some(Unanswered::Dropped));
+        // Nothing said for too long, though something still holds the answer.
+        assert_eq!(readback_unanswered(true, READBACK_GIVEN_UP_AFTER), Some(Unanswered::TooLong));
+        assert_eq!(readback_unanswered(true, Duration::from_secs(60)), Some(Unanswered::TooLong));
+        // Given up before the pictures would be drawn again anyway after a loss.
+        assert!(READBACK_GIVEN_UP_AFTER < GIVEN_UP_AGAIN_AFTER);
+    }
+
+    /// How `finish_ndi` tells an answer that was dropped from one still to come: the answer
+    /// alone holds the other end of the flag it sets.
+    #[test]
+    fn an_answer_let_go_without_being_given_leaves_nothing_holding_its_flag() {
+        let answer_for = |done: &Arc<Mutex<Option<bool>>>| -> Box<dyn FnOnce(bool)> {
+            let flag = done.clone();
+            Box::new(move |worked| {
+                if let Ok(mut flag) = flag.lock() {
+                    *flag = Some(worked);
+                }
+            })
+        };
+        let look = |done: &Arc<Mutex<Option<bool>>>| {
+            let coming = Arc::strong_count(done) > 1;
+            (coming, done.lock().ok().and_then(|done| *done))
+        };
+        // Still to come.
+        let done: Arc<Mutex<Option<bool>>> = Arc::default();
+        let answer = answer_for(&done);
+        assert_eq!(look(&done), (true, None));
+        // Given: said, and the flag is the read-back's alone.
+        answer(true);
+        assert_eq!(look(&done), (false, Some(true)));
+        // Dropped: nothing said, and nothing left to say it.
+        let done: Arc<Mutex<Option<bool>>> = Arc::default();
+        drop(answer_for(&done));
+        assert_eq!(look(&done), (false, None));
+        assert_eq!(readback_unanswered(false, Duration::from_millis(9)), Some(Unanswered::Dropped));
+    }
+
+    #[test]
+    fn the_log_says_how_long_a_copy_back_was_waited_for_and_what_became_of_it() {
+        let ms = Duration::from_millis;
+        assert_eq!(
+            unanswered_words(Unanswered::Dropped, ms(12), true, 0),
+            "The answer to an NDI picture's copy back from the GPU was dropped, 12 ms on; the picture was there, \
+             and was sent"
+        );
+        assert_eq!(
+            unanswered_words(Unanswered::TooLong, ms(2003), true, 0),
+            "Nothing was said of an NDI picture's copy back from the GPU in 2003 ms; the picture was there, and \
+             was sent"
+        );
+        assert_eq!(
+            unanswered_words(Unanswered::TooLong, ms(2003), false, 4),
+            "Nothing was said of an NDI picture's copy back from the GPU in 2003 ms; the picture was not there \
+             yet: still waited for (4 more since the last such line)"
+        );
+        assert_eq!(
+            unanswered_words(Unanswered::Dropped, ms(40), false, 0),
+            "The answer to an NDI picture's copy back from the GPU was dropped, 40 ms on; the picture was not \
+             there: given up, and drawn again"
+        );
+    }
+
+    /// A copy still being copied after two seconds was taken back and its picture lost: on a
+    /// computer whose copies take that long, every one went the same way and NDI never showed
+    /// a new picture.
+    #[test]
+    fn a_copy_back_only_slow_is_waited_for_and_one_whose_answer_was_dropped_is_not() {
+        // In its buffer: sent, whatever became of the answer.
+        assert_eq!(after_unanswered(Unanswered::Dropped, true), Some(true));
+        assert_eq!(after_unanswered(Unanswered::TooLong, true), Some(true));
+        // Its answer dropped, and not there: none can come, so it is lost and drawn again.
+        assert_eq!(after_unanswered(Unanswered::Dropped, false), Some(false));
+        // Nothing said for two seconds, not there, and its answer still to come: still being
+        // copied, so waited for on.
+        assert_eq!(after_unanswered(Unanswered::TooLong, false), None);
+    }
+
+    /// A set-up that met other work on the GPU and worked at its next try left no trace in
+    /// the log, and each such try is when the graphics library drops answers.
+    #[test]
+    fn the_log_says_each_set_up_of_a_surface_that_met_other_work_on_the_gpu() {
+        assert_eq!(
+            set_up_raced_words(1, true, (2560, 1440), 0),
+            "A window's surface (2560x1440) met other work on the GPU as it was set up, 1 try over; the next try \
+             worked"
+        );
+        assert_eq!(
+            set_up_raced_words(4, false, (1920, 1080), 0),
+            "A window's surface (1920x1080) met other work on the GPU as it was set up, 4 tries over; trying again"
+        );
+        assert!(
+            set_up_raced_words(2, true, (800, 600), 57)
+                .ends_with(", 2 tries over; the next try worked (57 more such tries since the last such line)")
+        );
+    }
+
+    #[test]
+    fn a_panic_starts_the_screens_over_and_one_before_they_drew_again_takes_what_is_on_screen_off() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        // Once: started over with what is on screen. Again before a drawing of every screen
+        // ran to its end: what is on screen is taken off.
+        let mut restarts = Restarts::default();
+        assert_eq!(restarts.another(at(0), true, false, false), After::Again);
+        assert_eq!(restarts.another(at(1), false, false, false), After::TakenOff);
+        // The very first panic is never taken for the slide's, drawn yet or not.
+        assert_eq!(Restarts::default().another(at(0), false, false, false), After::Again);
+        // A slide up for minutes, and two faults that have nothing to do with it: the screens
+        // drew it between them, so it stays.
+        let mut restarts = Restarts::default();
+        assert_eq!(restarts.another(at(0), true, false, false), After::Again);
+        assert_eq!(restarts.another(at(100), true, false, false), After::Again);
+        assert_eq!(restarts.another(at(200), true, false, false), After::Again);
+        // A video with one bad picture in every loop, twenty seconds apart, drawn between: taken
+        // off at the third within the minute, never held.
+        let mut restarts = Restarts::default();
+        assert_eq!(restarts.another(at(0), true, false, false), After::Again);
+        assert_eq!(restarts.another(at(20), true, false, false), After::Again);
+        assert_eq!(restarts.another(at(40), true, false, false), After::TakenOff);
+        // Panics a minute apart or more, each drawn after: every one starts over.
+        let mut restarts = Restarts::default();
+        for panic in 0..10 {
+            assert_eq!(restarts.another(at(panic * 60), true, false, false), After::Again, "panic {panic}");
+        }
+    }
+
+    #[test]
+    fn two_panics_during_fades_count_even_across_successful_draws_and_other_panics() {
+        let now = Instant::now();
+        let mut restarts = Restarts::default();
+        assert_eq!(restarts.another(now, true, false, true), After::Again);
+        assert_eq!(restarts.another(now + RESTARTS_WITHIN, true, false, false), After::Again);
+        assert_eq!(restarts.fade_panics, 1);
+        assert_eq!(restarts.another(now + RESTARTS_WITHIN * 2, true, false, true), After::Again);
+        assert_eq!(restarts.fade_panics, 2);
+        assert_eq!(restarts.another(now + RESTARTS_WITHIN * 3, true, false, false), After::Again);
+        assert_eq!(restarts.fade_panics, 2);
+    }
+
+    #[test]
+    fn only_panics_with_nothing_on_screen_stop_the_drawing_at_the_third_in_a_minute() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut restarts = Restarts::default();
+        assert_eq!(restarts.another(at(0), true, false, false), After::Again);
+        assert_eq!(restarts.another(at(1), false, false, false), After::TakenOff);
+        // With nothing on screen it can't be the slide: counted, and the third stops it,
+        // whether a drawing ran to its end between them or not.
+        assert_eq!(restarts.another(at(2), false, true, false), After::StillOff);
+        assert_eq!(restarts.another(at(3), true, true, false), After::StillOff);
+        assert_eq!(restarts.another(at(4), false, true, false), After::Held);
+        // Nothing on screen from the start (no slide shown yet): the same count.
+        let mut restarts = Restarts::default();
+        assert_eq!(restarts.another(at(0), true, true, false), After::StillOff);
+        assert_eq!(restarts.another(at(1), true, true, false), After::StillOff);
+        assert_eq!(restarts.another(at(2), true, true, false), After::Held);
+        // Over a minute apart they never add up.
+        let mut restarts = Restarts::default();
+        for panic in 0..10 {
+            assert_eq!(restarts.another(at(panic * 60), true, true, false), After::StillOff, "panic {panic}");
+        }
+        // Something shown between them: the count starts over, and that is taken off in its turn
+        // (the third panic within the minute), not held.
+        let mut restarts = Restarts::default();
+        assert_eq!(restarts.another(at(0), true, true, false), After::StillOff);
+        assert_eq!(restarts.another(at(1), true, true, false), After::StillOff);
+        assert_eq!(restarts.another(at(2), true, false, false), After::TakenOff);
+        assert_eq!(restarts.another(at(3), true, true, false), After::StillOff);
+        assert_eq!(restarts.another(at(4), true, true, false), After::StillOff);
+        assert_eq!(restarts.another(at(5), true, true, false), After::Held);
+    }
+
+    /// A frame with this slide on it, for the tests of what is taken off.
+    fn frame_with(slide: &Arc<Slide>) -> Frame {
+        let show = sp_engine::Show::new(Vec::new());
+        Frame { slide: Some(slide.clone()), ..frame_of(&show, sp_model::Transition::default()) }
+    }
+
+    fn slide_saying(words: &str) -> Arc<Slide> {
+        Arc::new(crate::messages::slide(words, crate::messages::Look::Centre))
+    }
+
+    #[test]
+    fn the_window_clears_only_the_layers_that_still_hold_what_was_taken_off() {
+        use sp_engine::Layer;
+        let (bad, next) = (slide_saying("Bad"), slide_saying("Next"));
+        let media = Picture::from_rgba(1, 1, vec![9, 9, 9, 255]).expect("a picture");
+        let prop = (*slide_saying("Prop")).clone();
+        let message = Some(("Welcome".to_owned(), crate::messages::Look::Centre));
+        let on = Frame { media: Some(media.clone()), ..frame_with(&bad) };
+        let over = Overlay { props: vec![prop.clone()], message: message.clone(), ..Overlay::default() };
+        let taken = TakenOff::of(&on, None, &over);
+        let sent = |frame: &Frame, overlay: &Overlay| LastSent {
+            frame: Some(frame.clone()),
+            announcement: None,
+            overlay: overlay.clone(),
+        };
+        // Nothing changed in the window since: all of it is cleared there too.
+        assert_eq!(taken.layers(&sent(&on, &over)), [Layer::Slides, Layer::Media, Layer::Props, Layer::Messages]);
+        // Next pressed while the screens were starting over: that slide stays.
+        let stepped = Frame { slide: Some(next.clone()), ..on.clone() };
+        assert_eq!(taken.layers(&sent(&stepped, &over)), [Layer::Media, Layer::Props, Layer::Messages]);
+        // Another picture put behind the slide that was taken off: the slide is cleared, the
+        // new picture stays.
+        let other =
+            Frame { media: Some(Picture::from_rgba(1, 1, vec![1, 2, 3, 255]).expect("a picture")), ..on.clone() };
+        assert_eq!(taken.layers(&sent(&other, &over)), [Layer::Slides, Layer::Props, Layer::Messages]);
+        // Another message put on, the prop taken off by the operator meanwhile.
+        let said =
+            Overlay { message: Some(("Car lights".to_owned(), crate::messages::Look::Centre)), ..Overlay::default() };
+        assert_eq!(taken.layers(&sent(&on, &said)), [Layer::Slides, Layer::Media]);
+        // The words hidden on the slide that was taken off: still that slide.
+        let hidden = Frame { words_hidden: true, ..on.clone() };
+        assert!(taken.layers(&sent(&hidden, &over)).contains(&Layer::Slides));
+        // Another theme version over the same slide is another thing on screen.
+        let versioned = Frame { version: Some(Uuid::from_u128(4)), ..on.clone() };
+        assert!(!taken.layers(&sent(&versioned, &over)).contains(&Layer::Slides));
+        // Nothing was on a layer: nothing of it is cleared, whatever is there now.
+        let nothing = TakenOff::of(&on.emptied(), None, &Overlay::default());
+        assert!(nothing.layers(&sent(&on, &over)).is_empty());
+        // An announcement, by its slide.
+        let notice = Announcement { slide: bad.clone(), theme: on.theme.clone(), video: None, on_slide_screens: true };
+        let taken = TakenOff::of(&on.emptied(), Some(&notice), &Overlay::default());
+        let with = |id| LastSent { frame: None, announcement: id, overlay: Overlay::default() };
+        assert_eq!(taken.layers(&with(Some(bad.id))), [Layer::Announcements]);
+        assert!(taken.layers(&with(Some(next.id))).is_empty() && taken.layers(&with(None)).is_empty());
+    }
+
+    #[test]
+    fn what_was_taken_off_is_left_off_when_sent_again_until_something_else_takes_its_place() {
+        let (bad, next) = (slide_saying("Bad"), slide_saying("Next"));
+        let media = Picture::from_rgba(1, 1, vec![9, 9, 9, 255]).expect("a picture");
+        let on = Frame { media: Some(media.clone()), ..frame_with(&bad) };
+        let prop = (*slide_saying("Prop")).clone();
+        let message = Some(("Welcome".to_owned(), crate::messages::Look::Centre));
+        let over = Overlay {
+            props: vec![prop.clone()],
+            message: message.clone(),
+            copyright: Some("Words: someone".to_owned()),
+            stage_message: Some("Two minutes".to_owned()),
+            ..Overlay::default()
+        };
+        // The operator starts a picture behind the slide while the screens start over: the
+        // window sends the frame again, with the slide they could not draw. It is left off, and
+        // the new picture goes on.
+        let mut taken = TakenOff::of(&on, None, &over);
+        let behind = Picture::from_rgba(1, 1, vec![1, 2, 3, 255]).expect("a picture");
+        let mut sent = Frame { media: Some(behind.clone()), ..on.clone() };
+        assert!(taken.leave_off_show(&mut sent));
+        assert!(sent.slide.is_none() && sent.media.as_ref().is_some_and(|picture| picture.same(&behind)));
+        // The words hidden on it then: the slide is left off still. The picture that was taken
+        // off may come back: another had taken its place, so showing it again is the operator's.
+        let mut sent = Frame { words_hidden: true, ..on.clone() };
+        assert!(taken.leave_off_show(&mut sent));
+        assert!(sent.slide.is_none() && sent.media.is_some());
+        // Sent again with nothing changed since the take-off, both are left off.
+        let mut taken = TakenOff::of(&on, None, &over);
+        let mut sent = Frame { words_hidden: true, ..on.clone() };
+        assert!(taken.leave_off_show(&mut sent));
+        assert!(sent.slide.is_none() && sent.media.is_none());
+        // Another slide: it goes on, and from then on the first may be shown again (the operator
+        // went back to it).
+        let mut sent = Frame { media: None, ..frame_with(&next) };
+        assert!(!taken.leave_off_show(&mut sent));
+        assert!(sent.slide.is_some());
+        let mut sent = on.clone();
+        assert!(!taken.leave_off_show(&mut sent), "nothing is left off any more");
+        assert!(sent.slide.is_some() && sent.media.is_some());
+        // The window's clear (no slide) frees it the same way.
+        let mut taken = TakenOff::of(&on, None, &over);
+        assert!(!taken.leave_off_show(&mut on.emptied()));
+        assert!(!taken.leave_off_show(&mut on.clone()));
+
+        // A message put on while the screens start over: the window sends the overlay again,
+        // with the prop taken off. The prop is left off, the new message goes on, and the stage
+        // message with it; the copyright line of the slide left off stays off.
+        let mut taken = TakenOff::of(&on, None, &over);
+        let lights = Some(("Car lights".to_owned(), crate::messages::Look::Centre));
+        let mut sent = Overlay { message: lights.clone(), ..over.clone() };
+        assert!(taken.leave_off_overlay(&mut sent));
+        assert!(sent.props.is_empty() && sent.message == lights && sent.copyright.is_none());
+        assert_eq!(sent.stage_message.as_deref(), Some("Two minutes"));
+        // The old message, sent again, is not left off any more (another took its place); the
+        // prop still is, until an overlay comes without it.
+        let mut sent = over.clone();
+        assert!(taken.leave_off_overlay(&mut sent));
+        assert!(sent.props.is_empty() && sent.message == message);
+        let mut sent = Overlay::default();
+        assert!(!taken.leave_off_overlay(&mut sent));
+        taken.slide = None;
+        let mut sent = over.clone();
+        assert!(!taken.leave_off_overlay(&mut sent));
+        assert_eq!(sent.props.len(), 1);
+
+        // An announcement: left off while it is that one, then free.
+        let notice = Announcement { slide: bad.clone(), theme: on.theme.clone(), video: None, on_slide_screens: true };
+        let mut taken = TakenOff::of(&on.emptied(), Some(&notice), &Overlay::default());
+        let mut sent = Some(notice.clone());
+        assert!(taken.leave_off_announcement(&mut sent) && sent.is_none());
+        let mut sent = Some(Announcement { slide: next.clone(), ..notice.clone() });
+        assert!(!taken.leave_off_announcement(&mut sent) && sent.is_some());
+        let mut sent = Some(notice.clone());
+        assert!(!taken.leave_off_announcement(&mut sent) && sent.is_some());
+    }
+
+    #[test]
+    fn a_take_off_keeps_the_timers_the_stage_message_and_a_test_pattern() {
+        let timer = crate::timers::Timer::new("Sermon".to_owned());
+        let over = Overlay {
+            message: Some(("Welcome".to_owned(), crate::messages::Look::Centre)),
+            stage_message: Some("Two minutes".to_owned()),
+            timers: vec![timer.clone()],
+            props: vec![(*slide_saying("Prop")).clone()],
+            copyright: Some("Words: someone".to_owned()),
+            test_pattern: None,
+            clock_12: false,
+        };
+        let emptied = over.clone().emptied();
+        assert!(!emptied.clock_12, "the clock keeps its 12 or 24 hours");
+        assert!(emptied.message.is_none() && emptied.props.is_empty() && emptied.copyright.is_none());
+        assert_eq!(emptied.stage_message.as_deref(), Some("Two minutes"), "the stage keeps its note");
+        assert_eq!(emptied.timers, vec![timer], "and its countdown");
+        // With those still there, nothing a take-off could remove is on screen: a fault that
+        // comes again is counted towards the hold, not taken off for ever.
+        let bad = slide_saying("Bad");
+        let frame = frame_with(&bad);
+        assert!(!nothing_on(&frame, None, &emptied));
+        assert!(!nothing_on(&frame.emptied(), None, &over));
+        assert!(nothing_on(&frame.emptied(), None, &emptied));
+    }
+
+    #[test]
+    fn the_log_says_the_screens_started_again_and_when_they_no_longer_do() {
+        let words = |after| restarted_words(after, Duration::from_millis(412), (2, 1), 1, 0);
+        assert_eq!(
+            words(After::Again),
+            "The screens stopped on an error (the crash line before this one says which) and were started again \
+             in 412 ms, with 2 windows (1 with a picture in hand at the error, each set up again), 1 NDI sources \
+             and 0 DeckLink outputs: what is on screen is drawn again everywhere."
+        );
+        assert!(words(After::TakenOff).ends_with(
+            "DeckLink outputs: what was on screen was taken off, since it stopped them again before it was drawn, \
+             and the operator is told; the next thing shown goes on as usual."
+        ));
+        assert!(words(After::StillOff).ends_with(
+            "DeckLink outputs: nothing was on screen; if this goes on they stop drawing and keep what they show."
+        ));
+        assert_eq!(
+            restarts_over_words(),
+            "The screens stopped on an error 3 times within 60 seconds with nothing on screen, and are not \
+             started again. They keep what they show; restart SoftPresenter to bring them back."
+        );
+    }
+
+    #[test]
+    fn a_frame_emptied_keeps_its_theme_and_nothing_that_is_drawn() {
+        let song = sp_model::parse_song_text("Song", "First words\n\nNext words\n");
+        let mut show = sp_engine::Show::new(vec![Arc::new(song)]);
+        show.apply(sp_engine::Command::GoTo(sp_engine::SlideRef { presentation: 0, slide: 0 }));
+        let frame = frame_of(&show, sp_model::Transition::default());
+        assert!(frame.slide.is_some());
+        let emptied = frame.emptied();
+        assert!(emptied.slide.is_none() && emptied.next.is_none() && emptied.media.is_none());
+        assert!(emptied.video.is_none() && emptied.slide_video.is_empty() && emptied.ndi.is_empty());
+        assert!(!emptied.voxlive && emptied.end_mark.is_none());
+        assert!(Arc::ptr_eq(&emptied.theme, &frame.theme));
+        // The theme version stays: the window's next frame with nothing on it is the same.
+        let versioned = Frame { version: Some(Uuid::from_u128(5)), ..frame.clone() };
+        assert_eq!(versioned.emptied().version, versioned.version);
+        assert_eq!(emptied.enabled, frame.enabled);
+        // Showing the same slide after it was taken off is a new slide: it goes on again.
+        assert!(going_on(&emptied, &frame).new_slide);
+    }
+
+    #[test]
+    fn the_switch_for_a_panic_of_the_screens_thread_takes_a_place_a_count_and_a_slide() {
+        let aid = |place, left, slides| Some(PretendPanic { place, left, slides });
+        assert_eq!(PretendPanic::parse("draw"), aid(PanicPlace::Draw, 1, 0));
+        assert_eq!(PretendPanic::parse(" fade : 3 @ 2 "), aid(PanicPlace::Fade, 3, 2));
+        assert_eq!(PretendPanic::parse("ndi@1"), aid(PanicPlace::Ndi, 1, 1));
+        for (word, place) in [
+            ("present", PanicPlace::Present),
+            ("fade-cache", PanicPlace::FadeCache),
+            ("readback", PanicPlace::Readback),
+            ("shutdown", PanicPlace::Shutdown),
+            ("restart", PanicPlace::Restart),
+            ("slow-restart", PanicPlace::SlowRestart),
+        ] {
+            assert_eq!(PretendPanic::parse(word), aid(place, 1, 0));
+        }
+        for bad in ["", "1", "paint", "draw:", "draw:0", "draw:-1", "draw:x", "draw@", "draw@-1", "draw@x", "draw:1:1"]
+        {
+            assert_eq!(PretendPanic::parse(bad), None, "{bad:?}");
+            assert!(PretendPanic::parse_all(bad).is_empty(), "{bad:?}");
+        }
+        // Several, with `;` between; one part wrong, and none is taken.
+        let both = PretendPanic::parse_all("draw@2; restart");
+        assert_eq!(both, [aid(PanicPlace::Draw, 1, 2).unwrap(), aid(PanicPlace::Restart, 1, 0).unwrap()]);
+        assert!(PretendPanic::parse_all("draw@2;paint").is_empty());
+        // Not before its slides have come, only at its own place, and only as often as asked.
+        let mut aid = PretendPanic::parse("draw:2@2").expect("the switch");
+        assert!(!aid.takes(PanicPlace::Draw), "no slide yet");
+        aid.new_slide();
+        assert!(!aid.takes(PanicPlace::Draw), "one slide");
+        aid.new_slide();
+        assert!(!aid.takes(PanicPlace::Fade) && !aid.takes(PanicPlace::Ndi), "another place");
+        assert!(aid.takes(PanicPlace::Draw) && aid.takes(PanicPlace::Draw));
+        aid.new_slide();
+        assert!(!aid.takes(PanicPlace::Draw), "twice, and no more");
+    }
+
+    #[test]
+    fn the_switch_for_ndi_pictures_never_said_to_be_back_takes_a_count_and_held() {
+        assert_eq!(PretendNeverBack::parse("1"), Some(PretendNeverBack { left: 1, held: false }));
+        assert_eq!(PretendNeverBack::parse(" 2 : held "), Some(PretendNeverBack { left: 2, held: true }));
+        for bad in ["", "x", "-1", "1:", "1:kept", ":held", "held", "1:held:held"] {
+            assert_eq!(PretendNeverBack::parse(bad), None, "{bad:?}");
+        }
+        let mut dropped = PretendNeverBack::parse("2").unwrap();
+        assert_eq!([(); 3].map(|()| dropped.takes()), [Answer::Dropped, Answer::Dropped, Answer::Given]);
+        let mut held = PretendNeverBack::parse("1:held").unwrap();
+        assert_eq!([(); 2].map(|()| held.takes()), [Answer::Held, Answer::Given]);
+    }
+
     #[test]
     fn no_ndi_picture_is_drawn_for_a_source_nobody_is_watching() {
         let (sending, starting) = (sp_ndi::State::Sending, sp_ndi::State::Starting);
@@ -5925,6 +8350,124 @@ mod tests {
         assert!(!changes_with_video(&Look { announcements: false, ..words_only }, false, announced));
     }
 
+    /// A church's log said NDI "stood still" for seconds, most often while VoxLive's captions
+    /// were on screen: a web page box draws only when its words change, and the wait for the
+    /// next was judged as a video's. A page's new picture still changes the screens, but it
+    /// isn't judged as moving at a steady pace.
+    #[test]
+    fn a_web_page_box_changes_the_screens_but_doesnt_move_at_a_videos_pace() {
+        let page = sp_render::web_key("https://example.org/listen/a", 1920.0, 1080.0);
+        let video = "Loop.mp4";
+        // For drawing: a page's new picture, as a video's, changes the screens.
+        assert!(boxes_play([page.as_str()], true));
+        assert!(boxes_play([video], true));
+        // For judging the wait for the next picture: a video only.
+        assert!(!boxes_play([page.as_str()], false));
+        assert!(boxes_play([page.as_str(), video], false), "a video beside the page still moves");
+        assert!(!boxes_play([], true) && !boxes_play([], false));
+    }
+
+    #[test]
+    fn ndi_draws_a_caption_page_and_only_expects_steady_pictures_when_video_plays() {
+        let id = Uuid::new_v4();
+        let show = sp_engine::Show::new(Vec::new());
+        let mut frame = frame_of(&show, sp_model::Transition::default());
+        frame.voxlive = true;
+        let url = "https://example.org/listen/a";
+        let page = sp_render::web_key(url, 1920.0, 1080.0);
+        frame.slide = Some(Arc::new(Slide::new(vec![sp_model::Object::web(url.to_owned())])));
+        // The motion decision uses the box's key. No decoder or web view is needed.
+        let frames = sp_video::Frames::Web(Default::default());
+        frame.slide_video.push((page, frames.clone()));
+        let motion = ScreenMotion {
+            frame: &frame,
+            dark: &[],
+            stage: &[],
+            stage_on: true,
+            test_pattern: false,
+            identify: &[],
+            looks: &[],
+            themes: &[],
+            has_video_picture: false,
+            announcement: None,
+            props: &[],
+            targets: &[],
+            ndi_fades: &[],
+        };
+        assert!(motion.ndi_moves(id), "draw when captions change");
+        assert!(!motion.shows_steady_video(id), "captions may wait between changes");
+        assert!(!motion.ndi_moves_steadily(id), "NDI needn't expect a caption's next picture");
+
+        let mut with_video = frame.clone();
+        with_video.slide_video.push(("Loop.mp4".to_owned(), frames));
+        let motion = ScreenMotion { frame: &with_video, ..motion };
+        assert!(motion.shows_steady_video(id));
+        assert!(motion.ndi_moves_steadily(id), "the video keeps moving alongside captions");
+
+        let looks = [(id, crate::screens::Look { voxlive: false, ..Default::default() })];
+        let motion = ScreenMotion { looks: &looks, ..motion };
+        assert!(!motion.ndi_moves(id) && !motion.ndi_moves_steadily(id), "this screen leaves the slide out");
+
+        // The same page in a prop on screen moves this screen, which shows props.
+        let props = [Slide::new(vec![sp_model::Object::web(url.to_owned())])];
+        let motion = ScreenMotion { frame: &frame, props: &props, ..motion };
+        assert!(motion.ndi_moves(id), "draw when the prop's page changes");
+        assert!(!motion.ndi_moves_steadily(id), "a page never sets a steady pace");
+        let no_props = [(id, crate::screens::Look { voxlive: false, props: false, ..Default::default() })];
+        let motion = ScreenMotion { looks: &no_props, ..motion };
+        assert!(!motion.ndi_moves(id), "a screen that leaves props out doesn't follow the prop's page");
+    }
+
+    #[test]
+    fn overlay_pages_do_not_redraw_a_screen_showing_only_the_slide() {
+        use crate::screens::Look;
+        use sp_model::Object;
+
+        let id = Uuid::new_v4();
+        let show = sp_engine::Show::new(Vec::new());
+        let mut frame = frame_of(&show, sp_model::Transition::default());
+        let url = "https://example.org/clock";
+        let key = sp_render::web_key(url, 1920.0, 1080.0);
+        frame.slide_video.push((key, sp_video::Frames::Web(Default::default())));
+        let prop = Slide::new(vec![Object::web(url.to_owned())]);
+        let mut slide = Slide::new(vec![Object::text(sp_model::Role::primary(), "Welcome")]);
+        slide.template = Some(frame.theme.templates[0].id);
+        frame.slide = Some(Arc::new(slide));
+        let props = [prop.clone()];
+        let no_props = [(id, Look { props: false, ..Look::default() })];
+        let motion = ScreenMotion {
+            frame: &frame,
+            dark: &[],
+            stage: &[],
+            stage_on: true,
+            test_pattern: false,
+            identify: &[],
+            looks: &no_props,
+            themes: &[],
+            has_video_picture: false,
+            announcement: None,
+            props: &props,
+            targets: &[],
+            ndi_fades: &[],
+        };
+        assert!(!motion.shows_video(id), "the only live page is on a prop this screen leaves out");
+        assert!(ScreenMotion { looks: &[], ..motion }.shows_video(id), "a screen showing props follows its page");
+
+        let announcement =
+            Announcement { slide: Arc::new(prop), theme: frame.theme.clone(), video: None, on_slide_screens: false };
+        let motion = ScreenMotion { announcement: Some(&announcement), props: &[], ..motion };
+        assert!(!motion.shows_video(id), "the lobby announcement is off this screen");
+        let lobby = [(id, Look { slides: false, ..Look::default() })];
+        assert!(ScreenMotion { looks: &lobby, ..motion }.shows_video(id), "the lobby follows its page");
+
+        let mut theme = (*frame.theme).clone();
+        theme.templates[0].objects.push(Object::web(url.to_owned()));
+        let themes = [(id, Arc::new(theme))];
+        let motion = ScreenMotion { themes: &themes, ..motion };
+        assert!(motion.shows_video(id), "the same page in this screen's slide layout redraws it");
+        assert!(!motion.shows_steady_video(id));
+    }
+
     #[test]
     fn a_drawing_leaves_out_ndi_sources_only_when_all_have_their_pictures_and_none_is_owed() {
         let one = seen(true, false);
@@ -6005,6 +8548,20 @@ mod tests {
         // A source that sends 59.94 a second is given the fade twice as often.
         let fast = sp_ndi::Rate::R59_94.frame();
         assert_eq!(next_ndi_due(Some(start + fast), start + fast + ms(3), fast), start + 2 * fast);
+    }
+
+    #[test]
+    fn the_sample_of_an_ndi_picture_says_how_bright_each_part_is() {
+        assert_eq!(NdiSample::parse("0,0,2,1; 2,1,2,1"), Some(NdiSample(vec![[0, 0, 2, 1], [2, 1, 2, 1]])));
+        for bad in ["", "1,2,3", "1,2,3,4,5", "0,0,0,5", "a,b,c,d", "0,0,2,1;"] {
+            assert_eq!(NdiSample::parse(bad), None, "{bad:?}");
+        }
+        // Four pixels across, two down: the top left two white, the bottom right two half grey.
+        let mut picture = vec![0u8; 4 * 2 * 4];
+        picture[..8].fill(255);
+        picture[24..].copy_from_slice(&[100, 100, 100, 255, 200, 200, 200, 255]);
+        let sample = NdiSample(vec![[0, 0, 2, 1], [2, 1, 2, 1], [0, 0, 4, 2], [9, 9, 1, 1]]);
+        assert_eq!(sample.means(&picture, 4), [255.0, 150.0, 101.25, 0.0]);
     }
 
     #[test]

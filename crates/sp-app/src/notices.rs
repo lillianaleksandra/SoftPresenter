@@ -17,12 +17,13 @@
 //! The list is plain data ([`Notice`]: kind, text, time, seen, actions), so it can be sent as it
 //! is to a web page. Every entry and every refusal goes in the log as well.
 
-use crate::i18n::t;
+use crate::i18n::{t, tf};
 use crate::outside::Waiting;
 use crate::quick_help::Hint;
 use crate::studio::{CARD, CARE, LINE, TEXT, TEXT_DIM, TEXT_FAINT};
 use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, pos2, vec2};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// How many entries the list keeps, besides questions waiting for an answer (which stay until
@@ -48,6 +49,11 @@ pub const DONT_ALLOW: &str = "mirror:deny";
 /// The answers the one-time notice that anonymous reports are on offers.
 pub const KEEP_REPORTS: &str = "reports:keep";
 pub const REPORTS_OFF: &str = "reports:off";
+
+/// The answers a question about songs dropped on a playlist, held back, offers.
+pub const ADD_DROPPED: &str = "drop:add";
+pub const LIBRARY_ONLY: &str = "drop:library";
+pub const AS_WRITTEN: &str = "import:as-written";
 
 /// What kind of entry a notice is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -130,6 +136,7 @@ pub enum Look {
 #[derive(Debug, Default)]
 pub struct Notices {
     list: Vec<Notice>,
+    written_versions: HashMap<u64, Vec<crate::load::WrittenVersion>>,
     next: u64,
     /// The list was open when last drawn: closing it marks everything seen.
     pub was_open: bool,
@@ -190,6 +197,55 @@ impl Notices {
         }
     }
 
+    /// Says how an import went, with the original layout available if songs were paired.
+    pub fn imported(&mut self, kind: Kind, text: String, versions: &[crate::load::WrittenVersion]) {
+        let paired = match versions {
+            [] => {
+                self.push(kind, text, None, Vec::new());
+                return;
+            }
+            [one] => {
+                tf("notices.import.paired_one", "Imported in two languages: {title}", &[("title", &one.imported.title)])
+            }
+            many => tf(
+                "notices.import.paired_many",
+                "Imported in two languages: {count}",
+                &[("count", &crate::i18n::count(many.len() as u64))],
+            ),
+        };
+        self.offer_as_written(kind, format!("{text}\n{paired}"), versions.to_vec());
+    }
+
+    pub fn retry_as_written(&mut self, version: crate::load::WrittenVersion) {
+        let text = tf(
+            "notices.import.on_screen",
+            "{title} is on screen. Take it off, then press Import as written again.",
+            &[("title", &version.imported.title)],
+        );
+        self.offer_as_written(Kind::Trouble, text, vec![version]);
+    }
+
+    fn offer_as_written(&mut self, kind: Kind, text: String, versions: Vec<crate::load::WrittenVersion>) {
+        let id = self.next + 1;
+        let action =
+            Action { id: AS_WRITTEN.to_owned(), label: t("notices.import.as_written", "Import as written").to_owned() };
+        self.push(kind, text, Some(Waiting::AsWritten(id)), vec![action]);
+        self.written_versions.insert(id, versions);
+    }
+
+    pub fn take_written_versions(&mut self, id: u64) -> Vec<crate::load::WrittenVersion> {
+        // Keep the import's outcome in the list and remove its used button.
+        if let Some(notice) = self.list.iter_mut().find(|notice| notice.id == id) {
+            notice.actions.clear();
+            notice.about = None;
+        }
+        self.written_versions.remove(&id).unwrap_or_default()
+    }
+
+    fn drop_cleared_versions(&mut self) {
+        self.written_versions.retain(|id, _| self.list.iter().any(|notice| notice.id == *id));
+    }
+
     /// Asks whether to take a file's version of something changed outside SoftPresenter
     /// (Reload) or to write SoftPresenter's over it (Keep mine). It waits at the head of the
     /// list, and the button stays amber, until answered; it never opens the list. Asked once
@@ -234,6 +290,20 @@ impl Notices {
         self.push(Kind::Question, text.into(), Some(about), actions);
     }
 
+    /// Asks whether songs dropped on a playlist, held back (`drop`, the drop's number), go into
+    /// it (Add) or stay in the library only (Library Only). It waits at the head of the list
+    /// until answered; asked again for the same drop (more of its songs came), it says the new
+    /// words in place of the old.
+    pub fn ask_to_add(&mut self, drop: u64, text: impl Into<String>) {
+        let about = Waiting::Drop(drop);
+        self.settle(about);
+        let actions = vec![
+            Action { id: ADD_DROPPED.to_owned(), label: t("notices.ask.add", "Add").to_owned() },
+            Action { id: LIBRARY_ONLY.to_owned(), label: t("notices.ask.library_only", "Library Only").to_owned() },
+        ];
+        self.push(Kind::Question, text.into(), Some(about), actions);
+    }
+
     /// Whether a question about this waits for an answer.
     pub fn asks_about(&self, about: Waiting) -> bool {
         self.list.iter().any(|notice| notice.about == Some(about))
@@ -254,15 +324,18 @@ impl Notices {
     }
 
     /// What an answer to an entry asks for: the thing it is about, and true for Reload (or
-    /// Allow). `None` when there is no such question or answer.
+    /// Allow, Keep on, Add). `None` when there is no such question or answer.
     pub fn answer(&self, id: u64, action: &str) -> Option<(Waiting, bool)> {
         let notice = self.list.iter().find(|notice| notice.id == id)?;
         let about = notice.about?;
-        notice
-            .actions
-            .iter()
-            .any(|offered| offered.id == action)
-            .then_some((about, action == RELOAD || action == ALLOW || action == KEEP_REPORTS))
+        notice.actions.iter().any(|offered| offered.id == action).then_some((
+            about,
+            action == RELOAD
+                || action == ALLOW
+                || action == KEEP_REPORTS
+                || action == ADD_DROPPED
+                || action == AS_WRITTEN,
+        ))
     }
 
     /// Why nothing happened ("Look a passage up first."), said at the place of action for a
@@ -315,12 +388,14 @@ impl Notices {
     /// Clear All: the list empties, except for questions, which stay until answered.
     pub fn clear_all(&mut self) {
         self.list.retain(|notice| notice.kind == Kind::Question);
+        self.drop_cleared_versions();
     }
 
     /// What a remote page's `notices clear` does: as Clear All, but what is about security stays
     /// until the operator has seen it in the app.
     pub fn clear_all_for_page(&mut self) {
         self.list.retain(|notice| notice.kind == Kind::Question || (notice.secure && !notice.seen));
+        self.drop_cleared_versions();
     }
 
     /// What a remote page's `notices seen` does: as closing the list, but what is about security
@@ -381,7 +456,9 @@ impl Notices {
         self.said += 1;
         self.last_said = Some(text.clone());
         if kind != Kind::Question
-            && let Some(at) = self.list.iter().position(|notice| notice.kind == kind && notice.text == text)
+            && about.is_none()
+            && let Some(at) =
+                self.list.iter().position(|notice| notice.about.is_none() && notice.kind == kind && notice.text == text)
         {
             if !self.list[at].seen {
                 return;
@@ -400,6 +477,7 @@ impl Notices {
             kept += 1;
             kept <= KEPT
         });
+        self.drop_cleared_versions();
     }
 }
 
@@ -775,7 +853,7 @@ fn row(ui: &mut egui::Ui, notice: &Notice, line_above: bool, form: &crate::clock
 pub fn changed_outside() -> &'static str {
     t(
         "notices.changed_outside",
-        "This song was changed outside SoftPresenter. Read it again from its file, or keep SoftPresenter's version?",
+        "This presentation was changed outside SoftPresenter. Read it again from its file, or keep SoftPresenter's version?",
     )
 }
 

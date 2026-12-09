@@ -107,6 +107,12 @@ pub fn never_wait_on_this_thread() {
     NEVER_WAITS.with(|never| never.set(true));
 }
 
+/// How long the app has been running (since the log was opened, as the log's own seconds
+/// count).
+pub fn since_start() -> std::time::Duration {
+    STARTED.get().map_or(std::time::Duration::ZERO, Instant::elapsed)
+}
+
 /// How long the calling thread has spent writing to the log, in all: the screens' thread reads
 /// it to say how much of a hold-up that was.
 pub fn time_writing() -> std::time::Duration {
@@ -220,6 +226,33 @@ impl Lasting {
     /// times it happened after that, for saying that it is over.
     pub fn over(&mut self) -> Option<u64> {
         self.said.take().map(|_| std::mem::take(&mut self.repeats))
+    }
+}
+
+/// Something that may happen many times a second (a window dragged, the system saying the
+/// displays changed), said in the log each time it happens but never more often than once in
+/// `every`: a time that comes sooner after a line is counted, and the next line says how many.
+#[derive(Debug)]
+pub struct Sparing {
+    every: std::time::Duration,
+    last: Option<Instant>,
+    unsaid: u32,
+}
+
+impl Sparing {
+    pub const fn new(every: std::time::Duration) -> Sparing {
+        Sparing { every, last: None, unsaid: 0 }
+    }
+
+    /// Notes that it happened. When a line is to be written now, how many times it happened
+    /// unwritten since the last line.
+    pub fn told(&mut self, now: Instant) -> Option<u32> {
+        if self.last.is_some_and(|last| now.saturating_duration_since(last) < self.every) {
+            self.unsaid = self.unsaid.saturating_add(1);
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.unsaid))
     }
 }
 

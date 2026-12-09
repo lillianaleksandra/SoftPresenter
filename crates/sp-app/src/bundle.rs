@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use sp_model::{Presentation, ProMedia, ShowAction, Uuid};
+use sp_model::{Presentation, ProDocument, ProMedia, ProShows, ShowAction, SlideRect, Uuid};
 
 use crate::i18n::{t, tf, tn};
 use crate::pack::{self, shown};
@@ -103,26 +103,41 @@ pub struct Opened {
     pub staging: PathBuf,
 }
 
-/// Reads a bundle into `staging` (a new folder of the app's). The error is a sentence for the
-/// operator.
-pub fn open(path: &Path, staging: &Path) -> Result<Opened, String> {
+/// Why a bundle wasn't opened.
+#[derive(Debug)]
+pub struct Refused {
+    /// The sentence for the operator.
+    pub said: String,
+    /// For the log alone: what the system said when the file couldn't be opened or read, or
+    /// what the zip reader said of a file that is no zip file it reads. Never a word of a song.
+    pub cause: Option<String>,
+}
+
+impl From<String> for Refused {
+    fn from(said: String) -> Refused {
+        Refused { said, cause: None }
+    }
+}
+
+/// Reads a bundle into `staging` (a new folder of the app's).
+pub fn open(path: &Path, staging: &Path) -> Result<Opened, Refused> {
     open_with(path, staging, &Limits::NORMAL)
 }
 
 /// The first song in a bundle, words only, without taking anything else out.
 pub fn read_words(path: &Path) -> Result<Presentation, String> {
     let name = file_name(path);
-    let mut zip = archive(path).map_err(|_| not_a_bundle(&name))?;
-    let found = entries(&mut zip, &name, &Limits::NORMAL)?;
+    let mut zip = archive(path).map_err(|why| why.refused(path, &name).said)?;
+    let found = entries(&mut zip, path, &name, &Limits::NORMAL).map_err(|refused| refused.said)?;
     let (at, entry) = &found.songs[0];
     let bytes = read_song(&mut zip, *at, Limits::NORMAL.song).map_err(|why| song_problem(&name, &why))?;
     sp_model::read_pro_file(&bytes, &title_of(entry)).map_err(|why| song_problem(&name, &SongProblem::Document(why)))
 }
 
-pub fn open_with(path: &Path, staging: &Path, limits: &Limits) -> Result<Opened, String> {
+pub fn open_with(path: &Path, staging: &Path, limits: &Limits) -> Result<Opened, Refused> {
     let name = file_name(path);
-    let mut zip = archive(path).map_err(|_| not_a_bundle(&name))?;
-    let Entries { songs, labels, mut left_out } = entries(&mut zip, &name, limits)?;
+    let mut zip = archive(path).map_err(|why| why.refused(path, &name))?;
+    let Entries { songs, labels, mut left_out } = entries(&mut zip, path, &name, limits)?;
     // Each song read and its bytes let go before the next, within its cap and the cap on all of
     // them. One that can't be read is left out and named, unless it is the bundle's only song.
     let only = songs.len() == 1;
@@ -137,10 +152,18 @@ pub fn open_with(path: &Path, staging: &Path, limits: &Limits) -> Result<Opened,
                 .and_then(|bytes| {
                     read += bytes.len() as u64;
                     sp_model::read_pro_document(&bytes, &title_of(entry)).map_err(SongProblem::Document)
+                })
+                .and_then(|mut document| {
+                    let boxes = behind_from_boxes(&mut document);
+                    // A song of pictures in boxes alone would come in as empty slides.
+                    if document.media.is_empty() && !has_words(&document.song) {
+                        return Err(SongProblem::Document(sp_model::Reason::OnlyPictures));
+                    }
+                    Ok((document, boxes))
                 });
         match document {
             Ok(document) => documents.push(document),
-            Err(why) if only => return Err(song_problem(&name, &why)),
+            Err(why) if only => return Err(song_problem(&name, &why).into()),
             Err(why @ (SongProblem::TooLarge | SongProblem::TooManyWords)) => {
                 unread.push(format!("{} ({})", shown(file_part(entry)), why.words()));
             }
@@ -154,7 +177,7 @@ pub fn open_with(path: &Path, staging: &Path, limits: &Limits) -> Result<Opened,
     if documents.is_empty() {
         let more = unread.len().saturating_sub(10);
         let named = unread[..unread.len() - more].join(", ");
-        return Err(if more > 0 {
+        let said = if more > 0 {
             tf(
                 "notices.bundle.none_read_more",
                 "None of the songs in {name} could be read: {list} and {more} more.",
@@ -166,7 +189,8 @@ pub fn open_with(path: &Path, staging: &Path, limits: &Limits) -> Result<Opened,
                 "None of the songs in {name} could be read: {list}.",
                 &[("name", &name), ("list", &named)],
             )
-        });
+        };
+        return Err(said.into());
     }
     left_out.extend(unread);
     std::fs::create_dir_all(staging).map_err(|e| {
@@ -178,7 +202,16 @@ pub fn open_with(path: &Path, staging: &Path, limits: &Limits) -> Result<Opened,
     // couldn't be, named once.
     let mut taken: HashMap<usize, Option<usize>> = HashMap::new();
     let mut written: u64 = 0;
-    for document in documents {
+    for (document, boxes) in documents {
+        if boxes > 0 {
+            opened.left_out.push(tn(
+                "notices.bundle.boxes",
+                boxes as u64,
+                "{title}: {n} picture, video or web page in a box (a bundle's songs don't bring those in yet)",
+                "{title}: {n} pictures, videos or web pages in boxes (a bundle's songs don't bring those in yet)",
+                &[("title", &document.song.title)],
+            ));
+        }
         let mut song = Song { song: document.song, slides: Vec::new(), missing: Vec::new() };
         for (slide, media) in &document.media {
             let Some(found) = find(&labels, media) else {
@@ -216,6 +249,40 @@ pub fn open_with(path: &Path, staging: &Path, limits: &Limits) -> Result<Opened,
         opened.left_out.push(format!("{} ({why})", shown(file)));
     }
     Ok(opened)
+}
+
+/// A song's boxes of pictures, videos and web pages, as a bundle's song brings them: the picture
+/// or video in the back-most box covering a slide that shows nothing behind it is what the slide
+/// shows behind it (the slide looks the same); the other boxes don't come in with a bundle's
+/// song. Says how many don't.
+fn behind_from_boxes(document: &mut ProDocument) -> usize {
+    let mut left = 0;
+    let mut showing: std::collections::HashSet<Uuid> = document.media.iter().map(|(id, _)| *id).collect();
+    // Each slide's boxes come from the back to the front.
+    for (slide, placed) in std::mem::take(&mut document.boxes) {
+        match placed.shows {
+            ProShows::Media(media) if !showing.contains(&slide) && covers_the_slide(placed.frame) => {
+                showing.insert(slide);
+                document.media.push((slide, media));
+            }
+            _ => left += 1,
+        }
+    }
+    left
+}
+
+/// Whether a place covers the whole slide, give or take a hundredth of it.
+fn covers_the_slide(frame: SlideRect) -> bool {
+    let (width, height) = (sp_model::SLIDE_WIDTH, sp_model::SLIDE_HEIGHT);
+    frame.x <= width * 0.01
+        && frame.y <= height * 0.01
+        && frame.x + frame.w >= width * 0.99
+        && frame.y + frame.h >= height * 0.99
+}
+
+/// Whether any of a song's slides has words on it.
+fn has_words(song: &Presentation) -> bool {
+    song.slides().any(|(_, slide)| slide.objects.iter().any(|o| o.as_text().is_some_and(|t| !t.trim().is_empty())))
 }
 
 /// Why a song in a bundle wasn't read.
@@ -369,42 +436,169 @@ pub fn bring(
     failed
 }
 
-/// Puts a picture or video taken out of a bundle in `dir`: the file there with the same contents
-/// if there is one, else under its own name made safe for every system, numbered ("Sky 2.png")
-/// when that is taken. A file already there is never written over. Returns where it is.
+/// Puts a picture or video taken out of a bundle in `dir` (see [`place_file`]), moving it there.
 fn place(staged: &Staged, dir: &Path, brought: &mut pack::Brought) -> Option<PathBuf> {
-    if let Some(same) = pack::same_file_in(dir, &staged.file) {
+    place_file(&staged.file, &staged.name, staged.video, dir, brought, Placing::Move)
+}
+
+/// How a file comes into the library's Media folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Placing {
+    /// Moved: a file the app took out of a bundle into a folder of its own.
+    Move,
+    /// Copied: a file of the person's own (one a song document shows), never moved or changed.
+    /// The copy is written under a name of its own (`.<id>.copying`) and then renamed, so a quit
+    /// part way never leaves a file cut short under its name; such a leftover is taken away when
+    /// the next import starts ([`tidy_copying`]).
+    Copy,
+}
+
+/// The most an import copies into the library in all, as its copies are made on the window's
+/// thread: past it, a song document's files are shown from where they are.
+pub(crate) const MOST_COPIED_AT_ONCE: u64 = 1024 * 1024 * 1024;
+
+/// The ending of a copy being written into the Media folder (see [`Placing::Copy`]).
+const COPYING: &str = ".copying";
+
+/// Takes away the copies a quit or a crash left part written in `dir`, as an import starts: only
+/// names the app makes for them (a dot, an id, `.copying`). Copies are made one at a time, on the
+/// window's thread, by the one copy of the app a data folder has, so none is being written now.
+pub(crate) fn tidy_copying(dir: &Path) {
+    let Ok(read) = std::fs::read_dir(dir) else { return };
+    for entry in read.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let left = name
+            .strip_prefix('.')
+            .and_then(|rest| rest.strip_suffix(COPYING))
+            .is_some_and(|id| Uuid::parse_str(id).is_ok());
+        if left && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Puts a picture or video in `dir`, named `name` (its name where it came from): the file there
+/// with the same contents if there is one, else under its own name made safe for every system,
+/// numbered ("Sky 2.png") when that is taken. A file already there is never written over.
+/// Returns where it is.
+pub(crate) fn place_file(
+    from: &Path,
+    name: &str,
+    video: bool,
+    dir: &Path,
+    brought: &mut pack::Brought,
+    placing: Placing,
+) -> Option<PathBuf> {
+    // Only a plain file: never a link, which could lead to any file on the computer.
+    if !std::fs::symlink_metadata(from).is_ok_and(|meta| meta.is_file()) {
+        return None;
+    }
+    if let Some(same) = pack::same_file_in(dir, from) {
         brought.already += 1;
         return Some(dir.join(same));
     }
     std::fs::create_dir_all(dir).ok()?;
-    // The ending is the one checked when it was taken out, not whatever the name says.
-    let ending = staged.file.extension().map_or_else(String::new, |e| e.to_string_lossy().into_owned());
-    let stem = Path::new(&staged.name).file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+    // A copy is written first, in full, under a name of its own, then given its name below.
+    let writing = match placing {
+        Placing::Copy => Some(copy_aside(from, dir, brought)?),
+        Placing::Move => None,
+    };
+    // The ending is the file's own (for a bundle's, the one checked when it was taken out), not
+    // whatever the name says.
+    let ending = from.extension().map_or_else(String::new, |e| e.to_string_lossy().to_lowercase());
+    let stem = Path::new(name).file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
     let stem = pack::safe_file_name(stem.trim_start_matches('.'));
     for n in 1..1000 {
         let name = if n == 1 { format!("{stem}.{ending}") } else { format!("{stem} {n}.{ending}") };
         let to = dir.join(name);
         // The name is taken first (an empty file, made only if there is none), then the file is
-        // moved over it, so that nothing already there is lost.
+        // moved or copied over it, so that nothing already there is lost.
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&to) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return None,
+            Err(_) => {
+                if let Some(writing) = &writing {
+                    let _ = std::fs::remove_file(writing);
+                }
+                return None;
+            }
         }
-        let moved = std::fs::rename(&staged.file, &to).or_else(|_| std::fs::copy(&staged.file, &to).map(|_| ()));
-        if moved.is_err() {
+        let placed = match &writing {
+            Some(writing) => std::fs::rename(writing, &to),
+            // Moved within the app's own folder; copied only when that can't be.
+            None => std::fs::rename(from, &to).or_else(|_| match copy_aside(from, dir, brought) {
+                Some(copy) => std::fs::rename(&copy, &to).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&copy);
+                }),
+                None => Err(std::io::Error::other("not copied")),
+            }),
+        };
+        if placed.is_err() {
             let _ = std::fs::remove_file(&to);
+            if let Some(writing) = &writing {
+                let _ = std::fs::remove_file(writing);
+            }
             return None;
         }
-        if staged.video {
+        if video {
             brought.videos += 1;
         } else {
             brought.pictures += 1;
         }
         return Some(to);
     }
+    if let Some(writing) = &writing {
+        let _ = std::fs::remove_file(writing);
+    }
     None
+}
+
+/// Copies a plain file into `dir` under a name of its own (`.<id>.copying`), from the file as
+/// opened once, never through a link, within what an import may still copy
+/// (`brought.copy_left`, less what is copied). Where the copy is; `None` when it can't be made
+/// (with `brought.over_the_total` set when the most was why).
+fn copy_aside(from: &Path, dir: &Path, brought: &mut pack::Brought) -> Option<PathBuf> {
+    let (mut source, size) = open_plain(from)?;
+    if brought.copy_left.is_some_and(|left| size > left) {
+        brought.over_the_total = true;
+        return None;
+    }
+    let writing = dir.join(format!(".{}{COPYING}", Uuid::new_v4()));
+    let copied = std::fs::File::create_new(&writing).and_then(|mut copy| std::io::copy(&mut source, &mut copy));
+    if copied.is_err() {
+        let _ = std::fs::remove_file(&writing);
+        return None;
+    }
+    if let Some(left) = &mut brought.copy_left {
+        *left = left.saturating_sub(size);
+    }
+    Some(writing)
+}
+
+/// A plain file, opened to be read, and its size: never one reached through a link. The file
+/// opened is the one looked at (on Windows a link is opened as itself, and is no plain file;
+/// elsewhere the file opened must be the one looked at), so a link put in its place between the
+/// two is never read.
+fn open_plain(path: &Path) -> Option<(std::fs::File, u64)> {
+    let looked = std::fs::symlink_metadata(path).ok().filter(|meta| meta.is_file())?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: a link is opened as itself, never followed.
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(path).ok()?;
+    let opened = file.metadata().ok().filter(|meta| meta.is_file() && meta.len() == looked.len())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (opened.dev(), opened.ino()) != (looked.dev(), looked.ino()) {
+            return None;
+        }
+    }
+    Some((file, opened.len()))
 }
 
 /// What a bundle's name says about it, for messages.
@@ -414,6 +608,46 @@ fn file_name(path: &Path) -> String {
 
 fn not_a_bundle(name: &str) -> String {
     tf("notices.bundle.not_bundle", "{name} isn't a song bundle SoftPresenter can read.", &[("name", name)])
+}
+
+/// Why a bundle's file didn't open as a zip file. The two are said differently: a file that was
+/// never read is not said to be of the wrong kind.
+#[derive(Debug)]
+enum NotOpened {
+    /// The file couldn't be opened or read: the system's own error.
+    Unreadable(std::io::Error),
+    /// It was read, and is no zip file the reader takes: what the reader said.
+    NotZip(String),
+}
+
+impl NotOpened {
+    /// An error from opening, seeking or reading is the system's when it carries the system's
+    /// number. One the readers make themselves (the file ended too soon) says the file is no
+    /// zip file, and so does a folder with a bundle's name.
+    fn of_io(error: std::io::Error) -> NotOpened {
+        if error.raw_os_error().is_some() && error.kind() != std::io::ErrorKind::IsADirectory {
+            NotOpened::Unreadable(error)
+        } else {
+            NotOpened::NotZip(error.to_string())
+        }
+    }
+
+    fn of_zip(error: zip::result::ZipError) -> NotOpened {
+        match error {
+            zip::result::ZipError::Io(error) => NotOpened::of_io(error),
+            other => NotOpened::NotZip(other.to_string()),
+        }
+    }
+
+    /// What is said of it, and what the log adds.
+    fn refused(self, path: &Path, name: &str) -> Refused {
+        match self {
+            NotOpened::Unreadable(error) => {
+                Refused { said: crate::cant_open::sentence(path, &error), cause: Some(error.to_string()) }
+            }
+            NotOpened::NotZip(why) => Refused { said: not_a_bundle(name), cause: Some(why) },
+        }
+    }
 }
 
 /// An entry of a bundle that might be a picture or video: its place, its name (a label only)
@@ -436,18 +670,19 @@ struct Entries {
 }
 
 /// Looks through a bundle's entries (see [`Entries`]).
-fn entries(zip: &mut Zip, name: &str, limits: &Limits) -> Result<Entries, String> {
+fn entries(zip: &mut Zip, path: &Path, name: &str, limits: &Limits) -> Result<Entries, Refused> {
     if zip.len() > limits.entries {
-        return Err(tf(
+        let said = tf(
             "notices.bundle.too_many_files",
             "{name} has too many files in it to be a song bundle.",
             &[("name", name)],
-        ));
+        );
+        return Err(said.into());
     }
     let mut found = Entries { songs: Vec::new(), labels: Vec::new(), left_out: Vec::new() };
     let mut more_songs = 0;
     for at in 0..zip.len() {
-        let entry = zip.by_index_raw(at).map_err(|_| not_a_bundle(name))?;
+        let entry = zip.by_index_raw(at).map_err(|why| NotOpened::of_zip(why).refused(path, name))?;
         // UTF-8 when it is, else the zip format's own code page: many tools write UTF-8 names
         // without saying so, and older ones the code page.
         let raw = sp_model::zip_entry_name(entry.name_raw());
@@ -473,7 +708,7 @@ fn entries(zip: &mut Zip, name: &str, limits: &Limits) -> Result<Entries, String
         found.labels.push(Label { at, name: raw, size: entry.size() });
     }
     if found.songs.is_empty() {
-        return Err(tf("notices.bundle.no_song", "{name} has no song in it.", &[("name", name)]));
+        return Err(tf("notices.bundle.no_song", "{name} has no song in it.", &[("name", name)]).into());
     }
     if more_songs > 0 {
         let most = crate::i18n::count(limits.songs as u64);
@@ -538,7 +773,7 @@ fn normal(path: &str) -> String {
 
 /// The path in a `file://` address, with its `%20`s and the like turned back into letters; any
 /// other name as it is.
-fn address_path(address: &str) -> String {
+pub(crate) fn address_path(address: &str) -> String {
     let Some(rest) = address.get(..7).filter(|scheme| scheme.eq_ignore_ascii_case("file://")).map(|_| &address[7..])
     else {
         return address.to_owned();
@@ -606,12 +841,12 @@ fn find(labels: &[Label], media: &ProMedia) -> Option<usize> {
 
 /// Opens a bundle as a zip file, with the place of its ZIP64 end record put right if the record
 /// pointing to it has it wrong.
-fn archive(path: &Path) -> Result<Zip, String> {
-    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let patch = mended_locator(&mut file).map_err(|e| e.to_string())?;
-    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+fn archive(path: &Path) -> Result<Zip, NotOpened> {
+    let mut file = std::fs::File::open(path).map_err(NotOpened::of_io)?;
+    let patch = mended_locator(&mut file).map_err(NotOpened::of_io)?;
+    file.seek(SeekFrom::Start(0)).map_err(NotOpened::of_io)?;
     let reader = Mended { inner: std::io::BufReader::new(file), pos: 0, patch };
-    zip::ZipArchive::new(reader).map_err(|e| e.to_string())
+    zip::ZipArchive::new(reader).map_err(NotOpened::of_zip)
 }
 
 const END: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
@@ -909,16 +1144,16 @@ mod tests {
         // None that can be read: the bundle is refused, saying why for each.
         let broken = dir.0.join("Broken.proBundle");
         zip_of(&broken, &[("A.pro", b"not a song"), ("B.pro", b"nor this")]);
-        let problem = open(&broken, &dir.0.join("s3")).unwrap_err();
+        let problem = open(&broken, &dir.0.join("s3")).unwrap_err().said;
         assert!(problem.starts_with("None of the songs in Broken.proBundle could be read: A.pro (could not be read: "));
         // A bundle of one keeps saying what it said.
         let one = dir.0.join("One.proBundle");
         zip_of(&one, &[("A.pro", b"not a song")]);
-        assert!(open(&one, &dir.0.join("s4")).unwrap_err().starts_with("One.proBundle could not be read ("));
+        assert!(open(&one, &dir.0.join("s4")).unwrap_err().said.starts_with("One.proBundle could not be read ("));
         let small = Limits { song: 10, ..Limits::NORMAL };
         zip_of(&one, &[("One.pro", &songs[0])]);
         assert_eq!(
-            open_with(&one, &dir.0.join("s5"), &small).unwrap_err(),
+            open_with(&one, &dir.0.join("s5"), &small).unwrap_err().said,
             "One.proBundle: its song is too large to be a song."
         );
     }
@@ -1056,10 +1291,128 @@ mod tests {
         // No song in it at all, or not a zip file: said plainly.
         let empty = dir.0.join("Empty.proBundle");
         zip_of(&empty, &[("Sky.png", &picture())]);
-        assert!(open(&empty, &dir.0.join("s2")).unwrap_err().contains("has no song in it"));
+        assert!(open(&empty, &dir.0.join("s2")).unwrap_err().said.contains("has no song in it"));
         let text = dir.0.join("Text.proBundle");
         std::fs::write(&text, b"just words").unwrap();
-        assert!(open(&text, &dir.0.join("s3")).unwrap_err().contains("isn't a song bundle"));
+        assert!(open(&text, &dir.0.join("s3")).unwrap_err().said.contains("isn't a song bundle"));
+    }
+
+    #[test]
+    fn a_songs_pictures_marked_on_their_media_items_come_with_it() {
+        use sp_model::pro_example::{PICTURE, VIDEO, cue, field, group, item, typed_media_action, video_playing};
+        // Some documents mark a picture or video on its media item, not on the action showing
+        // it: such a bundle's songs came in with their words and without the pictures behind
+        // them.
+        let dir = TempDir::new("typed");
+        let showing = |id: &str, words: &str, item: Vec<u8>| {
+            let mut slide = cue(id, &[words], "", true);
+            slide.extend(field(10, &typed_media_action(&item)));
+            slide
+        };
+        let song = [
+            field(3, b"Harbour Lights"),
+            field(12, &group("g", "Verse 1", &["a", "b"])),
+            field(13, &showing("a", r"{\rtf1 Lamp one}", item("Sky.png", PICTURE, &[]))),
+            field(13, &showing("b", r"{\rtf1 Lamp two}", item("Waves.mov", VIDEO, &video_playing(true)))),
+        ]
+        .concat();
+        let bundle = dir.0.join("Harbour Lights.proBundle");
+        zip_of(&bundle, &[("Sky.png", &picture()), ("Waves.mov", b"made-up bytes"), ("Harbour Lights.pro", &song)]);
+        let opened = open(&bundle, &dir.0.join("staging")).unwrap();
+        assert_eq!(opened.songs[0].slides.len(), 2, "each slide shows its own");
+        let files: Vec<(&str, bool, bool)> =
+            opened.files.iter().map(|file| (file.name.as_str(), file.video, file.looping)).collect();
+        assert_eq!(files, [("Sky.png", false, false), ("Waves.mov", true, true)]);
+        assert!(opened.left_out.is_empty(), "{:?}", opened.left_out);
+        assert_eq!(opened.songs[0].song.groups[0].slides[0].text_for(&sp_model::Role::primary()), Some("Lamp one"));
+    }
+
+    #[test]
+    fn a_picture_filling_a_slide_comes_behind_it_and_a_smaller_one_is_named() {
+        use sp_model::pro_example::{PICTURE, filled_element, item, presentation_of, slide_of};
+        let dir = TempDir::new("filled");
+        let whole = |name: &str| filled_element(&item(name, PICTURE, &[]), Some([-10.0, -5.0, 1940.0, 1090.0]));
+        let small = filled_element(&item("Badge.png", PICTURE, &[]), Some([100.0, 100.0, 300.0, 200.0]));
+        let size = [1920.0, 1080.0];
+        // A song of pictures alone: each filling its slide, one with a smaller one in front.
+        let pictures = presentation_of(
+            "Harvest Day",
+            &[
+                ("a", slide_of("a", &[small.clone(), whole("Sky.png")], size, &[])),
+                ("b", slide_of("b", &[whole("Sea.png")], size, &[])),
+            ],
+        );
+        // And one with only the smaller one: no song comes of it.
+        let badge = presentation_of("Badge Only", &[("a", slide_of("a", &[small], size, &[]))]);
+        let bundle = dir.0.join("Harvest Day.proBundle");
+        let picture = picture();
+        zip_of(
+            &bundle,
+            &[
+                ("Sky.png", &picture),
+                ("Sea.png", &picture),
+                ("Badge.png", &picture),
+                ("Harvest Day.pro", &pictures),
+                ("Badge Only.pro", &badge),
+            ],
+        );
+        let opened = open(&bundle, &dir.0.join("staging")).unwrap();
+        assert_eq!(opened.songs.len(), 1);
+        assert_eq!(opened.songs[0].slides.len(), 2, "each slide shows the picture filling it, behind it");
+        let names: Vec<&str> = opened.files.iter().map(|file| file.name.as_str()).collect();
+        assert_eq!(names, ["Sky.png", "Sea.png"]);
+        let said = opened.left_out.join("; ");
+        assert!(said.contains("Harvest Day: 1 picture, video or web page in a box"), "{said}");
+        assert!(said.contains("Badge Only.pro"), "the song of a small picture alone is named: {said}");
+        assert!(said.contains("Badge.png (no song in the bundle shows it)"), "{said}");
+    }
+
+    #[test]
+    fn a_file_copied_into_the_library_is_left_as_it_was_and_a_link_is_never_copied() {
+        let dir = TempDir::new("copy");
+        let (from, media) = (dir.0.join("Sky.png"), dir.0.join("Media"));
+        std::fs::write(&from, picture()).unwrap();
+        // A copy a quit left part written is taken away as the next import starts.
+        std::fs::create_dir_all(&media).unwrap();
+        let leftover = media.join(format!(".{}.copying", Uuid::new_v4()));
+        std::fs::write(&leftover, b"cut sh").unwrap();
+        std::fs::write(media.join(".notes.copying"), b"not one of the app's").unwrap();
+        tidy_copying(&media);
+        assert_eq!(files_in(&media), vec![media.join(".notes.copying")], "only the app's leftovers go");
+        std::fs::remove_file(media.join(".notes.copying")).unwrap();
+        let mut brought = pack::Brought::default();
+        brought.copy_left = Some(10 * 1024 * 1024);
+        let copy = place_file(&from, "Sky.png", false, &media, &mut brought, Placing::Copy).unwrap();
+        assert_eq!(copy, media.join("Sky.png"));
+        assert_eq!(std::fs::read(&copy).unwrap(), picture());
+        assert_eq!(std::fs::read(&from).unwrap(), picture(), "the original is where it was, as it was");
+        assert_eq!(files_in(&media), vec![media.join("Sky.png")], "and nothing part written is left");
+        assert_eq!(brought.pictures, 1);
+        assert_eq!(
+            brought.copy_left,
+            Some(10 * 1024 * 1024 - picture().len() as u64),
+            "counted against the import's most"
+        );
+        // Again: the same contents are there, so nothing is copied.
+        assert_eq!(place_file(&from, "Sky.png", false, &media, &mut brought, Placing::Copy), Some(copy));
+        assert_eq!(brought.already, 1);
+        #[cfg(unix)]
+        {
+            let key = dir.0.join("key");
+            std::fs::write(&key, b"made up, and private").unwrap();
+            let link = dir.0.join("Song.png");
+            std::os::unix::fs::symlink(&key, &link).unwrap();
+            assert_eq!(place_file(&link, "Song.png", false, &media, &mut brought, Placing::Copy), None);
+            assert_eq!(files_in(&media).len(), 1, "nothing copied through a link");
+        }
+        // Past what an import may copy in all: not copied, and said to be why.
+        let other = dir.0.join("Sea.png");
+        std::fs::write(&other, b"another picture's bytes, longer than what is left").unwrap();
+        let mut nearly_full = pack::Brought::default();
+        nearly_full.copy_left = Some(8);
+        assert_eq!(place_file(&other, "Sea.png", false, &media, &mut nearly_full, Placing::Copy), None);
+        assert!(nearly_full.over_the_total);
+        assert_eq!(files_in(&media).len(), 1, "nothing copied, nothing left part written");
     }
 
     #[test]
@@ -1109,10 +1462,10 @@ mod tests {
         assert!(!dir.0.parent().unwrap().join("escaped.png").exists());
         // A song itself larger than its cap is refused.
         let small = Limits { song: 10, ..Limits::NORMAL };
-        assert!(open_with(&bundle, &dir.0.join("s2"), &small).unwrap_err().contains("too large"));
+        assert!(open_with(&bundle, &dir.0.join("s2"), &small).unwrap_err().said.contains("too large"));
         // So is a bundle of more entries than a bundle has.
         let few = Limits { entries: 3, ..Limits::NORMAL };
-        assert!(open_with(&bundle, &dir.0.join("s3"), &few).unwrap_err().contains("too many files"));
+        assert!(open_with(&bundle, &dir.0.join("s3"), &few).unwrap_err().said.contains("too many files"));
     }
 
     #[test]
@@ -1138,6 +1491,139 @@ mod tests {
             "/Volumes/A/Two Words\u{2014}Dash.png"
         );
         assert_eq!(address_path("Sky%20.png"), "Sky%20.png", "a bare name is not an address");
+    }
+
+    /// What is said of a bundle that can't be opened, and what the log adds.
+    fn refused(path: &Path, staging: &Path) -> (String, String) {
+        let refused = open(path, staging).unwrap_err();
+        (refused.said, refused.cause.unwrap_or_default())
+    }
+
+    #[test]
+    fn a_bundle_that_is_not_there_is_not_said_to_be_no_bundle() {
+        let dir = TempDir::new("not-there");
+        let missing = dir.0.join("Gone.proBundle");
+        let (said, cause) = refused(&missing, &dir.0.join("s"));
+        assert!(!said.contains("isn't a song bundle"), "{said}");
+        assert!(said.contains("Gone.proBundle couldn't be opened"), "{said}");
+        assert!(cause.contains("os error 2"), "the log has the system's reason: {cause}");
+        let words = read_words(&missing).unwrap_err();
+        assert!(!words.contains("isn't a song bundle") && words.contains("couldn't be opened"), "{words}");
+        assert!(!dir.0.join("s").exists(), "nothing was made for it");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bundle_the_system_wont_open_is_not_said_to_be_no_bundle() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("closed");
+        let closed = dir.0.join("Closed.proBundle");
+        zip_of(&closed, &[("Harbour Lights.pro", &song_showing(&[]))]);
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root opens anything: nothing to see then.
+        if std::fs::File::open(&closed).is_ok() {
+            return;
+        }
+        let (said, cause) = refused(&closed, &dir.0.join("s"));
+        assert!(!said.contains("isn't a song bundle"), "{said}");
+        assert!(said.contains("Closed.proBundle couldn't be opened"), "{said}");
+        assert!(cause.contains("os error 13"), "the log has the system's reason: {cause}");
+        let words = read_words(&closed).unwrap_err();
+        assert!(!words.contains("isn't a song bundle") && words.contains("couldn't be opened"), "{words}");
+    }
+
+    #[test]
+    fn a_file_that_is_no_zip_file_is_still_said_to_be_no_bundle() {
+        let dir = TempDir::new("garbage");
+        // Bytes of no format, the same each run.
+        let noise: Vec<u8> = (0..6000u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        for length in [0, 5, 200, 6000] {
+            let garbage = dir.0.join(format!("Noise {length}.proBundle"));
+            std::fs::write(&garbage, &noise[..length]).unwrap();
+            let (said, _) = refused(&garbage, &dir.0.join("s"));
+            assert!(said.contains(&format!("Noise {length}.proBundle isn't a song bundle")), "{said}");
+            assert!(read_words(&garbage).unwrap_err().contains("isn't a song bundle"));
+        }
+        // A zip file cut short is one too.
+        let whole = dir.0.join("Whole.proBundle");
+        zip_of(&whole, &[("Harbour Lights.pro", &song_showing(&[]))]);
+        let bytes = std::fs::read(&whole).unwrap();
+        let cut = dir.0.join("Cut.proBundle");
+        std::fs::write(&cut, &bytes[..bytes.len() - 30]).unwrap();
+        assert!(refused(&cut, &dir.0.join("s")).0.contains("Cut.proBundle isn't a song bundle"));
+    }
+
+    /// A zip file written by hand in the shape of a bundle that was once refused: deflated
+    /// songs, then empty `Media/` and `PDF/` folders; every entry says its name is UTF-8 (flag
+    /// 0x0800) and that it was made on MS-DOS by version 2.0 (0x0014); no extra fields, no
+    /// comment, no ZIP64.
+    fn zip_with_utf8_flags_and_folders(songs: &[(&str, &[u8])]) -> Vec<u8> {
+        let folders: [(&str, &[u8]); 2] = [("Media/", &[]), ("PDF/", &[])];
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, bytes) in songs.iter().chain(&folders) {
+            let folder = name.ends_with('/');
+            let mut crc = flate2::Crc::new();
+            crc.update(bytes);
+            let packed = if folder {
+                Vec::new()
+            } else {
+                let mut deflate = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+                deflate.write_all(bytes).unwrap();
+                deflate.finish().unwrap()
+            };
+            let offset = out.len() as u32;
+            let common = |out: &mut Vec<u8>| {
+                out.extend(20u16.to_le_bytes()); // version needed
+                out.extend(0x0800u16.to_le_bytes()); // flags: the name is UTF-8
+                out.extend(if folder { 0u16 } else { 8u16 }.to_le_bytes()); // stored, or deflated
+                out.extend([0u8; 4]); // time and date
+                out.extend(crc.sum().to_le_bytes());
+                out.extend((packed.len() as u32).to_le_bytes());
+                out.extend((bytes.len() as u32).to_le_bytes());
+                out.extend((name.len() as u16).to_le_bytes());
+                out.extend(0u16.to_le_bytes()); // no extra field
+            };
+            out.extend([0x50, 0x4b, 0x03, 0x04]);
+            common(&mut out);
+            out.extend(name.as_bytes());
+            out.extend(&packed);
+            central.extend([0x50, 0x4b, 0x01, 0x02]);
+            central.extend(0x0014u16.to_le_bytes()); // made by: MS-DOS, version 2.0
+            common(&mut central);
+            central.extend([0u8; 6]); // comment length, disk, internal attributes
+            central.extend(if folder { 0x10u32 } else { 0 }.to_le_bytes()); // MS-DOS attributes
+            central.extend(offset.to_le_bytes());
+            central.extend(name.as_bytes());
+        }
+        let (central_at, count) = (out.len() as u32, (songs.len() + folders.len()) as u16);
+        out.extend(&central);
+        out.extend(END);
+        out.extend([0u8; 4]); // this disk, the disk with the directory
+        out.extend(count.to_le_bytes());
+        out.extend(count.to_le_bytes());
+        out.extend((central.len() as u32).to_le_bytes());
+        out.extend(central_at.to_le_bytes());
+        out.extend(0u16.to_le_bytes()); // no comment
+        out
+    }
+
+    #[test]
+    fn a_bundle_with_utf8_flags_ms_dos_headers_and_empty_folders_brings_every_song() {
+        let dir = TempDir::new("flags");
+        let song = song_showing(&[]);
+        let names = ["Harbour Lights", "Пример песни", "Quiet River", "Lantern Road"];
+        let files: Vec<String> = names.iter().map(|name| format!("{name}.pro")).collect();
+        let entries: Vec<(&str, &[u8])> = files.iter().map(|file| (file.as_str(), song.as_slice())).collect();
+        let bundle = dir.0.join("Sunday.proBundle");
+        std::fs::write(&bundle, zip_with_utf8_flags_and_folders(&entries)).unwrap();
+        // The shape is what it is meant to be: a plain zip reader sees six entries.
+        assert_eq!(names_in(&bundle).len(), names.len() + 2);
+        let opened = open(&bundle, &dir.0.join("staging")).unwrap();
+        let titles: Vec<&str> = opened.songs.iter().map(|song| song.song.title.as_str()).collect();
+        assert_eq!(titles, names);
+        assert!(opened.left_out.is_empty(), "{:?}", opened.left_out);
+        assert_eq!(read_words(&bundle).unwrap().title, "Harbour Lights");
     }
 
     /// A zip file with a ZIP64 end, written by hand: stored entries, the central directory,

@@ -49,6 +49,11 @@ impl WebFrames {
         }
     }
 
+    /// True once the page has given a picture, whoever has taken it since.
+    pub fn has_picture(&self) -> bool {
+        self.0.lock().is_ok_and(|newest| newest.changed_at.is_some())
+    }
+
     /// How long the page's picture has stayed the same (zero before the first).
     pub fn still_for(&self) -> Duration {
         self.0.lock().ok().and_then(|newest| newest.changed_at).map_or(Duration::ZERO, |at| at.elapsed())
@@ -57,6 +62,16 @@ impl WebFrames {
     /// The newest picture, if one has come since the last was taken.
     pub fn next(&self) -> Option<Frame> {
         self.0.lock().ok().and_then(|mut newest| newest.frame.take())
+    }
+
+    /// The page's next picture is kept though it is the same as the last (see
+    /// [`crate::Frames::lend_again`]): a page gives pictures all the time, and only the ones
+    /// that differ are kept.
+    pub fn lend_again(&self) {
+        #[cfg(any(target_os = "macos", test))]
+        if let Ok(mut newest) = self.0.lock() {
+            newest.last = None;
+        }
     }
 
     /// True when both take pictures from the same page.
@@ -209,6 +224,22 @@ impl WebPage {
         let _ = shown;
     }
 
+    /// True once the page has drawn a picture since it was opened.
+    pub fn has_picture(&self) -> bool {
+        self.frames.has_picture()
+    }
+
+    /// Puts the page's window back far off every screen, where it is always kept (the system
+    /// mustn't bring it onto a display as the displays change): true when it was found on a
+    /// display, which it should never be. Cheap enough to ask on every pass. On the main
+    /// thread only.
+    pub fn keep_off_screen(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.page.keep_off_screen();
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
     /// How far the page has got.
     pub fn loading(&self) -> Loading {
         #[cfg(target_os = "macos")]
@@ -243,6 +274,23 @@ pub fn pump(seconds: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pages_picture_asked_for_again_is_kept_though_it_is_the_same() {
+        let frames = WebFrames::default();
+        let picture = || Frame { width: 2, height: 1, rgba: vec![9; 8] };
+        frames.put(picture());
+        assert!(frames.next().is_some());
+        // The same picture again is let go, as ever.
+        frames.put(picture());
+        assert!(frames.next().is_none());
+        // Asked for again (the screens' thread started over), the page's next picture is kept.
+        frames.lend_again();
+        frames.put(picture());
+        assert_eq!(frames.next().map(|frame| frame.rgba), Some(vec![9; 8]));
+        frames.put(picture());
+        assert!(frames.next().is_none(), "once");
+    }
 
     #[test]
     fn only_https_pages_and_this_computers_own_are_opened() {
@@ -318,5 +366,17 @@ mod tests {
         frames.put(picture(1));
         assert_eq!(frames.next().map(|frame| frame.rgba[0]), Some(1), "a change, and a change back, each count");
         assert_ne!(fingerprint(&[0; 9]), fingerprint(&[0, 0, 0, 0, 0, 0, 0, 0, 1]));
+    }
+
+    /// The screens wait for a page's first picture (VoxLive's captions going on): it has one
+    /// once it has drawn, and still once that picture has been taken.
+    #[test]
+    fn a_page_has_a_picture_once_it_has_drawn() {
+        let frames = WebFrames::default();
+        assert!(!frames.has_picture());
+        frames.put(Frame { width: 2, height: 1, rgba: vec![1; 8] });
+        assert!(frames.has_picture());
+        assert!(frames.next().is_some());
+        assert!(frames.has_picture(), "still true once taken");
     }
 }

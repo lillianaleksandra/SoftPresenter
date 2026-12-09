@@ -80,13 +80,10 @@ impl Card {
         // own, draws this card with the F rows as off a Mac (or without them, as on one), so
         // either system's page can be pictured on the other. The keys go on as this system's do.
         static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-        let asked = ASKED.get_or_init(|| {
-            std::env::var_os("SOFTPRESENTER_DATA")?;
-            match std::env::var("SOFTPRESENTER_KEYS_F_ROWS").ok()?.as_str() {
-                "1" => Some(true),
-                "0" => Some(false),
-                _ => None,
-            }
+        let asked = ASKED.get_or_init(|| match crate::testing_aids::var("SOFTPRESENTER_KEYS_F_ROWS")?.as_str() {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
         });
         asked.unwrap_or_else(crate::keys::f_keys)
     }
@@ -291,7 +288,7 @@ pub fn keys_card(ui: &mut egui::Ui, state: &mut HomeState) {
             // A chooser's list is as tall as its 22 lines where the window has the room. The
             // toolkit gives a new list's area 400 points whatever its chooser asks for
             // (`default_area_size`), so that is raised while the choosers are made, and put back.
-            let taller = TallerLists::raise(ui.ctx());
+            let taller = TallerLists::raise(ui.ctx(), LIST + 60.0);
             for key in state.keys.listed(f_keys) {
                 key_row(ui, state, f_keys, key, chooser, &mut asked);
             }
@@ -342,16 +339,18 @@ pub fn keys_card(ui: &mut egui::Ui, state: &mut HomeState) {
 }
 
 /// The room the toolkit gives a new list's area, raised while this lives and put back as it is
-/// dropped, however the code between ends.
-struct TallerLists {
+/// dropped, however the code between ends. The inspector's Shows menu uses it too.
+pub(crate) struct TallerLists {
     ctx: egui::Context,
     usual: egui::Vec2,
 }
 
 impl TallerLists {
-    fn raise(ctx: &egui::Context) -> TallerLists {
+    /// Raises the room to `tall` where that is more than it is: a list asks for its own height
+    /// with 60 points to spare for its frame.
+    pub(crate) fn raise(ctx: &egui::Context, tall: f32) -> TallerLists {
         let usual = ctx.global_style().spacing.default_area_size;
-        ctx.global_style_mut(|style| style.spacing.default_area_size.y = usual.y.max(LIST + 60.0));
+        ctx.global_style_mut(|style| style.spacing.default_area_size.y = usual.y.max(tall));
         TallerLists { ctx: ctx.clone(), usual }
     }
 }

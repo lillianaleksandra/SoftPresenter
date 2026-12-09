@@ -59,9 +59,21 @@ thread_local! {
 
 /// Takes one of the locks every thread that draws shares, adding the time it waited for it to
 /// this thread's [`lock_waits`].
+///
+/// Always `Ok`: a lock a thread panicked while holding is taken all the same, and no longer
+/// marked. What these locks keep (the pictures read, the font files read) is changed one entry
+/// at a time, so a thread that died part-way left at worst one entry or the count of bytes a
+/// little out, never something unsafe to read. Left marked, the pictures' lock failed every
+/// taker for the rest of the run: nothing was kept or found any more, so each drawing read its
+/// pictures' files again, on the screens' thread too, and a video's or web page's newest picture
+/// was never found; the screens' thread starting over after a fault (`sp-app`'s `output.rs`)
+/// would have come back to that.
 pub(crate) fn timed_lock<T>(lock: &Mutex<T>) -> LockResult<MutexGuard<'_, T>> {
     let asked = Instant::now();
-    let taken = lock.lock();
+    let taken = lock.lock().or_else(|poisoned| {
+        lock.clear_poison();
+        Ok(poisoned.into_inner())
+    });
     LOCK_WAITS.with(|waits| waits.set(waits.get() + asked.elapsed()));
     taken
 }
@@ -249,7 +261,16 @@ pub(crate) fn shown(name: &str) -> Option<Picture> {
 /// The name a web page box's frames are shown under: its address and its size in slide units
 /// (a page is laid out at its box's size, so two boxes of different sizes are two pages).
 pub fn web_key(url: &str, width: f32, height: f32) -> String {
-    format!("web:{}x{}:{url}", width.round() as i64, height.round() as i64)
+    format!("{WEB}{}x{}:{url}", width.round() as i64, height.round() as i64)
+}
+
+/// How every [`web_key`] starts. A video's frames are shown under its file's name, which never
+/// does: the two share the pictures kept here.
+const WEB: &str = "web:";
+
+/// True for a name a web page box's frames are shown under ([`web_key`]), not a video's file.
+pub fn is_web_key(name: &str) -> bool {
+    name.starts_with(WEB)
 }
 
 /// Puts a picture in place of a file's, until it is forgotten: how a video on a slide shows its
@@ -331,6 +352,24 @@ impl Kept {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_lock_a_thread_panicked_holding_is_taken_all_the_same_with_what_it_kept() {
+        let lock = std::sync::Arc::new(std::sync::Mutex::new(vec![1, 2]));
+        let theirs = lock.clone();
+        let died = std::thread::spawn(move || {
+            let mut kept = theirs.lock().unwrap();
+            kept.push(3);
+            panic!("a fault while the lock is held");
+        })
+        .join();
+        assert!(died.is_err() && lock.is_poisoned());
+        let kept = super::timed_lock(&lock).expect("always taken");
+        assert_eq!(*kept, vec![1, 2, 3]);
+        drop(kept);
+        assert!(!lock.is_poisoned(), "and no longer marked");
+        assert!(super::timed_lock(&lock).is_ok());
+    }
+
     use super::*;
 
     fn square(side: u32) -> Option<Picture> {
@@ -339,6 +378,14 @@ mod tests {
 
     fn wide_picture(file: &str) -> Option<Picture> {
         file.starts_with("wide").then(|| Picture::from_rgba(1280, 720, vec![255; 1280 * 720 * 4])).flatten()
+    }
+
+    #[test]
+    fn a_web_page_boxs_name_is_told_from_a_videos() {
+        assert!(is_web_key(&web_key("https://example.org/captions", 1920.0, 300.4)));
+        for video in ["Loop.mp4", "/Media/Announcements.mov", "C:\\Media\\web.mp4", "webcast.mp4", ""] {
+            assert!(!is_web_key(video), "{video}");
+        }
     }
 
     #[test]

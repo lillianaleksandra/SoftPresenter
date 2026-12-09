@@ -79,11 +79,24 @@ pub enum ObjectKind {
         spans: Vec<crate::TextSpan>,
     },
     /// A drawn shape filling the object's place, in the object's fill colour.
-    Shape { shape: Shape },
+    Shape {
+        shape: Shape,
+        /// How round a rounded rectangle's corners are: their radius as a share of the shape's
+        /// shorter side, from 0 (sharp) to [`Shape::CORNER_MOST`] (ends fully round), so the
+        /// shape looks the same at any size. `None` is the usual corner
+        /// ([`Shape::CORNER_USUAL`]), which is all a file from before this says, and what a
+        /// version from before it draws whatever is set. No other shape has it. Read it with
+        /// [`ObjectKind::corner`] and set it with [`ObjectKind::set_corner`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        corner: Option<f32>,
+    },
     /// A picture from a file, in the object's place. `file` is a name in the app's Images
     /// folder, or a whole path.
     Image {
         file: String,
+        /// The source filename or the media bin's display name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_name: Option<String>,
         #[serde(default)]
         fit: ImageFit,
     },
@@ -146,9 +159,13 @@ enum ObjectKindIn {
     },
     Shape {
         shape: Shape,
+        #[serde(default)]
+        corner: Option<f32>,
     },
     Image {
         file: String,
+        #[serde(default)]
+        file_name: Option<String>,
         #[serde(default)]
         fit: ImageFit,
     },
@@ -187,8 +204,14 @@ impl From<ObjectKindIn> for ObjectKind {
                     if spans.is_empty() { spans } else { crate::TextSpan::normalize(spans, text.chars().count()) };
                 ObjectKind::Text { text, style, spans }
             }
-            ObjectKindIn::Shape { shape } => ObjectKind::Shape { shape },
-            ObjectKindIn::Image { file, fit } => ObjectKind::Image { file, fit },
+            // Only a rounded rectangle has a corner of its own, a number within its range.
+            ObjectKindIn::Shape { shape, corner } => ObjectKind::Shape {
+                shape,
+                corner: corner
+                    .filter(|corner| shape == Shape::RoundedRect && corner.is_finite())
+                    .map(|corner| corner.clamp(0.0, Shape::CORNER_MOST)),
+            },
+            ObjectKindIn::Image { file, file_name, fit } => ObjectKind::Image { file, file_name, fit },
             ObjectKindIn::Web { url } => ObjectKind::Web { url },
             ObjectKindIn::Ndi { source, scaling, quality, sound } => {
                 ObjectKind::Ndi { source, scaling, quality, sound }
@@ -199,30 +222,106 @@ impl From<ObjectKindIn> for ObjectKind {
     }
 }
 
-/// How an item on a stage layout shows what it shows: which timer, the clock's form, how many
-/// lines of the notes. Each part is for the item it names; on any other object it is left as it
-/// is, which is how it starts.
+impl ObjectKind {
+    /// How round a rectangle's corners are, as a share of its shorter side (see the `corner` of
+    /// [`ObjectKind::Shape`]): 0 for a plain rectangle, the usual corner for a rounded one that
+    /// sets none. `None` for every other shape and kind, which have no corner to set.
+    pub fn corner(&self) -> Option<f32> {
+        match self {
+            ObjectKind::Shape { shape: Shape::Rectangle, .. } => Some(0.0),
+            ObjectKind::Shape { shape: Shape::RoundedRect, corner } => {
+                Some(corner.map_or(Shape::CORNER_USUAL, |corner| corner.clamp(0.0, Shape::CORNER_MOST)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Sets how round a rectangle's corners are (a share of its shorter side, kept within 0 to
+    /// [`Shape::CORNER_MOST`]). Sharp is the plain rectangle and anything rounder the rounded
+    /// one, so a version from before corners could be set draws a sharp one sharp and a rounded
+    /// one with its usual corner. Nothing changes for another shape or kind.
+    pub fn set_corner(&mut self, share: f32) {
+        let ObjectKind::Shape { shape, corner } = self else { return };
+        if !shape.is_rectangle() || !share.is_finite() {
+            return;
+        }
+        let share = share.clamp(0.0, Shape::CORNER_MOST);
+        (*shape, *corner) = if share > 0.0 { (Shape::RoundedRect, Some(share)) } else { (Shape::Rectangle, None) };
+    }
+
+    /// Makes a shape another shape. A rounded rectangle chosen so starts with its usual corner;
+    /// one that already is keeps the corner it has.
+    pub fn set_shape(&mut self, to: Shape) {
+        let ObjectKind::Shape { shape, corner } = self else { return };
+        if *shape != to {
+            (*shape, *corner) = (to, None);
+        }
+    }
+}
+
+/// How an item on a stage layout shows what it shows, as layouts kept it before an item had a
+/// link with its settings (the clock, a timer, the notes, the next words) and as dev.33 reads
+/// them. Read, an item that has a link's twin takes these into its link and keeps none of them;
+/// saved, its link's settings are written here too, so dev.33 shows the item as it was set.
+/// The words now, which no link shows, keep their choice of words here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StageShows {
     /// The timer a timer item shows, by its id, running or not. `None` shows the first timer
     /// that is running, and nothing while none is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timer: Option<Uuid>,
-    /// The clock on a 24-hour clock, not a 12-hour one.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub hours_24: bool,
-    /// The clock with its seconds.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub seconds: bool,
+    /// Which parts of the timer's time a timer item shows (written for the dev.34 test builds).
+    /// Automatic is written as nothing, so a layout saved with it reads as before anywhere.
+    #[serde(default, skip_serializing_if = "is_automatic")]
+    pub timer_format: crate::TimerFormat,
+    /// The older clock's hour cycle, also written for dev.33 when a stage layout is saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hours_24: Option<bool>,
+    /// The older clock's seconds setting, also written for dev.33 when a stage layout is saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<bool>,
     /// How many lines of the slide's notes show, from the top; 0 shows them all.
     #[serde(default, skip_serializing_if = "is_zero_lines")]
     pub lines: u8,
+    /// Which words of a song's slide the words now and the next words show.
+    #[serde(default, skip_serializing_if = "StageWords::is_all")]
+    pub songs: StageWords,
+    /// Which words of a Bible passage's slide they show.
+    #[serde(default, skip_serializing_if = "StageWords::is_all")]
+    pub bible: StageWords,
 }
 
 impl StageShows {
     pub fn is_default(&self) -> bool {
         *self == StageShows::default()
     }
+}
+
+/// Which of a slide's words a box showing them (the stage's words now, a box showing the next
+/// slide) shows, by the words' role: the main words, which a Bible passage's reference goes with (and words
+/// with no role, which the main box takes), or the translation, with its reference. Words in a
+/// box of a theme's own (a third Bible's, say) are neither, and show only with every language.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageWords {
+    /// Every language on the slide: a song's main words and translation, every translation of a
+    /// passage.
+    #[default]
+    All,
+    /// The main words alone.
+    Main,
+    /// The translation alone.
+    Translation,
+}
+
+impl StageWords {
+    pub fn is_all(&self) -> bool {
+        *self == StageWords::All
+    }
+}
+
+fn is_automatic(format: &crate::TimerFormat) -> bool {
+    *format == crate::TimerFormat::Automatic
 }
 
 fn is_zero_lines(value: &u8) -> bool {
@@ -311,9 +410,10 @@ pub enum Shape {
 }
 
 impl Shape {
+    /// Every shape, in the order the editor offers them: the plain rectangle first.
     pub const ALL: [Shape; 10] = [
-        Shape::RoundedRect,
         Shape::Rectangle,
+        Shape::RoundedRect,
         Shape::Ellipse,
         Shape::Triangle,
         Shape::RightTriangle,
@@ -323,6 +423,18 @@ impl Shape {
         Shape::DoubleArrow,
         Shape::Arrow,
     ];
+
+    /// The corner a rounded rectangle has when nothing is set: its radius as a share of the
+    /// shape's shorter side.
+    pub const CORNER_USUAL: f32 = 0.12;
+    /// The roundest corner: half the shorter side, so the short ends are half circles.
+    pub const CORNER_MOST: f32 = 0.5;
+
+    /// Whether the shape is a rectangle, sharp or rounded: the two are one shape with a corner
+    /// to set.
+    pub fn is_rectangle(self) -> bool {
+        matches!(self, Shape::Rectangle | Shape::RoundedRect)
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -433,7 +545,8 @@ pub struct Object {
     /// A locked object cannot be selected or moved by clicking on the slide.
     #[serde(default, skip_serializing_if = "is_false")]
     pub locked: bool,
-    /// The colour the object's box is filled with behind its content. `None` leaves it clear.
+    /// The colour the object's box is filled with behind its content. A text box with no
+    /// own fill takes its template box's background, if there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill: Option<Rgba>,
     /// The fill running from its colour to another.
@@ -471,6 +584,17 @@ pub struct Object {
 }
 
 impl Object {
+    pub fn is_clock(&self) -> bool {
+        matches!(self.link, Some(crate::TextLink::Clock { .. })) && matches!(self.kind, ObjectKind::Text { .. })
+    }
+
+    /// Linked text: a text object showing what its link says (the time, a timer, the song's
+    /// title…) instead of words typed in it. On a theme's layout it is one of the layout's
+    /// objects, filled in for each slide drawn with it, never a box for a slide's words.
+    pub fn is_linked_text(&self) -> bool {
+        self.link.is_some() && matches!(self.kind, ObjectKind::Text { .. })
+    }
+
     /// A text object that follows the theme for its role.
     pub fn text(role: Role, text: impl Into<String>) -> Object {
         let name = role.label();
@@ -520,7 +644,7 @@ impl Object {
             shows: StageShows::default(),
             gradient: None,
             shown_paragraphs: None,
-            kind: ObjectKind::Shape { shape },
+            kind: ObjectKind::Shape { shape, corner: None },
         }
     }
 
@@ -532,7 +656,7 @@ impl Object {
             name,
             frame: Some(SlideRect { x: (crate::SLIDE_WIDTH - w) / 2.0, y: (crate::SLIDE_HEIGHT - h) / 2.0, w, h }),
             fill: None,
-            kind: ObjectKind::Image { file, fit: ImageFit::Fit },
+            kind: ObjectKind::Image { file, file_name: None, fit: ImageFit::Fit },
             ..Object::shape(Shape::Rectangle)
         }
     }
@@ -742,6 +866,12 @@ pub struct Slide {
     /// What the slide does when it goes on screen, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<crate::ShowAction>,
+    /// The macros the slide runs when it goes on screen, by their ids, after its own actions.
+    /// A field of its own, never a kind of action: a build from before it reads a song file
+    /// with a field it doesn't know (and so opens the song, without the macros), but refuses
+    /// the whole file for a kind of action it doesn't know.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub macros: Vec<Uuid>,
     /// A letter or digit that puts this slide on screen in the Show view, before any group's
     /// letter. Kept in capitals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -769,9 +899,88 @@ pub struct Slide {
     /// laid out as ever. Set on the copy the audience screens draw, never saved.
     #[serde(skip)]
     pub end_mark: Option<f32>,
+    /// What the theme layout's linked text (its clocks, a box showing the song's title…) shows
+    /// for this drawing, by object id. Set on the copy the screens draw, never saved.
+    #[serde(skip)]
+    pub layout_link_text: Vec<(Uuid, String)>,
 }
 
 impl Slide {
+    /// Whether the slide is a picture or video of the media bin and nothing else: it has no
+    /// objects of its own, and puts media on screen when it goes on (Add to Song as Slide, a
+    /// video dragged from the bin into a song).
+    pub fn media_alone(&self) -> bool {
+        self.objects.is_empty() && self.actions.iter().any(|action| matches!(action, crate::ShowAction::Media { .. }))
+    }
+
+    /// Whether the slide starts this timer when it goes on screen: it has a Start action for it.
+    pub fn starts_timer(&self, timer: Uuid) -> bool {
+        self.actions.contains(&crate::ShowAction::Timer { id: timer, act: crate::TimerDo::Start })
+    }
+
+    /// Makes the slide start this timer when it goes on screen, or not: one Start action for
+    /// it, added after the slide's other actions, or none. Its other actions, and anything
+    /// else it does to the timer, stay as they are. False when nothing changed.
+    pub fn set_starts_timer(&mut self, timer: Uuid, on: bool) -> bool {
+        let start = crate::ShowAction::Timer { id: timer, act: crate::TimerDo::Start };
+        let before = self.actions.len();
+        match (on, self.starts_timer(timer)) {
+            (true, false) => self.actions.push(start),
+            (false, true) => self.actions.retain(|action| *action != start),
+            _ => {}
+        }
+        self.actions.len() != before
+    }
+
+    /// Whether a box on the slide shows this timer by name (not as the first one running).
+    pub fn shows_timer(&self, timer: Uuid) -> bool {
+        self.objects
+            .iter()
+            .any(|object| matches!(object.link, Some(crate::TextLink::Timer { id: Some(id), .. }) if id == timer))
+    }
+
+    /// Keeps "start when the slide is shown" true to the slide's boxes after an edit, given the
+    /// slide as it was `before`: a timer the slide started and showed in a box, which no box
+    /// shows any more, is no longer started (its box was deleted, or shows something else); and
+    /// when exactly one box changed from that timer to another timer, the other one is started
+    /// in its place. A timer started with no box showing it (dragged onto the slide, or added
+    /// from the slide's menu) is never touched. False when nothing changed.
+    pub fn follow_timer_boxes(&mut self, before: &Slide) -> bool {
+        let shown = |slide: &Slide, object: Uuid| {
+            slide.objects.iter().find(|have| have.id == object).and_then(|have| match have.link {
+                Some(crate::TextLink::Timer { id, .. }) => id,
+                _ => None,
+            })
+        };
+        let mut changed = false;
+        for was in &before.objects {
+            let Some(old) = shown(before, was.id) else { continue };
+            if self.shows_timer(old) || !self.starts_timer(old) {
+                continue;
+            }
+            changed |= self.set_starts_timer(old, false);
+            if let Some(new) = shown(self, was.id) {
+                changed |= self.set_starts_timer(new, true);
+            }
+        }
+        changed
+    }
+
+    /// Makes the slide run this macro when it goes on screen, once however often it is asked.
+    /// False when it ran it already.
+    pub fn add_macro(&mut self, made: Uuid) -> bool {
+        let new = !self.macros.contains(&made);
+        if new {
+            self.macros.push(made);
+        }
+        new
+    }
+
+    /// Whether the slide does anything when it goes on screen: an action, or a macro.
+    pub fn does_something(&self) -> bool {
+        !self.actions.is_empty() || !self.macros.is_empty()
+    }
+
     pub fn new(objects: Vec<Object>) -> Slide {
         Slide {
             id: Uuid::new_v4(),
@@ -782,11 +991,13 @@ impl Slide {
             template: None,
             transition: None,
             actions: Vec::new(),
+            macros: Vec::new(),
             hot_key: None,
             advance: None,
             check: None,
             words_hidden: false,
             end_mark: None,
+            layout_link_text: Vec::new(),
         }
     }
 
@@ -1327,24 +1538,45 @@ impl Presentation {
     /// A copy with a slide put just after the one at `index`, in the same group, given new ids
     /// so it is a slide of its own. `None` if there is no slide there.
     pub fn with_slide_after(&self, index: usize, slide: &Slide) -> Option<Presentation> {
-        let (group, at) = self.locate(index)?;
-        let mut copy = self.clone();
-        let mut fresh = slide.clone();
-        fresh.id = Uuid::new_v4();
-        for object in &mut fresh.objects {
-            object.id = Uuid::new_v4();
-        }
-        copy.groups[group].slides.insert(at + 1, fresh);
-        Some(copy)
+        self.with_slides_after(index, std::slice::from_ref(slide))
     }
 
     /// A copy with slides put, in order, just after the one at `index`, in the same group, each
     /// given new ids so it is a slide of its own. `None` if there is no slide there.
     pub fn with_slides_after(&self, index: usize, slides: &[Slide]) -> Option<Presentation> {
-        let mut copy = self.clone();
-        for (at, slide) in slides.iter().enumerate() {
-            copy = copy.with_slide_after(index + at, slide)?;
+        self.with_slides_beside(index, slides, true)
+    }
+
+    /// A copy with new slides beside the slide at `index`, in its group. In an empty
+    /// presentation, inserting before position zero creates the first slides.
+    pub fn with_slides_beside(&self, index: usize, slides: &[Slide], after: bool) -> Option<Presentation> {
+        if slides.is_empty() {
+            return Some(self.clone());
         }
+        let mut copy = self.clone();
+        let (group, at) = match self.locate(index) {
+            Some((group, at)) => (group, at + usize::from(after)),
+            None if index == 0 && !after && self.slide_count() == 0 => {
+                if copy.groups.is_empty() {
+                    copy.groups.push(Group {
+                        id: Uuid::new_v4(),
+                        name: String::new(),
+                        color: crate::group_color(""),
+                        slides: Vec::new(),
+                    });
+                }
+                (0, 0)
+            }
+            None => return None,
+        };
+        let fresh = slides.iter().cloned().map(|mut slide| {
+            slide.id = Uuid::new_v4();
+            for object in &mut slide.objects {
+                object.id = Uuid::new_v4();
+            }
+            slide
+        });
+        copy.groups[group].slides.splice(at..at, fresh);
         Some(copy)
     }
 
@@ -1474,6 +1706,17 @@ impl MediaItem {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_old_text_object_loads_without_its_own_fill() {
+        let object: Object = serde_json::from_str(
+            r#"{"id":"00000000-0000-0000-0000-000000000001","name":"Main","role":"primary","kind":"text","text":"Words"}"#,
+        )
+        .unwrap();
+        assert_eq!(object.as_text(), Some("Words"));
+        assert_eq!((object.fill, object.gradient), (None, None));
+        let filled = Object { fill: Some(Rgba::rgb(20, 40, 60)), ..object };
+        assert_eq!(serde_json::from_str::<Object>(&serde_json::to_string(&filled).unwrap()).unwrap(), filled);
+    }
 
     /// The owner, 26 November: a web page, an AirPlay box and an NDI source fill the slide,
     /// edge to edge, when made; a shape keeps its own size.
@@ -1928,5 +2171,188 @@ mod ndi_name_tests {
         assert_eq!(ndi_computer("MacBook Pro (2) (Camera 1)"), Some("MacBook Pro (2)"));
         assert_eq!(ndi_short_name("plain"), "plain");
         assert_eq!(ndi_computer("plain"), None);
+    }
+    #[test]
+    fn start_when_shown_is_one_start_action_for_the_timer_and_nothing_else() {
+        let (timer, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut slide = Slide::new(Vec::new());
+        slide.actions = vec![
+            crate::ShowAction::Clear { what: crate::ClearWhat::Media },
+            crate::ShowAction::Timer { id: timer, act: crate::TimerDo::Reset },
+            crate::ShowAction::Timer { id: other, act: crate::TimerDo::Start },
+        ];
+        let before = slide.actions.clone();
+        assert!(!slide.starts_timer(timer), "a Reset, or another timer's Start, is not its Start");
+        assert!(slide.set_starts_timer(timer, true));
+        assert!(!slide.set_starts_timer(timer, true), "asked twice, it is still one");
+        let start = crate::ShowAction::Timer { id: timer, act: crate::TimerDo::Start };
+        assert_eq!(slide.actions, [before.clone(), vec![start]].concat());
+        assert!(slide.starts_timer(timer));
+        assert!(slide.set_starts_timer(timer, false));
+        assert_eq!(slide.actions, before, "exactly that action is taken off");
+        assert!(!slide.set_starts_timer(timer, false));
+    }
+
+    #[test]
+    fn start_when_shown_follows_the_box_to_another_timer_and_goes_with_the_box() {
+        use crate::{ShowAction, TextLink, TimerDo, TimerFormat};
+        let (first, second, loose) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        let shows = |timer: Uuid| {
+            let mut object = Object::text(Role::primary(), "[Timer]");
+            object.link = Some(TextLink::Timer { id: Some(timer), format: TimerFormat::Automatic });
+            object
+        };
+        let start = |timer: Uuid| ShowAction::Timer { id: timer, act: TimerDo::Start };
+        let mut before = Slide::new(vec![shows(first)]);
+        before.set_starts_timer(first, true);
+        // A timer dragged onto the slide, which no box shows.
+        before.set_starts_timer(loose, true);
+
+        // The box shows another timer: that one is started instead.
+        let mut changed = before.clone();
+        changed.objects[0].link = Some(TextLink::Timer { id: Some(second), format: TimerFormat::Automatic });
+        assert!(changed.follow_timer_boxes(&before));
+        assert_eq!(changed.actions, [start(loose), start(second)]);
+
+        // The box is deleted, or shows its own words again: its timer is no longer started.
+        let mut deleted = before.clone();
+        deleted.objects.clear();
+        assert!(deleted.follow_timer_boxes(&before));
+        assert_eq!(deleted.actions, [start(loose)]);
+        let mut unlinked = before.clone();
+        unlinked.objects[0].link = None;
+        assert!(unlinked.follow_timer_boxes(&before));
+        assert_eq!(unlinked.actions, [start(loose)]);
+        // Or the first timer running, which is no timer of its own to start.
+        let mut first_running = before.clone();
+        first_running.objects[0].link = Some(TextLink::FIRST_TIMER);
+        assert!(first_running.follow_timer_boxes(&before));
+        assert_eq!(first_running.actions, [start(loose)]);
+        assert!(!first_running.shows_timer(first));
+
+        // Two boxes showed it and one is left: it is still started. Any other edit changes nothing.
+        let mut two = before.clone();
+        two.objects.push(shows(first));
+        let mut one = two.clone();
+        one.objects.remove(0);
+        assert!(!one.follow_timer_boxes(&two));
+        assert!(one.starts_timer(first));
+        let mut moved = before.clone();
+        moved.objects[0].opacity = 0.5;
+        assert!(!moved.follow_timer_boxes(&before));
+        assert_eq!(moved.actions, before.actions);
+        // A box that never started its timer doesn't start the one it changes to.
+        let mut quiet = Slide::new(vec![shows(first)]);
+        let was = quiet.clone();
+        quiet.objects[0].link = Some(TextLink::Timer { id: Some(second), format: TimerFormat::Automatic });
+        assert!(!quiet.follow_timer_boxes(&was));
+        assert!(quiet.actions.is_empty());
+    }
+
+    #[test]
+    fn a_macro_is_tagged_to_a_slide_once() {
+        let made = Uuid::from_u128(5);
+        let mut slide = Slide::new(Vec::new());
+        assert!(!slide.does_something());
+        assert!(slide.add_macro(made));
+        assert!(!slide.add_macro(made));
+        assert_eq!(slide.macros, [made]);
+        assert!(slide.does_something());
+    }
+}
+
+#[cfg(test)]
+mod shape_corner_tests {
+    use super::*;
+
+    fn shape_json(kind: &str) -> String {
+        format!(r#"{{"id":"00000000-0000-0000-0000-000000000001","name":"Bar",{kind}}}"#)
+    }
+
+    fn read(kind: &str) -> Object {
+        serde_json::from_str(&shape_json(kind)).unwrap()
+    }
+
+    /// The owner, 7 December: "used the round rectangle but coudnt make the edges sharp". A
+    /// rounded rectangle's corner is saved with it, and a file from before it could be set says
+    /// nothing and has the usual corner.
+    #[test]
+    fn a_corner_is_saved_with_its_shape_and_an_older_file_has_the_usual_one() {
+        let old = read(r#""kind":"shape","shape":"rounded_rect""#);
+        assert_eq!(old.kind, ObjectKind::Shape { shape: Shape::RoundedRect, corner: None });
+        assert_eq!(old.kind.corner(), Some(Shape::CORNER_USUAL));
+        // Nothing set writes nothing, so a file that hasn't changed is saved as it was.
+        let saved = serde_json::to_value(&old).unwrap();
+        assert_eq!(saved["shape"], "rounded_rect");
+        assert!(saved.get("corner").is_none(), "{saved}");
+        // A corner set comes back as it was saved.
+        let mut round = old.clone();
+        round.kind.set_corner(0.3);
+        let saved = serde_json::to_string(&round).unwrap();
+        assert!(saved.contains(r#""shape":"rounded_rect","corner":0.3"#), "{saved}");
+        let back: Object = serde_json::from_str(&saved).unwrap();
+        assert_eq!(back, round);
+        assert_eq!(back.kind.corner(), Some(0.3));
+        // A plain rectangle from an older file is still one, sharp.
+        let plain = read(r#""kind":"shape","shape":"rectangle""#);
+        assert_eq!(plain.kind, ObjectKind::Shape { shape: Shape::Rectangle, corner: None });
+        assert_eq!(plain.kind.corner(), Some(0.0));
+    }
+
+    #[test]
+    fn sharp_is_the_plain_rectangle_and_rounder_the_rounded_one() {
+        let mut bar = Object::shape(Shape::RoundedRect);
+        // Sharp: the plain rectangle, which a version from before this draws sharp too.
+        bar.kind.set_corner(0.0);
+        assert_eq!(bar.kind, ObjectKind::Shape { shape: Shape::Rectangle, corner: None });
+        // Rounder again: the rounded one, with its corner.
+        bar.kind.set_corner(0.25);
+        assert_eq!(bar.kind, ObjectKind::Shape { shape: Shape::RoundedRect, corner: Some(0.25) });
+        // Never past ends fully round, never under sharp, and nothing that isn't a number.
+        bar.kind.set_corner(3.0);
+        assert_eq!(bar.kind.corner(), Some(Shape::CORNER_MOST));
+        bar.kind.set_corner(f32::NAN);
+        assert_eq!(bar.kind.corner(), Some(Shape::CORNER_MOST));
+        bar.kind.set_corner(-1.0);
+        assert_eq!(bar.kind, ObjectKind::Shape { shape: Shape::Rectangle, corner: None });
+        // No other shape has a corner, and no other kind.
+        let mut star = Object::shape(Shape::Star);
+        star.kind.set_corner(0.3);
+        assert_eq!(star.kind, ObjectKind::Shape { shape: Shape::Star, corner: None });
+        assert_eq!(star.kind.corner(), None);
+        assert_eq!(Object::text(Role::primary(), "Words").kind.corner(), None);
+        // Another shape chosen forgets the corner; the same shape chosen again keeps it.
+        let mut bar = Object::shape(Shape::RoundedRect);
+        bar.kind.set_corner(0.4);
+        bar.kind.set_shape(Shape::RoundedRect);
+        assert_eq!(bar.kind.corner(), Some(0.4));
+        bar.kind.set_shape(Shape::Ellipse);
+        bar.kind.set_shape(Shape::RoundedRect);
+        assert_eq!(bar.kind, ObjectKind::Shape { shape: Shape::RoundedRect, corner: None });
+    }
+
+    /// A file is not to be trusted: a corner out of range is brought within it, one that isn't
+    /// a number or is on a shape with none is dropped, and a sharp rounded rectangle stays one.
+    #[test]
+    fn a_file_s_corner_is_made_sound() {
+        let corner = |kind: &str| match read(kind).kind {
+            ObjectKind::Shape { corner, .. } => corner,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(corner(r#""kind":"shape","shape":"rounded_rect","corner":9.0"#), Some(Shape::CORNER_MOST));
+        assert_eq!(corner(r#""kind":"shape","shape":"rounded_rect","corner":-2.0"#), Some(0.0));
+        assert_eq!(corner(r#""kind":"shape","shape":"rounded_rect","corner":0.0"#), Some(0.0));
+        assert_eq!(corner(r#""kind":"shape","shape":"rounded_rect","corner":null"#), None);
+        assert_eq!(corner(r#""kind":"shape","shape":"rectangle","corner":0.3"#), None);
+        assert_eq!(corner(r#""kind":"shape","shape":"star","corner":0.3"#), None);
+    }
+
+    /// The plain rectangle is offered first: it is the one most people want.
+    #[test]
+    fn the_plain_rectangle_is_the_first_shape() {
+        assert_eq!(Shape::ALL[..2], [Shape::Rectangle, Shape::RoundedRect]);
+        for shape in Shape::ALL {
+            assert_eq!(Shape::ALL.iter().filter(|other| **other == shape).count(), 1, "{shape:?}");
+        }
     }
 }

@@ -216,7 +216,7 @@ pub const COMMANDS: &[(&str, &[Entry])] = &[
     (
         "File",
         &[
-            Do(Action::NewSong, "New Song", cmd('N')),
+            Do(Action::NewSong, "New Presentation\u{2026}", cmd('N')),
             Do(Action::NewSlide, "Add Slide", shift_cmd('N')),
             Entry::Sub("Import Songs", IMPORT_SONGS),
             Do(Action::ImportSlides, "Import Slides…", None),
@@ -297,8 +297,8 @@ pub const COMMANDS: &[(&str, &[Entry])] = &[
             Do(Action::InsertText, "Text Box", None),
             Do(Action::InsertPicture, "Media…", shift_cmd('I')),
             Line,
-            Do(Action::InsertShape(0), "Rounded Rect", None),
-            Do(Action::InsertShape(1), "Rectangle", None),
+            Do(Action::InsertShape(0), "Rectangle", None),
+            Do(Action::InsertShape(1), "Rounded Rect", None),
             Do(Action::InsertShape(2), "Ellipse", None),
             Do(Action::InsertShape(3), "Triangle", None),
             Do(Action::InsertShape(4), "Right Triangle", None),
@@ -416,7 +416,7 @@ pub const MENUS: &[(&str, &[Entry])] = &[
     (
         "File",
         &[
-            Do(Action::NewSong, "New Song", cmd('N')),
+            Do(Action::NewSong, "New Presentation\u{2026}", cmd('N')),
             Do(Action::Import, "Import…", None),
             Line,
             Do(Action::CloseWindow, "Close Window", cmd('W')),
@@ -458,6 +458,7 @@ pub const MENUS: &[(&str, &[Entry])] = &[
             Do(Action::Website, "SoftPresenter Help", None),
             Do(Action::WhatsNew, "What\u{2019}s New in SoftPresenter", None),
             Do(Action::KeysSheet, "Keys…", None),
+            Do(Action::SetUp, "Set Up SoftPresenter…", None),
             Line,
             Do(Action::ReportIssue, "Report an Issue…", None),
         ],
@@ -563,7 +564,7 @@ fn item_words(action: Action) -> Option<Words> {
         A::CheckForUpdates => tk("menubar.app.check_updates", "Check for Updates…"),
         A::Settings => tk("menubar.app.settings", "Settings…"),
         A::Quit => tk("menubar.app.quit", "Quit SoftPresenter"),
-        A::NewSong => tk("menubar.file.new_song", "New Song"),
+        A::NewSong => tk("menubar.file.new_song", "New Presentation\u{2026}"),
         A::Import => tk("menubar.file.import", "Import…"),
         A::CloseWindow => tk("menubar.file.close_window", "Close Window"),
         A::Undo => tk("menubar.edit.undo", "Undo"),
@@ -581,6 +582,7 @@ fn item_words(action: Action) -> Option<Words> {
         A::Website => tk("menubar.help.website", "SoftPresenter Help"),
         A::WhatsNew => tk("menubar.help.whats_new", "What\u{2019}s New in SoftPresenter"),
         A::KeysSheet => tk("menubar.help.keys", "Keys…"),
+        A::SetUp => tk("menubar.help.set_up", "Set Up SoftPresenter…"),
         A::ReportIssue => tk("menubar.help.report_issue", "Report an Issue…"),
         _ => return None,
     })
@@ -638,6 +640,9 @@ pub fn id_of(action: Action) -> String {
 pub fn chosen(typed: &str) -> Option<Action> {
     // A typed ' is taken for the ’ the words are written with.
     let plain = |words: &str| words.trim_end_matches('…').replace('\u{2019}', "'");
+    if plain(typed).eq_ignore_ascii_case("New Song") {
+        return Some(Action::NewSong);
+    }
     labelled_items()
         .into_iter()
         .find(|(action, label)| {
@@ -1192,11 +1197,17 @@ mod tests {
         // Check for Updates comes straight after About, as on other Mac apps.
         let app = MENUS[0].1;
         assert_eq!(&app[..2], &[Entry::System(System::About), Do(Action::CheckForUpdates, "Check for Updates…", None)]);
-        assert_eq!(labels("File"), ["New Song", "Import\u{2026}", "Close Window"]);
+        assert_eq!(labels("File"), ["New Presentation\u{2026}", "Import\u{2026}", "Close Window"]);
         assert_eq!(labels("View"), ["Service", "Bible", "Edit"]);
         assert_eq!(
             labels("Help"),
-            ["SoftPresenter Help", "What\u{2019}s New in SoftPresenter", "Keys\u{2026}", "Report an Issue\u{2026}"]
+            [
+                "SoftPresenter Help",
+                "What\u{2019}s New in SoftPresenter",
+                "Keys\u{2026}",
+                "Set Up SoftPresenter\u{2026}",
+                "Report an Issue\u{2026}"
+            ]
         );
         // None of the View menu's Control keys (or anything else's) is left.
         assert!(menu_items().iter().filter_map(|(_, shortcut)| *shortcut).all(|shortcut| !shortcut.control));
@@ -1269,6 +1280,13 @@ mod tests {
         assert_eq!(chosen("Clear All"), Some(Action::ClearAll));
         assert_eq!(chosen("Keys"), Some(Action::KeysSheet), "the \u{2026} may be left off");
         assert_eq!(chosen("Nothing at all"), None);
+    }
+
+    #[test]
+    fn sp_menu_keeps_the_old_new_song_label_as_an_alias() {
+        for typed in ["New Song", "new song…", "NewSong", "New Presentation…"] {
+            assert_eq!(chosen(typed), Some(Action::NewSong), "{typed}");
+        }
     }
 
     #[test]

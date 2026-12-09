@@ -1,9 +1,11 @@
 //! AVFoundation and ImageIO.
 
 mod cover;
+mod drag;
 mod gpu;
 mod tap;
 pub use cover::{DisplayWatch, cover_display, terminate_app};
+pub use drag::{DragOffer, drag_offer};
 pub use gpu::{GpuImport, GpuNext};
 
 use std::path::Path;
@@ -15,7 +17,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AllocAnyThread, MainThreadMarker};
 use objc2_av_foundation::{
-    AVAssetImageGenerator, AVMediaCharacteristicContainsAlphaChannel, AVMediaTypeVideo, AVPlayer,
+    AVAsset, AVAssetImageGenerator, AVMediaCharacteristicContainsAlphaChannel, AVMediaTypeVideo, AVPlayer,
     AVPlayerActionAtItemEnd, AVPlayerItem, AVPlayerItemStatus, AVPlayerItemVideoOutput, AVURLAsset,
 };
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFString, CFURL, CGPoint, CGRect, CGSize};
@@ -47,11 +49,16 @@ fn shown_name(path: &Path) -> String {
 }
 
 fn file_url(path: &Path) -> Result<Retained<NSURL>, String> {
+    Ok(NSURL::fileURLWithPath(&NSString::from_str(file_text(path)?)))
+}
+
+/// The file's path as text, once it is known the file is there: the error is a sentence for
+/// the operator.
+fn file_text(path: &Path) -> Result<&str, String> {
     if !path.exists() {
         return Err(format!("{} could not be found.", shown_name(path)));
     }
-    let text = path.to_str().ok_or_else(|| format!("{}: the file's name can't be read.", shown_name(path)))?;
-    Ok(NSURL::fileURLWithPath(&NSString::from_str(text)))
+    path.to_str().ok_or_else(|| format!("{}: the file's name can't be read.", shown_name(path)))
 }
 
 /// A Core Foundation string as the Foundation string it is the same object as.
@@ -74,14 +81,15 @@ fn at_seconds(seconds: f64) -> CMTime {
 /// The size to ask the system's decoder for when a video is wider than [`MAX_VIDEO_WIDTH`]: its
 /// own divided by a whole number, so its shape stays. `None` for a video no wider than that,
 /// or whose size can't be read (its pictures are then halved as they are taken).
-fn smaller_size(item: &AVPlayerItem) -> Option<(u32, u32)> {
+fn smaller_size(asset: &AVAsset) -> Option<(u32, u32)> {
     // SAFETY: reads a static the framework defines.
     let video = unsafe { AVMediaTypeVideo }?;
     // The newer call that replaces this one answers later, on another thread; this one reads
-    // the file's header now, which opening a video on the main thread can wait for.
+    // the file's header now, and can wait on the system for as long as it likes: it is only
+    // ever made on the thread that opens the video (see [`Opening`]), never the main one.
     #[allow(deprecated)]
     // SAFETY: plain getters on live objects.
-    let size = unsafe { item.asset().tracksWithMediaType(video).firstObject()?.naturalSize() };
+    let size = unsafe { asset.tracksWithMediaType(video).firstObject()?.naturalSize() };
     crate::smaller_than_wide(size.width, size.height, MAX_VIDEO_WIDTH as f64)
 }
 
@@ -104,26 +112,26 @@ fn may_carry_alpha(formats: &[(u32, bool)]) -> bool {
 
 /// The first video track's pictures a second, as the file says (its nominal rate); 0 when it
 /// doesn't say.
-fn nominal_fps(item: &AVPlayerItem) -> f64 {
+fn nominal_fps(asset: &AVAsset) -> f64 {
     // SAFETY: reads a static the framework defines.
     let Some(video) = (unsafe { AVMediaTypeVideo }) else { return 0.0 };
     // The same synchronous reading of the header as `smaller_size`.
     #[allow(deprecated)]
     // SAFETY: plain getters on live objects.
     unsafe {
-        item.asset().tracksWithMediaType(video).firstObject().map_or(0.0, |track| f64::from(track.nominalFrameRate()))
+        asset.tracksWithMediaType(video).firstObject().map_or(0.0, |track| f64::from(track.nominalFrameRate()))
     }
 }
 
 /// Whether the first video track's format says its pictures may have clear parts (see
 /// [`may_carry_alpha`]).
-fn track_may_carry_alpha(item: &AVPlayerItem) -> bool {
+fn track_may_carry_alpha(asset: &AVAsset) -> bool {
     // SAFETY: reads a static the framework defines.
     let Some(video) = (unsafe { AVMediaTypeVideo }) else { return true };
     // The same synchronous reading of the header as `smaller_size`.
     #[allow(deprecated)]
     // SAFETY: plain getters on live objects.
-    let Some(track) = (unsafe { item.asset().tracksWithMediaType(video).firstObject() }) else { return true };
+    let Some(track) = (unsafe { asset.tracksWithMediaType(video).firstObject() }) else { return true };
     // SAFETY: a plain getter on a live object, and a static the framework defines.
     if unsafe { AVMediaCharacteristicContainsAlphaChannel.is_some_and(|alpha| track.hasMediaCharacteristic(alpha)) } {
         return true;
@@ -151,6 +159,125 @@ fn track_may_carry_alpha(item: &AVPlayerItem) -> bool {
         })
         .collect();
     may_carry_alpha(&formats)
+}
+
+/// A video's file, read on a thread of its own for the system's player (see [`Opening`]).
+pub struct Loaded {
+    /// The file, its tracks loaded: nothing made from it waits on the file any more.
+    asset: Retained<AVURLAsset>,
+    /// The size to ask the decoder for (see [`smaller_size`]).
+    smaller: Option<(u32, u32)>,
+    /// Whether its pictures may go to the GPU as they are (see [`track_may_carry_alpha`]).
+    zero_copy: bool,
+    fps: f64,
+    /// How long reading it took.
+    pub took: Duration,
+}
+
+impl Loaded {
+    /// Reads a video's file (its path as text), on whatever thread this is: it may wait as long
+    /// as the system makes it.
+    fn read(text: &str, began: Instant) -> Loaded {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(text));
+        // SAFETY: a valid file URL and no options; an asset may be made and read on any thread.
+        let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&url, None) };
+        // Reading the size loads the file's tracks, every one (the sound's too).
+        let smaller = smaller_size(&asset);
+        let zero_copy = !track_may_carry_alpha(&asset);
+        let fps = nominal_fps(&asset);
+        Loaded { asset, smaller, zero_copy, fps, took: began.elapsed() }
+    }
+
+    /// A file's reading, done here, for a test to hand to an [`Opening::stand_in`] (late).
+    #[cfg(test)]
+    pub fn read_now(path: &Path) -> Loaded {
+        Loaded::read(path.to_str().expect("a test file's path is text"), Instant::now())
+    }
+}
+
+/// The files being read for the system's player now, each on a thread of its own: a number for
+/// each, and when it began.
+static READING: Mutex<Vec<(u64, Instant)>> = Mutex::new(Vec::new());
+
+/// The number the next file read is known by in [`READING`].
+static READ_NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// With this many files still being read after [`HELD`], the system is holding them (a question
+/// nobody has answered, say): another video goes to FFmpeg rather than leave yet another thread
+/// waiting (a media playlist would open one each time round). Files that began less than that
+/// ago don't count: a slide with several videos opens them all at once.
+const MOST_READING: usize = 4;
+
+/// How long a file's reading takes before it counts as held by the system: reading one takes a
+/// few milliseconds.
+const HELD: Duration = Duration::from_secs(1);
+
+fn reading() -> std::sync::MutexGuard<'static, Vec<(u64, Instant)>> {
+    READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A video the system's player is opening. Reading the file's tracks is the one part of opening
+/// that waits on the system, and the system has been seen to make it wait for minutes (a Mac at
+/// start-up, its window held 3 minutes and more): so it is done on a thread of its own, and the
+/// player is made on the main thread from what it read ([`Player::finish`]), which waits for
+/// nothing. A thread whose answer is no longer wanted hands it to no one, and the asset is let
+/// go there.
+pub struct Opening {
+    answer: std::sync::mpsc::Receiver<Loaded>,
+}
+
+impl Opening {
+    /// Starts reading a video's file. A file that isn't there is refused at once (the error is a
+    /// sentence for the operator); anything else is known from [`Opening::answer`].
+    pub fn start(path: &Path) -> Result<Opening, String> {
+        let text = file_text(path)?.to_owned();
+        // Testing aid: SOFTPRESENTER_VIDEO_OPEN_SLOW holds this video back, as for FFmpeg.
+        let slow = crate::ffmpeg::slow_open(path);
+        let (tell, answer) = std::sync::mpsc::channel();
+        let number = READ_NUMBER.fetch_add(1, Ordering::Relaxed);
+        reading().push((number, Instant::now()));
+        let done = move || reading().retain(|(read, _)| *read != number);
+        std::thread::Builder::new()
+            .name("video open".to_owned())
+            .spawn(move || {
+                let began = Instant::now();
+                std::thread::sleep(slow);
+                // Whatever the system hands back to be let go later is let go here.
+                let loaded = objc2::rc::autoreleasepool(|_| Loaded::read(&text, began));
+                done();
+                // No one waits any more (the player gave up on it, or was let go): it goes.
+                let _ = tell.send(loaded);
+            })
+            .map_err(|e| {
+                done();
+                format!("The video could not be opened: {e}")
+            })?;
+        Ok(Opening { answer })
+    }
+
+    /// Whether so many files have been read for longer than [`HELD`] (see [`MOST_READING`])
+    /// that another video should go to FFmpeg instead.
+    pub fn too_many_waiting() -> bool {
+        reading().iter().filter(|(_, began)| began.elapsed() >= HELD).count() >= MOST_READING
+    }
+
+    /// A stand-in for a test: the opening answers only what is sent to it, as a system that
+    /// keeps a file's reading waiting answers only when it lets go.
+    #[cfg(test)]
+    pub fn stand_in() -> (Opening, std::sync::mpsc::Sender<Loaded>) {
+        let (tell, answer) = std::sync::mpsc::channel();
+        (Opening { answer }, tell)
+    }
+
+    /// What reading the file found, once it is done: `Ok(None)` until then, and `Err` if the
+    /// thread reading it ended with no answer.
+    pub fn answer(&self) -> Result<Option<Loaded>, ()> {
+        match self.answer.try_recv() {
+            Ok(loaded) => Ok(Some(loaded)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(()),
+        }
+    }
 }
 
 /// A video playing, with its sound. It lives on the main thread.
@@ -185,13 +312,16 @@ struct Parked(Retained<CVPixelBuffer>, Due);
 unsafe impl Send for Parked {}
 
 impl Player {
-    /// Opens a video, paused at its start. Must be called on the main thread. The error is a
-    /// sentence for the operator.
-    pub fn open(path: &Path, pace: Arc<crate::pace::Pace>) -> Result<Player, String> {
+    /// Makes the player of a video whose file has been read ([`Opening`]), paused at its start.
+    /// Must be called on the main thread; nothing in it waits on the file, which has been read.
+    /// The error is a sentence for the operator.
+    pub fn finish(loaded: Loaded, pace: Arc<crate::pace::Pace>) -> Result<Player, String> {
         let mtm = MainThreadMarker::new().ok_or("Videos can only be opened on the main thread.")?;
-        let url = file_url(path)?;
-        // SAFETY: the URL is a valid file URL; the item is made on the main thread, as it must be.
-        let item = unsafe { AVPlayerItem::playerItemWithURL(&url, mtm) };
+        let Loaded { asset, smaller, zero_copy, fps, .. } = loaded;
+        // SAFETY: a live asset, its tracks loaded; the item is made on the main thread, as it
+        // must be. Made from this asset (not the file's address, which would make another), so
+        // what is read of its tracks below and by the sound's tap is there already.
+        let item = unsafe { AVPlayerItem::playerItemWithAsset(&asset, mtm) };
         // Pictures come out as rows of BGRA pixels, the order the frames are copied in.
         let format = NSNumber::new_u32(kCVPixelFormatType_32BGRA);
         // SAFETY: the key is a static string the framework defines.
@@ -199,7 +329,7 @@ impl Player {
         // A video wider than the screens need is asked for smaller, which the system's decoder
         // makes on the GPU as it decodes: far less work than taking pixels out of each full
         // picture afterwards, and a smoother picture.
-        let smaller = smaller_size(&item).map(|(w, h)| (NSNumber::new_u32(w), NSNumber::new_u32(h)));
+        let smaller = smaller.map(|(w, h)| (NSNumber::new_u32(w), NSNumber::new_u32(h)));
         let (mut keys, mut values) = (vec![key], vec![format.as_ref() as &AnyObject]);
         // Pictures in memory the GPU can read where it is (an IOSurface, which Metal can
         // use as a texture), so the screens needn't copy them; they can still be read by
@@ -231,8 +361,7 @@ impl Player {
         // At the end the player stays where it is, so it can be looped or left on its last picture.
         // SAFETY: a plain setter on a live object.
         unsafe { player.setActionAtItemEnd(AVPlayerActionAtItemEnd::None) };
-        let zero_copy = Arc::new(AtomicBool::new(!track_may_carry_alpha(&item)));
-        let fps = nominal_fps(&item);
+        let zero_copy = Arc::new(AtomicBool::new(zero_copy));
         Ok(Player {
             player,
             item,
@@ -256,6 +385,7 @@ impl Player {
             zero_copy: self.zero_copy.clone(),
             parked: self.parked.clone(),
             pace: self.pace.clone(),
+            again: Arc::default(),
         }
     }
 
@@ -402,9 +532,17 @@ pub struct Frames {
     parked: Arc<Mutex<Option<Parked>>>,
     /// How the pictures reach the screens (see [`crate::pace`]).
     pace: Arc<crate::pace::Pace>,
+    /// The picture for now is to be given once more though it isn't new (see `lend_again`).
+    again: Arc<AtomicBool>,
 }
 
 impl Frames {
+    /// The picture the video shows now is given once more by the next call that takes one,
+    /// though it was taken before (see [`crate::Frames::lend_again`]).
+    pub fn lend_again(&self) {
+        self.again.store(true, Ordering::Relaxed);
+    }
+
     /// The newest picture as a GPU texture made of the decoder's own memory, with nothing copied
     /// ([`GpuNext::Picture`]); [`GpuNext::Nothing`] when there is no new picture since the last
     /// was taken; and [`GpuNext::Unavailable`], with no picture taken, when this video's
@@ -491,9 +629,13 @@ impl Frames {
         // SAFETY: a video output may be asked for pictures from any thread; these are plain values.
         let time = unsafe { self.output.itemTimeForMachAbsoluteTime(host) };
         // SAFETY: as above.
-        if !unsafe { self.output.hasNewPixelBufferForItemTime(time) } {
+        let new = unsafe { self.output.hasNewPixelBufferForItemTime(time) };
+        // One asked for again is copied though it isn't new: the output gives the picture for a
+        // time whenever it is asked, or nothing, and then there is none to show as before.
+        if !new && !self.again.load(Ordering::Relaxed) {
             return None;
         }
+        self.again.store(false, Ordering::Relaxed);
         // SAFETY: reads a constant the framework defines.
         let mut shown_at = unsafe { kCMTimeZero };
         // SAFETY: as above; the pointer is to a CMTime of this frame's, which the call fills with

@@ -97,9 +97,7 @@ pub fn natural_order(a: &str, b: &str) -> std::cmp::Ordering {
 
 /// A slide showing one picture across the whole slide.
 fn picture_slide(file: String, name: String, width: u32, height: u32) -> sp_model::Slide {
-    let mut picture = Object::image(file, name, width, height);
-    picture.frame = Some(sp_model::WHOLE_SLIDE);
-    sp_model::Slide::new(vec![picture])
+    crate::images::whole_slide(Object::image(file, name, width, height))
 }
 
 /// A presentation of slides, named.
@@ -175,7 +173,7 @@ pub enum Source {
 
 impl Source {
     /// What the deck is known by while it is being made.
-    fn key(&self) -> PathBuf {
+    pub(crate) fn key(&self) -> PathBuf {
         match self {
             Source::File(path) | Source::Presentation { path, .. } => path.clone(),
             Source::Pictures { files, .. } => files.first().cloned().unwrap_or_default(),
@@ -268,7 +266,10 @@ pub fn lay_out(source: &Source) -> Result<Laid, String> {
             picture.extension().map_or_else(String::new, |e| format!(".{}", e.to_string_lossy().to_lowercase()));
         let file = format!("{}{ending}", Uuid::new_v4());
         let name = picture.file_stem().map_or_else(|| "Picture".to_owned(), |stem| stem.to_string_lossy().into_owned());
-        let slide = picture_slide(file.clone(), name, width, height);
+        let mut slide = picture_slide(file.clone(), name, width, height);
+        if let sp_model::ObjectKind::Image { file_name, .. } = &mut slide.objects[0].kind {
+            *file_name = crate::images::source_file_name(picture);
+        }
         files.push((picture.clone(), slide.id, file));
         slides.push(slide);
     }
@@ -439,8 +440,9 @@ fn fill_pdf(path: &Path, files: &[(Uuid, String)], folder: &Path, each: &(dyn Fn
 /// draw, so a quit part way through a deck can be tried by hand with a short PDF.
 fn slow_down() {
     static SLOW: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let wait =
-        SLOW.get_or_init(|| std::env::var("SOFTPRESENTER_SLOW_PAGES").ok().and_then(|ms| ms.parse().ok()).unwrap_or(0));
+    let wait = SLOW.get_or_init(|| {
+        crate::testing_aids::var("SOFTPRESENTER_SLOW_PAGES").and_then(|ms| ms.parse().ok()).unwrap_or(0)
+    });
     if *wait > 0 {
         std::thread::sleep(std::time::Duration::from_millis(*wait));
     }
@@ -707,6 +709,11 @@ impl Default for Decks {
 }
 
 impl Decks {
+    /// True while a deck for `path` is already being laid out or drawn.
+    pub fn is_busy(&self, path: &Path) -> bool {
+        self.busy.iter().any(|busy| busy.as_path() == path)
+    }
+
     /// Starts making a deck; `wake` is called when it is laid out and as each of its pictures is
     /// made, to redraw the window. A deck already being made isn't started twice.
     pub fn start(&mut self, source: Source, wake: impl Fn() + Send + Sync + 'static) {

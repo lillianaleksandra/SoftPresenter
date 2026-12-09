@@ -26,6 +26,15 @@ struct Read {
 /// A playlist item named on the command line: its number, a slide's number, and the playlist.
 type ItemWords = (usize, Option<usize>, Option<String>);
 
+/// Whether a `slide …` command (the whole of it, `slide` first) reads a slide of a song by its
+/// name: `slide SONG N [--json]`, two words after `slide`, the second a number. Every change
+/// takes more words than that (`slide timer SONG N TIMER`), so a song called Timer, Macro or
+/// Text is read, not taken for a change.
+pub(crate) fn reads_a_slide(args: &[String]) -> bool {
+    let words: Vec<&String> = args.iter().skip(1).filter(|word| *word != "--json").collect();
+    matches!(words.as_slice(), [_, number] if number.parse::<usize>().is_ok())
+}
+
 /// `item N [SLIDE] [in PLAYLIST]`: a playlist item's number, a slide's number (when one is
 /// wanted), and the playlist named. `None` when the words don't start with `item` and a number
 /// (and, with a slide wanted, another number), so a song called "Item…" is still found by name.
@@ -52,6 +61,11 @@ fn item_words(words: &[String], with_slide: bool) -> Option<Result<ItemWords, St
 impl crate::App {
     /// `slide SONG N`, `slide text …`, `slide style …`, `slide frame …`.
     pub(crate) fn ctl_slide(&mut self, args: &[String]) -> Result<Reply, String> {
+        // `slide SONG N` reads a slide whatever the song is called: no change is said in two
+        // words, so a song named Timer, Macro or Text is read, not taken for a change.
+        if reads_a_slide(args) {
+            return self.ctl_slide_show(args.get(1..).unwrap_or_default());
+        }
         if let Some(result) = self.ctl_slide_change(args) {
             return result;
         }
@@ -82,7 +96,7 @@ impl crate::App {
         let index = slide_number(&number, read.presentation.slide_count())?;
         let (text, mut data) = self.slide_facts(&read, index)?;
         if json && let Some(slide) = read.presentation.slide(index).map(|(_, slide)| slide) {
-            data["raw"] = serde_json::to_value(slide).unwrap_or_default();
+            data["raw"] = serde_json::to_value(without_costly_addresses(slide)).unwrap_or_default();
         }
         Ok(Reply::with(text, data))
     }
@@ -271,8 +285,21 @@ impl crate::App {
         }
         // The slide's own settings, so what was set can be read back.
         let template =
-            slide.template.and_then(|id| theme.templates.iter().find(|t| t.id == id)).map(|t| t.name.clone());
-        let actions: Vec<String> = slide.actions.iter().map(|action| self.action_words(action)).collect();
+            slide.template.and_then(|id| theme.slide_templates().find(|t| t.id == id)).map(|t| t.name.clone());
+        // What it does when it goes on screen: its actions, then the macros it runs.
+        let macros = self.running.as_ref().map_or(&[][..], |running| &running.home_state.macros[..]);
+        let ran: Vec<Option<&str>> = slide
+            .macros
+            .iter()
+            .map(|id| macros.iter().find(|made| made.id == *id).map(|made| made.name.as_str()))
+            .collect();
+        let actions: Vec<String> = slide
+            .actions
+            .iter()
+            .map(|action| self.action_words(action))
+            .chain(ran.iter().map(|name| format!("Run Macro: {}", name.unwrap_or("(a macro that has been deleted)"))))
+            .collect();
+        let ran: Vec<&str> = ran.into_iter().flatten().collect();
         let mut settings = Vec::new();
         if !slide.enabled {
             settings.push("off (passed over)".to_owned());
@@ -307,7 +334,7 @@ impl crate::App {
         let data = serde_json::json!({
             "song": read.title, "slide": index + 1, "group": group.name, "objects": objects,
             "enabled": slide.enabled, "label": slide.label, "notes": slide.notes, "hot_key": slide.hot_key,
-            "check": slide.check, "transition": slide.transition, "template": template, "actions": actions, "advance": slide.advance,
+            "check": slide.check, "transition": slide.transition, "template": template, "actions": actions, "macros": ran, "advance": slide.advance,
         });
         Ok((lines.join("\n"), data))
     }
@@ -851,6 +878,33 @@ pub fn set_frame(mut frame: SlideRect, settings: &[String]) -> Result<SlideRect,
 
 /// One object of a slide, in words and as data: its number, name, role, kind, words, place,
 /// and how its text looks, each setting the slide's own or the theme's.
+/// What a web box with an address that costs to open is called instead of the address, as
+/// `voxlive screens` leaves the address out too; `None` for a free page.
+fn costly_web_label(url: &str) -> Option<String> {
+    crate::web_costs(url).then(|| {
+        let host = crate::web_host(url);
+        if host.is_empty() {
+            "VoxLive live display".to_owned()
+        } else {
+            format!("VoxLive live display ({host}), address not shown")
+        }
+    })
+}
+
+/// The slide as `--json` gives it raw: with the address of any web box that costs to open
+/// taken out.
+fn without_costly_addresses(slide: &Slide) -> Slide {
+    let mut slide = slide.clone();
+    for object in &mut slide.objects {
+        if let ObjectKind::Web { url } = &mut object.kind
+            && let Some(label) = costly_web_label(url)
+        {
+            *url = label;
+        }
+    }
+    slide
+}
+
 fn describe(slide: &Slide, number: usize, object: &Object, theme: &Theme) -> (String, serde_json::Value) {
     let place = object.frame.unwrap_or_else(|| theme.place_on(slide, object.role.as_ref()));
     let whose_place = if object.frame.is_some() { "its own" } else { "the theme's" };
@@ -904,12 +958,19 @@ fn describe(slide: &Slide, number: usize, object: &Object, theme: &Theme) -> (St
             }
         }
         ObjectKind::Web { url } => {
+            // An address that costs to open (VoxLive's live display) is never given: it would
+            // start a paid translation for whoever reads it.
+            let shown = costly_web_label(url).unwrap_or_else(|| url.clone());
             text.push_str(&format!(
-                ": {url}\n    at x={:.0} y={:.0} w={:.0} h={:.0} ({whose_place})",
+                ": {shown}\n    at x={:.0} y={:.0} w={:.0} h={:.0} ({whose_place})",
                 place.x, place.y, place.w, place.h
             ));
             data["kind"] = serde_json::json!("web");
-            data["url"] = serde_json::json!(url);
+            if costly_web_label(url).is_some() {
+                data["page"] = serde_json::json!(shown);
+            } else {
+                data["url"] = serde_json::json!(url);
+            }
         }
         ObjectKind::Ndi { source, scaling, quality, sound } => {
             let shown = if source.is_empty() { "no source chosen" } else { source.as_str() };
@@ -961,6 +1022,26 @@ mod tests {
         airplay.name.clear();
         assert_eq!(object_name(&airplay), "AirPlay");
         assert_eq!(crate::stage::describe(&airplay, &[]), "an AirPlay screen");
+    }
+
+    /// A VoxLive live display's address is paid: neither the words, the data nor the raw slide
+    /// give it; a free page keeps its address.
+    #[test]
+    fn a_costly_web_box_never_gives_its_address() {
+        let theme = Theme::builtin();
+        let paid = "https://voxlive.app/listen/grace/screen/abc2345";
+        let free = "https://example.org/welcome";
+        let slide = Slide::new(vec![Object::web(paid.to_owned()), Object::web(free.to_owned())]);
+        let (text, data) = describe(&slide, 0, &slide.objects[0], &theme);
+        assert!(
+            !text.contains("abc2345") && !text.contains("/listen/") && text.contains("VoxLive live display"),
+            "{text}"
+        );
+        assert!(!data.to_string().contains("abc2345"), "{data}");
+        let raw = serde_json::to_string(&without_costly_addresses(&slide)).unwrap();
+        assert!(!raw.contains("abc2345") && raw.contains(free), "{raw}");
+        let (text, data) = describe(&slide, 1, &slide.objects[1], &theme);
+        assert!(text.contains(free) && data["url"] == free, "{text} {data}");
     }
 
     #[test]

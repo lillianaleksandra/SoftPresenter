@@ -86,12 +86,46 @@ fn cases() -> Vec<(String, Vec<Silent>)> {
         let mut state = HomeState { live_tab: tab, ..HomeState::default() };
         case(&format!("Show view, tool tab {tab}"), home(&show, &mut state));
     }
+    // A media item whose file is missing (its tile's Locate…), one that can't be read, and a song
+    // file that can't be read (its row after the songs).
+    let mut state = HomeState {
+        unreadable_songs: vec![crate::load::Unreadable {
+            path: "Songs/x.sppres".into(),
+            title: "A Song From A Newer Version".to_owned(),
+            id: None,
+            reason: "saved by a newer version".to_owned(),
+        }],
+        ..HomeState::default()
+    };
+    state.media_unavailable.insert(show.media()[0].id, crate::media::Unavailable::Missing);
+    state.media_unavailable.insert(show.media()[1].id, crate::media::Unavailable::Unreadable);
+    case("Show view, media missing and a song that can't be read", home(&show, &mut state));
+    // A media playlist's own view, with its line of keys: as it is, and while it plays.
+    let mut playlist = crate::media::Playlist::new("Loop".to_owned());
+    playlist.files = show.media().iter().map(|item| item.path.clone()).collect();
+    for playing in [false, true] {
+        let mut state = HomeState {
+            media_playlist_shown: Some(playlist.id),
+            media_playing: playing.then_some(playlist.id),
+            media_playlists: vec![playlist.clone()],
+            ..HomeState::default()
+        };
+        case(&format!("Show view, a media playlist shown, playing: {playing}"), home(&show, &mut state));
+    }
     // The left column listing a playlist.
     let mut state = HomeState { playlist_open: true, ..HomeState::default() };
     case("Show view, a playlist", home(&show, &mut state));
     // The Bible view.
     let mut state = HomeState { bible_open: true, ..HomeState::default() };
     case("Bible view", home(&show, &mut state));
+    // The Bible view with verses found by their words: the page's list, and under Slides their slides.
+    for (name, view) in [("the list", crate::home::BibleView::Page), ("slides", crate::home::BibleView::Slides)] {
+        let mut state = HomeState { bible_open: true, ..HomeState::default() };
+        state.bible.view = view;
+        state.bible.found = state.bible.verses_with("the beginning").unwrap_or_default();
+        assert!(!state.bible.found.is_empty(), "verses to list");
+        case(&format!("Bible view, verses found as {name}"), home(&show, &mut state));
+    }
     // Edit: a song's slide.
     let editing = crate::editor::EditDraft::of(&show, SlideRef { presentation: 0, slide: 0 });
     let mut state = HomeState { editing, ..HomeState::default() };
@@ -107,6 +141,27 @@ fn cases() -> Vec<(String, Vec<Silent>)> {
         state.inspector.tab = tab;
         case(&format!("Edit, a box picked, {tab:?}"), home(&show, &mut state));
     }
+    // Edit: a rounded rectangle picked, with its Shape tab's rows (Corners among them).
+    let mut editing = crate::editor::EditDraft::of(&show, SlideRef { presentation: 0, slide: 0 });
+    if let Some(draft) = editing.as_mut() {
+        draft.add_shape(sp_model::Shape::RoundedRect);
+    }
+    let mut state = HomeState { editing, ..HomeState::default() };
+    state.inspector.tab = InspectorTab::Own;
+    case("Edit, a rounded rectangle picked", home(&show, &mut state));
+    // Edit: a box that shows a timer, with its Format row and Auto-start's switch.
+    let mut editing = crate::editor::EditDraft::of(&show, SlideRef { presentation: 0, slide: 0 });
+    let timer = crate::timers::Timer::new("Countdown".to_owned());
+    if let Some(draft) = editing.as_mut() {
+        draft.select_only(draft.slide.objects.first().map(|object| object.id));
+        if let Some(object) = draft.selected_object_mut() {
+            object.link =
+                Some(sp_model::TextLink::Timer { id: Some(timer.id), format: sp_model::TimerFormat::Automatic });
+        }
+    }
+    let mut state = HomeState { editing, timers: vec![timer], ..HomeState::default() };
+    state.inspector.tab = InspectorTab::Own;
+    case("Edit, a box that shows a timer", home(&show, &mut state));
     // Edit › Themes.
     let mut state = HomeState {
         theme_edit: Some(crate::home::ThemeEdit::of(0, sp_model::Theme::builtin())),
@@ -152,10 +207,28 @@ fn cases() -> Vec<(String, Vec<Silent>)> {
         let mut state = HomeState::default();
         case(&format!("Settings, {pane:?}"), settings(&show, &mut state, pane));
     }
-    // Settings' window asking for an integration.
+    // Settings' window for a report or a request: the form, and See What's Sent in its place.
     let mut state = HomeState::default();
-    state.integration_request.open();
-    case("Settings, Request an Integration", settings(&show, &mut state, Pane::Integrations));
+    state.report_request.open(None);
+    case("Settings, Report a Problem or Ask for Something", settings(&show, &mut state, Pane::About));
+    let mut state = HomeState::default();
+    state.report_request.demo("see");
+    case("Settings, Report a Problem, See What's Sent", settings(&show, &mut state, Pane::About));
+    // The New Presentation window, at each of its starts (with words, so a song's details show).
+    for start in crate::home::NewStart::ALL {
+        let asked = crate::home::NewSong {
+            title: "New Presentation".to_owned(),
+            words: "Words\n".to_owned(),
+            start,
+            ..crate::home::NewSong::default()
+        };
+        let mut state = HomeState {
+            template_names: vec![crate::template_names(&sp_model::Theme::builtin())],
+            new_song_sheet: Some(asked),
+            ..HomeState::default()
+        };
+        case(&format!("New Presentation, {start:?}"), home(&show, &mut state));
+    }
     // The Screens window.
     let mut state = HomeState::default();
     case("Screens window", screens(&mut state));

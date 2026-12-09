@@ -1,5 +1,5 @@
-//! Pictures placed on slides. A chosen picture is copied into the app's Images folder, so a
-//! song keeps its pictures when the original file is moved or deleted.
+//! Pictures placed on slides. Pictures are kept in the library, so a song keeps its pictures
+//! when the original file is moved or deleted.
 
 use std::path::{Path, PathBuf};
 
@@ -46,33 +46,133 @@ pub fn load_at(file: &str, max_side: u32) -> Option<sp_render::Picture> {
 pub struct Imported {
     pub file: String,
     pub name: String,
+    pub file_name: Option<String>,
     pub width: u32,
     pub height: u32,
+}
+
+impl Imported {
+    pub fn object(&self) -> sp_model::Object {
+        let mut object = sp_model::Object::image(self.file.clone(), self.name.clone(), self.width, self.height);
+        if let sp_model::ObjectKind::Image { file_name, .. } = &mut object.kind {
+            file_name.clone_from(&self.file_name);
+        }
+        object
+    }
+}
+
+/// A slide made of one picture or video, with its box across the whole slide.
+pub fn whole_slide(mut picture: sp_model::Object) -> sp_model::Slide {
+    picture.frame = Some(sp_model::WHOLE_SLIDE);
+    sp_model::Slide::new(vec![picture])
+}
+
+/// A slide of a picture added from the media bin. Fill its box even when the picture has
+/// another aspect ratio.
+pub fn media_slide(imported: Imported) -> sp_model::Slide {
+    let mut picture = imported.object();
+    if let sp_model::ObjectKind::Image { fit, .. } = &mut picture.kind {
+        *fit = sp_model::ImageFit::Fill;
+    }
+    whole_slide(picture)
+}
+
+/// The slides media dragged from the bin into a song make, in the order given, and a sentence
+/// for each item that couldn't make one: it is left out, and the others go in. A picture is
+/// kept in the library (by `import`) and fills a slide of its own; a video is linked to its bin
+/// item ([`crate::home::linked_media_slide`]), so it plays as the item is set to there, looping
+/// or not and fitted as it is, and nothing of it is read now.
+pub fn dropped_media_slides<'a>(
+    items: impl IntoIterator<Item = &'a sp_model::MediaItem>,
+    import: impl Fn(&sp_model::MediaItem) -> Result<Imported, String>,
+) -> (Vec<sp_model::Slide>, Vec<String>) {
+    let mut slides = Vec::new();
+    let mut problems = Vec::new();
+    for item in items {
+        if crate::media::is_video(&item.path) {
+            slides.push(crate::home::linked_media_slide(item));
+            continue;
+        }
+        match import(item) {
+            Ok(picture) => slides.push(media_slide(picture)),
+            Err(problem) => problems.push(problem),
+        }
+    }
+    (slides, problems)
 }
 
 /// Copies a picture into the Images folder under a name of its own. The error is a sentence for
 /// the operator.
 pub fn import(path: &Path) -> Result<Imported, String> {
+    import_into(path, None, folder)
+}
+
+/// Brings in a bin item under the name the operator sees in the bin.
+pub fn import_from_bin(item: &sp_model::MediaItem) -> Result<Imported, String> {
+    import_into(&item.path, Some(&item.name), folder)
+}
+
+/// The name of a bin picture already kept in the library, either by path or by contents.
+fn kept_picture(path: &Path, images: &Path) -> Option<String> {
+    let media = images.parent()?.join("Media");
+    let relative = |dir| {
+        let file = path.strip_prefix(dir).ok()?;
+        file.components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+            .then(|| file.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"))
+    };
+    let matching = |dir| {
+        crate::pack::same_file_in(dir, path).filter(|file| {
+            let path = Path::new(file);
+            crate::media::is_media(path) && !crate::media::is_video(path)
+        })
+    };
+    let in_media = |file| format!("{}{file}", crate::pack::MEDIA_PREFIX);
+    relative(images)
+        .or_else(|| relative(media.as_path()).map(in_media))
+        .or_else(|| matching(images))
+        .or_else(|| matching(media.as_path()).map(in_media))
+}
+
+fn import_into(
+    path: &Path,
+    bin_name: Option<&str>,
+    folder: impl FnOnce() -> Option<PathBuf>,
+) -> Result<Imported, String> {
+    let file_name = bin_name.map(str::to_owned).or_else(|| source_file_name(path));
+    let name = |fallback: &str| {
+        bin_name.map_or_else(
+            || path.file_stem().map_or_else(|| fallback.to_owned(), |stem| stem.to_string_lossy().into_owned()),
+            str::to_owned,
+        )
+    };
     // A video stays where it is (they can be large) and is named by its whole path; its still
     // gives its shape.
     if crate::media::is_video(path) {
         let still = crate::media::load_picture(path)?;
-        let name = path.file_stem().map_or_else(|| "Video".to_owned(), |stem| stem.to_string_lossy().into_owned());
         let file = path.to_string_lossy().into_owned();
-        return Ok(Imported { file, name, width: still.width(), height: still.height() });
+        return Ok(Imported { file, name: name("Video"), file_name, width: still.width(), height: still.height() });
     }
     let (width, height) = measure(path)?;
     let dir = folder().ok_or_else(|| {
         t("notices.images.no_place", "Could not find where to keep pictures on this computer.").to_owned()
     })?;
+    if bin_name.is_some()
+        && let Some(file) = kept_picture(path, &dir)
+    {
+        return Ok(Imported { file, name: name("Picture"), file_name, width, height });
+    }
     std::fs::create_dir_all(&dir).map_err(|e| {
         tf("notices.images.no_folder", "Could not make the Images folder: {error}", &[("error", &e.to_string())])
     })?;
     let ending = path.extension().map_or_else(String::new, |e| format!(".{}", e.to_string_lossy().to_lowercase()));
     let file = format!("{}{ending}", sp_model::Uuid::new_v4());
     copy_into(path, &dir, &file)?;
-    let name = path.file_stem().map_or_else(|| "Picture".to_owned(), |stem| stem.to_string_lossy().into_owned());
-    Ok(Imported { file, name, width, height })
+    Ok(Imported { file, name: name("Picture"), file_name, width, height })
+}
+
+pub(crate) fn source_file_name(path: &Path) -> Option<String> {
+    path.file_name().map(|name| name.to_string_lossy().into_owned())
 }
 
 /// How big a picture is, in pixels, the way up the camera held it. A picture in a format only
@@ -106,6 +206,88 @@ pub fn copy_into(path: &Path, folder: &Path, file: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imports_keep_source_and_bin_names_separate_from_storage() {
+        let dir = std::env::temp_dir().join(format!("sp-image-name-{}", sp_model::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Sunday Morning.png");
+        image::RgbImage::from_pixel(16, 9, image::Rgb([10, 20, 30])).save(&path).unwrap();
+        for (bin_name, expected) in [(None, "Sunday Morning.png"), (Some("Welcome screen"), "Welcome screen")] {
+            let imported = import_into(&path, bin_name, || Some(dir.join("Images"))).unwrap();
+            let saved = serde_json::to_value(imported.object()).unwrap();
+            let restored: sp_model::Object = serde_json::from_value(saved).unwrap();
+            let sp_model::ObjectKind::Image { file, file_name, .. } = restored.kind else {
+                panic!("a picture");
+            };
+            assert_eq!(file_name.as_deref(), Some(expected));
+            assert_ne!(file, "Sunday Morning.png");
+            assert!(dir.join("Images").join(file).is_file());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn media_dropped_in_a_song_links_its_videos_and_leaves_out_only_what_cannot_be_added() {
+        let item = |name: &str| sp_model::MediaItem::new(name.to_owned(), Path::new("nowhere").join(name));
+        let mut clip = item("Announcements.mp4");
+        (clip.looping, clip.fit) = (false, sp_model::ImageFit::Fit);
+        let items = [item("first.png"), clip.clone(), item("broken.png"), item("second.jpg")];
+        let read = std::cell::RefCell::new(Vec::new());
+        let (slides, problems) = dropped_media_slides(&items, |item| {
+            assert!(!crate::media::is_video(&item.path), "a video is never read: {}", item.name);
+            read.borrow_mut().push(item.name.clone());
+            match item.name.as_str() {
+                "broken.png" => Err("broken.png: not a picture SoftPresenter can open.".to_owned()),
+                name => Ok(Imported {
+                    file: format!("kept-{name}"),
+                    name: name.to_owned(),
+                    file_name: Some(name.to_owned()),
+                    width: 16,
+                    height: 9,
+                }),
+            }
+        });
+        assert_eq!(read.into_inner(), ["first.png", "broken.png", "second.jpg"]);
+        // The one that can't be added is said; the others go in, in their order.
+        assert_eq!(problems, ["broken.png: not a picture SoftPresenter can open."]);
+        assert_eq!(slides.len(), 3);
+        for (slide, kept) in [(&slides[0], "kept-first.png"), (&slides[2], "kept-second.jpg")] {
+            let [object] = slide.objects.as_slice() else { panic!("one picture") };
+            assert_eq!(object.frame, Some(sp_model::WHOLE_SLIDE));
+            assert!(
+                matches!(&object.kind, sp_model::ObjectKind::Image { file, fit: sp_model::ImageFit::Fill, .. } if file == kept)
+            );
+            assert!(slide.actions.is_empty());
+        }
+        // The video shows its bin item, which keeps its own loop and fit: no box of its own.
+        let video = &slides[1];
+        assert!(video.objects.is_empty());
+        assert_eq!(video.actions, [sp_model::ShowAction::Media { id: clip.id }]);
+        assert_eq!(video.label.as_deref(), Some("Announcements"));
+        // Nothing can be added: no slides, each said.
+        let (slides, problems) = dropped_media_slides(&items[2..3], |_| Err("no".to_owned()));
+        assert_eq!((slides.len(), problems.len()), (0, 1));
+    }
+
+    #[test]
+    fn bin_pictures_reuse_files_already_kept_in_the_library() {
+        let dir = std::env::temp_dir().join(format!("sp-bin-picture-{}", sp_model::Uuid::new_v4()));
+        let images = dir.join("Images");
+        let media = dir.join("Media");
+        std::fs::create_dir_all(&media).unwrap();
+        let path = dir.join("picture.png");
+        image::RgbImage::from_pixel(16, 9, image::Rgb([10, 20, 30])).save(&path).unwrap();
+        let import = |path: &Path| import_into(path, Some("Picture in the bin"), || Some(images.clone())).unwrap();
+        let first = import(&path);
+        assert_eq!(import(&path), first);
+        assert_eq!(import(&images.join(&first.file)), first);
+        let managed = media.join("picture.png");
+        std::fs::copy(&path, &managed).unwrap();
+        assert_eq!(import(&managed).file, "Media/picture.png");
+        assert_eq!(std::fs::read_dir(images).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_whole_path_is_kept_and_a_name_is_looked_for_in_the_images_folder() {

@@ -2,13 +2,57 @@
 //! 12-hour or a 24-hour clock, with which words for morning and afternoon, and where they go.
 //!
 //! The computer's own setting is read, not only its language's habit. Reading it means running
-//! one of the system's small programs, so it is done on a thread of its own: once when the
-//! window opens, then at most every ten minutes, and when the window comes to the front again. The
+//! one of the system's small programs, so it is done on a thread of its own: once at startup,
+//! then at most every ten minutes, and when the window comes to the front again. The
 //! clock is drawn with what was last read; nothing waits for the reading.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use sp_model::{ClockFormat, ClockHours};
+
+/// A time of day and the computer's choice of 12- or 24-hour time for linked clocks.
+#[derive(Clone, Copy, Debug)]
+pub struct Reading {
+    pub time: chrono::NaiveTime,
+    pub twelve: bool,
+}
+
+impl Default for Reading {
+    fn default() -> Self {
+        Self::now(true)
+    }
+}
+
+impl Reading {
+    pub fn now(twelve: bool) -> Self {
+        Self { time: chrono::Local::now().time(), twelve }
+    }
+
+    pub fn sample(twelve: bool) -> Self {
+        Self { time: chrono::NaiveTime::from_hms_opt(22, 42, 15).expect("sample time"), twelve }
+    }
+
+    pub fn text(self, format: Option<ClockFormat>) -> String {
+        let format = format.unwrap_or(ClockFormat::LEGACY);
+        let pattern = match (uses_twelve_hours(format.hours, self.twelve), format.seconds) {
+            (true, false) => "%-I:%M",
+            (true, true) => "%-I:%M:%S",
+            (false, false) => "%H:%M",
+            (false, true) => "%H:%M:%S",
+        };
+        self.time.format(pattern).to_string()
+    }
+}
+
+pub fn uses_twelve_hours(hours: ClockHours, system_twelve: bool) -> bool {
+    match hours {
+        ClockHours::Automatic => system_twelve,
+        ClockHours::TwelveHour => true,
+        ClockHours::TwentyFourHour => false,
+    }
+}
 
 /// How a time of day is written.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,7 +71,7 @@ pub struct TimeForm {
 }
 
 impl Default for TimeForm {
-    /// A 24-hour clock, until the computer's setting has been read (or where it can't be).
+    /// The base form for interpreting the computer's settings.
     fn default() -> TimeForm {
         TimeForm {
             twelve: false,
@@ -60,6 +104,52 @@ impl TimeForm {
     pub fn hours_minutes(&self, hour: u32, minute: u32) -> String {
         let figures = self.figures(hour, minute, 0);
         figures.rsplit_once(self.separator.as_str()).map_or(figures.clone(), |(kept, _)| kept.to_owned())
+    }
+
+    /// A time of day with a morning or afternoon marker when the clock uses one.
+    pub fn time_of_day(&self, hour: u8, minute: u8, second: u8) -> String {
+        let (h, m, s) = (u32::from(hour), u32::from(minute), u32::from(second));
+        let figures = if s == 0 { self.hours_minutes(h, m) } else { self.figures(h, m, s) };
+        if !self.twelve {
+            return figures;
+        }
+        let marker = if hour < 12 { &self.am } else { &self.pm };
+        if self.marker_first { format!("{marker} {figures}") } else { format!("{figures} {marker}") }
+    }
+
+    /// Reads the computer's time format, or a colon-separated time with optional AM/PM.
+    /// A 12-hour editor supplies the selected half of the day for an unmarked hour from 1 to 12.
+    pub fn parse_time_of_day(&self, typed: &str, selected_pm: Option<bool>) -> Option<(u8, u8, u8)> {
+        let lower = typed.trim().to_lowercase();
+        let mut figures = lower.as_str();
+        let mut marked_pm = None;
+        for (marker, pm) in [(&self.am[..], false), (&self.pm[..], true), ("AM", false), ("PM", true)] {
+            let marker = marker.to_lowercase();
+            if let Some(rest) = figures.strip_prefix(marker.as_str()).or_else(|| figures.strip_suffix(marker.as_str()))
+                && rest.trim().starts_with(|c: char| c.is_ascii_digit())
+            {
+                figures = rest.trim();
+                marked_pm = Some(pm);
+                break;
+            }
+        }
+        let separator = if figures.contains(':') { ":" } else { self.separator.as_str() };
+        let mut parts = figures.split(separator);
+        let mut read = || parts.next().map(|part| part.trim().parse::<u8>());
+        let mut hour = read()?.ok()?;
+        let minute = read().transpose().ok()?.unwrap_or(0);
+        let second = read().transpose().ok()?.unwrap_or(0);
+        if parts.next().is_some() || hour > 23 || minute > 59 || second > 59 {
+            return None;
+        }
+        let twelve_hour = (1..=12).contains(&hour);
+        if marked_pm.is_some() && !twelve_hour {
+            return None;
+        }
+        if let Some(pm) = marked_pm.or(selected_pm.filter(|_| twelve_hour)) {
+            hour = hour % 12 + if pm { 12 } else { 0 };
+        }
+        Some((hour, minute, second))
     }
 }
 
@@ -114,7 +204,7 @@ pub fn from_written(night: &str, afternoon: &str) -> Option<TimeForm> {
 /// the words for morning and afternoon.
 #[cfg(any(test, target_os = "macos"))]
 pub fn on_a_mac(force_24: bool, force_12: bool, written: Option<TimeForm>) -> TimeForm {
-    let mut form = written.unwrap_or_default();
+    let mut form = written.unwrap_or_else(initial_form);
     if force_24 && form.twelve {
         form.twelve = false;
         form.pad_hour = true;
@@ -276,7 +366,7 @@ const READ_AGAIN: Duration = Duration::from_secs(600);
 const NOT_SOONER: Duration = Duration::from_secs(5);
 
 /// The clock's way of writing the time, kept up with the computer's setting.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct SystemClock {
     form: TimeForm,
     /// What a reading found, until the window takes it.
@@ -285,6 +375,17 @@ pub struct SystemClock {
     reading: Arc<AtomicBool>,
     asked: Option<Instant>,
     in_front: bool,
+}
+
+/// A 12-hour clock until the computer's setting is known.
+fn initial_form() -> TimeForm {
+    TimeForm { twelve: true, pad_hour: false, ..TimeForm::default() }
+}
+
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self { form: initial_form(), read: Arc::default(), reading: Arc::default(), asked: None, in_front: false }
+    }
 }
 
 impl SystemClock {
@@ -375,10 +476,12 @@ mod tests {
         assert_eq!((forced.twelve, forced.figures(15, 4, 5)), (false, "15:04:05".to_owned()));
         let forced = on_a_mac(false, true, day.clone());
         assert_eq!((forced.twelve, forced.figures(15, 4, 5)), (true, "3:04:05".to_owned()));
-        // A switch that agrees with what was written changes nothing; nothing read is 24 hours.
+        // A switch that agrees with what was written changes nothing. With neither source,
+        // the clock uses the 12-hour startup form.
         assert_eq!(on_a_mac(true, false, day.clone()), day.clone().unwrap_or_default());
         assert_eq!(on_a_mac(false, true, twelve.clone()), twelve.unwrap_or_default());
-        assert_eq!(on_a_mac(false, false, None), TimeForm::default());
+        assert_eq!(on_a_mac(false, false, None), initial_form());
+        assert!(!on_a_mac(true, false, None).twelve);
         assert!(on_a_mac(false, true, None).twelve);
     }
 
@@ -429,10 +532,10 @@ mod tests {
     #[test]
     fn drawing_never_reads_the_computer_in_a_test() {
         let mut clock = SystemClock::default();
-        assert_eq!(clock.form(true), &TimeForm::default());
+        assert_eq!(clock.form(true).figures(15, 4, 5), "3:04:05");
         assert!(clock.asked.is_none() && !clock.reading.load(Ordering::SeqCst));
         // What a reading found is taken up the next time the clock is drawn.
-        let found = TimeForm { twelve: true, ..TimeForm::default() };
+        let found = TimeForm::default();
         *clock.read.lock().expect("lock") = Some(found.clone());
         assert_eq!(clock.form(true), &found);
     }

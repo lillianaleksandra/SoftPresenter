@@ -4,10 +4,11 @@
 //! page in place, every page the same way, in the cards and rows of the rest of Settings: the way
 //! back, its logo and how it stands, what it brings, then what the service shows first, then the
 //! presentation or the connection, then the account; every hint is a line on the page. Worship Leader App's free songbooks (where the song catalog is
-//! offered, `songbooks`), VoxLive, Canva Sync, TimelyChurch (where it is offered,
-//! `timelychurch`) and NDI (installing it, its updates and removing it, `ndi_download`); a
-//! service not offered yet is greyed as coming soon. The last card asks which other app or
-//! device a church uses, and opens the Request an Integration window (`integration_request`).
+//! offered, `songbooks`), VoxLive, Canva Sync, TimelyChurch (`timelychurch`) and NDI
+//! (installing it, its updates and removing it, `ndi_download`); a service not offered yet
+//! would be greyed as coming soon. The last card asks which other app or
+//! device a church uses, and opens the Report a Problem or Ask for Something window at Connect an
+//! App or Device (`report_request`).
 
 use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, pos2, vec2};
 
@@ -33,6 +34,8 @@ pub enum Request {
     Disconnect,
     /// Find the screens again now.
     Refresh,
+    /// Read the key kept on this computer again: it couldn't be read.
+    ReadKey,
     /// Open a screen's look to change it, by the screen's id.
     OpenLook(String),
     /// Save the look's changes to VoxLive; `anyway` even if the screen changed there since.
@@ -50,8 +53,7 @@ pub struct Ndi<'a> {
 }
 
 /// The pane: the list of services, or the page of the one open, or a screen's look.
-/// `songbooks` is given only where the song catalog is offered; TimelyChurch's card is greyed
-/// as coming soon unless it is offered (`timelychurch.offered`). The list's last card opens the
+/// `songbooks` is given only where the song catalog is offered. The list's last card opens the
 /// window of `ask`. True when NDI's page asked for Settings › Screens.
 pub fn pane(
     ui: &mut egui::Ui,
@@ -60,7 +62,7 @@ pub fn pane(
     mut songbooks: Option<&mut crate::songbooks::View>,
     timelychurch: &mut crate::timelychurch::View,
     ndi: Ndi<'_>,
-    ask: &mut crate::integration_request::IntegrationRequest,
+    ask: &mut crate::report_request::ReportRequest,
 ) -> bool {
     let songbooks_open = songbooks.as_ref().is_some_and(|songbooks| songbooks.open);
     if *ndi.open {
@@ -74,7 +76,7 @@ pub fn pane(
     } else if canva.open {
         canva_page(ui, canva);
         scrolled_to_end(ui);
-    } else if timelychurch.offered && timelychurch.open {
+    } else if timelychurch.open {
         timelychurch_page(ui, timelychurch);
         scrolled_to_end(ui);
     } else if let (true, Some(songbooks)) = (songbooks_open, songbooks.as_deref_mut()) {
@@ -131,7 +133,8 @@ fn ndi_page(ui: &mut egui::Ui, mut ndi: Ndi<'_>) -> bool {
 /// `timelychurch-end`) opens that service's page scrolled to its end, to see its last cards in a
 /// capture.
 fn scrolled_to_end(ui: &mut egui::Ui) {
-    if std::env::var("SOFTPRESENTER_CAPTURE_PREFERENCES").is_ok_and(|page| page.ends_with("-end")) {
+    if crate::testing_aids::capture_var("SOFTPRESENTER_CAPTURE_PREFERENCES").is_some_and(|page| page.ends_with("-end"))
+    {
         ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
     }
 }
@@ -142,6 +145,9 @@ fn state_words(status: &Status) -> (Color32, String) {
         Status::Connected => (GOOD, t("integrations.state.connected", "Connected").to_owned()),
         Status::Checking => (TEXT_FAINT, t("integrations.state.connecting", "Connecting…").to_owned()),
         Status::NoKey => (TEXT_FAINT, t("integrations.state.not_connected", "Not connected").to_owned()),
+        Status::Unread => {
+            (Color32::from_rgb(230, 170, 60), t("integrations.voxlive.state.unread", "Key not read").to_owned())
+        }
         Status::Refused(_) => (crate::studio::TALLY, t("integrations.voxlive.state.refused", "Key refused").to_owned()),
         Status::Trouble(_) => {
             (Color32::from_rgb(230, 170, 60), t("integrations.voxlive.state.trouble", "Can't reach it").to_owned())
@@ -157,7 +163,7 @@ struct Service<'a> {
     about: &'a str,
     /// How it stands: the light's colour (faint for off) and the words.
     state: (Color32, String),
-    /// Its key's words: Connect, Open, or Soon for a service that isn't working yet.
+    /// Its key's words: Connect or Open.
     key: &'a str,
     /// Greyed, as "Coming soon", until it works.
     soon: bool,
@@ -165,7 +171,7 @@ struct Service<'a> {
 
 /// The list: a line saying what it is, then a card for each service, the same for all of them,
 /// and a last card that asks for another. A card opens that service's page; the last opens the
-/// Request an Integration window.
+/// Report a Problem or Ask for Something window at Connect an App or Device.
 fn list(
     ui: &mut egui::Ui,
     view: &mut View,
@@ -173,7 +179,7 @@ fn list(
     songbooks: Option<&mut crate::songbooks::View>,
     timelychurch: &mut crate::timelychurch::View,
     mut ndi: Ndi<'_>,
-    ask: &mut crate::integration_request::IntegrationRequest,
+    ask: &mut crate::report_request::ReportRequest,
 ) {
     let about = t("integrations.list.about", "Other services SoftPresenter works with. Every one opens the same way.");
     let width = ui.available_width();
@@ -183,8 +189,6 @@ fn list(
     ui.add_space(14.0 - ui.spacing().item_spacing.y);
     let connect = t("integrations.connect", "Connect");
     let open = t("integrations.open", "Open");
-    let soon_key = t("integrations.soon", "Soon");
-    let soon_words = || (CARE, t("integrations.state.soon", "Coming soon").to_owned());
     let songbooks_offered = songbooks.is_some();
     let songbooks_state = songbooks.as_deref().map(crate::songbooks::state_words);
     let services = [
@@ -219,18 +223,9 @@ fn list(
             mark: Mark::Logo(Logo::TimelyChurch),
             name: crate::timelychurch::SOURCE_NAME,
             about: t("integrations.timelychurch.about.short", "Service plans and set lists from your church planner"),
-            state: if timelychurch.offered { timelychurch_state(timelychurch) } else { soon_words() },
-            key: if !timelychurch.offered {
-                soon_key
-            } else if matches!(
-                timelychurch.status,
-                crate::timelychurch::Status::NotConnected | crate::timelychurch::Status::Off
-            ) {
-                connect
-            } else {
-                open
-            },
-            soon: !timelychurch.offered,
+            state: timelychurch_state(timelychurch),
+            key: if timelychurch.status == crate::timelychurch::Status::NotConnected { connect } else { open },
+            soon: false,
         },
         Service {
             mark: Mark::Logo(Logo::Ndi),
@@ -268,7 +263,7 @@ fn list(
     let corner =
         grid.min + vec2((index % across) as f32 * (each + BETWEEN), (index / across) as f32 * (tallest + BETWEEN));
     if request_card(ui, Rect::from_min_size(corner, vec2(each, tallest))) {
-        ask.open();
+        ask.open(Some(crate::report_request::Kind::Integration));
     }
     match opened {
         Some(0) => {
@@ -276,7 +271,14 @@ fn list(
                 songbooks.open = true;
             }
         }
-        Some(1) => view.open = true,
+        Some(1) => {
+            view.open = true;
+            // A key kept that couldn't be read is read again as its page opens: the operator
+            // is there to answer if the computer asks again.
+            if view.status == Status::Unread {
+                view.request = Some(Request::ReadKey);
+            }
+        }
         Some(2) => canva.open = true,
         Some(3) => timelychurch.open = true,
         Some(4) => *ndi.open = true,
@@ -493,7 +495,7 @@ fn warn(ui: &mut egui::Ui, text: &str) {
 
 /// Settings › Integrations › VoxLive: its screens, then the connection (the key kept, Find
 /// Screens Again and Disconnect); or, with no key, Connect. A key VoxLive refused shows Connect
-/// too, to paste another.
+/// too, to paste another; so does a key kept that couldn't be read, under Try Again.
 fn voxlive_page(ui: &mut egui::Ui, view: &mut View) {
     let what = t("integrations.voxlive.about.short", "Live translation captions on a screen");
     if page_head(ui, Mark::Logo(Logo::VoxLive), "VoxLive", state_words(&view.status), what) {
@@ -509,6 +511,10 @@ fn voxlive_page(ui: &mut egui::Ui, view: &mut View) {
         ),
     );
     match (view.status.clone(), view.key_hint.clone()) {
+        (Status::Unread, _) => {
+            unread_card(ui, view);
+            connect_card(ui, view);
+        }
         (Status::NoKey, _) | (_, None) => connect_card(ui, view),
         (status, Some(hint)) => {
             screens_card(ui, view);
@@ -602,6 +608,27 @@ fn connection_card(ui: &mut egui::Ui, view: &mut View, status: &Status, hint: &s
             Some(0) => view.request = Some(Request::Refresh),
             Some(_) => ask_to_disconnect(ui, "voxlive"),
             None => {}
+        }
+    });
+}
+
+/// The key kept on this computer couldn't be read: so, in plain words, and Try Again, which
+/// reads it again (the computer may ask again whether SoftPresenter may use it).
+fn unread_card(ui: &mut egui::Ui, view: &mut View) {
+    let title = t("integrations.connection.title", "Connection");
+    parts::card(ui, title, t("integrations.voxlive.connection.about", "The key, kept on this computer"), None, |ui| {
+        warn(
+            ui,
+            t(
+                "integrations.voxlive.unread",
+                "The key kept on this computer couldn't be read, so VoxLive isn't connected. Try again, and if the computer asks whether SoftPresenter may use it, allow it.",
+            ),
+        );
+        let line = t("integrations.voxlive.unread.line", "Reads the key kept on this computer again");
+        let keys = [parts::Key::plain(t("integrations.voxlive.try_again", "Try Again"))];
+        if parts::keys_row(ui, "voxlive key unread", t("integrations.voxlive.key", "Key"), line, None, &keys).is_some()
+        {
+            view.request = Some(Request::ReadKey);
         }
     });
 }
@@ -812,8 +839,16 @@ fn account_card(ui: &mut egui::Ui, view: &crate::canva::View) {
 fn timelychurch_state(view: &crate::timelychurch::View) -> (Color32, String) {
     use crate::timelychurch::Status as S;
     match &view.status {
-        S::Reading => (TEXT_FAINT, "…".to_owned()),
-        S::Off | S::NotConnected => (TEXT_FAINT, t("integrations.state.not_connected", "Not connected").to_owned()),
+        // Kept but not read: amber only where it waits for the person (Check Now), faint where
+        // SoftPresenter reads it again by itself.
+        S::Reading => match &view.unread {
+            Some(unread) => (
+                if unread.by_itself { TEXT_FAINT } else { CARE },
+                t("integrations.timelychurch.state.unread", "Not read yet").to_owned(),
+            ),
+            None => (TEXT_FAINT, "…".to_owned()),
+        },
+        S::NotConnected => (TEXT_FAINT, t("integrations.state.not_connected", "Not connected").to_owned()),
         S::Pairing => (TEXT_FAINT, t("integrations.state.connecting", "Connecting…").to_owned()),
         S::Disconnected => {
             (crate::studio::TALLY, t("integrations.timelychurch.state.disconnected", "Disconnected").to_owned())
@@ -822,6 +857,7 @@ fn timelychurch_state(view: &crate::timelychurch::View) -> (Color32, String) {
             (Color32::from_rgb(230, 170, 60), t("integrations.timelychurch.state.trouble", "Can't reach it").to_owned())
         }
         S::Connected => (GOOD, t("integrations.state.connected", "Connected").to_owned()),
+        S::Refused => (CARE, t("integrations.timelychurch.state.refused", "Paused").to_owned()),
     }
 }
 
@@ -846,9 +882,11 @@ fn service_date(date: &str) -> String {
     }
 }
 
-/// Settings › Integrations › TimelyChurch: Connect to TimelyChurch (the church's address and a
-/// pairing code); once connected, the playlists made from its upcoming services, then the
-/// connection (the church, when it was last checked, Check Now and Disconnect).
+/// Settings › Integrations › TimelyChurch: Connect to TimelyChurch (a pairing code: TimelyChurch's
+/// address is built in); once connected, the playlists made from its upcoming services, then the
+/// connection (the church, when it was last checked, Check Now and Disconnect); a connection
+/// kept that the computer's store wouldn't give, the Connection card alone
+/// ([`timelychurch_unread`]).
 fn timelychurch_page(ui: &mut egui::Ui, view: &mut crate::timelychurch::View) {
     use crate::timelychurch::{Request as R, Status as S};
     let what = t("integrations.timelychurch.about.short", "Service plans and set lists from your church planner");
@@ -867,12 +905,17 @@ fn timelychurch_page(ui: &mut egui::Ui, view: &mut crate::timelychurch::View) {
     );
     let mut request = None;
     match &view.status {
-        S::Off => {}
-        S::Reading => {
-            parts::note(ui, t("integrations.timelychurch.reading", "Reading the connection kept on this computer…"));
-        }
+        S::Reading => match &view.unread {
+            Some(unread) => timelychurch_unread(ui, unread, view.checking, &mut request),
+            None => {
+                parts::note(
+                    ui,
+                    t("integrations.timelychurch.reading", "Reading the connection kept on this computer…"),
+                );
+            }
+        },
         S::NotConnected | S::Pairing | S::Disconnected => timelychurch_connect(ui, view, &mut request),
-        S::Connected => timelychurch_connected(ui, view, &mut request),
+        S::Connected | S::Refused => timelychurch_connected(ui, view, &mut request),
     }
     let note = t(
         "integrations.timelychurch.disconnect.note",
@@ -887,8 +930,11 @@ fn timelychurch_page(ui: &mut egui::Ui, view: &mut crate::timelychurch::View) {
     }
 }
 
-/// Connect to TimelyChurch: the church's address (unless TimelyChurch has one address for
-/// every church) and the pairing code an administrator made; Return in the code connects too.
+/// Connect to TimelyChurch: the pairing code an administrator made (TimelyChurch's address is
+/// built in); Return in the code connects too, and so does filling its last cell, typed or
+/// pasted, once for a code. What there is to say is said in one place, over the code; Connect
+/// is greyed until what is typed is as long as a code, and through a wait TimelyChurch asked
+/// for.
 fn timelychurch_connect(
     ui: &mut egui::Ui,
     view: &mut crate::timelychurch::View,
@@ -896,59 +942,264 @@ fn timelychurch_connect(
 ) {
     let title = t("integrations.timelychurch.connect.title", "Connect to TimelyChurch");
     parts::card(ui, title, t("integrations.timelychurch.connect.with", "With a pairing code"), None, |ui| {
-        // Disconnected in TimelyChurch: said as TimelyChurch asked, in the language set now.
-        let said = match &view.status {
-            crate::timelychurch::Status::Disconnected => Some(crate::timelychurch::disconnected_words()),
-            _ => view.trouble.clone(),
-        };
-        if let Some(said) = said {
-            warn(ui, &said);
+        // One place for what there is to say, over everything else. A wait before another code
+        // is said calmly, as there is nothing to do but wait; the rest is to be taken care of:
+        // why the last Connect wasn't started, else how the last one ended (disconnected in
+        // TimelyChurch: said as TimelyChurch asked, in the language set now).
+        if let Some(wait) = &view.pair_wait {
+            parts::coloured_note(ui, wait, TEXT);
+        } else {
+            let said = view.problem.clone().or_else(|| match &view.status {
+                crate::timelychurch::Status::Disconnected => Some(crate::timelychurch::disconnected_words()),
+                _ => view.trouble.clone(),
+            });
+            if let Some(said) = said {
+                warn(ui, &said);
+            }
         }
         parts::note(
             ui,
             t(
                 "integrations.timelychurch.connect.about",
-                "In TimelyChurch, an administrator opens Setlists › Song Sync and makes a pairing code. Type your church's TimelyChurch address and the code here. The connection is kept in this computer's secure store and used only with your church's TimelyChurch.",
+                "In TimelyChurch, an administrator opens Worship › Setlists › Devices and makes a pairing code in the Presentation apps card. Type the code here. The connection is kept in this computer's secure store and used only with TimelyChurch.",
             ),
         );
         let pairing = view.status == crate::timelychurch::Status::Pairing;
-        if view.asks_address {
-            let address = t("integrations.timelychurch.address", "Address");
-            let hint = (false, "yourchurch.timelychurch.com");
-            parts::field_row(ui, "timelychurch address", address, "", &mut view.typed_address, hint, 240.0, None)
-                .0
-                .hint(t("quickhelp.timelychurch.address", "Your church\u{2019}s TimelyChurch address."));
-        }
         let code = t("integrations.timelychurch.code", "Pairing code");
-        let (field, _) =
-            parts::field_row(ui, "timelychurch code", code, "", &mut view.typed_code, (false, ""), 240.0, None);
-        let field = field.hint(t(
-            "quickhelp.timelychurch.code",
-            "The pairing code an administrator made in TimelyChurch, under Setlists \u{203a} Song Sync.",
-        ));
+        // The code as TimelyChurch writes it, two fours with a dash, in cells that fill as it is
+        // typed or pasted. A longer one (TimelyChurch's file allows up to 12) is in a plain
+        // field, with how long a code may be under the field's name. Connect stays greyed until
+        // what is there can be a code, so a slip is put right and never sent (each wrong code
+        // sent counts against the computer's few tries an hour).
+        let rule = if crate::timelychurch::code_cells(&view.typed_code).is_some() {
+            t("integrations.timelychurch.code.once", "It works once, within 15 minutes of being made").to_owned()
+        } else {
+            let (least, most) = (crate::timelychurch::CODE_LENGTH.start(), crate::timelychurch::CODE_LENGTH.end());
+            tf(
+                "integrations.timelychurch.code.note",
+                "{least} to {most} characters. It works once, within 15 minutes of being made",
+                &[("least", &least.to_string()), ("most", &most.to_string())],
+            )
+        };
+        let filled_before = crate::timelychurch::code_filled(&view.typed_code);
+        let field = code_row(ui, code, &rule, &mut view.typed_code);
         let mut connect = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-        let filled =
-            !view.typed_code.trim().is_empty() && (!view.asks_address || !view.typed_address.trim().is_empty());
+        let code = crate::timelychurch::code_to_send(&view.typed_code);
+        let ready = code.is_some() && !pairing && view.pair_wait.is_none();
+        // The last cell filled, typed or pasted, connects as Connect does, but only once for a
+        // code (each wrong code sent counts against the computer's few tries an hour): one sent
+        // before, refused, waits for Connect, and so does a code filled in while Connect is
+        // greyed. A longer code, in the plain field, waits for Connect too: any length from 8 to
+        // 12 can be a code, so it is never known to be whole.
+        let filled = crate::timelychurch::code_filled(&view.typed_code);
+        let sent_before = |code: &str| view.sent.contains(&crate::timelychurch::code_fingerprint(code));
+        connect |=
+            filled.is_some() && filled != filled_before && code.as_deref().is_some_and(|code| !sent_before(code));
         let lead = if pairing { t("integrations.state.connecting", "Connecting…") } else { "" };
         let key = parts::Key::main(t("integrations.timelychurch.connect", "Connect"))
-            .enabled(filled && !pairing)
+            .enabled(ready)
             .hint(t("quickhelp.timelychurch.connect", "Connect to your church\u{2019}s TimelyChurch with this code."));
         connect |= parts::keys_line(ui, "timelychurch connect", lead, &[key]).is_some();
-        if connect && filled && !pairing {
-            *request = Some(crate::timelychurch::Request::Connect {
-                address: view.typed_address.trim().to_owned(),
-                code: std::mem::take(&mut view.typed_code),
-            });
+        if let Some(code) = code.filter(|_| connect && ready) {
+            view.typed_code.clear();
+            view.sent.push(crate::timelychurch::code_fingerprint(&code));
+            *request = Some(crate::timelychurch::Request::Connect { code });
         }
-        if let Some(problem) = &view.problem {
-            warn(ui, problem);
+    });
+}
+
+/// How large the pairing code's field is, as cells or plain.
+const CODE_FIELD: egui::Vec2 = vec2(240.0, 32.0);
+
+/// What the pairing code's field goes by, as cells and plain: it keeps the keyboard when a
+/// longer code pasted turns the cells into a plain field.
+pub(crate) fn code_field_id() -> egui::Id {
+    egui::Id::unique("timelychurch pairing code")
+}
+
+/// Where the pairing code's eight cells go in `rect`, left to right in two fours, and the dash
+/// between the fours.
+fn code_cell_places(rect: Rect) -> ([Rect; 8], Rect) {
+    let (apart, between) = (4.0, 16.0);
+    let wide = (rect.width() - between - 6.0 * apart) / 8.0;
+    let cells = std::array::from_fn(|at| {
+        let left = rect.min.x + at as f32 * (wide + apart) + if at < 4 { 0.0 } else { between - apart };
+        Rect::from_min_size(pos2(left, rect.min.y), vec2(wide, rect.height()))
+    });
+    let dash = Rect::from_center_size(rect.center(), vec2(6.0, 1.5));
+    (cells, dash)
+}
+
+/// The row of the pairing code: its name and `note`, and the code's field at the row's end, or
+/// on a line of its own under the words where the row is too narrow for both.
+fn code_row(ui: &mut egui::Ui, label: &str, note: &str, text: &mut String) -> egui::Response {
+    let width = ui.available_width();
+    let mut drawn = None;
+    if CODE_FIELD.x + 16.0 + parts::LABEL_ROOM <= width {
+        parts::row(ui, label, note, CODE_FIELD, |ui, place| drawn = Some(code_field(ui, place, label, note, text)));
+    } else {
+        parts::row(ui, label, note, vec2(0.0, 0.0), |_, _| {});
+        let (line, _) = ui.allocate_exact_size(vec2(width, CODE_FIELD.y), Sense::hover());
+        let place = Rect::from_min_size(pos2((line.max.x - CODE_FIELD.x).max(line.min.x), line.min.y), CODE_FIELD);
+        drawn = Some(code_field(ui, place, label, note, text));
+        ui.add_space(12.0);
+    }
+    drawn.expect("the field is drawn")
+}
+
+/// The pairing code's field in `rect`, named `label` for a screen reader. One text field takes
+/// the keys (typing, pasting, Backspace, the system's own ways of writing), drawn as the code
+/// is written: eight cells in two fours with a dash between, filled from the left in capitals,
+/// the cell the next letter goes in ringed while the field has the keyboard. Only letters and
+/// figures go in; the dash is never typed; what is pasted takes the place of what was there,
+/// with or without its dash, spaces or small letters. A longer code pasted, or one with other
+/// marks, can't go in cells: the field is then the plain one of the other cards, holding it as
+/// it is, and is cells again once it holds a code's eight or fewer.
+fn code_field(ui: &mut egui::Ui, rect: Rect, label: &str, note: &str, text: &mut String) -> egui::Response {
+    use crate::timelychurch::{code_cells, code_pasted, code_typed};
+    let id = code_field_id();
+    if let Some(cells) = code_cells(text).filter(|cells| cells != text) {
+        *text = cells;
+    }
+    let in_cells = code_cells(text).is_some();
+    let pasted = ui.memory(|memory| memory.has_focus(id)).then(|| {
+        ui.input(|input| {
+            input.events.iter().find_map(|event| match event {
+                egui::Event::Paste(pasted) => Some(pasted.clone()),
+                _ => None,
+            })
+        })
+    });
+    let pasted = pasted.flatten().filter(|_| in_cells);
+    // The whole field takes the click, not only the line of text in its middle.
+    let whole = ui.interact(rect, id.with("whole"), Sense::click()).hint(note);
+    if whole.clicked() {
+        ui.memory_mut(|memory| memory.request_focus(id));
+    }
+    let font = if in_cells { crate::studio::fixed(15.0) } else { FontId::proportional(13.0) };
+    if !in_cells {
+        ui.painter().rect_filled(rect, crate::studio::RADIUS, PANEL);
+    }
+    let inside =
+        Rect::from_center_size(rect.center(), vec2(rect.width() - 20.0, ui.fonts_mut(|f| f.row_height(&font))));
+    let before = text.clone();
+    let mut place = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    if in_cells {
+        // The cells show the letters and where the next one goes: the field's own are hidden.
+        let visuals = place.visuals_mut();
+        visuals.text_cursor.stroke = Stroke::NONE;
+        visuals.selection.bg_fill = Color32::TRANSPARENT;
+    }
+    let edit = egui::TextEdit::singleline(text)
+        .id(id)
+        .frame(egui::Frame::NONE)
+        .font(font)
+        .text_color(if in_cells { Color32::TRANSPARENT } else { TEXT })
+        .margin(egui::Margin::ZERO)
+        .desired_width(inside.width());
+    let field = place.put(inside, edit).hint(note);
+    if in_cells {
+        let left = std::mem::take(text);
+        *text = match &pasted {
+            Some(pasted) => code_pasted(pasted),
+            None => code_typed(&left),
+        };
+        // Always at the end: letters fill the cells from the left, and Backspace steps back.
+        if let Some(mut edit) = egui::TextEdit::load_state(ui.ctx(), id) {
+            let end = egui::text::CCursor::new(text.chars().count());
+            edit.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+            edit.store(ui.ctx(), id);
+        }
+        if *text != before {
+            ui.ctx().request_repaint();
+        }
+    }
+    let focused = field.has_focus();
+    let shown = code_cells(text).filter(|_| in_cells);
+    if let Some(marks) = &shown {
+        let (cells, dash) = code_cell_places(rect);
+        let painter = ui.painter();
+        let next = marks.len().min(cells.len() - 1);
+        for (at, cell) in cells.iter().enumerate() {
+            painter.rect_filled(*cell, crate::studio::RADIUS, PANEL);
+            if let Some(mark) = marks.get(at..at + 1) {
+                painter.text(cell.center(), Align2::CENTER_CENTER, mark, crate::studio::fixed(15.0), TEXT);
+            }
+            if focused && at == next {
+                let ring = Stroke::new(1.5, TEXT_FAINT);
+                painter.rect_stroke(*cell, crate::studio::RADIUS, ring, egui::StrokeKind::Inside);
+            }
+        }
+        painter.rect_filled(dash, 0.0, TEXT_FAINT);
+    } else if focused {
+        let ring = Stroke::new(1.5, TEXT_FAINT);
+        ui.painter().rect_stroke(rect, crate::studio::RADIUS, ring, egui::StrokeKind::Inside);
+    }
+    // A screen reader hears the field's name and the code as it is written, with its dash.
+    let said = match &shown {
+        Some(marks) if marks.len() > 4 => format!("{}-{}", &marks[..4], &marks[4..]),
+        Some(marks) => marks.clone(),
+        None => text.clone(),
+    };
+    field.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::Role::TextInput, true, label);
+        info.current_text_value = Some(said.clone());
+        info
+    });
+    field
+}
+
+/// The connection is kept, but the computer's store for secrets wouldn't give it: why, then that
+/// it is kept, what reads it again, Check Now and Disconnect. Where only the person can have it
+/// read again (the system's question was turned down), why is in amber and Check Now is the lit
+/// key; where SoftPresenter reads it again by itself, it is said calmly.
+fn timelychurch_unread(
+    ui: &mut egui::Ui,
+    unread: &crate::timelychurch::Unread,
+    reading: bool,
+    request: &mut Option<crate::timelychurch::Request>,
+) {
+    let about = t("integrations.timelychurch.state.unread", "Not read yet");
+    parts::card(ui, t("integrations.connection.title", "Connection"), about, None, |ui| {
+        parts::coloured_note(ui, &unread.why, if unread.by_itself { TEXT_DIM } else { CARE });
+        let said = if reading {
+            t("integrations.timelychurch.reading.again", "Reading it again…")
+        } else {
+            t("integrations.timelychurch.unread.kept", "The connection is kept")
+        };
+        let hints = if unread.denied {
+            t(
+                "integrations.timelychurch.unread.denied",
+                "Check Now has macOS ask again: choose Always Allow there, and the services come in as before. Disconnect forgets the connection on this computer",
+            )
+        } else if unread.by_itself {
+            t(
+                "integrations.timelychurch.unread.by_itself",
+                "SoftPresenter reads it again by itself in a while, when nothing is on screen. Check Now reads it again at once. Disconnect forgets the connection on this computer",
+            )
+        } else {
+            t(
+                "integrations.timelychurch.unread.asked",
+                "Check Now reads it again, and so does the next start. Disconnect forgets the connection on this computer",
+            )
+        };
+        let check = t("integrations.timelychurch.check_now", "Check Now");
+        let check = if unread.by_itself { parts::Key::plain(check) } else { parts::Key::main(check) };
+        let keys = [check.enabled(!reading), parts::Key::plain(t("integrations.disconnect", "Disconnect"))];
+        match parts::keys_row(ui, "timelychurch unread", said, hints, None, &keys) {
+            Some(0) => *request = Some(crate::timelychurch::Request::CheckNow),
+            Some(_) => ask_to_disconnect(ui, "timelychurch"),
+            None => {}
         }
     });
 }
 
 /// Connected: the playlists made from TimelyChurch's upcoming services, each with how it stands
-/// against its service; then the church and when it was last checked, its address, Check Now and
-/// Disconnect, and the songs shown that are still to be told.
+/// against its service; then the church and when it was last checked (and, asking a testing
+/// address, that address), Check Now and Disconnect, and the songs shown that are still to be
+/// told. A playlist waiting for its song to leave the screen says so in its row. Refused for now
+/// (a 403, or a 401 that isn't a revoked token), the same, with why (TimelyChurch's words, plain
+/// text, already cleaned, or ours) and, under the church, that the connection is kept.
 fn timelychurch_connected(
     ui: &mut egui::Ui,
     view: &crate::timelychurch::View,
@@ -977,7 +1228,11 @@ fn timelychurch_connected(
             let date = row.date.as_deref().map(service_date).unwrap_or_default();
             let songs = tn("integrations.timelychurch.songs", row.songs as u64, "{n} song", "{n} songs", &[]);
             let line = if date.is_empty() { songs } else { format!("{date} · {songs}") };
+            // A playlist TimelyChurch changed while its song is on screen says only that it
+            // waits, calmly: it is brought up to date by itself.
+            let held = view.held.contains(&row.name);
             let (colour, state) = match row.state {
+                _ if held => (TEXT_DIM, t("integrations.timelychurch.row.held", "Waiting for its song")),
                 RowState::InStep => (GOOD, t("integrations.timelychurch.row.in_step", "Up to date")),
                 RowState::ChangedHere => (TEXT_FAINT, t("integrations.timelychurch.row.changed", "Changed here")),
                 RowState::NewerWaiting => {
@@ -994,8 +1249,21 @@ fn timelychurch_connected(
                 ui.painter().galley(pos2(place.max.x - state.size().x, place.min.y), state.clone(), colour);
             });
         }
+        // What a waiting row waits for, once, under the rows.
+        if !view.held.is_empty() {
+            parts::note(
+                ui,
+                t(
+                    "integrations.timelychurch.held.note",
+                    "TimelyChurch changed a playlist whose song is on screen. It is brought up to date as soon as that song is off screen.",
+                ),
+            );
+        }
     });
-    let about = if view.trouble.is_some() {
+    let refused = view.status == crate::timelychurch::Status::Refused;
+    let about = if refused {
+        t("integrations.timelychurch.state.refused", "Paused")
+    } else if view.trouble.is_some() {
         t("integrations.timelychurch.state.trouble", "Can't reach it")
     } else {
         t("integrations.state.connected", "Connected")
@@ -1014,15 +1282,32 @@ fn timelychurch_connected(
                 None => t("integrations.timelychurch.not_checked", "not checked yet").to_owned(),
             }
         };
-        let said = tf(
-            "integrations.timelychurch.connected_to",
-            "Connected to {church} · {when}",
-            &[("church", &view.church), ("when", &when)],
-        );
-        let hints = t(
-            "integrations.timelychurch.connection.line",
-            "Check Now asks TimelyChurch for changes now (it is asked every few minutes anyway). Disconnect forgets the connection on this computer; the songs and playlists it made stay",
-        );
+        // Paused, the row names the church without "Connected to", and says under it that the
+        // connection is kept and what asks again, in place of the usual line about the keys.
+        let said = if refused {
+            tf(
+                "integrations.timelychurch.church_when",
+                "{church} · {when}",
+                &[("church", &view.church), ("when", &when)],
+            )
+        } else {
+            tf(
+                "integrations.timelychurch.connected_to",
+                "Connected to {church} · {when}",
+                &[("church", &view.church), ("when", &when)],
+            )
+        };
+        let hints = if refused {
+            t(
+                "integrations.timelychurch.refused.kept",
+                "The connection is kept. SoftPresenter asks TimelyChurch again by itself, about every 15 minutes, and carries on as soon as it answers. Check Now asks at once.",
+            )
+        } else {
+            t(
+                "integrations.timelychurch.connection.line",
+                "Check Now asks TimelyChurch for changes now (it is asked every few minutes anyway). Disconnect forgets the connection on this computer; the songs and playlists it made stay",
+            )
+        };
         let keys = [
             parts::Key::plain(t("integrations.timelychurch.check_now", "Check Now")).enabled(!view.checking),
             parts::Key::plain(t("integrations.disconnect", "Disconnect")),
@@ -1743,13 +2028,13 @@ mod tests {
         }
         let ctx = egui::Context::default();
         let (mut voxlive, mut canva) = (View::default(), crate::canva::View::default());
-        let mut not_offered = crate::timelychurch::View::default();
+        let mut not_connected = crate::timelychurch::View::default();
         let mut drawn = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let timelychurch = timelychurch.as_deref_mut().unwrap_or(&mut not_offered);
+            let timelychurch = timelychurch.as_deref_mut().unwrap_or(&mut not_connected);
             let mut download =
                 crate::ndi_download::NdiDownload::in_folder(std::env::temp_dir().join("softpresenter-no-ndi"));
             let ndi = Ndi { download: &mut download, found: false, open: &mut false };
-            let mut ask = crate::integration_request::IntegrationRequest::default();
+            let mut ask = crate::report_request::ReportRequest::default();
             pane(ui, &mut voxlive, &mut canva, songbooks.as_deref_mut(), timelychurch, ndi, &mut ask);
         });
         drawn.textures_delta.clear();
@@ -1764,7 +2049,7 @@ mod tests {
             let without = words_drawn(None);
             assert!(without.iter().any(|w| w == "VoxLive") && without.iter().any(|w| w == "Canva Sync"), "{without:?}");
             assert!(!without.iter().any(|w| w.contains("Worship Leader App")), "{without:?}");
-            assert_eq!(without.iter().filter(|w| *w == "COMING SOON").count(), 1, "TimelyChurch only: {without:?}");
+            assert!(!without.iter().any(|w| w == "COMING SOON"), "every service works: {without:?}");
             let mut songbooks = crate::songbooks::View::default();
             let with = words_drawn(Some(&mut songbooks));
             assert!(with.iter().any(|w| w == "Worship Leader App"), "{with:?}");
@@ -1773,18 +2058,21 @@ mod tests {
     }
 
     #[test]
-    fn timelychurch_is_coming_soon_unless_offered_and_its_page_follows_the_connection() {
+    fn timelychurch_is_always_listed_and_its_page_follows_the_connection() {
         use crate::timelychurch::{RowState, ServiceRow, Status, View as Card};
         crate::i18n::with_language(crate::i18n::Language::English, || {
-            let soon = words_drawn(None);
-            assert!(soon.iter().any(|w| w == "TimelyChurch") && soon.iter().any(|w| w == "Soon"), "{soon:?}");
-            let mut card = Card { offered: true, status: Status::NotConnected, asks_address: true, ..Card::default() };
-            let listed = words_drawn_with(None, Some(&mut card));
+            // As it stands with nothing set: listed, with Connect.
+            let listed = words_drawn(None);
             assert!(listed.iter().any(|w| w == "TimelyChurch") && listed.iter().any(|w| w == "Connect"), "{listed:?}");
-            card.open = true;
+            assert!(!listed.iter().any(|w| w == "Soon"), "{listed:?}");
+            let mut card = Card { open: true, ..Card::default() };
+            assert_eq!(card.status, Status::NotConnected);
             let page = words_drawn_with(None, Some(&mut card));
-            for words in ["Connect to TimelyChurch", "Address", "Pairing code", "Connect"] {
+            for words in ["Connect to TimelyChurch", "Pairing code", "Connect"] {
                 assert!(page.iter().any(|w| w == words), "{words}: {page:?}");
+            }
+            for words in ["Address", "yourchurch.timelychurch.com"] {
+                assert!(!page.iter().any(|w| w == words), "only the code is asked for: {page:?}");
             }
             card.status = Status::Connected;
             card.church = "Demo Church".to_owned();
@@ -1822,10 +2110,19 @@ mod tests {
     ) -> Vec<(String, Rect)> {
         fn walk(shape: &egui::Shape, into: &mut Vec<(String, Rect)>) {
             match shape {
+                // Words in no ink at all aren't drawn (the pairing code's own field, under its
+                // cells).
+                egui::Shape::Text(text) if no_ink(text) => {}
                 egui::Shape::Text(text) => into.push((text.galley.text().to_owned(), text.visual_bounding_rect())),
                 egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, into)),
                 _ => {}
             }
+        }
+        fn no_ink(text: &egui::epaint::TextShape) -> bool {
+            let clear = |ink: Color32| ink == Color32::TRANSPARENT;
+            let inks = text.galley.job.sections.iter().map(|section| section.format.color);
+            let mut inks = inks.map(|ink| if ink == Color32::PLACEHOLDER { text.fallback_color } else { ink });
+            text.override_text_color.map_or_else(|| inks.all(clear), clear)
         }
         let mut words = Vec::new();
         for round in 0..2 {
@@ -1840,7 +2137,7 @@ mod tests {
                     let mut download =
                         crate::ndi_download::NdiDownload::in_folder(std::env::temp_dir().join("softpresenter-no-ndi"));
                     let ndi = Ndi { download: &mut download, found: false, open: &mut false };
-                    let mut ask = crate::integration_request::IntegrationRequest::default();
+                    let mut ask = crate::report_request::ReportRequest::default();
                     pane(ui, voxlive, canva, None, timelychurch, ndi, &mut ask);
                 });
             });
@@ -1971,11 +2268,9 @@ mod tests {
         use crate::timelychurch::{RowState, ServiceRow};
         let mut services = Services::default();
         let card = &mut services.timelychurch;
-        card.offered = true;
         card.open = true;
         card.status = crate::timelychurch::Status::Connected;
         card.church = "Demo Church".to_owned();
-        card.address = "https://demo.timelychurch.test".to_owned();
         card.uses_waiting = 1;
         let row = |name: &str, date: &str, songs, state| ServiceRow {
             name: name.to_owned(),
@@ -1995,10 +2290,8 @@ mod tests {
     fn timelychurch_signed_out() -> Services {
         let mut services = Services::default();
         let card = &mut services.timelychurch;
-        card.offered = true;
         card.open = true;
         card.status = crate::timelychurch::Status::NotConnected;
-        card.asks_address = true;
         services
     }
 
@@ -2076,6 +2369,42 @@ mod tests {
             type_into(&ctx, &mut services, "vxk_live_…", "vxk_other_key");
             press_return(&ctx, &mut services);
             assert_eq!(services.voxlive.request.take(), Some(Request::Connect("vxk_other_key".to_owned())));
+        });
+    }
+
+    /// A tester said no when macOS asked whether SoftPresenter may have the key it kept, and
+    /// VoxLive's card said only "Not connected". It says the key wasn't read, with Try Again
+    /// (and Connect, to paste another); opening VoxLive's page from the list reads it again too.
+    #[test]
+    fn a_key_that_couldnt_be_read_says_so_and_is_read_again_only_when_asked() {
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let ctx = crate::studio::tests::styled();
+            let mut services = Services::default();
+            services.voxlive.status = Status::Unread;
+            // The list: its card says so, and opening it asks for the key to be read again.
+            let words = drawn(&ctx, &mut services, 740.0, vec![]);
+            assert!(has(&words, "KEY NOT READ"), "{words:?}");
+            assert_eq!(services.voxlive.request, None, "nothing is read again by itself");
+            click(&ctx, &mut services, "VoxLive");
+            assert!(services.voxlive.open);
+            assert_eq!(services.voxlive.request.take(), Some(Request::ReadKey));
+            // Its page: why, Try Again, and Connect to paste another key.
+            let words = drawn(&ctx, &mut services, 740.0, vec![]);
+            assert!(has(
+                &words,
+                "The key kept on this computer couldn't be read, so VoxLive isn't connected. Try again, and if the \
+                 computer asks whether SoftPresenter may use it, allow it."
+            ));
+            assert!(has(&words, "Try Again") && has(&words, "WITH A KEY MADE IN VOXLIVE"));
+            assert!(!has(&words, "Find Screens Again"));
+            assert_eq!(services.voxlive.request, None, "drawn again, nothing is asked");
+            click(&ctx, &mut services, "Try Again");
+            assert_eq!(services.voxlive.request.take(), Some(Request::ReadKey));
+            // A page opened with no key kept asks nothing.
+            let mut services = Services::default();
+            click(&ctx, &mut services, "VoxLive");
+            assert!(services.voxlive.open);
+            assert_eq!(services.voxlive.request, None);
         });
     }
 
@@ -2224,7 +2553,6 @@ mod tests {
                 "Connection",
                 "CONNECTED",
                 "Connected to Demo Church · not checked yet",
-                "https://demo.timelychurch.test",
                 "Check Now",
                 "Disconnect",
                 "1 song shown is waiting to be told to TimelyChurch.",
@@ -2232,6 +2560,11 @@ mod tests {
                 assert!(has(&words, wanted), "{wanted}");
             }
             assert!(words.iter().any(|(said, _)| said.ends_with(" · 5 songs")), "the date and the songs");
+            assert!(!words.iter().any(|(said, _)| said.contains("://")), "TimelyChurch's own address isn't shown");
+            services.timelychurch.address = "http://127.0.0.1:4320/api/v1/worship".to_owned();
+            let testing = drawn(&ctx, &mut services, 740.0, vec![]);
+            assert!(has(&testing, "http://127.0.0.1:4320/api/v1/worship"), "a testing address is");
+            services.timelychurch.address.clear();
             assert!(has(
                 &words,
                 "Check Now asks TimelyChurch for changes now (it is asked every few minutes anyway). Disconnect forgets the connection on this computer; the songs and playlists it made stay"
@@ -2249,24 +2582,93 @@ mod tests {
         });
     }
 
+    /// TimelyChurch connected, and refused for now (403) in its own words, as long as they may be.
+    fn timelychurch_refused() -> Services {
+        let mut services = timelychurch_connected();
+        services.timelychurch.status = crate::timelychurch::Status::Refused;
+        let words = format!("TimelyChurch says: {}\u{2026}", "Your church's subscription is inactive. ".repeat(5));
+        services.timelychurch.trouble = Some(words.chars().take(219).collect());
+        services
+    }
+
     #[test]
-    fn timelychurch_connects_with_the_address_and_the_pairing_code() {
+    fn timelychurch_refused_for_now_says_so_keeps_its_services_and_tries_again() {
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let ctx = crate::studio::tests::styled();
+            let mut services = timelychurch_refused();
+            services.timelychurch.trouble = Some("TimelyChurch says: Subscription inactive.".to_owned());
+            let words = drawn(&ctx, &mut services, 740.0, vec![]);
+            for wanted in [
+                "Upcoming services",
+                "Sunday Morning",
+                "PAUSED",
+                "TimelyChurch says: Subscription inactive.",
+                "Demo Church · not checked yet",
+                "The connection is kept. SoftPresenter asks TimelyChurch again by itself, about every 15 minutes, and carries on as soon as it answers. Check Now asks at once.",
+                "Check Now",
+                "Disconnect",
+            ] {
+                assert!(has(&words, wanted), "{wanted}: {:?}", words.iter().map(|(w, _)| w).collect::<Vec<_>>());
+            }
+            assert!(!has(&words, "Pairing code"), "the token is kept: no pairing again");
+            // Paused isn't "Connected to", and the line about the keys gives way to what asks again.
+            assert!(!words.iter().any(|(said, _)| said.starts_with("Connected to")), "paused, not connected");
+            assert!(!words.iter().any(|(said, _)| said.contains("every few minutes")), "one sentence on asking");
+            // Why first, then the church and the keys.
+            assert!(
+                at(&words, "TimelyChurch says: Subscription inactive.").max.y
+                    < at(&words, "Demo Church · not checked yet").min.y
+            );
+            click(&ctx, &mut services, "Check Now");
+            assert_eq!(services.timelychurch.request.take(), Some(crate::timelychurch::Request::CheckNow));
+        });
+    }
+
+    #[test]
+    fn timelychurch_connects_with_only_the_pairing_code() {
         use crate::timelychurch::Request as R;
         crate::i18n::with_language(crate::i18n::Language::English, || {
             let ctx = crate::studio::tests::styled();
             let mut services = timelychurch_signed_out();
             let words = drawn(&ctx, &mut services, 740.0, vec![]);
             assert!(has(&words, "Connect to TimelyChurch") && has(&words, "WITH A PAIRING CODE"));
-            assert!(has(&words, "yourchurch.timelychurch.com"), "the address's hint");
+            assert!(!has(&words, "Address") && !has(&words, "yourchurch.timelychurch.com"), "no address asked for");
             click(&ctx, &mut services, "Connect");
-            assert_eq!(services.timelychurch.request.take(), None, "greyed until both are typed");
-            type_into(&ctx, &mut services, "Address", "http://127.0.0.1:4320");
-            type_into(&ctx, &mut services, "Pairing code", "DEMO-2026");
+            assert_eq!(services.timelychurch.request.take(), None, "greyed until the code is typed");
+            // What a code is good for, said before anything is typed; how long one may be is
+            // said only beside the plain field.
+            assert!(has(&words, "It works once, within 15 minutes of being made"));
+            assert!(!words.iter().any(|(said, _)| said.contains("8 to 12 characters")));
+            // Too short to be a code: never asked for, by the key or by Return, and it stays in
+            // its cells to be put right. Its letters and figures are kept, in capitals; the dash
+            // is never typed.
+            type_into(&ctx, &mut services, "Pairing code", "demo-20");
+            assert_eq!(services.timelychurch.typed_code, "DEMO20");
             press_return(&ctx, &mut services);
-            let connect = R::Connect { address: "http://127.0.0.1:4320".to_owned(), code: "DEMO-2026".to_owned() };
-            assert_eq!(services.timelychurch.request.take(), Some(connect.clone()));
-            assert!(services.timelychurch.typed_code.is_empty(), "the code isn't kept once asked");
+            assert_eq!(services.timelychurch.request.take(), None, "six letters and figures aren't sent");
+            assert_eq!(services.timelychurch.typed_code, "DEMO20", "kept, to be put right");
+            click(&ctx, &mut services, "Connect");
+            assert_eq!(services.timelychurch.request.take(), None, "greyed until the code is whole");
+            assert_eq!(services.timelychurch.typed_code, "DEMO20");
+            // Too long, the same: it is in the plain field, which says how long a code may be.
+            services.timelychurch.typed_code = "DEMO-2026-XYZ".to_owned();
+            let words = drawn(&ctx, &mut services, 740.0, vec![]);
+            assert!(has(&words, "8 to 12 characters. It works once, within 15 minutes of being made"));
+            assert!(has(&words, "DEMO-2026-XYZ"), "as it is, in a plain field");
+            click(&ctx, &mut services, "Connect");
+            assert_eq!(services.timelychurch.request.take(), None, "thirteen characters aren't sent");
+            services.timelychurch.typed_code.clear();
+            // Whole, it connects by itself (`filling_the_pairing_codes_last_cell_connects_once_for_a_code`).
             type_into(&ctx, &mut services, "Pairing code", "DEMO-2026");
+            let connect = R::Connect { code: "DEMO-2026".to_owned() };
+            assert_eq!(services.timelychurch.request.take(), Some(connect.clone()), "sent with its dash");
+            assert!(services.timelychurch.typed_code.is_empty(), "the code isn't kept once asked");
+            // Typed again, it waits for Return or Connect.
+            type_into(&ctx, &mut services, "Pairing code", "demo2026");
+            assert_eq!(services.timelychurch.typed_code, "DEMO2026");
+            press_return(&ctx, &mut services);
+            assert_eq!(services.timelychurch.request.take(), Some(connect.clone()), "Return sends it");
+            type_into(&ctx, &mut services, "Pairing code", "demo2026");
             click(&ctx, &mut services, "Connect");
             assert_eq!(services.timelychurch.request.take(), Some(connect));
             // Connecting: said beside the key, which is greyed.
@@ -2279,6 +2681,355 @@ mod tests {
         });
     }
 
+    /// One key pressed, as the window is told it.
+    fn key_event(key: egui::Key) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }
+    }
+
+    /// The letters and figures drawn alone in the pairing code's cells, left to right, with
+    /// where each is.
+    fn cells_drawn(words: &[(String, Rect)]) -> Vec<(String, Rect)> {
+        let label = at(words, "Pairing code");
+        let mut cells: Vec<(String, Rect)> = words
+            .iter()
+            .filter(|(said, place)| said.chars().count() == 1 && (place.center().y - label.center().y).abs() < 30.0)
+            .filter(|(_, place)| place.min.x > label.max.x)
+            .cloned()
+            .collect();
+        cells.sort_by(|a, b| a.1.center().x.total_cmp(&b.1.center().x));
+        cells
+    }
+
+    #[test]
+    fn the_pairing_code_is_typed_and_pasted_into_cells_as_it_is_written() {
+        use crate::timelychurch::Request as R;
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let ctx = crate::studio::tests::styled();
+            let mut services = timelychurch_signed_out();
+            let code = |services: &Services| services.timelychurch.typed_code.clone();
+            // Typing fills the cells from the left, in capitals; what isn't a letter or a figure
+            // is left out.
+            type_into(&ctx, &mut services, "Pairing code", "7");
+            for typed in ["l", "q", "-", " ", "3", "!", "k"] {
+                drawn(&ctx, &mut services, 740.0, vec![egui::Event::Text(typed.to_owned())]);
+            }
+            assert_eq!(code(&services), "7LQ3K");
+            assert!(ctx.memory(|memory| memory.has_focus(code_field_id())), "the field keeps the keyboard");
+            let words = drawn(&ctx, &mut services, 740.0, vec![]);
+            let letters: String = cells_drawn(&words).iter().map(|(said, _)| said.as_str()).collect();
+            assert_eq!(letters, "7LQ3K", "each in a cell of its own, left to right");
+            // Each letter is in the middle of its cell, and the cells are where the layout says.
+            let field = ctx.read_response(code_field_id().with("whole")).expect("the field").rect;
+            assert!((field.size() - CODE_FIELD).length() < 0.01, "{field:?}");
+            let (cells, _) = code_cell_places(field);
+            for ((said, place), cell) in cells_drawn(&words).iter().zip(cells) {
+                assert!(cell.contains_rect(*place), "{said} in its cell: {place:?} in {cell:?}");
+                assert!((place.center().x - cell.center().x).abs() < 1.0, "{said} in the middle of its cell");
+            }
+            // Left doesn't move where the next letter goes: Backspace steps back from the end,
+            // and typing goes on from there.
+            drawn(&ctx, &mut services, 740.0, vec![key_event(egui::Key::ArrowLeft)]);
+            drawn(&ctx, &mut services, 740.0, vec![key_event(egui::Key::ArrowLeft)]);
+            drawn(&ctx, &mut services, 740.0, vec![key_event(egui::Key::Backspace)]);
+            assert_eq!(code(&services), "7LQ3");
+            drawn(&ctx, &mut services, 740.0, vec![egui::Event::Text("kfn".to_owned())]);
+            assert_eq!(code(&services), "7LQ3KFN");
+            click(&ctx, &mut services, "Connect");
+            assert_eq!(services.timelychurch.request.take(), None, "greyed until every cell is filled");
+            // The eighth fills the last cell, which connects; a ninth is left out.
+            type_into(&ctx, &mut services, "Pairing code", "49");
+            let sent = R::Connect { code: "7LQ3-KFN4".to_owned() };
+            assert_eq!(services.timelychurch.request.take(), Some(sent), "the eight, in capitals, with the dash");
+            // Pasting takes the place of what is there, however the code was written (this code,
+            // sent already, then waits for Return).
+            for pasted in ["7lq3-kfn4", "7LQ3KFN4", " 7LQ3 KFN4 ", "7LQ3\u{2013}KFN4\n"] {
+                services.timelychurch.typed_code = "ABC".to_owned();
+                type_into(&ctx, &mut services, "Pairing code", "");
+                drawn(&ctx, &mut services, 740.0, vec![egui::Event::Paste(pasted.to_owned())]);
+                assert_eq!(code(&services), "7LQ3KFN4", "{pasted:?}");
+                let words = drawn(&ctx, &mut services, 740.0, vec![]);
+                let letters: String = cells_drawn(&words).iter().map(|(said, _)| said.as_str()).collect();
+                assert_eq!(letters, "7LQ3KFN4", "every cell is filled by {pasted:?}");
+            }
+            press_return(&ctx, &mut services);
+            let sent = R::Connect { code: "7LQ3-KFN4".to_owned() };
+            assert_eq!(services.timelychurch.request.take(), Some(sent), "sent in capitals, with its dash");
+            // A longer code pasted (TimelyChurch's file allows up to 12) isn't squeezed into the
+            // cells: it is in a plain field as it is, which keeps the keyboard, and can be sent.
+            type_into(&ctx, &mut services, "Pairing code", "");
+            drawn(&ctx, &mut services, 740.0, vec![egui::Event::Paste(" abcde12345 ".to_owned())]);
+            assert_eq!(code(&services), "abcde12345");
+            let words = drawn(&ctx, &mut services, 740.0, vec![]);
+            assert!(has(&words, "abcde12345") && cells_drawn(&words).is_empty(), "a plain field, no cells");
+            assert!(ctx.memory(|memory| memory.has_focus(code_field_id())), "it keeps the keyboard");
+            drawn(&ctx, &mut services, 740.0, vec![egui::Event::Text("6".to_owned())]);
+            assert_eq!(code(&services), "abcde123456", "typing goes on at its end");
+            press_return(&ctx, &mut services);
+            let sent = R::Connect { code: "abcde123456".to_owned() };
+            assert_eq!(services.timelychurch.request.take(), Some(sent), "sent as it is");
+            // Thirteen can't be a code: shown, and Connect is greyed.
+            type_into(&ctx, &mut services, "Pairing code", "");
+            drawn(&ctx, &mut services, 740.0, vec![egui::Event::Paste("ABCDE12345678".to_owned())]);
+            assert_eq!(code(&services), "ABCDE12345678");
+            click(&ctx, &mut services, "Connect");
+            assert_eq!(services.timelychurch.request.take(), None);
+            // Emptied, the field is cells again.
+            services.timelychurch.typed_code.clear();
+            type_into(&ctx, &mut services, "Pairing code", "a1");
+            let words = drawn(&ctx, &mut services, 740.0, vec![]);
+            assert_eq!(cells_drawn(&words).len(), 2);
+        });
+    }
+
+    #[test]
+    fn filling_the_pairing_codes_last_cell_connects_once_for_a_code() {
+        use crate::timelychurch::Request as R;
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let ctx = crate::studio::tests::styled();
+            let mut services = timelychurch_signed_out();
+            let connect = |code: &str| Some(R::Connect { code: code.to_owned() });
+            let text = |typed: &str| vec![egui::Event::Text(typed.to_owned())];
+            // Typed a letter at a time, nothing is sent until the last cell is filled, which
+            // connects as Connect does; the code isn't kept.
+            type_into(&ctx, &mut services, "Pairing code", "7");
+            for typed in ["l", "q", "3", "k", "f", "n"] {
+                drawn(&ctx, &mut services, 740.0, text(typed));
+                assert_eq!(services.timelychurch.request, None, "not whole yet at {typed:?}");
+            }
+            drawn(&ctx, &mut services, 740.0, text("4"));
+            assert_eq!(services.timelychurch.request.take(), connect("7LQ3-KFN4"), "the last cell filled");
+            assert!(services.timelychurch.typed_code.is_empty(), "the code isn't kept once asked");
+            // Refused, and typed or pasted again: a code is tried once by itself (TimelyChurch
+            // takes five wrong codes an hour), so it waits in its cells for Connect.
+            type_into(&ctx, &mut services, "Pairing code", "7lq3kfn4");
+            assert_eq!(services.timelychurch.request.take(), None, "tried once by itself");
+            assert_eq!(services.timelychurch.typed_code, "7LQ3KFN4", "it waits in its cells");
+            services.timelychurch.typed_code.clear();
+            type_into(&ctx, &mut services, "Pairing code", "");
+            drawn(&ctx, &mut services, 740.0, vec![egui::Event::Paste("7LQ3-KFN4".to_owned())]);
+            assert_eq!(services.timelychurch.request.take(), None, "pasted, the same");
+            click(&ctx, &mut services, "Connect");
+            assert_eq!(services.timelychurch.request.take(), connect("7LQ3-KFN4"), "Connect tries it again");
+            // A new code pasted over every cell connects by itself, as typed.
+            type_into(&ctx, &mut services, "Pairing code", "");
+            drawn(&ctx, &mut services, 740.0, vec![egui::Event::Paste(" abcd-2345 ".to_owned())]);
+            assert_eq!(services.timelychurch.request.take(), connect("ABCD-2345"), "a paste filling every cell");
+            // A longer code, in the plain field, waits for Return or Connect: any length from 8
+            // to 12 can be a code, so nothing is sent as it is typed.
+            type_into(&ctx, &mut services, "Pairing code", "");
+            drawn(&ctx, &mut services, 740.0, vec![egui::Event::Paste("WXYZ-23456".to_owned())]);
+            for typed in ["7", "8"] {
+                drawn(&ctx, &mut services, 740.0, text(typed));
+            }
+            assert_eq!(services.timelychurch.typed_code, "WXYZ-2345678");
+            assert_eq!(services.timelychurch.request.take(), None, "a longer code isn't sent by itself");
+            // While Connect is greyed (TimelyChurch asked to wait, or a code is being tried), the
+            // last cell filled sends nothing, and the code waits for Connect after.
+            for wait in [true, false] {
+                let mut services = if wait { timelychurch_asked_to_wait() } else { timelychurch_signed_out() };
+                if !wait {
+                    services.timelychurch.status = crate::timelychurch::Status::Pairing;
+                }
+                type_into(&ctx, &mut services, "Pairing code", "mnpq2345");
+                assert_eq!(services.timelychurch.request.take(), None, "greyed: nothing sent");
+                assert_eq!(services.timelychurch.typed_code, "MNPQ2345", "kept for after");
+                (services.timelychurch.pair_wait, services.timelychurch.status) =
+                    (None, crate::timelychurch::Status::NotConnected);
+                drawn(&ctx, &mut services, 740.0, vec![]);
+                assert_eq!(services.timelychurch.request.take(), None, "not when Connect is lit again");
+                click(&ctx, &mut services, "Connect");
+                assert_eq!(services.timelychurch.request.take(), connect("MNPQ-2345"));
+            }
+        });
+    }
+
+    #[test]
+    fn the_pairing_codes_cells_are_two_fours_with_a_dash_between() {
+        let fields =
+            [Rect::from_min_size(pos2(30.0, 40.0), CODE_FIELD), Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 40.0))];
+        for rect in fields {
+            let (cells, dash) = code_cell_places(rect);
+            assert_eq!(cells.len(), crate::timelychurch::CODE_MARKS);
+            assert!((cells[0].min.x - rect.min.x).abs() < 0.01 && (cells[7].max.x - rect.max.x).abs() < 0.01);
+            for cell in cells {
+                assert!((cell.size() - cells[0].size()).length() < 0.01, "every cell is the same size");
+                assert!(cell.min.y == rect.min.y && cell.max.y == rect.max.y);
+            }
+            let gaps: Vec<f32> = cells.windows(2).map(|pair| pair[1].min.x - pair[0].max.x).collect();
+            for (at, gap) in gaps.iter().enumerate() {
+                if at == 3 {
+                    assert!(*gap > 2.0 * gaps[0], "more room between the fours: {gaps:?}");
+                } else {
+                    assert!((gap - gaps[0]).abs() < 0.01 && *gap > 0.0, "{gaps:?}");
+                }
+            }
+            // The dash is in the middle of the room between the fours, and of the field.
+            assert!(dash.min.x > cells[3].max.x && dash.max.x < cells[4].min.x);
+            assert!((dash.center().x - (cells[3].max.x + cells[4].min.x) / 2.0).abs() < 0.01);
+            assert!((dash.center() - rect.center()).length() < 0.01);
+        }
+    }
+
+    /// TimelyChurch asked to wait before another pairing code is tried.
+    fn timelychurch_asked_to_wait() -> Services {
+        let mut services = timelychurch_signed_out();
+        let wait =
+            "TimelyChurch asked SoftPresenter to wait before another pairing code is tried. Try again after 2:32 PM.";
+        services.timelychurch.trouble = Some(wait.to_owned());
+        services.timelychurch.pair_wait = Some(wait.to_owned());
+        services
+    }
+
+    #[test]
+    fn timelychurch_says_one_thing_over_the_code_and_greys_connect_through_a_wait() {
+        use crate::timelychurch::Request as R;
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let ctx = crate::studio::tests::styled();
+            // Asked to wait: said once, over the code, and Connect is greyed until it ends.
+            let mut services = timelychurch_asked_to_wait();
+            let wait = services.timelychurch.pair_wait.clone().unwrap_or_default();
+            services.timelychurch.typed_code = "DEMO-2026".to_owned();
+            let words = drawn(&ctx, &mut services, 740.0, vec![]);
+            assert_eq!(words.iter().filter(|(said, _)| *said == wait).count(), 1, "said once");
+            assert!(at(&words, &wait).max.y < at(&words, "Pairing code").min.y, "over the code");
+            click(&ctx, &mut services, "Connect");
+            assert_eq!(services.timelychurch.request.take(), None, "greyed while TimelyChurch asks to wait");
+            assert_eq!(services.timelychurch.typed_code, "DEMO2026", "the code typed is kept for after");
+            // The wait over: the same code connects.
+            services.timelychurch.pair_wait = None;
+            click(&ctx, &mut services, "Connect");
+            assert_eq!(services.timelychurch.request.take(), Some(R::Connect { code: "DEMO-2026".to_owned() }));
+            // Why a Connect wasn't started is said in the same place, in place of how the last
+            // one ended; nothing is said under the key.
+            let mut services = timelychurch_signed_out();
+            services.timelychurch.trouble = Some("TimelyChurch didn't take that pairing code.".to_owned());
+            services.timelychurch.problem = Some("Connecting already…".to_owned());
+            let words = drawn(&ctx, &mut services, 740.0, vec![]);
+            assert!(!has(&words, "TimelyChurch didn't take that pairing code."), "the newer is said");
+            assert!(at(&words, "Connecting already…").max.y < at(&words, "Pairing code").min.y);
+            assert!(at(&words, "Connecting already…").max.y < at(&words, "Connect").min.y);
+            // Disconnected in TimelyChurch: said there too.
+            let mut services = timelychurch_signed_out();
+            services.timelychurch.status = crate::timelychurch::Status::Disconnected;
+            let words = drawn(&ctx, &mut services, 740.0, vec![]);
+            let said = "This computer was disconnected from TimelyChurch.";
+            assert!(at(&words, said).max.y < at(&words, "Pairing code").min.y);
+        });
+    }
+
+    /// The kept connection couldn't be read: locked (read again by itself), its question turned
+    /// down on a Mac, or failing where the two can't be told apart.
+    fn timelychurch_unread(by_itself: bool, denied: bool) -> Services {
+        let mut services = Services::default();
+        let card = &mut services.timelychurch;
+        card.open = true;
+        card.status = crate::timelychurch::Status::Reading;
+        let why = if denied {
+            "macOS asked whether SoftPresenter may use the TimelyChurch connection kept in the Keychain, and the answer was Deny."
+        } else {
+            "The connection kept on this computer couldn't be read: The Keychain could not be read: User interaction is not allowed."
+        };
+        card.unread = Some(crate::timelychurch::Unread { why: why.to_owned(), by_itself, denied });
+        card.trouble = Some(format!("{why} The connection is kept."));
+        services
+    }
+
+    #[test]
+    fn timelychurch_unread_says_why_once_that_it_is_kept_and_what_reads_it_again() {
+        use crate::timelychurch::Request as R;
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let ctx = crate::studio::tests::styled();
+            // Still reading, with nothing wrong: only that it is being read, and no keys.
+            let mut services = timelychurch_unread(true, false);
+            services.timelychurch.unread = None;
+            services.timelychurch.trouble = None;
+            let words = drawn(&ctx, &mut services, 740.0, vec![]);
+            assert!(has(&words, "Reading the connection kept on this computer…"));
+            assert!(!has(&words, "Check Now") && !has(&words, "Disconnect"));
+            // Turned down: why, that it is kept, what asks again, and the two keys.
+            let mut services = timelychurch_unread(false, true);
+            let words = drawn(&ctx, &mut services, 740.0, vec![]);
+            let why = services.timelychurch.unread.clone().map(|unread| unread.why).unwrap_or_default();
+            for wanted in [
+                "Connection",
+                "NOT READ YET",
+                why.as_str(),
+                "The connection is kept",
+                "Check Now has macOS ask again: choose Always Allow there, and the services come in as before. Disconnect forgets the connection on this computer",
+                "Check Now",
+                "Disconnect",
+            ] {
+                assert!(has(&words, wanted), "{wanted}: {:?}", words.iter().map(|(w, _)| w).collect::<Vec<_>>());
+            }
+            assert_eq!(words.iter().filter(|(said, _)| said.contains("macOS asked")).count(), 1, "why, once");
+            assert!(!has(&words, "Pairing code"), "the connection is kept: no pairing again");
+            assert!(at(&words, &why).max.y < at(&words, "The connection is kept").min.y, "why first");
+            click(&ctx, &mut services, "Check Now");
+            assert_eq!(services.timelychurch.request.take(), Some(R::CheckNow));
+            click(&ctx, &mut services, "Disconnect");
+            assert_eq!(services.timelychurch.request, None, "it asks first");
+            assert!(asked_to_disconnect(&ctx, "timelychurch"));
+            // Being read again: said in the row, and Check Now is greyed meanwhile.
+            services.timelychurch.checking = true;
+            let words = drawn(&ctx, &mut services, 740.0, vec![]);
+            assert!(has(&words, "Reading it again…") && !has(&words, "The connection is kept"));
+            click(&ctx, &mut services, "Check Now");
+            assert_eq!(services.timelychurch.request.take(), None);
+            // Locked: read again by itself, and said so.
+            let mut services = timelychurch_unread(true, false);
+            let words = drawn(&ctx, &mut services, 740.0, vec![]);
+            assert!(
+                words.iter().any(|(said, _)| said.starts_with("SoftPresenter reads it again by itself in a while"))
+            );
+            // Failing where a question turned down can't be told apart: only Check Now or a start.
+            let mut services = timelychurch_unread(false, false);
+            let words = drawn(&ctx, &mut services, 740.0, vec![]);
+            assert!(
+                words.iter().any(|(said, _)| said.starts_with("Check Now reads it again, and so does the next start"))
+            );
+            assert!(!words.iter().any(|(said, _)| said.contains("macOS")), "no Mac's names off a Mac");
+        });
+    }
+
+    /// TimelyChurch connected, and it changed two playlists whose song is on screen.
+    fn timelychurch_held() -> Services {
+        let mut services = timelychurch_connected();
+        services.timelychurch.held = vec!["Sunday Morning".to_owned(), "Sunday Evening".to_owned()];
+        services
+    }
+
+    #[test]
+    fn timelychurch_marks_a_playlist_waiting_for_its_song_and_says_once_what_it_waits_for() {
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let ctx = crate::studio::tests::styled();
+            let mut services = timelychurch_held();
+            let words = drawn(&ctx, &mut services, 740.0, vec![]);
+            let waiting = |words: &[(String, Rect)]| {
+                words
+                    .iter()
+                    .filter(|(said, _)| said == "WAITING FOR ITS SONG")
+                    .map(|(_, rect)| *rect)
+                    .collect::<Vec<_>>()
+            };
+            let rows = waiting(&words);
+            assert_eq!(rows.len(), 2, "each waiting row says so");
+            // In its own row, in place of how it stood (up to date; changed here and newer there).
+            for (row, name) in rows.iter().zip(["Sunday Morning", "Sunday Evening"]) {
+                let label = at(&words, name);
+                assert!(row.min.y < label.max.y + 20.0 && row.max.y > label.min.y - 4.0, "{name}: {row:?} {label:?}");
+            }
+            assert!(!has(&words, "UP TO DATE") && !has(&words, "CHANGED HERE; NEWER IN TIMELYCHURCH"));
+            assert!(has(&words, "CHANGED HERE") && has(&words, "REMOVED IN TIMELYCHURCH"), "the others as they stand");
+            let note = "TimelyChurch changed a playlist whose song is on screen. It is brought up to date as soon as that song is off screen.";
+            assert_eq!(words.iter().filter(|(said, _)| said == note).count(), 1, "said once, however many wait");
+            assert!(at(&words, note).min.y > rows[1].max.y && at(&words, note).max.y < at(&words, "Connection").min.y);
+            // None waiting: neither is drawn.
+            services.timelychurch.held.clear();
+            let words = drawn(&ctx, &mut services, 740.0, vec![]);
+            assert!(waiting(&words).is_empty() && !has(&words, note));
+        });
+    }
+
     /// Every state of the three pages the tests draw.
     fn every_page() -> Vec<(&'static str, Services)> {
         let mut refused = voxlive_connected();
@@ -2287,6 +3038,9 @@ mod tests {
         out_of_reach.voxlive.status = Status::Trouble(crate::notices::unreachable("VoxLive"));
         let mut signed_out = Services::default();
         signed_out.voxlive.open = true;
+        let mut not_read = Services::default();
+        not_read.voxlive.open = true;
+        not_read.voxlive.status = Status::Unread;
         let mut warned = canva_connected();
         warned.canva.settings.old_script_warning = true;
         warned.canva.old_steps = vec!["launchctl bootout gui/501/com.church.canva-sync".to_owned()];
@@ -2297,11 +3051,62 @@ mod tests {
         signing_in.canva.phase = crate::canva::Phase::SigningIn;
         let mut trouble = timelychurch_connected();
         trouble.timelychurch.trouble = Some(crate::notices::unreachable("TimelyChurch"));
+        // The longest a message can be with no space in it (cleaned to 200 letters at most).
+        let mut refused_unbroken = timelychurch_refused();
+        refused_unbroken.timelychurch.trouble = Some(format!("TimelyChurch says: {}\u{2026}", "x".repeat(199)));
+        let mut refused_ours = timelychurch_refused();
+        refused_ours.timelychurch.trouble = Some(
+            crate::i18n::t(
+                "integrations.timelychurch.refused.subscription",
+                "Your church's TimelyChurch subscription isn't active, so its services can't come in for now.",
+            )
+            .to_owned(),
+        );
+        let mut refused_unknown = timelychurch_refused();
+        refused_unknown.timelychurch.trouble = Some(
+            crate::i18n::t(
+                "integrations.timelychurch.refused.unknown",
+                "TimelyChurch didn't recognise this computer's connection just now. If it keeps saying so, disconnect here and connect again with a new pairing code.",
+            )
+            .to_owned(),
+        );
+        // In the language set, as the app says them.
+        let mut unread_turned_down = timelychurch_unread(false, true);
+        if let Some(unread) = unread_turned_down.timelychurch.unread.as_mut() {
+            unread.why = crate::i18n::t(
+                "integrations.timelychurch.read_turned_down",
+                "macOS asked whether SoftPresenter may use the TimelyChurch connection kept in the Keychain, and the answer was Deny.",
+            )
+            .to_owned();
+        }
+        let mut being_read = timelychurch_unread(false, true);
+        being_read.timelychurch.checking = true;
+        let mut asked_to_wait = timelychurch_asked_to_wait();
+        let wait = crate::i18n::tf(
+            "integrations.timelychurch.pair_wait",
+            "TimelyChurch asked SoftPresenter to wait before another pairing code is tried. Try again after {time}.",
+            &[("time", "12:32 PM")],
+        );
+        asked_to_wait.timelychurch.trouble = Some(wait.clone());
+        asked_to_wait.timelychurch.pair_wait = Some(wait);
+        asked_to_wait.timelychurch.typed_code = "DEMO-2026".to_owned();
+        let mut code_refused = timelychurch_signed_out();
+        code_refused.timelychurch.trouble = Some(
+            crate::i18n::t(
+                "integrations.timelychurch.code_refused",
+                "TimelyChurch didn't take that pairing code. Make a new one in TimelyChurch (Worship › Setlists › Devices) and type it here.",
+            )
+            .to_owned(),
+        );
+        code_refused.timelychurch.typed_code = "DEMO-20".to_owned();
+        let mut disconnected_there = timelychurch_signed_out();
+        disconnected_there.timelychurch.status = crate::timelychurch::Status::Disconnected;
         vec![
             ("voxlive", voxlive_connected()),
             ("voxlive refused", refused),
             ("voxlive out of reach", out_of_reach),
             ("voxlive signed out", signed_out),
+            ("voxlive key not read", not_read),
             ("canva", canva_connected()),
             ("canva warned", warned),
             ("canva syncing", syncing),
@@ -2309,7 +3114,19 @@ mod tests {
             ("canva signing in", signing_in),
             ("timelychurch", timelychurch_connected()),
             ("timelychurch trouble", trouble),
+            ("timelychurch refused", timelychurch_refused()),
+            ("timelychurch refused, one long word", refused_unbroken),
+            ("timelychurch refused, our words", refused_ours),
+            ("timelychurch refused, not recognised", refused_unknown),
             ("timelychurch signed out", timelychurch_signed_out()),
+            ("timelychurch held", timelychurch_held()),
+            ("timelychurch unread, read again by itself", timelychurch_unread(true, false)),
+            ("timelychurch unread, turned down", unread_turned_down),
+            ("timelychurch unread, asked", timelychurch_unread(false, false)),
+            ("timelychurch unread, being read", being_read),
+            ("timelychurch asked to wait", asked_to_wait),
+            ("timelychurch code refused", code_refused),
+            ("timelychurch disconnected there", disconnected_there),
         ]
     }
 

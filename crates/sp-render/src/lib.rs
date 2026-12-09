@@ -3,6 +3,7 @@
 //! windows.
 
 mod close_mark;
+mod edit;
 mod fade_blend;
 mod fonts;
 mod gpu;
@@ -13,6 +14,7 @@ mod see_through;
 mod yuv;
 
 pub use close_mark::{CloseMark, MarkLook, Square};
+pub use edit::{CaretLine, TextLine, TextPlace, text_place};
 pub use fade_blend::{FadeBlend, Weights, blend_weights};
 pub use fonts::{Fonts, bundled_regular, copy_large_fonts_into_caches};
 pub use gpu::{
@@ -25,8 +27,8 @@ pub use pictures::{
     NDI_FADE, NDI_HOLD, forget_ndi, ndi_changes, ndi_quiet, ndi_visibility, set_ndi_receiving, show_ndi,
 };
 pub use pictures::{
-    draw_kept_only, forget_picture, lock_waits, read_ahead, set_picture_loader, set_small_picture_loader, show_picture,
-    web_key,
+    draw_kept_only, forget_picture, is_web_key, lock_waits, read_ahead, set_picture_loader, set_small_picture_loader,
+    show_picture, web_key,
 };
 pub use scene::{
     Built, EditorBackdrop, Layers, MarkLeftOut, Parts, ScreenPicture, build_layer_parts, build_layers,
@@ -36,5 +38,14 @@ pub use scene::{
 };
 pub use see_through::{Solid, SolidPass, see_through_transition};
 pub use vello;
+
+/// A testing switch's value (`SOFTPRESENTER_…`), honoured only in a test copy: one started with a
+/// data folder of its own (`SOFTPRESENTER_DATA`). Left set on a church's computer, a switch that
+/// makes the app fail on purpose does nothing there. The app's own list of the switches, and
+/// which copies honour each, is `testing_aids` in sp-app.
+pub(crate) fn testing_aid(name: &str) -> Option<String> {
+    let test_copy = std::env::var_os("SOFTPRESENTER_DATA").is_some_and(|data| !data.is_empty());
+    if test_copy { std::env::var(name).ok() } else { None }
+}
 pub use vello::wgpu;
 pub use yuv::{PlanesWork, YuvColours, YuvMatrix, YuvPlanes};

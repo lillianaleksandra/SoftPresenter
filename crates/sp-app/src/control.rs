@@ -452,11 +452,8 @@ fn write_reply(stream: &UnixStream, mut reply: Reply) {
     // end before its reply to `menu Quit` is written. Only for a copy with its own data folder.
     static SLOW: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     let slow = SLOW.get_or_init(|| {
-        let own_folder = std::env::var_os("SOFTPRESENTER_DATA").is_some_and(|folder| !folder.is_empty());
-        std::env::var("SOFTPRESENTER_SLOW_REPLIES")
-            .ok()
+        crate::testing_aids::var("SOFTPRESENTER_SLOW_REPLIES")
             .and_then(|ms| ms.trim().parse::<u64>().ok())
-            .filter(|_| own_folder)
             .map(|ms| Duration::from_millis(ms.min(10_000)))
     });
     if let Some(slow) = slow {
@@ -496,7 +493,8 @@ pub fn run_client(args: Vec<String>) -> std::process::ExitCode {
     // command, `--wait` waits here for the job it started.
     let status = args.first().is_some_and(|word| word.eq_ignore_ascii_case("status"));
     let wait = !status && args.iter().any(|a| a == "--wait");
-    let args = with_full_paths(args.into_iter().filter(|a| a != "--json" && (status || a != "--wait")).collect());
+    let args =
+        with_full_paths(by_old_name(args.into_iter().filter(|a| a != "--json" && (status || a != "--wait")).collect()));
     // `voxlive connect`: the key is read from the standard input (piped in, or pasted), never
     // taken as an argument, where it would stay in the shell's history and show in the list of
     // processes.
@@ -513,11 +511,13 @@ pub fn run_client(args: Vec<String>) -> std::process::ExitCode {
         );
         return std::process::ExitCode::FAILURE;
     }
-    // `timelychurch connect [ADDRESS]` the same way: the pairing code on the standard input.
+    // `timelychurch connect` the same way: the pairing code on the standard input.
     let pairing =
         args.len() >= 2 && args[0].eq_ignore_ascii_case("timelychurch") && args[1].eq_ignore_ascii_case("connect");
-    if pairing && args.len() > 3 {
-        say_err!("Give the pairing code on the standard input: echo \"$CODE\" | sp timelychurch connect [ADDRESS]");
+    if pairing && args.len() > 2 {
+        say_err!(
+            "Give the pairing code on the standard input, not as an argument: echo \"$CODE\" | sp timelychurch connect"
+        );
         return std::process::ExitCode::FAILURE;
     }
     // `remote password` the same way: the new password on one line of the standard input,
@@ -766,28 +766,6 @@ pub(crate) const PLAYLIST_CHANGES: &[&str] = &[
     "item",
 ];
 
-/// The words after `slide` that change something, rather than name a song to read.
-const SLIDE_CHANGES: &[&str] = &[
-    "text",
-    "style",
-    "frame",
-    "add",
-    "delete",
-    "duplicate",
-    "move",
-    "group",
-    "label",
-    "notes",
-    "enable",
-    "disable",
-    "checked",
-    "hotkey",
-    "transition",
-    "template",
-    "media",
-    "web",
-];
-
 /// Whether a command only reads: it changes nothing, so it isn't written to the log, and a
 /// script or page asking every second or two (`status`) doesn't fill it. Only these shapes
 /// count; any other command, a new one included, is logged.
@@ -800,7 +778,8 @@ pub fn only_reads(args: &[String]) -> bool {
         "" | "help" | "status" | "slides" | "playlists" | "libraries" | "themes" | "screens" | "timers"
         | "messages" | "props" | "macros" | "groups" | "displays" | "decklink" | "bibles" | "search" | "job"
         | "songbooks" => true,
-        "media" | "media-playlist" | "settings" | "menu" => alone,
+        "media" | "settings" | "menu" => alone,
+        "media-playlist" => alone || word(1) == "items",
         "version" => alone || (args.len() == 2 && word(1) == "list"),
         "audio" => alone || (args.len() == 2 && word(1) == "playlists"),
         "voxlive" => alone || (args.len() == 2 && word(1) == "screens"),
@@ -818,11 +797,9 @@ pub fn only_reads(args: &[String]) -> bool {
         "bible" => matches!(word(1).as_str(), "text" | "search"),
         // `playlist [NAME]`, not `playlist add …`.
         "playlist" => alone || !PLAYLIST_CHANGES.contains(&word(1).as_str()),
-        // `slide SONG N` and `slide item N SLIDE …`, not `slide text …`.
-        "slide" => {
-            word(1) == "item"
-                || (args.len() == 3 && args[2].parse::<usize>().is_ok() && !SLIDE_CHANGES.contains(&word(1).as_str()))
-        }
+        // `slide SONG N` (whatever the song is called: `slide_cli::reads_a_slide`) and `slide
+        // item N SLIDE …`, not `slide text …`.
+        "slide" => word(1) == "item" || crate::slide_cli::reads_a_slide(args),
         _ => false,
     }
 }
@@ -838,6 +815,21 @@ pub fn shown_args(args: &[String]) -> Vec<String> {
             && args[1].eq_ignore_ascii_case("connect"))
             || (args[0].eq_ignore_ascii_case("remote") && args[1].eq_ignore_ascii_case("password")));
     if secret { vec![args[0].clone(), args[1].clone(), "…".to_owned()] } else { args.to_vec() }
+}
+
+/// The file arguments of `song import` after its presentation mode has been taken out.
+pub(crate) fn song_import_paths(words: &[String]) -> (Vec<std::path::PathBuf>, sp_model::SongTextMode) {
+    let mode = if words.iter().any(|w| w == "--as-written") {
+        sp_model::SongTextMode::AsWritten
+    } else {
+        sp_model::SongTextMode::PairLanguages
+    };
+    let paths = words
+        .iter()
+        .filter(|w| !matches!(w.as_str(), "--skip" | "--replace" | "--keep-both" | "--as-written"))
+        .map(std::path::PathBuf::from)
+        .collect();
+    (paths, mode)
 }
 
 /// The app doesn't share the terminal's folder, so a file or folder named in `song import`,
@@ -886,7 +878,9 @@ fn with_full_paths(args: Vec<String>) -> Vec<String> {
         }
         return args;
     }
-    let names_files = (first("song") && second(&["import", "new", "text"]))
+    let song_import = first("song") && second(&["import"]);
+    let names_files = song_import
+        || (first("song") && second(&["new", "text"]))
         || (first("media") && second(&["add"]))
         || (first("audio") && second(&["add"]))
         || (first("prop") && second(&["new"]))
@@ -898,6 +892,7 @@ fn with_full_paths(args: Vec<String>) -> Vec<String> {
     args.into_iter()
         .enumerate()
         .map(|(at, word)| match Path::new(&word) {
+            _ if at >= 2 && song_import && word == "--as-written" => word,
             // The word after `--as` says how, and is never a file.
             _ if at > 2 && args_were.get(at - 1).is_some_and(|w| w == "--as") => word,
             path if at >= 2 && path.exists() => {
@@ -1044,7 +1039,24 @@ const COMMANDS: &[&str] = &[
 
 /// True when `word` starts a command.
 pub fn is_command(word: &str) -> bool {
-    COMMANDS.contains(&word.to_lowercase().as_str())
+    let word = word.to_lowercase();
+    COMMANDS.contains(&word.as_str()) || GENERAL_NAMES.iter().any(|(general, _)| *general == word)
+}
+
+/// The commands' general names and the words the app knows them by: a song is one kind of
+/// presentation, so `sp presentation new` is `sp song new` and `sp presentations` is
+/// `sp songs`. The command line sends the app's word, so the app, the phone page and the
+/// assistants' rules know one name for each command, and `sp song …` works as it always has.
+const GENERAL_NAMES: &[(&str, &str)] = &[("presentation", "song"), ("presentations", "songs")];
+
+/// The words typed, with a command's general name turned into the app's word for it.
+fn by_old_name(mut args: Vec<String>) -> Vec<String> {
+    if let Some(first) = args.first_mut()
+        && let Some((_, known)) = GENERAL_NAMES.iter().find(|(general, _)| first.eq_ignore_ascii_case(general))
+    {
+        *first = (*known).to_owned();
+    }
+    args
 }
 
 /// The app bundle this program is in, when it was started through a link from outside it (the
@@ -1114,7 +1126,7 @@ Running the show
 
 Layers and controls
   media show ITEM | media add FILE… | media samples | media delete ITEM --yes
-  media move ITEM left|right | media move ITEM to N
+  media move ITEM earlier|later | media move ITEM to N
   media-playlist play NAME | media-playlist stop
   message show NAME | message hide
   prop show NAME | prop hide NAME
@@ -1142,6 +1154,11 @@ Layers and controls
   audio seek TIME              go to 1:23, 83 (seconds), +15 or -15 in the track playing or paused
   audio add FILE… [to PLAYLIST] | audio playlists | audio playlist new NAME | delete NAME
   media-playlist new NAME | media-playlist add ITEM… to NAME | remove ITEM… from NAME
+  media-playlist items NAME    what is in it, what is off and how long each item is shown
+  media-playlist off ITEM… in NAME | media-playlist on ITEM… in NAME
+                               an item switched off is passed over when the playlist plays
+  media-playlist seconds NAME N|usual           how long it shows each picture (usual: 8)
+  media-playlist item-seconds ITEM… in NAME N|usual   a picture's or video's own time in it
   media-playlist follow NAME FOLDER|off | media-playlist delete NAME --yes
   voxlive                      whether VoxLive is connected, and how many screens it has
   voxlive screens              the church's VoxLive screens
@@ -1160,6 +1177,15 @@ Layers and controls
   canva presentation LINK | canva pages | canva divider N      the presentation, its pages, and
                                the divider page (the pages above it go in the video)
   canva disconnect --yes       forget the sign-in on this computer
+  timelychurch                 whether TimelyChurch is connected, to which church, and when it
+                               last checked
+  timelychurch connect         connect with a pairing code read from the standard input (made in
+                               TimelyChurch under Worship › Setlists › Devices; never as an argument)
+  timelychurch check | timelychurch services | timelychurch newer     check for changes now |
+                               the playlists made from its services | what is waiting
+  timelychurch use-newer SONG|PLAYLIST | timelychurch keep-mine SONG   take TimelyChurch's newer
+                               version | keep yours
+  timelychurch disconnect --yes    forget the connection on this computer
   bible REFERENCE [--show]     look a passage up (and put its first verse on screen)
   bible REFERENCE --add [to PLAYLIST]
                                look it up and put it in a playlist, with the page's rows
@@ -1172,14 +1198,18 @@ Layers and controls
   bible history                the passages looked up
   bible view [page|slides]     the chapter as a page to read, or the passage's slides
   bible books [keypad|lists]   the books as a keypad, or as lists
-  bible language [auto|en|ru|uk|de] the language the operator reads the page in (never the slides)
+  bible language [auto|en|ru|uk|de|es] the language the operator reads the page in (never the slides)
   bibles | bible install NAME|FILE | bible remove NAME --yes
 
-Songs, libraries and playlists
-  song new TITLE [FILE.txt]    a new song, its words from a song text file
-  song new TITLE --words TEXT  a new song, its words given as song text (one word, quoted)
+Presentations (songs among them), libraries and playlists
+  presentation … | presentations   every `song …` command and `songs` by the general name: a song
+                               is a presentation with words to sing (`song …` works as before)
+  song new TITLE [FILE.txt]    a new presentation, its words from a song text file
+  song new TITLE --words TEXT  a new presentation, its words given as song text (one word, quoted)
+  song new TITLE --blank       a new presentation of one blank slide
   song import FILE… | FOLDER…  import songs (text, lyric, ChordPro, rich text, Word, .pro,
                                .proBundle); a folder becomes a library of its name
+                               --as-written keeps the written layout without pairing languages
   songs find [--in FOLDER]…    look for songbooks, libraries and song files on this computer
                                (Documents, Downloads, Desktop, SoftProjector's folder, and
                                each FOLDER), as Settings › Song files does: lists each,
@@ -1297,7 +1327,12 @@ Changing a slide (each change is saved, can be undone, and shows on screen at on
   slide enable SONG N | slide disable SONG N     (a disabled slide is passed over)
   slide checked SONG N         take the tag off a slide that came in from a presentation needing a look
   slide hotkey SONG N KEY|none | slide transition SONG N KIND [SECONDS] | none
+  slide go-next SONG N SECONDS|none   on to the next slide by itself after so long (on the
+                               Announcements layer, how long the slide is shown)
   slide template SONG N TEMPLATE|auto | slide media SONG N MEDIA-ITEM|none
+  slide macro SONG N MACRO|none | slide timer SONG N TIMER|none
+                               a macro the slide runs, or a timer it starts, when it goes on
+                               screen (MACRO off, TIMER off: only that one is taken off)
   slide web SONG N URL|off     a live web page on the slide (a box filling it, behind the
                                words, if it has none)
 
@@ -1352,7 +1387,8 @@ Notices (the list under the status button)
   notices                      the entries: information, trouble and questions, each with its
                                number, time and, for a question, the answers it takes
   notices answer N ANSWER      answer question N with one of its answers (outside:reload,
-                               outside:keep, mirror:allow, mirror:deny), as its button does
+                               outside:keep, mirror:allow, mirror:deny, drop:add,
+                               drop:library), as its button does
   notices seen | notices clear mark every entry seen, as closing the list does | Clear All
                                (a question stays until it is answered)
 
@@ -1363,14 +1399,21 @@ Anonymous reports (Settings › About)
   reports reset-id             a new random anonymous id
 
 Remote Control (a web page on the church's network that runs the show)
-  remote [status]              on or off, the address to open, the certificate's fingerprint,
-                               the pages connected and the devices remembered
+  remote [status]              on or off, the address to open, where it listens, the
+                               certificate's fingerprint, a pairing open, the pages connected
+                               and the devices remembered (a paired one with its role)
   remote on | remote off       listen, or stop (every page's connection closes)
   remote password              set the password, read from the standard input (unshown when
                                typed); every device remembered is forgotten
   remote port N                the port (1024 up; 4316 unless changed)
+  remote listen this-computer  listen on this computer only, for a remote that runs on it: no
+                               other device can connect (kept; the pages connected are closed)
+  remote listen network        listen on every network this computer is on (as it comes)
   remote forget ID|all         forget a device: it signs in again, and its pages close now
   remote disconnect N          close page N's connection (its device stays remembered)
+  remote pair [--editing]      a one-time code, for two minutes, a program types in to run the
+                               show without the password (--editing: and edit, as a page may)
+  remote pair off              close the pairing open
 
 AirPlay (an iPhone, iPad or Mac shows its screen in a box on a slide; unofficial)
   mirror [status]              on or off, the name devices see, who is showing a screen, who
@@ -1425,6 +1468,20 @@ pub(crate) fn find_media(bin: &[sp_model::MediaItem], typed: &str) -> Result<usi
     }
     let names: Vec<String> = bin.iter().map(|item| item.name.clone()).collect();
     find("media item", &names, typed)
+}
+
+/// What `playlist add` and `bible … --add` say once the song or passage (`title`) went into the
+/// playlist (`list`), which has it at `places` now (from 0, in order): when it had it already, it
+/// went in again, and the reply says so and where each is, so a script run twice is noticed:
+/// "Added River Song to Sunday again: it is items 2 and 5 now."
+pub(crate) fn added_words(title: &str, list: &str, places: &[usize]) -> String {
+    match places {
+        [rest @ .., last] if !rest.is_empty() => {
+            let rest: Vec<String> = rest.iter().map(|at| (at + 1).to_string()).collect();
+            format!("Added {title} to {list} again: it is items {} and {} now.", rest.join(", "), last + 1)
+        }
+        _ => format!("Added {title} to {list}."),
+    }
 }
 
 /// A thing found by what was typed: its place in the list.
@@ -1866,14 +1923,15 @@ impl crate::App {
     }
 
     /// The playlist item what is on screen was opened from: the playlist in front and the
-    /// item's number, when the item last opened there is on screen. A song Next went on into
-    /// counts as its own item, further down the playlist (or else above), as the window shows
-    /// it chosen. Nothing when no item was opened (a song put on screen from the library).
+    /// item's number, as the window marks it. A song the playlist has twice is on screen from
+    /// one of them: the one it was put on screen from, else the open one, else the first
+    /// ([`crate::home::HomeState::item_on_screen`]). Nothing when no item was opened or put on
+    /// screen (a song put on screen from the library).
     fn live_item(&self) -> Option<(String, usize)> {
         use crate::service::Item;
         let live = self.show.live()?.presentation;
         let state = &self.running.as_ref()?.home_state;
-        let chosen = state.services.chosen?;
+        state.services.chosen.or(state.live_item)?;
         let list = state.services.front();
         let title = self.show.presentations().get(live).map(|song| song.title.as_str());
         let is_live = |item: &Item| match item {
@@ -1884,13 +1942,8 @@ impl crate::App {
             }
             _ => false,
         };
-        let at = if list.items.get(chosen).is_some_and(is_live) {
-            Some(chosen)
-        } else {
-            let after = list.items.iter().skip(chosen).position(is_live).map(|at| at + chosen);
-            after.or_else(|| list.items.iter().position(is_live))
-        };
-        at.map(|at| (list.name.clone(), at + 1))
+        let holds: Vec<usize> = (0..list.items.len()).filter(|at| is_live(&list.items[*at])).collect();
+        state.item_on_screen(&holds).map(|at| (list.name.clone(), at + 1))
     }
 
     pub(crate) fn ctl_status(&self) -> Reply {
@@ -1903,21 +1956,21 @@ impl crate::App {
     pub(crate) fn status_reply(&self, token: bool) -> Reply {
         let live = self.show.live();
         let song = live.and_then(|at| self.show.presentations().get(at.presentation));
-        let words = live.and_then(|at| song?.slide(at.slide)).map(|(_, slide)| {
+        let words = self.show.live_slide().map(|(_, slide)| {
             slide.texts().into_iter().map(|(_, text)| text.replace('\n', " / ")).collect::<Vec<_>>().join(" / ")
         });
         let next = live.and(self.show.upcoming()).map(|at| at.slide + 1);
         let media = self.show.live_media().and_then(|at| self.show.media().get(at)).map(|item| item.name.clone());
         let state = self.running.as_ref().map(|r| &r.home_state);
         let message = state.and_then(|s| {
-            let (id, _) = s.message_live?;
-            s.messages.iter().find(|m| m.id == id).map(|m| m.name.clone())
+            let (live, _) = s.message_live.as_ref()?;
+            s.messages.iter().find(|m| m.id == live.id).map(|m| m.name.clone())
         });
         let props: Vec<String> = state
             .map(|s| {
                 s.props_live
                     .iter()
-                    .filter_map(|(id, _)| s.props.iter().find(|p| p.id == *id))
+                    .filter_map(|(live, _)| s.props.iter().find(|p| p.id == live.id))
                     .map(|p| p.name.clone())
                     .collect()
             })
@@ -2156,7 +2209,7 @@ impl crate::App {
             .timers
             .iter()
             .map(|timer| {
-                let kind = crate::make_cli::kind_words(&timer.kind);
+                let kind = crate::make_cli::kind_words(&timer.kind, state.clock.known());
                 serde_json::json!({
                     "name": timer.name,
                     "kind": kind,
@@ -2207,7 +2260,7 @@ impl crate::App {
     /// showing.
     pub(crate) fn ctl_messages(&self) -> Reply {
         let Some(state) = self.running.as_ref().map(|r| &r.home_state) else { return Reply::done("(none)") };
-        let live = state.message_live.map(|(id, _)| id);
+        let live = state.message_live.as_ref().map(|(message, _)| message.id);
         let lines: Vec<String> = state
             .messages
             .iter()
@@ -2231,7 +2284,7 @@ impl crate::App {
     /// `props`: each, and whether it is on screen.
     pub(crate) fn ctl_props(&self) -> Reply {
         let Some(state) = self.running.as_ref().map(|r| &r.home_state) else { return Reply::done("(none)") };
-        let on = |id: sp_model::Uuid| state.props_live.iter().any(|(have, _)| *have == id);
+        let on = |id: sp_model::Uuid| state.props_live.iter().any(|(have, _)| have.id == id);
         let lines: Vec<String> =
             state.props.iter().map(|p| format!("{}{}", p.name, if on(p.id) { " (on screen)" } else { "" })).collect();
         let data: Vec<serde_json::Value> = state
@@ -2393,8 +2446,10 @@ impl crate::App {
                 if !(1..=count).contains(&number) {
                     return Err(no_such_slide(&title, count, &number.to_string()));
                 }
-                self.apply(vec![Command::GoTo(SlideRef { presentation: at, slide: number - 1 })]);
+                // On screen from this item before it goes up, so the theme version it follows
+                // is this item's (of a song the playlist has twice, this copy's).
                 self.with_state(|state| state.live_item = Some(item));
+                self.apply(vec![Command::GoTo(SlideRef { presentation: at, slide: number - 1 })]);
             }
             _ => self.start_item_as(item, false, false),
         }
@@ -2460,6 +2515,9 @@ impl crate::App {
                     .notices
                     .answer(id, answer)
                     .ok_or_else(|| format!("Notice {id} isn't a question that takes the answer {answer}."))?;
+                if matches!(what, crate::outside::Waiting::AsWritten(_)) {
+                    self.only_at_the_computer(crate::remote::policy::AtComputer::ImportSongs)?;
+                }
                 let mark = state.notices.mark();
                 self.choose_outside(what, reload);
                 let state = &self.running.as_ref().ok_or("The app isn't ready.")?.home_state;
@@ -2753,11 +2811,10 @@ impl crate::App {
                     state.services.list.iter().position(|p| p.name == state.services.front().name).unwrap_or(0)
                 });
                 let into = names.get(at).cloned().unwrap_or_default();
-                if state.services.add_to(at, item) {
-                    Ok(Reply::done(format!("Added {title} to {into}.")))
-                } else {
-                    Ok(Reply::done(format!("{title} is already in {into}.")))
-                }
+                // One the playlist has already goes in again, at the end (sung again later in the
+                // service): the reply says where both are, so a script run twice is noticed.
+                state.services.add_to(at, item.clone()).ok_or("No such playlist.")?;
+                Ok(Reply::done(added_words(&title, &into, &state.services.places_of(at, &item))))
             }
             // `playlist [NAME]`: the items of a playlist, or of the one in front.
             _ => {
@@ -2922,6 +2979,19 @@ impl crate::App {
         Ok(Reply::with(lines.join("\n"), data))
     }
 
+    /// Why `sp voxlive` has no key to use: none was given (how to give one), or the key kept on
+    /// this computer couldn't be read (where to read it again: never from here, as reading it
+    /// may have the computer ask the operator).
+    fn voxlive_not_connected(&self) -> String {
+        if self.voxlive.status == crate::voxlive::Status::Unread {
+            "VoxLive isn't connected: the key kept on this computer couldn't be read. Try Again in Settings › \
+             Integrations › VoxLive."
+                .to_owned()
+        } else {
+            "VoxLive isn't connected: echo \"$KEY\" | sp voxlive connect".to_owned()
+        }
+    }
+
     /// `voxlive [screens | connect KEY | refresh | disconnect --yes]`: the connection to the
     /// church's VoxLive account. The key comes from `sp voxlive connect`'s standard input, and
     /// no reply ever has more of it than its first characters, VoxLive's own handle for it.
@@ -2939,6 +3009,10 @@ impl crate::App {
                 let mut text = match &self.voxlive.status {
                     crate::voxlive::Status::Refused(why) | crate::voxlive::Status::Trouble(why) => {
                         why.trim_end_matches('.').to_owned()
+                    }
+                    // Read again only when the operator asks, at the computer.
+                    status @ crate::voxlive::Status::Unread => {
+                        format!("VoxLive: {} (Try Again in Settings › Integrations › VoxLive)", status.words())
                     }
                     status => format!("VoxLive: {}", status.words()),
                 };
@@ -2959,7 +3033,7 @@ impl crate::App {
             }
             Some("screens") => {
                 if !self.voxlive.has_key() {
-                    return Err("VoxLive isn't connected: echo \"$KEY\" | sp voxlive connect".to_owned());
+                    return Err(self.voxlive_not_connected());
                 }
                 let lines: Vec<String> = self
                     .voxlive
@@ -3005,7 +3079,9 @@ impl crate::App {
                 }
                 // Its slide: the screens before it that have a page.
                 let slide = screens[..at].iter().filter(|screen| !screen.url.is_empty()).count();
-                self.apply(vec![Command::GoTo(SlideRef { presentation: self.voxlive_slot, slide })]);
+                if !self.put_voxlive_on(slide, crate::voxlive::PutOnBy::Sp) {
+                    return Err(format!("{} isn't in the VoxLive item yet; try again in a moment.", names[at]));
+                }
                 Ok(Reply::done(format!("On screen: VoxLive, {}.", names[at])))
             }
             // `voxlive look N|NAME [setting=value …]`: a screen's look, or settings of it saved
@@ -3013,7 +3089,7 @@ impl crate::App {
             Some("look") => self.voxlive_look(args.get(2..).unwrap_or_default()),
             Some("refresh") => {
                 if !self.voxlive.has_key() {
-                    return Err("VoxLive isn't connected.".to_owned());
+                    return Err(self.voxlive_not_connected());
                 }
                 self.voxlive.refresh();
                 Ok(Reply::done("Finding the VoxLive screens again."))
@@ -3096,6 +3172,11 @@ impl crate::App {
         match args.get(1).map(|w| w.to_lowercase()).as_deref() {
             Some("show") => {
                 let at = crate::control::find_media(self.show.media(), &rest(args, 2))?;
+                // One missing, or that can't be read, isn't shown: said, and the screens stay.
+                let item = &self.show.media()[at];
+                if let Some(why) = self.running.as_ref().and_then(|r| r.home_state.media_unavailable.get(&item.id)) {
+                    return Err(why.refusal(&item.name));
+                }
                 self.apply(vec![Command::ShowMedia(at)]);
                 Ok(Reply::done(format!("Showing {}.", self.show.media()[at].name)))
             }
@@ -3174,7 +3255,7 @@ impl crate::App {
             Some("move") => {
                 // The bin's own order, which All Media shows: one place left or right, as the
                 // tile's menu moves it, or to a place by its number.
-                const USAGE: &str = "media move ITEM left|right | media move ITEM to N";
+                const USAGE: &str = "media move ITEM earlier|later | media move ITEM to N";
                 let names = self.media_names();
                 let (item, slot) = match &args[2..] {
                     [item @ .., to, place] if to.eq_ignore_ascii_case("to") && !item.is_empty() => {
@@ -3189,8 +3270,8 @@ impl crate::App {
                     [item @ .., way] if !item.is_empty() => {
                         let at = crate::control::find_media(self.show.media(), &item.join(" "))?;
                         let right = match way.to_lowercase().as_str() {
-                            "left" => false,
-                            "right" => true,
+                            "left" | "earlier" => false,
+                            "right" | "later" => true,
                             _ => return Err(USAGE.to_owned()),
                         };
                         match (right, at) {
@@ -3245,14 +3326,8 @@ impl crate::App {
             Some("play") => {
                 let names: Vec<String> = lists.iter().map(|(_, name)| name.clone()).collect();
                 let at = find("media playlist", &names, &rest(args, 2))?;
-                let has_items = self.running.as_ref().is_some_and(|r| {
-                    r.home_state
-                        .media_playlists
-                        .iter()
-                        .find(|p| p.id == lists[at].0)
-                        .is_some_and(|p| self.show.media().iter().any(|item| p.has(&item.path)))
-                });
-                if !has_items {
+                // Nothing in it, or nothing that is on and can be shown.
+                if self.playlist_media(lists[at].0).is_empty() {
                     return Err(format!("The media playlist {} has nothing in it to play.", names[at]));
                 }
                 self.play_media_playlist(lists[at].0);
@@ -3588,14 +3663,15 @@ impl crate::App {
             let state = &mut self.running.as_mut().ok_or("The app isn't ready.")?.home_state;
             let saved = state.bible.saved().ok_or("The passage could not be kept for a playlist.")?;
             let name = state.services.list[list].name.clone();
-            // The same passage in the same translations goes in once.
-            let added = state.services.add_to(list, crate::service::Item::Passage(saved));
+            // The same passage in the same translations goes in again (read again later), and
+            // the reply says where both are.
+            let item = crate::service::Item::Passage(saved);
+            state.services.add_to(list, item.clone()).ok_or("No such playlist.")?;
+            let places = state.services.places_of(list, &item);
             if show_it {
                 self.apply(vec![Command::Select(slot), Command::GoTo(SlideRef { presentation: slot, slide: first })]);
             }
-            let said =
-                if added { format!("Added {title} to {name}.") } else { format!("{title} is already in {name}.") };
-            return Ok(Reply::done(said));
+            return Ok(Reply::done(added_words(&title, &name, &places)));
         }
         if show_it {
             self.apply(vec![Command::Select(slot), Command::GoTo(SlideRef { presentation: slot, slide: first })]);
@@ -3641,7 +3717,7 @@ impl crate::App {
             let state = &r.home_state;
             state.library_shown.and_then(|id| state.libraries.iter().find(|l| l.id == id)).map(|l| l.name.clone())
         });
-        let into_words = into.map_or_else(String::new, |name| format!(" into the library {name}"));
+        let into_words = into.as_ref().map_or_else(String::new, |name| format!(" into the library {name}"));
         match args.get(1).map(|w| w.to_lowercase()).as_deref() {
             Some("new") => {
                 // `song new TITLE --words TEXT`: the words given as song text, in one word (an
@@ -3655,10 +3731,15 @@ impl crate::App {
                     }
                     None => None,
                 };
+                // `song new TITLE --blank`: one blank slide, as the New window's Blank slides.
+                let blank = words.iter().position(|w| w == "--blank").map(|at| words.remove(at)).is_some();
+                if blank && given.is_some() {
+                    return Err("song new TITLE --blank, or song new TITLE --words TEXT".to_owned());
+                }
                 let words = &words[..];
                 // `song new TITLE [FILE.txt]`: the file is the last word when it names a file.
                 // From a remote page every word is the title: the disk is never looked at.
-                let files = !self.outside_call() && given.is_none();
+                let files = !self.outside_call() && given.is_none() && !blank;
                 let (title_words, file) = match words.last() {
                     Some(last) if files && words.len() > 1 && Path::new(last).is_file() => {
                         (&words[..words.len() - 1], Some(last))
@@ -3684,16 +3765,53 @@ impl crate::App {
                     (None, Some(given)) => given,
                     (None, None) => String::new(),
                 };
-                let request = crate::home::NewSong { title: title.trim().to_owned(), theme: None, words, focus: false };
+                let request = crate::home::NewSong {
+                    title: title.trim().to_owned(),
+                    theme: None,
+                    words,
+                    focus: false,
+                    // Into the library only: the window's New Presentation sheet alone puts it in the
+                    // playlist listed too.
+                    playlist: None,
+                    start: if blank { crate::home::NewStart::Blank } else { crate::home::NewStart::Words },
+                    ..crate::home::NewSong::default()
+                };
                 self.with_state(|state| state.new_song_request = Some(request));
                 let same =
                     self.listed_songs().iter().filter(|(_, have)| have.eq_ignore_ascii_case(title.trim())).count();
+                let new_at = self.show.presentations().len();
                 self.handle_songs();
-                let mut text = format!("Made the song {}{into_words}.", title.trim());
+                let has_words = self
+                    .show
+                    .presentations()
+                    .get(new_at)
+                    .is_some_and(|song| song.slides().any(|(_, slide)| slide.has_song_words()));
+                let mut text = match (has_words, &into) {
+                    (true, Some(library)) => crate::i18n::tf(
+                        "remote.song.made_in",
+                        "Made the song {title} into the library {library}.",
+                        &[("title", title.trim()), ("library", library)],
+                    ),
+                    (true, None) => {
+                        crate::i18n::tf("remote.song.made", "Made the song {title}.", &[("title", title.trim())])
+                    }
+                    (false, Some(library)) => crate::i18n::tf(
+                        "remote.presentation.made_in",
+                        "Made the presentation {title} into the library {library}.",
+                        &[("title", title.trim()), ("library", library)],
+                    ),
+                    (false, None) => crate::i18n::tf(
+                        "remote.presentation.made",
+                        "Made the presentation {title}.",
+                        &[("title", title.trim())],
+                    ),
+                };
                 if same > 0 {
-                    text.push_str(&format!(
-                        " There was already a song called {}; give its number (sp songs) to tell them apart.",
-                        title.trim()
+                    text.push(' ');
+                    text.push_str(&crate::i18n::tf(
+                        "remote.presentation.already_named",
+                        "There was already a presentation called {title}; give its number (sp presentations) to tell them apart.",
+                        &[("title", title.trim())],
                     ));
                 }
                 Ok(Reply::done(text))
@@ -3704,8 +3822,10 @@ impl crate::App {
                 let at = self.find_song(&words.join(" "))?;
                 let title = self.show.presentations().get(at).map(|s| s.title.clone()).unwrap_or_default();
                 if !yes {
-                    return Err(format!(
-                        "Deleting {title} can't be undone (a song made in SoftPresenter goes to the Trash). Add --yes to do it."
+                    return Err(crate::i18n::tf(
+                        "remote.presentation.delete_confirm",
+                        "Deleting {title} can't be undone (a presentation made in SoftPresenter goes to the Trash). Add --yes to do it.",
+                        &[("title", &title)],
                     ));
                 }
                 self.with_state(|state| state.songs_to_delete = vec![at]);
@@ -3748,11 +3868,7 @@ impl crate::App {
                     deck_as = Some(how.ok_or("--as slides, or --as pictures")?);
                     words.drain(at..=at + 1);
                 }
-                let mut paths: Vec<std::path::PathBuf> = words
-                    .iter()
-                    .filter(|w| !matches!(w.as_str(), "--skip" | "--replace" | "--keep-both"))
-                    .map(std::path::PathBuf::from)
-                    .collect();
+                let (mut paths, text_mode) = song_import_paths(&words);
                 if paths.is_empty() {
                     return Err("song import FILE…".to_owned());
                 }
@@ -3778,7 +3894,7 @@ impl crate::App {
                     let text = said_packs.join("\n");
                     return if any_in { Ok(Reply::done(text)) } else { Err(text) };
                 }
-                let done = self.import_songs_to(&paths, &crate::SongsTo { deck_as, ..crate::SongsTo::default() });
+                let done = self.import_songs_to(&paths, &crate::SongsTo { deck_as, text_mode, ..crate::SongsTo::default() });
                 let (imported, problems, decks) = (&done.titles, &done.problems, &done.decks);
                 let mut busy: Vec<String> = Vec::new();
                 if !decks.is_empty() {
@@ -4021,6 +4137,13 @@ fn setting_value(field: &serde_json::Value, key: &str, typed: &str) -> Result<se
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn presentation_commands_are_command_line_aliases() {
+        for (alias, command) in [("PrEsEnTaTiOn", "song"), ("presentations", "songs")] {
+            assert!(super::is_command(alias));
+            assert_eq!(super::by_old_name(vec![alias.to_owned(), "River".to_owned()]), [command, "River"]);
+        }
+    }
 
     #[test]
     fn a_slide_that_isnt_there_is_said_in_the_windows_language_and_in_english_to_sp() {
@@ -4263,28 +4386,38 @@ mod tests {
         ] {
             assert!(!only_reads(&words(change)), "{change} is logged");
         }
-        // Every word that changes a playlist or a slide is known as one, so a new one can't be
-        // taken for a playlist's or song's name and left out of the log.
+        // Every word that changes a playlist is known as one, so a new one can't be taken for
+        // a playlist's name and left out of the log.
         let service = include_str!("service_cli.rs");
         let playlist = arms(service, "fn ctl_playlist_change", "            _ => return None");
-        let slide = arms(service, "fn ctl_slide_change", "            _ => return None");
-        assert!(playlist.len() > 8 && slide.len() > 10, "{playlist:?} {slide:?}");
+        assert!(playlist.len() > 8, "{playlist:?}");
         // `playlist open` and `playlist add` are carried out here, in `ctl_playlist`.
         for word in playlist.iter().map(String::as_str).chain(["open", "add"]) {
             assert!(PLAYLIST_CHANGES.contains(&word), "playlist {word} changes something");
         }
-        // `slide text|style|frame` are carried out in slide_cli.rs, as `Some("text") => …`.
-        let slides = include_str!("slide_cli.rs");
-        let from = slides.find("fn ctl_slide(&mut self").expect("ctl_slide");
-        let to = from + slides[from..].find("Some(_) =>").expect("its end");
-        let own: Vec<&str> = slides[from..to]
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix("Some(\"")?.split('"').next())
-            .collect();
-        assert_eq!(own, ["text", "style", "frame"]);
-        for word in slide.iter().map(String::as_str).chain(own) {
-            assert!(SLIDE_CHANGES.contains(&word), "slide {word} changes something");
+        // A slide is read, and kept out of the log, by its shape: `slide SONG N`, whatever the
+        // song is called (a song named Timer, Macro or Text too); every change takes more words.
+        for read in ["slide Timer 1", "slide macro 2", "slide Text 1 --json"] {
+            assert!(only_reads(&words(read)), "{read} only reads");
         }
+        for change in ["slide timer Timer 1 Sermon", "slide macro Alpha 2 none", "slide enable Alpha 2"] {
+            assert!(!only_reads(&words(change)), "{change} is logged");
+        }
+    }
+
+    /// `playlist add` of a song the playlist has already adds it again and says where each copy
+    /// is, so a script run twice is noticed.
+    #[test]
+    fn adding_a_song_again_says_where_each_copy_is() {
+        assert_eq!(super::added_words("River Song", "Sunday", &[3]), "Added River Song to Sunday.");
+        assert_eq!(
+            super::added_words("River Song", "Sunday", &[1, 4]),
+            "Added River Song to Sunday again: it is items 2 and 5 now."
+        );
+        assert_eq!(
+            super::added_words("River Song", "Sunday", &[0, 1, 6]),
+            "Added River Song to Sunday again: it is items 1, 2 and 7 now."
+        );
     }
 
     #[test]

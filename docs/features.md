@@ -18,7 +18,9 @@ NDI source and touched nothing in the library. It holds even for starts made wit
 each other, and a copy that crashed or was ended from Task Manager holds nothing. A start made
 while the copy running is closing waits for it to close, then opens. One whose copy running
 doesn't answer within ten seconds ends, saying so in that copy's log (and on Windows in a
-message: wait, or end it in Task Manager). Files named to
+message: wait, or end it in Task Manager). That log says when its copy took hold of the data
+folder and how long its log then took to open, when a quit began, and when the program ended,
+so such a start can be placed beside them. Files named to
 open on such a start aren't opened (`sp song import`, `sp media add` add them). Copies with data
 folders of their own (`SOFTPRESENTER_DATA`) run side by side.
 
@@ -35,7 +37,8 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   button, a click elsewhere, or Escape, which then clears nothing and closes nothing else)
   marks everything seen. Clear All keeps a question that waits for its answer; the list keeps
   the last 40. Only trouble (a file that couldn't be read or saved, an output or a player that
-  stopped, VoxLive refusing its key, VoxLive or TimelyChurch out of reach for two minutes), questions, and what happened out of sight (added to another playlist, a file read,
+  stopped, VoxLive refusing its key or its key kept not read, VoxLive or TimelyChurch out of reach for two minutes,
+  TimelyChurch disconnecting the computer or refusing for now), questions, and what happened out of sight (added to another playlist, a file read,
   a Bible installed, written files) earn an entry, and every one goes in the log too; what the
   operator just did and can see is never said. The show keys (← → Space Enter) still run the
   show while the list is open. `sp notices` lists it, `sp notices answer N ANSWER` answers a
@@ -59,8 +62,8 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   holds the graphics card long enough to risk the audience screens' pictures, the rest of that
   drag falls back to taking the size on once it has stopped changing for a moment.
 - **A refusal is a brief cue, not a notice.** When nothing happens and the operator should know
-  why ("That is the last slide of the playlist.", "Two is already in Sunday.", "There is no
-  song to edit yet…"), a small dark chip says so for about 2.4 seconds under the place of
+  why ("That is the last slide of the playlist.", "There is nothing to edit yet…"), a small
+  dark chip says so for about 2.4 seconds under the place of
   action: under what was clicked, or under the preview's readout when it was a key. It never
   goes in the list (the log keeps it).
 - Songs shown as a grid of slides, a words-only view or a table (number, group, words, notes),
@@ -74,9 +77,11 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   in the order sung, where Enter puts it (and the outline is drawn); the arrangement's pills still
   go on with one click. A slide in the grid is its picture with a strip under it: its number, its
   group's dot and name (heavier on the group's first slide), small tags for a hot key, a time
-  after which it goes on, actions, a transition of its own or being switched off, then a pencil
+  after which it goes on, actions (the macros it runs counted with them), a transition of its own or being switched off, then a pencil
   (the editor) and ⋯ (its menu, as a right-click). The slide on screen has an orange ring and
-  orange words; slides picked out have a blue ring.
+  orange words; slides picked out have a blue ring. Click the slide again, or put it on with
+  Enter, to show its latest edits. If it is already showing that version, there is no new
+  transition.
 - In the Service view, ↑ and ↓ open the song above or below in the song list (with Shift, picking
   out the songs on the way), or the item above or below in a playlist (passing over headers);
   ← → and Space go on moving the slides.
@@ -146,7 +151,8 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   thread (`writer.rs`), never the window's or the screens': the writer flushes a folder once
   after a run of files into it (an import's songs flush the Songs folder once), and the small
   settings files are handed to it at most every 300 ms each (`writer::Paced`): the first change
-  at once, the last always, so a slider dragged writes a few times, not at every step. A theme
+  at once, the last always, so a slider dragged writes a few times, not at every step. Playlist
+  edits are saved after a one-second pause, even when the window is minimised. A theme
   deleted goes from the disk after its last save is written, never before. Quitting hands over
   whatever waits, and waits until it is written. A theme's file that can't be read at the start
   is left out (the built-in theme takes its place for the run), said in the log, and never saved
@@ -198,7 +204,7 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   out wait underneath, under "Not in this arrangement", fainter and still there to click.
   Under an arrangement a slide is dragged only among its own group.
 - **The chorus after each verse**, as SoftProjector sings a song. A song made from words pasted
-  into New Song, imported as text (a text file, a lyric file, ChordPro, song text, a
+  into New Presentation, imported as text (a text file, a lyric file, ChordPro, song text, a
   SoftProjector songbook), or whose words are changed in Edit Words or by `sp song text`, that
   has a verse and a chorus comes with the arrangement "Chorus after each verse" (named in the
   app's language when it is made) and plays it, unless another arrangement was chosen. The
@@ -227,15 +233,30 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   Fly In, Zoom In, Door, Flip, Swap, Wipe, Split, Blinds, Iris, Clock and Checkerboard, with
   their direction and time (0 to 5 seconds), from Cut, Dissolve or Advanced. One is chosen for all slides from the bar under the slides; a song
   (its right-click menu) and a slide can each have their own, and the media bin has its own for
-  changing from one picture or video to the next. Dissolve, Fade, Fade Black, Fade White, Wipe,
+  changing from one picture or video to the next. Whatever has none of its own goes on by the one
+  chosen for all: a Bible passage, VoxLive's captions, a clear, an announcement, and a message, a
+  prop or the copyright line put over a slide (not by the song's own, then). Hiding the words and
+  showing them again, and the end of a song's mark, dissolve whatever is chosen. Dissolve, Fade, Fade Black, Fade White, Wipe,
   Split, Blinds, Iris, Clock and Checkerboard on an ordinary screen draw each slide once and then only
   blend the two (far less work for the graphics card, so a slow one keeps up); the others, and any fade
   over a playing video, redraw both slides at each step. A slide over a playing video is drawn once and the
   video's pictures laid under it, rather than the slide drawn again for each picture.
-- New Song (Command-N, or + over the song list) asks for the song's title and theme, and takes
-  its words pasted in (a line in square brackets starts a group, a blank line a new slide; a
-  lyric file pasted in whole gives its sections and details, as an import does; a song with a
-  verse and a chorus sings the chorus after each verse, see above).
+- A song is one kind of **presentation**: one with words to sing, or with a song's details (an
+  author or CCLI number, an arrangement, the catalog it came from). Slides made from pictures, a
+  PDF or a presentation file, and blank slides, are presentations too, kept and listed with the
+  songs.
+- New Presentation (Command-N, or New presentation under the library's list) asks for a name
+  and how to start. **Words**: the theme, and words pasted in (a line in square brackets starts
+  a group, a blank line a new slide; a lyric file pasted in whole gives its sections and
+  details, as an import does; a song with a verse and a chorus sings the chorus after each
+  verse, see above); once there are words it also asks for the author and the CCLI song number.
+  **Blank slides**: one empty slide drawn with a template of the theme, Blank first. **Files**:
+  pictures (together one presentation), or a presentation file or a PDF, chosen in a file
+  window as Import › Slides… has them; one presentation made takes a name typed, and several
+  files are each named after their file. Made while the left column
+  lists a playlist, the song goes into that playlist too, right after its open item (at its
+  end when none is open), and opens there, its slides at the top of the slides, as a file
+  dropped below that item does; nothing goes on screen. `sp song new` makes it in the library only.
 - **Importing songs.** File › Import Songs offers them by kind of file (and so does the import
   button over the left column): **A Library Folder…** (each folder in it becomes a library),
   **A Song Bundle…** (`.proBundle` bundles and SoftPresenter's song packs, with their pictures
@@ -253,9 +274,16 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   colon, numbered "Припев 1.2" too) comes in with every part named and coloured as a
   SoftProjector songbook's are, and a "&Куплет" or "&Припев" part as more slides of the verse or
   chorus before; a name that is also a word ("Dia", "Ende", "Slide") starts a part only alone
-  or with a number.
+  or with a number. In plain text, English and Russian or Ukrainian lyrics can come in with
+  both languages on each slide. The language the words start with goes first, and the next
+  run in the other script becomes its translation, even across a blank line. The import
+  notice offers **Import as written** to restore the original layout in the same library
+  and playlist entries. Use `sp song import FILE --as-written` to keep that layout from the
+  start. A named section written out again with the same words shares one group, with the
+  **As sung** arrangement playing the sections in the written order.
 - **Imported songs are tidied** (every kind above but SoftPresenter's own songs and song packs).
-  - **Titles:** a garbled title (UTF-8 read as an older code page and saved that way, such as
+  - **Titles:** when a text song takes its title from a filename with underscores and no spaces,
+    the underscores become spaces. A garbled title (UTF-8 read as an older code page and saved that way, such as
     "╨Ñ╨▓╨░╨╗╨░" or "lifeΓÇÖs") is put back, but only when reading it back as bytes gives
     UTF-8 with letters. Right Russian, Ukrainian, Spanish or English titles are never changed.
     A file's ending (".docx", ".txt", ".pro"…) and a comma, semicolon or colon at the end come
@@ -448,8 +476,23 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   chosen), slide labels and notes, slides switched off, and its copyright details. A slide's
   text box in the largest type becomes the words, the next the translation, and a line such as
   "Psalm 133:3" the reference. `.pro` files can also be dropped on the window or given to
-  `sp song import`. Documents with pictures or videos but no words are listed as not imported
-  for now. A library of 4,372 songs comes across in about a third of a second.
+  `sp song import`. Each slide also brings what the program that made it shows on it: the
+  picture or video behind it goes into the media bin and the slide shows it (a video set to loop
+  keeps looping), and a box filled with a picture or video, or a web page (https only), keeps
+  its place and size under the words, scaled to SoftPresenter's slide. A document with no words
+  (a sermon's or a children's programme's slides of pictures and videos) comes in as a
+  presentation of its slides, in its order and groups. Each file is looked for where the
+  document says it is: at its address, under the program's own folder (the one its libraries
+  folder is in) and beside the document (never on another computer, nor through a link), and
+  copied into the library's Media folder (each file once), so the library stands on its own;
+  the file itself is never moved or changed. One that isn't on this computer is named in the
+  notice, marked missing in the bin (with Locate…) or shown as a crossed box; one over 300 MB
+  (a long video, which would hold the window up while it copied), or with no room for it, is
+  shown from where it is, and so is every file after an import has copied 1 GB, and the notice
+  says so. A document makes at most 2,000 slides. A live camera or a timer can't come across, and the notice says
+  how many slides showed one. A document that is empty says so ("Spare.pro is empty: it has no
+  slides."; "…its slides have nothing on them"), and the log counts empty files apart. A library
+  of 4,372 songs comes across in about a third of a second.
 - **Song bundles from ProPresenter 7** (`.proBundle`, one song or several, with their pictures
   and videos) come in wherever a `.pro` document does: File › Import Songs › A Song Bundle… or
   A Library Folder…, a folder of them, dropping them on the window, or `sp song import`. Every
@@ -492,7 +535,7 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   section, in Cyrillic or Latin, whatever the case, with ё as е, stress marks and punctuation
   ignored, and leaves out songs already in the library. **In development builds, with a
   songbook on the computer, the find box looks in the songbooks too**, on a thread of its own
-  (results come as they are ready; "Looking in the songbooks…" until then): after the church's
+  (results come as they are ready, even while the library is still searching): after the church's
   own songs, under a quiet heading "From Worship Leader App", up to as many as the church's own
   leave room for among six songs, and always two, the operator's and the church's languages
   first. Each has its title, its first line as its slide shows it, its songbook's language
@@ -559,11 +602,26 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   row of the chooser, or the open playlist, where they go after the item under the pointer)
   they come into the library and into that playlist; on a library (a row of the chooser, or the
   song list) into that library; anywhere else into the library shown, as before. A song the
-  library has already still goes into the playlist or library dropped on. A song pack's songs
+  library has already still goes into the playlist or library dropped on. More than 30 songs
+  from one drop on a playlist (a folder of them, a large bundle's songs read later counting
+  with the rest) come into the library, but go into the playlist only on the operator's word:
+  the notices ask "Add 31 songs to the playlist Sunday?" with Add, which puts them where they
+  were dropped, and Library Only; until it is answered they are in the library only, and the
+  window stays as it was. On a Mac, a file macOS won't let the app open (one dragged straight
+  out of a chat program's own folder) is asked for again with the system's Open window, opened
+  in its folder, naming it, and choosing files only: only a file of a dropped file's name is
+  taken from it (a copy saved to Downloads too), never a folder or another file, and the
+  notice says so when something else was chosen. A song pack's songs
   go into the library it is dropped on, or the library shown, never a playlist (a pack brings
   its own), so playlists don't light up for a pack. Pictures and videos
   go into the media bin, and into a playlist they are dropped on; in the Edit view, onto the
-  slide. Several files dropped together each go their own way. While files are over the
+  slide. A presentation, a PDF or a folder of pictures dropped on a playlist is made into slides
+  in the library and goes into that playlist where it was dropped, opened there once made, the
+  left column staying on the playlist. Dropped on a playlist that isn't the one open in the left
+  column (another playlist's row in the chooser, or any playlist's while a library is listed),
+  songs and slides go in at its end and nothing else changes: the left column, the open
+  playlist and its open item, and the song shown stay as they were, and the notice says which
+  playlist they went into. Several files dropped together each go their own way. While files are over the
   window, the place they would land has an ink outline (and the open playlist a line where
   they go in); while song files are over it the chooser shows above the list, as it does while
   songs are dragged in the window, and with nothing in particular under the pointer the library
@@ -591,19 +649,36 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   name of what is listed (a long one ends in …, and shows whole on hover); a click on it opens
   the **chooser**, which puts the list away and
   shows only things to open: the playlists first (each with how many items it has), then the
-  song libraries under a line (All Songs, then libraries of your own such as Christmas or
+  libraries under a line (All Presentations, then libraries of your own such as Christmas or
   Youth). The one that is open has a lighter row, a heavier name and a tick. + beside each
   heading makes a new one; a row's ⋯ (or a right-click, or a double click for Rename) renames,
   exports or deletes it, where it is: the playlist in front stays in front with its open item
   (deleting the one in front opens the one before it). Choosing puts the list back, and so
   does Escape, which then clears nothing on the screens. A library lists its songs, each with
-  how many slides it has (and, in All Songs, the library it is in); at the foot are the order they
+  how many slides it has (and, in All Presentations, the library it is in); at the foot are
+  **Show** (**All, Songs, Other**: one kind listed alone, offered only where the library has both
+  songs and presentations that aren't songs, and for the run only), the order they
   are listed in (**As listed, A–Z, Longest**, kept between runs; As listed is the library's own
-  order, a songbook's by number), **New song** and a filter. A
+  order, a songbook's by number; A–Z goes by each alphabet's own order, Ё with Е, Ґ after Г, Є
+  after Е, І and Ї after И, Ñ after N, a letter with an accent with the same letter without),
+  **New presentation** and a filter. The filter, the find box and `sp search` compare words folded:
+  case, ё and е, accents and punctuation make no difference (jesus finds Jesús, еще finds ещё),
+  while й, ї, є, і and ґ stay letters of their own. A
   song's ⋯, or a right-click, opens its menu. While songs from the list are dragged the chooser
   shows above it, so they can be dropped on a playlist or a library (a result dragged from the
   find box goes only into the list shown, with no chooser); a new song made while a library
-  is shown goes into it. Which of the two the column was left listing is kept between runs.
+  is shown goes into it, and one made while a playlist is shown into the playlist too. Which
+  of the two the column was left listing is kept between runs.
+  A song file of the library that can't be read at start (cut short, from a newer version, a
+  cloud file not on the computer, or with no slides) is never left out: it is listed after the
+  songs (in All Presentations, and in a library that has it), faint and marked **can't be read**, with
+  its title when its file still says one; pointing at it says why, and so does a click, in a
+  cue. It can't be opened or dragged. A notice at start names the first five with why, and the
+  log names each file. Its id (from its file's name) is kept: a song file with the same id
+  brought in again is refused as being in the library already (a song pack's is skipped as here
+  already), and nothing is ever written over its file (a save that would, the built-in sample's
+  say, is refused with a notice). A song of the same title from another kind of file (words, a document) still
+  comes in, as a song of its own.
 - A playlist lists its items in running order: each with its number, its title, a small mark
   for a Bible passage, a picture or video, a media playlist or a placeholder, an orange number on
   the one on screen (whose row is brought into view when it goes on screen), and ⋯ for its
@@ -614,8 +689,8 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   the hover text. The ⋯ is always there, 4 from the row's end. Headers are small capital lines,
   with a ⋯ too. An item has **one menu**, the same from
   its row's ⋯, a right-click on the row, and the ⋯ (or a right-click) on its title bar over the
-  slides: Add Slide and Song ▸ (the song's own menu) for a song; Play on Announcements Layer
-  for a picture, a video or a media playlist; Fill with Song for a placeholder, Open on the
+  slides: Add Slide and Presentation ▸ (its own menu) for a song or other presentation; Play on Announcements Layer
+  for a picture, a video or a media playlist; Fill from the Library for a placeholder, Open on the
   Bible Page for a passage, Rename for a header or a placeholder; the Version section once a
   theme has a version; Move Up, Move Down and Remove from Playlist; and for a song, Delete Song
   from Library… last. Items
@@ -631,13 +706,21 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   **Adding is the same everywhere:** Add to playlist, a song's Add to the playlist in front,
   the find box's Command-Return and the Bible page's + Add put what they add just after the
   open item (at the end with none open), and it becomes the open item; another playlist takes
-  it at its end. A playlist has a song (or a passage) once: a song's pickers mark the songs it
-  has already ("In this playlist" at the right of the song, in Add to playlist ▸ A Song and Fill
-  with Song), and adding one again changes nothing but a brief cue says so ("Two is already in Sunday.").
-  Nothing is said for what was added where it is seen; an entry in the notices says where it went only when
-  that is out of sight (another playlist, or the playlist in front while a library, the
-  chooser or the Bible page is showing): "Added Harbour Lights to Evening.", "Added 2 songs to
-  Evening.".
+  it at its end. **A song sung again** (at the start and again at the end) can be in a playlist
+  twice, or more, each at its own place, and each is an item of its own: opened, gone through
+  with Next and Previous (Next at the end of the first goes on to the item after it, not to the
+  second copy), set to a theme version, moved and taken out by itself. The slide on screen is
+  from one of them: only that one's number is orange and its tiles lit (the one it was put on
+  screen from, else the open one, else the first), and a click on the other copy's slide puts it
+  on screen from there. A Bible passage read again is the same. A song's pickers mark the songs
+  the playlist has already ("In this playlist" at the right of the song, in Add to playlist ▸ A
+  Presentation and Fill from the Library; "· in it already" after a playlist's name in Add to Playlist ▸), and
+  adding one again puts it in again, with a quiet entry in the notices, so a second click by
+  mistake is noticed (Remove from Playlist takes it out): "Added Two to Sunday again.". Nothing else is said
+  for what was added where it is seen; an entry in the notices says where it went only when that
+  is out of sight (another playlist, or the playlist in front while a library, the chooser or
+  the Bible page is showing): "Added Harbour Lights to Evening.", "Added 2 presentations to Evening.".
+  Files dropped together that are the same song go in once.
 - **The dock** under the slides stays put while they scroll: a bar with the transition for all
   slides (Cut, Dissolve, or another from Advanced, in a switch of a fixed width), Continuous,
   the theme version button once a theme has a version (see Theme versions), Undo and Redo,
@@ -650,14 +733,43 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   while it is also picked out). A tile drags to a new place in the strip, in All Media as in a
   media playlist put together by hand: the tile goes faint, an ink line shows the side of the
   tile it will land beside, no tile moves until it is let go, and what is on screen stays on
-  screen with its ring, and the strip scrolls while a tile is held near either end (and at any time by a trackpad or a mouse's wheel, turned up or down, since the row scrolls only along); the ⋯
-  menu's Move Left and Move Right move it one place (greyed at either end, and in a media
+  screen with its ring. The tiles are in rows: each keeps its size (128 by 72 and its name, 10
+  apart) and they wrap from the left, the right edge ragged, never stretched. The section shows
+  one whole row and part of the next, which says there is more, and scrolls up and down by the
+  wheel or a swipe, with no scroll bar; its top edge is a grip (a short bar shows under the
+  pointer) that gives it a row more or a row fewer when dragged, a whole row at a time, up to
+  three rows and a half, remembered on this computer; it never shows more rows than leave the
+  slides about two rows' room (224) over the bar, so in a small window the grip offers fewer and
+  a taller choice is shown as what fits (at 1100 by 700, two and a half). At a row's end the same place can be
+  shown after the last tile of one row or before the first of the next: the ink line is on
+  whichever tile the pointer is over, and the section scrolls while a tile is held near its
+  top or bottom edge; the ⋯
+  menu's Move Earlier and Move Later move it one place (greyed at either end, and in a media
   playlist that follows a folder, where they say under the pointer "This playlist follows a
   folder; its order is the folder's."), and `sp media move` does the same. All Media's order is the bin's own, kept for the next start, and the one `sp media` and
   the phone list. The slides fade into the panel
   just above it. In a narrow window the bar leaves out Undo and Redo, then Continuous, then
   the size, rather than squeeze them (each is in the menu bar too). Add Slide is in a song's ⋯
   menu on its bar, and in the File menu.
+- **Media whose file isn't there.** An item the media bin had when SoftPresenter last closed
+  whose file can't be read at the start is never taken out of the bin (nor out of its file, at
+  the next save): its tile shows, in place of its picture and in amber, **Missing** (the file isn't there:
+  on a drive not plugged in, a share not reachable, a cloud file not on the computer, a library
+  carried to another computer) or **Can't be read** (there, but no picture or video any more, or
+  a video while FFmpeg isn't on the computer), and a **Locate…** key, also first in its ⋯ menu,
+  which chooses where its file is now: the item keeps its id, so every slide and playlist that
+  shows it goes on showing it, and the media playlists that named the old file name the new
+  one (a file already in the bin, or one that is no picture or video, is refused). Pointing at
+  it says why it can't be shown. It never goes on screen meanwhile: a click, a slide's media,
+  `sp media show` (refused, saying why), the phone, a macro or an assistant leave the screens as
+  they are, with a cue saying why, and a media playlist plays past it. The Announcements layer
+  refuses it the same way (`sp announce media` says why), and one put there before its file was
+  found missing (a macro at the start) leaves the layer. One notice says how many
+  items can't be shown, and is changed or taken back as that changes. A missing file is looked
+  for every five seconds, on a thread of its own, and the item comes back by itself once the
+  file is there again (a drive plugged back in); one that can't be read is read again when
+  FFmpeg is ready. A video added this run whose picture can't be read still leaves the bin,
+  saying so, as such a file was never let in.
 - While the left column lists a playlist, the middle shows **the whole playlist as one scroll**,
   item after item, each under a bar with its name that stays at the top while its slides
   scroll under it. Under the last item there is room, as tall as the view less that item, so
@@ -674,8 +786,8 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   screen, at once, keeping it clear of the bar at the top and of the fade at the bottom; it
   stays where it was scrolled otherwise. Only what is in view is drawn, so a playlist of
   thousands of slides scrolls like a short one, and each song's slides are drawn with that
-  song's own theme. A song chosen that the playlist doesn't have (a new song, one found with
-  the find box) is shown by itself, with the left column back on a library.
+  song's own theme. A song chosen that the playlist doesn't have (one made with `sp song new`,
+  one found with the find box) is shown by itself, with the left column back on a library.
 - **The keys act on the open item.** While the open item is the one on screen, Next (Space,
   the right arrow) and Previous (the left arrow) step through it. Once ↑, ↓ or a click on a
   row has opened another item, the next Next or Previous starts that item at its first slide:
@@ -749,10 +861,10 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   to playlist; a placeholder from Add to playlist, named as it is made. In the slide area each is a bar with one tile: clicking a picture
   or video's tile shows it, a media playlist's plays it round and round; opening one from the
   list only scrolls to it, changing nothing on the screens (Next, Space or Enter then shows
-  it), and Continuous passes over them. A placeholder is filled with a song chosen from a list (its tile's
-  Choose a Song…, or Fill with Song in its right-click menu), or with a picture or video dropped
-  on it. A song the playlist has elsewhere already isn't moved into it: it stays where it is,
-  and a brief cue says it is there already. One whose picture, video or media playlist has gone is kept and shown faint. A playlist
+  it), and Continuous passes over them. A placeholder is filled with a presentation chosen from a list (its tile's
+  Choose a presentation…, or Fill from the Library in its right-click menu), or with a picture or video dropped
+  on it. A song the playlist has elsewhere already goes in all the same (sung again): the one
+  there stays where it is, and a quiet entry in the notices says so. One whose picture, video or media playlist has gone is kept and shown faint. A playlist
   holding any of these is saved as version 3 of the services file; one without is still written
   as version 2, which older SoftPresenters open.
 - Songs, a playlist's items, slides and media items are picked out as in the Finder (Ctrl in
@@ -777,9 +889,11 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   nothing, in one step Undo takes back whole (they come back picked); only the slides picked in one song, the song of the slide
   picked last, never slides of another song. In a song list or a media strip, Delete asks
   first ("This can't be undone."), then deletes what is picked.
-- Pictures and videos dropped on the window, or added with the media bin's +, go into the media
-  bin, are kept between runs, and can be shown behind the words; Delete, or Delete… on an item's
-  right-click menu, takes it out of the bin after asking (the file stays where it is).
+- Pictures and videos dropped on the window, or chosen with the media bin's +, go into the media
+  bin. In All Media, click the dashed **Add** tile after the last item (as big as a picture,
+  16 by 9) or drop files on it.
+  Files in the bin are kept between runs and can be shown behind the words. Delete, or Delete…
+  on an item's right-click menu, takes it out of the bin after asking (the file stays where it is).
   The bin keeps a small copy of each picture for its thumbnail and the Program preview; the
   full-size picture is read when the item goes on screen (a few hundredths of a second, its
   small copy standing in meanwhile), or before, for the next item of a media playlist playing
@@ -835,11 +949,12 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   once, and `sp media show` answers at once. Until the first picture of a video behind the words
   has come, the screens keep what they showed, the video that played before still playing; then
   they go to the new one by the media's transition. They keep it for ten seconds at most: a
-  video whose first picture hasn't come by then is named in the notices, the screens go on
+  video whose first picture hasn't come by then is named in the notices (on a Mac, which may be
+  asking whether SoftPresenter can open the video's folder, the notice says so), the screens go on
   without it (to its still, if it has one), and its pictures go on screen if they come later,
   which takes the notice back; so does showing something else on the layer, or clearing it,
   after which it would no longer show. A media playlist playing goes on to its next item
-  instead (see Play This Playlist). A file FFmpeg can't play says so in the
+  instead (see Play, in a media playlist's own view). A file FFmpeg can't play says so in the
   notices a moment after it was shown. A video the Mac's player plays
   behind the words goes to the screens as the decoder's own picture memory, with no copy through
   the processor (a video whose format can carry clear parts, and a video in a box on a slide or
@@ -859,7 +974,37 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   A media playlist's own view shows its items in the order it plays them; there an item's menu
   has **Remove from “<playlist>”** (Remove 2 Items from … with several picked) in place of
   Delete…, and Delete does the same: taken out of that playlist only, at once, staying in the
-  bin and any other playlist; Undo puts them back where they were. Items are dragged into another order there, with the others
+  bin and any other playlist; Undo puts them back where they were. There too, **Turn Off in
+  “<playlist>”** keeps an item in the playlist and has the playlist pass over it when it plays
+  (on the media layer and on the Announcements layer alike), and Turn On brings it back: its
+  tile is dimmed and says OFF meanwhile. **Show For** gives a
+  picture a time of its own in that playlist (3 to 60 seconds, shown on its tile, or the
+  playlist's time), and a video one too: **To Its End** (as it comes), or a time from the same
+  list, after which the playlist goes on, or at the video's end if that comes first, on the
+  media layer and the Announcements layer alike (its tile then says the time before its
+  length, "30 s · 1:12"; one video alone in a playlist still loops, and when another item is
+  switched on its time starts then). A video's time is the time it plays: it starts at its
+  first picture on the screens, so a video slow to open loses none of it; it stands still
+  while the video is paused; and Start Over starts it again. When its time is up before its
+  end, on the media layer, its sound stops at once and its last picture stays until the next
+  item is ready. Its menu says the time
+  counts while the playlist plays. Show For works on every item picked out with the one
+  clicked that is of its kind, and in a playlist that follows a folder. A video's time is kept
+  in `media.json` under a word of its own (`video_seconds`), so an older version reads the
+  file and plays the video to its end. The
+  view has a line of its own under the heading: **Play**, which plays the playlist round and
+  round on the media layer, behind the words, always there, even for a playlist that last
+  played on the Announcements layer (the key is lit and says **Stop** while it does; greyed, with the
+  reason, while nothing in it is on), then **Each Picture: 8 s**, a menu that sets the
+  playlist's time for all its pictures, and, where there is room, "Goes round until you stop
+  it". The section is taller for the line only as far as the slides keep their least room;
+  in a shorter window the line takes its room from the tiles. While the playlist plays, on either layer, every picture's tile says the time it
+  gets. A picture clicked on its own stays up, whatever its time: only a playlist playing goes
+  on by itself, so a picture put behind a song's words never changes mid-song. A change made while the playlist plays
+  counts from its next step: an item switched off while it is on screen has its time first,
+  and stays up while no other item is on (one clicked while every item is off too); a video
+  switched off while it hasn't started isn't counted toward a round in which nothing played. A
+  build from before this reads the same file and plays every item for 8 seconds. Items are dragged into another order there, with the others
   picked out with them, an ink line showing where they go (dragged out of the strip they still
   go onto a slide). A playlist that follows a folder keeps the folder's files in name order, so
   nothing is moved or taken out of it there. The menu beside MEDIA shows All Media or one
@@ -902,8 +1047,8 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   just before its turn is passed over without a notice. A file that can't be
   read is tried again only once it changes, and a folder that can't be read (a drive not
   plugged in) leaves the playlist as it was. The folder is looked at every few seconds on a
-  thread of its own. **Play This Playlist** shows its items in turn on the
-  media layer (pictures for 8 seconds, videos to their end), round and round, until other
+  thread of its own. **Play**, in the playlist's own view, shows its items in turn on the
+  media layer (each picture for its time, videos to their end or for a time of their own), round and round, until other
   media is put on or cleared. A video of it that can't play, or whose first picture hasn't
   come ten seconds after it was shown, is passed over: once it has been up as long as a picture
   (its still, or nothing), the next item goes on, and the notices name it and the playlist,
@@ -917,8 +1062,11 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   media playlist in a playlist, and in the menu beside MEDIA for the media playlist shown. A
   song's slides go round by themselves (each for its Go to Next time, or 8 seconds), dissolving
   from one to the next; a picture stays; a video loops (such as the church's one announcements
-  video); a media playlist shows its pictures (8 seconds each) and videos (to their end) in
-  turn, round and round, and one video alone loops. A picture or video fills the screen as its
+  video); a media playlist shows its pictures (each for its time: its own in the playlist, the
+  playlist's, or 8 seconds) and videos (to their end, or for a time of their own) in turn, round and round, past the items
+  switched off in it, and one video alone loops. To leave a song's slide out of the round
+  without deleting it, Disable it; to change how long it is shown, set its Go to Next (with
+  several slides picked, for all of them at once). A picture or video fills the screen as its
   media bin item is set to (Scale to Fill, Fit or Stretch), on black. Each screen's Look can
   show or hide the layer (a lobby screen can show only announcements); the Announce key (lit
   while it plays), Presentation › Clear Announcements and Clear All take it off; while it
@@ -941,14 +1089,25 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   playlist plays that playlist round, from it. A click on what the layer shows already changes
   nothing (a video isn't started again); one that a slide took off goes back over the slides.
   While a picture or video plays there, it is ringed in orange in the media strip and its
-  playlist item is lit, as on the media layer. Play This Playlist, `sp media show` and a macro's
+  playlist item is lit, as on the media layer. A media playlist's Play, `sp media show` and a macro's
   Show a Picture or Video step still put it behind the words.
-- **Media slides**: drag a media item onto a slide to have that slide show it when it goes on
-  screen (an ink outline shows it will), or onto a song's bar in the slides, or the space under
-  a song shown by itself, to add a slide of its own; also
-  Add to Song as Slide on the item's right-click menu, and Media on a slide's. The slide's
-  thumbnail shows the media behind its words.
-- A slide's right-click menu: Edit, Cut, Copy, Paste (each with its key), Duplicate, Delete (at once; with several picked in the song, Delete 2 Slides), Move Up, Move Down, Group (mark where a verse, chorus
+- **Media slides**: drag pictures or videos from Media into a song's slide grid. An ink line
+  shows where they will go, and each item makes a new slide, in the order shown in Media: a
+  picture fills the slide, and a video's slide puts the video on screen as its Media item
+  plays it, looping or not and fitted as it is set to there. A slide that only shows a
+  picture or video from Media (dragged in as a video, added with Add to Song as Slide, or
+  imported with no words: it has nothing of its own, and names no template) is drawn with the
+  theme's Blank template, in a theme version too, so it looks as it does shown from Media:
+  the theme's shade behind the words, its logo and its background don't cover it. Choosing a
+  template for the slide by name brings the theme's look back. (A song going round on the Announcements layer shows its
+  slides without their media: there such a slide stays the empty slide of the theme it was.)
+  One that can't be added is said in the notices, and the others go in.
+  Drop them on a song's row in the playlist or library, its bar above the slides, or the space
+  under a song shown by itself to add them at the end. One Undo takes back the whole drop.
+  Drop between playlist rows to add media as a playlist item. In the words and table views,
+  drag a media item onto a slide to have that slide show it behind its words, as Media in the
+  slide's menu does. The media item's menu also offers Add to Song as Slide.
+- A slide's right-click menu: Edit, Cut, Copy, Paste, Duplicate (each with its key), Delete (at once; with several picked in the song, Delete 2 Slides), Move Up, Move Down, Group (mark where a verse, chorus
   or bridge starts; the group the slide is in is ticked), Copy Style and Paste Style, Label (Blank Slide, Instrumental, Repeat, Spoken Word), Transition (its own,
   or Usual: the song's, else the one under the slides, named as "Usual (Dissolve, 0.4 s)"), Media (a picture or video, or None), Hot Key (a letter or digit that puts the slide on screen, shown on its
   picture; or None), Go to Next (after a number of seconds, shown on its picture; or None), Disable, Template (one of
@@ -964,6 +1123,18 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   Duplicate and Delete act on all of them, each in one step for Undo (Group makes just them the
   group; Disable gives them all what it offers for the clicked one); never on slides picked in
   another song.
+  Command-D (Ctrl-D off a Mac) duplicates what Delete would delete, in the list clicked last: the
+  slides picked out of a song shown (or the slide whose menu was opened) get copies just after
+  the last of them, as Duplicate does, one step for Undo; the song open in a library or All Presentations
+  gets a copy beside it, as its menu's Duplicate does, and the copy is then the song open and the
+  one picked out there; the song of the playlist's item open is copied as the item's Song ▸
+  Duplicate copies it: into the library beside it, and into the playlist as a new item just after
+  the item, in the item's theme version, open, the left column staying on the playlist (with
+  several items picked out, still the one open; a picture, video, media playlist, Bible passage,
+  header or placeholder has nothing to copy). Nothing goes on screen, and what is on screen
+  stays: the copy of the item on screen goes in after it unopened, the item staying open, so
+  Next goes on in it. One press makes one copy, however long the key is held. Not while a field
+  is being typed in.
   A song's menu has Loop to First Slide, for a loop of announcements. Undo and Redo (Command-Z, Shift-Command-Z) step back through
   these changes in the Service view and on the Bible page, and the audience stays on the same slide;
   what was deleted takes its turn in the same order.
@@ -993,8 +1164,11 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   playlist, or a new one; for a song in a playlist, from its item or its title bar, the
   playlist it is in isn't offered; with no other playlist, **Add to New Playlist…** in its
   place), Libraries, Rename, Duplicate (a copy beside it: next in the song list, just after it in
-  the libraries it is in, and from a playlist's item a new item just after it, opened, the left
-  column staying on the playlist; after a restart the list is in its usual order), Theme (a
+  the libraries it is in, and from a playlist's item a new item just after it, in the item's
+  theme version, opened, the left column staying on the playlist, unless the item is on screen,
+  which stays open so Next goes on in it; a song arranged is played in the same order; after a
+  restart the list is in its usual order; it shows Command-D on the menu of the one Command-D
+  copies, the song open in a library or the playlist's item open), Theme (a
   theme of its own, or
   the songs theme), Transition (its own, or Usual: the one under the slides, named), Edit Words, and Delete… (a song made in the app goes to the Trash). In a library,
   Export… and Delete… take the songs picked out with it when it is one of them, and so do Add to
@@ -1007,22 +1181,35 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   song is on screen ("One of them is on the screens now; it comes off." for several).
 - The tool tabs under Clear All in the right column, each a list of cards. A card's ⋯, or a
   right-click on it, opens what else it can do.
+- Enter and Space leave the live controls alone when those controls have keyboard focus. Click
+  to clear a layer, show or hide a message or prop, run a macro, start or stop announcements,
+  or use the live video controls. The show's own shortcuts still work.
 - **Timers** count down, count down to a time of day, or count up. Each is a card with its
-  name, its time in the fixed-width face (green, on a green-tinted card, while it runs; a
-  countdown to a time of day says when it ends until it is started), Reset, Start or Stop, and
-  ⋯ with Edit… (its name, what it counts, whether it runs over) and Delete. A new name is kept
+  name, its time in the fixed-width face (green, on a green-tinted card, while it runs),
+  Reset, Start or Stop, and
+  ⋯ with Edit… (its name, what it counts, whether it runs over) and Delete. A click on the card
+  itself opens its settings under it, as Edit… does (the card is lighter under the pointer, with
+  the pointing hand); a second click folds them away, and a click on another card opens that
+  one's. A click on one of the card's keys does only that key's thing. A new name is kept
   on Return or leaving the field (Escape puts the old one back; a name another timer has is
   refused, with a cue saying why), and every message that shows the timer takes the new name with it,
   so a message on the screens goes on showing its time; `sp timer rename OLD to NEW` and
-  `timer set NAME name NEW` do the same.
-- **Messages** shown over the slides, with the time or a timer in them, an optional time to
+  `timer set NAME name NEW` do the same. A time-of-day target follows the computer's 12- or
+  24-hour clock. Stop holds the time left on the card and the screens. Reset holds the time
+  left as of now, and Start updates it to the time left until the target.
+- **Messages** shown over the slides, with the time or a timer in them (the time on a 12-hour
+  or a 24-hour clock as the computer is set, as a clock on Automatic shows it), an optional time to
   leave by themselves, and a look of their own such as a band, a box in the middle or a lower
   third. Each is a card with its name, its words on one line, Show or Hide (the card is tinted
   orange while it shows), and ⋯ with Edit…, Rename, Duplicate, Cut, Copy, Paste and Delete.
+  Editing a message on screen leaves the words there as they were until you click its card;
+  its button reads Hide while it is on screen, edited or renamed or not, and takes it off, as
+  its number does.
   Words once… in the tab's heading shows words typed there at once, kept as the message Quick
   message (as `sp message show --text` does).
 - **Props**: things that stay over the slides until taken off, made in the editor, with an
-  optional time to clear themselves. Each is a card with a small picture of it, its name, Show
+  optional time to clear themselves. A timer shown in a prop disappears with the prop and keeps
+  counting. Each prop is a card with a small picture of it, its name, Show
   or Hide (the card is tinted orange while it shows), and ⋯ with Edit in the Editor (a
   double-click does the same), Clears Itself, Rename, Duplicate and Delete. The Props key (off
   a Mac, F4 too) takes them all off. In the Edit view, under Props, they are also made (Add), copied
@@ -1031,6 +1218,8 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   the strip under the picture of one that shows is orange. With no props, Edit › Props shows
   the list empty, with Add to make the first; with the last prop deleted there, the list stays,
   empty.
+  Editing a prop on screen leaves it as it was until you click its card; its button reads
+  Hide while it is on screen, edited or renamed or not, and takes it off, as its number does.
 - **Macros**: steps done in turn, which clear layers (all, or the slide, the media, the props,
   the message, the audio or the announcements alone), show or hide messages and props, start,
   stop or reset timers, switch the audience screens, go to songs, show a picture from the
@@ -1101,13 +1290,59 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
 - **Stage**: with more than one stage screen, a chooser of which (All stage screens to begin
   with); then every stage layout as a tile with a picture of what the stage would show in it
   now (drawn by the screens' renderer, again when the slide, the stage message or the clock's
-  minute changes; a running timer is named without its time), the one in use outlined with a
+  minute changes; a timer shows the time it starts from, never its name), the one in use outlined with a
   tick, and one click switches the screens chosen to it. A note says so when those screens are
   off. Under them the **Stage Message** for the people on stage: what is typed waits until Show
   on stage (or Return) sends it, Change it sends a change while one shows, and Clear takes it
-  off.
+  off. With no stage screen set up the tab is not empty: its heading has Add a Stage
+  Screen… at its right (where the other tabs have their +), which adds a stage screen that goes
+  nowhere yet and opens it in the Screens window to choose where it goes; under it one line
+  says there is no stage screen yet, and the layouts are shown as the same picture of what a
+  stage screen would show now. Only the rows of pictures that fit the column whole are shown,
+  so the tab never scrolls and no row is cut off; where none fits (the smallest window), the
+  line says what a stage screen shows instead. Those tiles are pictures only (nothing to
+  switch), and the stage message and Edit layouts… come with the first stage screen
+  (`live_tabs::no_stage_screen`).
 - A slide can carry the same actions as a macro, done when it goes on screen (its menu's
   Actions › Add Action offers them in the same groups as a macro's + Add a step).
+- **A slide can run a macro, and start a timer, when it goes on screen.** Drag a macro's card
+  from the Macros tab onto a slide in the Service view (its tile, or its row in the words and
+  table views): the slide runs that macro each time it goes on screen, after its own actions,
+  with the macro's steps as they are then. Drag a timer's card from the Timers tab onto a slide:
+  the slide starts that timer (its own Start action). An outline shows the slide the card would
+  land on, and the card's name follows the pointer; a slide that has it already takes nothing
+  more. The slide's "N ACT" tag counts its macros with its actions, and its menu's Actions lists
+  each with Remove, and has Run a Macro, which lists the macros (ticked when the slide runs
+  them). In the editor, a text box that shows a timer has **Auto-start**, a switch on a
+  row of its own under Format, green while it is on, with "When the slide is shown" beside it
+  (a click on the words switches it too). In a window too short to show that row and the keys
+  after it (Copy style, Paste style) without scrolling, the smallest, the switch is at the end
+  of the Format row instead, named Auto-start, and a format whose name is too long for the list
+  beside it is shown as its pattern, "H:MM:SS" or "M:SS". It is the
+  slide's Start action for that timer and nothing more, so it
+  is on exactly when the slide has that action, however it got it. When the box is changed to
+  another timer the action follows it, and when the box is deleted (or shows its own words
+  again) and no other box shows that timer, the action goes; a timer started with no box
+  showing it is never touched. From the command line: `sp slide macro SONG N MACRO|none` and
+  `sp slide timer SONG N TIMER|none`.
+  - **When they are done:** when the slide goes on screen (a click, a key, Next, a hot key, the
+    phone, `sp go`, a slide that goes on by itself, each time round a song that loops); not
+    again when the slide already on screen is clicked or sent again, so a timer stopped by
+    hand stays stopped; and never on the Announcements layer, whose slides run no actions.
+    A timer the slide itself starts is started as its Start does: one that is counting is left
+    to count, and one stopped part-way goes on from where it stopped. One that has reached its
+    end is reset first, so it counts again from the top, when the slide was put on screen by
+    the operator (a click, a key, Next, `sp go`, a macro); a slide that goes on by itself (Go to
+    Next, as a walk-in loop comes round) leaves it at its end (`Timer::finished`,
+    `macros::slide_does`). A macro's own Start Timer step is done as the macro says.
+  - **Slides that set each other going** (a slide's macro goes to a song whose first slide's
+    macro comes back) stop after three slides, as slides' "go to song" actions always have,
+    and the log says so once (`[actions] stopped a chain…`). A macro that goes to the slide it
+    was run from ends there: that slide is on screen already.
+  - **In the song's file** the macros are a list of their own beside the actions (`macros`,
+    by id), so a build from before this still opens the song and only doesn't run them; saved
+    there, the song loses them. A macro deleted since is shown as "(a macro that has been
+    deleted)" and does nothing.
 - **The window** is three round panels on a dark window: the left column, the middle, and a
   right column (the same in the Service and Bible views; in the Edit view the inspector alone).
   Along the top: the views (Service, Bible, Edit), a
@@ -1140,10 +1375,21 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   the item at their top. Its row in the playlist flashes orange for 1.2 seconds (held for 0.4,
   then fading) and is brought into view; a click on it opens it. One the playlist has already is refused with a cue under it, and a song dropped on a library
   is neither picked nor opened. Nothing goes on the screens. Dropped anywhere else,
-  nothing happens and the search stays open. The find box does not search playlists or media), a
+  nothing happens and the search stays open. Library results, Bible matches and catalog songs each stay
+  visible until their own results are ready. If Return waits for a search, it opens the result
+  that was highlighted if it still matches. If that result is gone, the list stays open with
+  its first row highlighted. The find box does not search playlists or media), a
   running timer's name and time just before the clock (in room nothing else uses, so nothing
-  moves when it starts or stops), the clock (on a 12-hour or a
-  24-hour clock as the computer is set, the figures alone, with no AM or PM), the Audience and Stage
+  moves when timers start or stop). It gives priority to timers on screen, then to the countdown
+  with the least time left, then to the timer started first. While several run, a small `2/3`
+  before the name says which of them it is (counted in the Timers tab's order), and a click on
+  the timer shows the next one running, and after the last the first again. The one clicked to
+  stays while it runs; when it stops, the next one running takes its place, and when it is
+  deleted the bar picks by itself again. With one running, a click does nothing and no count is
+  shown. As space runs out, the count goes first, and the
+  minus sign stays visible on a timer that has run over. Point at the timer with Quick Help on,
+  or when the readout is cut short, to see every running timer and its time. Beside it is the
+  clock (12- or 24-hour as the computer is set, with no AM or PM), the Audience and Stage
   keys, a `?` (Quick Help, lit while it is on; its own hint says how to switch it on, or, while
   it is on, off) and Settings.
 - **Quick Help:** the top bar's `?` switches it on and off (off on a new install, and remembered
@@ -1175,7 +1421,11 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   Command or Option no longer shows them. Wherever the window writes a key (hover hints, the list of keys, notices) a Mac gets its symbols in its order, such as ⌘1 or ⇧⌘1 and ⌥1, and other computers get words ("Ctrl+1", "Alt+1"); they are all made in `keys.rs`. `?` lists every key (the top bar's `?` is Quick Help). In an open menu the arrows move
   between its choices, Right opens a group of them, Left goes back, Enter chooses and Escape
   closes; Space and the arrows don't run the show while a menu is open. After a slider or a
-  menu is used, the keyboard goes back to running the show.
+  menu is used, the keyboard goes back to running the show. A button that changes what the
+  screens show (Clear All and the layer keys, the Audience and Stage keys, a message's or a
+  prop's Show, a macro's Run, Play on Announcements Layer, a stage layout) is pressed by a
+  click alone, or by its own key: Return or Space on it, if Tab has given it the keyboard, does
+  nothing, since during a service those go on to the next slide.
 - **Settings › Keys** says what each key that runs the show does, and changes it. Its page
   has three cards: On the buttons (Show keys on buttons, On or Off); Running the show; and
   Always the same, a plain line for each key that can't be changed and for each of the menus'
@@ -1269,7 +1519,9 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   of the library it lists, and the song open), the open one lighter; a long list scrolls in
   its own room.
 - **Looking at one screen**: with more than two screens, a small arrow in the preview block's
-  head opens a menu of them (What the room sees, each audience screen, the stage screens). The
+  head opens a menu of them (What the room sees, each audience screen, the stage screens). What
+  the room sees shows VoxLive's captions only when the room's screen (the first audience screen
+  going out) shows them, whatever another screen, a stream, shows (`screens::room_look`). The
   preview then shows what that one screen shows, drawn as it draws it (its own theme, layers and
   colour, or a stage screen's own layout), and the readout's second line says "Looking at"
   its name; a screen switched off or whose display is not connected says so over the picture.
@@ -1306,14 +1558,25 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   a layout shows live is an object on the canvas (the current and next slide, the next label,
   the clock, a timer, the slide's notes, the song's title and group, the stage message), beside
   words of its own, shapes, pictures, videos, web pages and screen pictures, all from the Add
-  toolbar over the layout (what it shows live under Linked Text, the screens under Screen). A video on a stage layout plays there, looping and without its sound (the room hears the
+  toolbar over the layout (what it shows live under Linked Text, the same list as every editor's
+  with the current slide and the next label beside the next slide; the screens under Screen).
+  Linked Text adds in the middle of the stage, 800 by 200: an item with its own look, the one it
+  has in the first built-in layout that shows it (the clock 64 points and on the right, a timer
+  green, the next slide's words yellow); a box linked to the date, the slide's label or the
+  copyright line with the plain stage look at 72 points. A video on a stage layout plays there, looping and without its sound (the room hears the
   slide's), and a web page shows live, while a stage screen shows the layout. Objects are picked (Shift or Command for several, or a box dragged round them), moved,
   resized, nudged with the arrows (10 at a time, Shift for one pixel), lined up, spread out,
   brought forward or sent back, duplicated, copied, deleted, hidden and locked, with undo, and
   listed under Objects, front first. The inspector has their place, fill, outline, shadow and
-  text look, and each item's own settings: which timer (the first one running, or one chosen by
-  name, running or not), the clock on a 12- or 24-hour clock and with or without seconds, how
-  many lines of the notes. An item can be on a layout more than once. The layouts are listed on
+  text look, and under Behind what each item shows and its settings, the same rows as a linked
+  box has in every editor: which timer (the first one running, or one chosen by name, running
+  or not) and its Format, the clock’s Hours and Seconds, how many lines of the notes, and which
+  words the current and next slide show: of a song, both languages, the main language only or
+  the translation only; of a Bible passage, every translation or the main translation only
+  (with its reference). Layouts saved before read and draw as they did, and keep these settings
+  where earlier versions read them too. Words in two languages are
+  drawn apart, the main words above the translation, each a block of its own with a gap between
+  them; words in one language are drawn as they always were. An item can be on a layout more than once. The layouts are listed on
   the left, each as a live picture of what the stage would show in it now (drawn again only
   when that changes, as in the Stage tab), under Add, Duplicate, Delete, ↑ and ↓; a right-click on
   one offers Rename, Duplicate and Delete, and a double click renames it. Delete goes at once
@@ -1324,7 +1587,9 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
 - **Screen pictures on stage**: a stage layout can show, live, what an audience screen shows
   (its slide, media and video, props, messages and announcements, as that screen draws them,
   with its own theme and look), scaled into a box that has a border, round corners and a label
-  of its own like any object. It shows Audience screens (main), the first audience screen
+  of its own like any object. Its Corners row, on its Screen tab, is a rounded rectangle's
+  slider, from 0% (sharp) to 100% (the short ends fully round); a layout saved by an earlier
+  version, with the corners in pixels, keeps them and looks as it did. It shows Audience screens (main), the first audience screen
   whichever that is, or a screen chosen by name and kept by its id, so renaming the screen keeps
   it; a screen that is removed, or made a stage screen, gives way to the main one, and the
   inspector says so. A stage screen is never offered. The stage screens draw it from the very
@@ -1342,14 +1607,21 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   translations line, the passage's title with the Bibles read, then the passage. The right
   column is the same as in every view. Hide puts the left column away (the middle takes its
   room) and Books, beside the reference field, brings it back; the choice is kept.
-- The reference field takes a reference in English, Russian, Ukrainian and German (`John 3:16-18`,
+- The reference field takes a reference in English, Russian, Ukrainian, German and Spanish (`John 3:16-18`,
   `jn 3:16`, `Psalm 23`, `Пс 22:1-3`, `Ів 3:16`, and as German writes it, `Joh 3,16-18`,
   `1. Mose 1,1`, `Joh 3,16.18` for verses listed (read from the first to the last, as `3:16,18` is),
   `Joh 3,16f` for a verse and the next and
-  `Joh 3,16ff` for the rest of the chapter) or words to find. A short form is read in the
+  `Joh 3,16ff` for the rest of the chapter, and as Spanish writes it, `Juan 3:16`, `1 Corintios 13`,
+  `Sal 23`, an accent typed or not) or words to find. A short form is read in the
   language of the first translation first ("1 Цар" is 1 Samuel to a Russian Bible, 1 Kings to a
   Ukrainian one), a Ukrainian Bible shows its books' Ukrainian names, and a German Bible its
-  books' German names with a comma between chapter and verse (`Johannes 3,16`).
+  books' German names with a comma between chapter and verse (`Johannes 3,16`), a Spanish Bible
+  its books' Spanish names (`Juan 3:16`). A Spanish name typed only in part (`Ecles 3`) is read
+  when the first translation is Spanish, so words searched for (`can`) aren't taken for a book
+  otherwise. With nothing typed to go by, the page reads in the
+  language last typed, else SoftPresenter's own when it is set to German, Spanish, Russian or
+  Ukrainian, else the computer's. The Spanish and German names haven't been checked by native
+  speakers yet.
 - **The passage is what was asked for**, however it was looked up (the reference field, the
   find box, a verse key or row, History): John 3:16 is John 3:16. The title names it (a whole
   chapter by its number alone, `John 3`), + Add keeps exactly it, and only its verses are lit on
@@ -1360,8 +1632,8 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   has only its own slides.
 - **A psalm reads as one psalm.** The title, the reference field, History, the find box's Bible
   rows, the verses found and the reference on the slides name one psalm `Psalm 23` (`Psalm 23:1-6`;
-  in Russian and in Ukrainian `Псалом 22`, in German `Psalm 23`), and a run across psalms
-  `Psalms 23–24` (Ukrainian `Псалми`, German `Psalmen`; Russian keeps the book's own name,
+  in Russian and in Ukrainian `Псалом 22`, in German `Psalm 23`, in Spanish `Salmo 23`), and a run
+  across psalms `Psalms 23–24` (Ukrainian `Псалми`, German `Psalmen`, Spanish `Salmos`; Russian keeps the book's own name,
   `Псалтирь`). What a playlist keeps and each
   slide's name stay as the Bible names the book (`Psalms 23:1-6`, `Псалтирь 22:1-6`); every one
   of these names reads back as the same psalm.
@@ -1379,7 +1651,8 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   at the Service view's size: with a slide a verse, the same chapter as the page, the passage's
   slides in a fine faint ring (the verse picked in its ink ring, the verse
   on screen in orange), so any verse can be clicked there too; made into one slide, that slide.
-  Which of the two is kept between starts.
+  The reference field and the verses found by their words bring the chosen verse straight to the
+  middle in either view. Which view is open is kept between starts.
 - **What the operator reads follows the language typed; what the screens show does not.** A
   reference typed with an English book name (`gen 1 1`) is named back in English in the
   reference field (`Genesis 1:1`), and in the find box quoted from the first English Bible in
@@ -1409,9 +1682,10 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   what + Add, Command-Return and History keep, are as before.
 - With nothing typed to go by (the Bible page opened fresh, a book or verse clicked, a passage
   from History or a playlist), the operator reads in the language last typed this session; at
-  the start of a session, in the computer's: Russian if its first language is Russian,
-  Ukrainian if Ukrainian, German if German, otherwise English (falling back to the first
-  translation when that language has no Bible in use).
+  the start of a session, in SoftPresenter's own language when it is set to German, Spanish,
+  Russian or Ukrainian, else the computer's: Russian if its first language is Russian,
+  Ukrainian if Ukrainian, German if German, Spanish if Spanish, otherwise English (falling back
+  to the first translation when that language has no Bible in use).
 - **Аа**, between Page | Slides and Options (76 wide, saying Auto, EN, RU, UK or DE, so nothing
   moves), chooses the language the operator reads the Bible page in: Auto (the rule above, as it
   was), English, Русский, Українська or Deutsch; a language with no Bible in use is greyed in its menu
@@ -1430,11 +1704,21 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   for in the Bibles in use written in their alphabet (Cyrillic words in the Russian and the
   Ukrainian Bibles, the session's language first; Latin letters in the English ones), or in the
   first translation when none is; each verse found is named in its Bible's language and, when
-  they come from more than one Bible, says which. The verses are listed in place of the page as
-  the words are typed (from three letters, found on a thread of their own so typing never
-  waits, only the newest words answered), with no need for Return; a click opens a verse, Whole
-  chapter its chapter with the verse picked, and emptying the words brings the page back. (The
-  page's separate Search field is gone; `sp bible search` still lists verses for words.)
+  they come from more than one Bible, says which. Words are compared as the library's search
+  compares them: case, ё and е, accents (`cancion` finds canción), stress marks and punctuation
+  make no difference; so too in the find box's verses and `sp bible search`. The verses are
+  listed in place of the passage as the words are typed (from three letters, found on a thread
+  of their own so typing never waits, only the newest words answered), with no need for Return,
+  in the view chosen. On the page (and under Slides while the slides are shown as words only or
+  as a table) they are a list to read: a click opens a verse, Whole chapter its chapter with the
+  verse picked. Under Slides each verse found is its slide, as the Bible theme draws it in the
+  translations chosen, in tiles the size the slides are, with its name under its picture and one
+  line of its words under that; a click opens the verse among its chapter's slides, picked for
+  Enter. In both, the words searched for are a little lighter than the rest of their verse, and a
+  line too short for its verse starts a word or two before them (after an ellipsis) rather than
+  cut them off. A verse read in another language than it was found in (the Аа button) has no
+  words lit unless it has them too. Emptying the words brings the passage back. (The page's
+  separate Search field is gone; `sp bible search` still lists verses for words.)
 - The page follows what is typed in the reference field a moment after typing stops, without
   waiting for Return (nothing goes on screen until a verse or slide is clicked, or picked and
   Enter pressed). While a book's name is being typed, the books it could be are offered under
@@ -1546,9 +1830,10 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
 - One click keeps a passage: + Add puts it in the playlist in front (its tooltip names the
   playlist; the ▾ beside it lists the other playlists, then **New Playlist…**, which makes one
   with the passage in it, brings it to the front and opens the Service view with its name ready to
-  type), to be brought back with the same settings. A playlist takes the same passage in the
-  same translations once: adding it again says "John 3:16 is already in Sunday", as `sp bible
-  REFERENCE --add` does; the same verses in other translations go in as another item. It keeps the
+  type), to be brought back with the same settings. The same passage in the same translations
+  added again (read again later) goes in again, and the notice says so ("Added John 3:16 to
+  Sunday again."), as `sp bible REFERENCE --add` does; the same verses in other translations are
+  another passage. It keeps the
   passage asked for (John 3:16), never the chapter round it, named in the language it was typed
   in with that language's numbering, which is kept beside it, so it opens as the same verses
   whatever the Bibles' order or the language chosen (so does the find box's Command-Return, and
@@ -1562,7 +1847,8 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   that song). When that song can't be edited (it has no slides, or it is a Bible passage or the
   VoxLive item, which the app makes), Edit opens the song on screen, then the first song of the
   playlist in front, then the first song there is; with no song at all a brief cue says how to make
-  one. On a Mac, Command-3 had stopped reaching the menu bar's Edit; it does again.
+  one. The song and slide lists open with the chosen song and slide already in view.
+  On a Mac, Command-3 had stopped reaching the menu bar's Edit; it does again.
 - **Moving slides.** Drag a slide to another place in its song, in the Service view's grid or the
   Edit view's list; an ink line shows where it will go (before or after the slide it is dropped
   on, by which half of it the pointer is over, in that slide's group), the slides being moved go
@@ -1582,7 +1868,8 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   Delete goes at once, Undo putting them back (it is off when it would take every slide), and the slide after a deleted
   one opens in its place; ↑ and ↓ move them one place, into the group they move into. A
   double click on a slide, or Rename Group on its right-click menu, retypes its group's name
-  in its strip (a group's colour follows its name); the menu also has Duplicate, Delete,
+  in its strip (a group's colour follows its name); the menu also has Duplicate (with its key,
+  Command-D, which does the same with no object selected on the slide), Delete,
   Move Up and Move Down. ↑ and ↓ open the slide before or after (with no object selected).
   Shift-click picks out the slides from the one open to the one clicked, Command-click picks
   one out or puts it back, as in the Service view and the lists of songs and media; the slides
@@ -1603,7 +1890,12 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   file is read (sorted, apart, inside the words, at most 512; anything wrong is dropped), follow
   the characters through caps, bullets and line changes, and shrink and grow with the box. Every
   change to a box's words goes through one function that moves, cuts and joins them.
-  In the Edit view, select words while typing in a box and the Text tab's Font, Size, B I U S and
+  In the Edit view, a double click on a text box types in its words where they are, drawn as
+  the screens draw them (the same font, size, colour, outline, shadow, alignment and line
+  breaks), with a caret, a selection and a thin frame added. The arrows, Home, End, Shift to
+  select, a drag, a double click for a word, Select All, Copy, Cut, Paste and Undo work on the
+  words, and Enter starts a new line.
+  Select words while typing in a box and the Text tab's Font, Size, B I U S and
   Colour (and Command-B, I, U, or Control where there is no menu bar) change only those words;
   with only a caret they change the whole box and every word takes the new value. The tab's head
   says "The whole box" or "Selected words" and quotes them; where the words differ a key is
@@ -1613,10 +1905,15 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   alone, and **Clear word styles** takes them all off. A .pptx's bold, italic, sizes and
   colours come in as styled words. `sp slide style SONG N [OBJECT] key=value --chars FROM-TO`
   styles words from a script, and `sp slide SONG N --json` lists a box's spans.
-- Text and shape fills can be a colour or a linear (at any angle) or radial gradient to a second
-  colour. Every colour well opens a grid of swatches with the full colour picker under it.
+- Text and shape fills can be a colour or a linear (at any angle, 0° to 359°, as a shadow's) or radial gradient to a second
+  colour, set in one panel everywhere (Kind, Angle, To), opened from the ramp at the end of the
+  colours: the words' Colour, a text box's Behind, a shape's Fill, a picture box's Behind.
+  Every colour well opens a grid of swatches with the full colour picker under it.
 - Shapes (rectangle, rounded rectangle, ellipse, triangles, rhombus, polygon, star, arrows) from
-  Shape in the Add toolbar or a single key; fill, stroke, shadow and flip for any object; spreading
+  Shape in the Add toolbar, each with a small picture of it before its name and the plain
+  rectangle first, or a single key. A rectangle's corners are set with Corners on its Shape tab,
+  from 0% (sharp, the plain rectangle) to 100% (the short ends fully round); the corner is a
+  share of the shape's shorter side, so it looks the same at any size. Fill, stroke, shadow and flip for any object; spreading
   objects out evenly. An object's Opacity slider says how solid it is beside it ("75%", "75 %"
   in Spanish, Russian and Ukrainian), and a percentage can be typed there; the shadows' Opacity
   is written the same way.
@@ -1628,7 +1925,11 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   at the bottom of its layers, such as an imported PowerPoint slide's Background; a fill counts
   when its frame reaches all four edges of the slide), under everything else, at the bottom
   when there is none, so it never covers the words and the background never hides it; several
-  dropped together keep their order.
+  dropped together keep their order. Right-click Media in the Add toolbar to place a picture
+  or video from the media bin. The Picture or Video tab’s File button shows the original
+  filename or the bin’s name. Choose another file there to keep the same box, size, fit and
+  effects. Undo restores the previous file. The theme’s background picture can also be
+  replaced and undone from its filename button.
   The Insert
   menu also adds a text box or any shape.
 - **Web pages** on slides (Web Page in the Add toolbar, or `sp slide web SONG N URL`): a box that
@@ -1648,8 +1949,8 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   loaded and drawn by the time its slide goes on screen; nothing shows on the screens until it
   has, and a page shown again isn't loaded again. Once loaded and drawn for the thumbnails, a
   page off the screens rests (no animation, next to no work) until its slide goes on screen,
-  when it runs again at once; it keeps running while a slide is being edited, and a VoxLive
-  display kept warm after leaving the screens keeps running too. On the screens, a page is
+  when it runs again at once; it keeps running while a slide is being edited. (A VoxLive
+  screen's live display isn't kept: it closes as it leaves every screen.) On the screens, a page is
   copied as often as the screens show a picture while it moves, ten times a second once it has
   looked the same for a second (a caption page between lines), and a copy the same as the last
   doesn't make the screens draw again. The editor and the slide thumbnails show it
@@ -1720,7 +2021,13 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   any side, or Zoom, with the slide (after its transition and a delay) or on a click of Next,
   and leave with a Dissolve, Fly Out or Zoom on a click. Next sets a slide's click builds going
   in order before it moves on; Previous takes them back. Text can be delivered By Paragraph:
-  one paragraph each click, or one after another with the slide.
+  one paragraph each click, or one after another with the slide. The tab is two rows that
+  never move, Comes on and Goes off: each an effect (None, Dissolve, Fly, Zoom) and dots, with a
+  line under it, two lines high, saying what will happen. The dots (greyed, saying Choose an
+  effect first, while the effect is None) open the rest in a small panel over the rows: From
+  or To for a fly, Starts (coming on), Lasts and Delay in seconds, and for text By paragraph.
+  Click order is listed below. A picked box's white outline on the slide has a thin dark edge
+  outside it, so it shows on a light backdrop or slide.
 - A plus tile after the last slide adds a slide laid out like the one before it.
 - Text can have a band of colour behind its lines (under each line's words, or across the
   box), bullets or numbers before its lines, and can scroll through its box like a ticker
@@ -1743,8 +2050,16 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   Spacing's dots; Lines from Words' dots. One panel is open at a time; its key again, its ×, a
   click outside it or Escape closes it, and a change in it applies at once. A small dot in the
   accent colour on a dots key says something inside is not as it comes. Behind is the colour of
-  the box itself (the same one value a box of any kind has), and the ramp at its end opens that
-  colour's gradient (Kind, Angle, To), upward.
+  the box itself, and the ramp at its end opens that colour's gradient (Kind, Angle, To),
+  upward. A text box's own colour and gradient take precedence over its template box's
+  background. Clearing the own colour lets the template's background show again.
+- **The Font menu remembers what you chose.** The Font menu of the Text tab (the same one in every
+  editor: a song's slides, a theme, a stage layout) lists the fonts chosen last at its top, the
+  newest first, at most eight, above a line and then every font installed on this computer, as
+  before. Choosing a font again moves it to the top. The list is kept with the settings
+  (`recent_fonts`, `recent_fonts.rs`), so it is there at the next start; a font uninstalled since
+  is left out until it is back. With words typed in the menu's search field the recent fonts are
+  not shown, and the whole list is narrowed as before.
 - **The inspector follows what is picked.** Its first tab is the object's own, named for what
   it is (Text, Shape, Picture, Web Page, NDI Source, AirPlay, Screen); then Box, the same
   seven rows for every kind: Place, Align (six keys that line it up with the slide, and with
@@ -1752,25 +2067,29 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   angle, Opacity with its percentage, Effects (Outline and Shadow, each a switch with dots
   beside it that open its look in a small panel over the rows: Outline's width and colour,
   switched on at 4 points; Shadow's throw, opacity and colour; a shape has Shadow alone here,
-  its outline being on its own tab), Order, and Object (Rename, Duplicate, Delete); then
+  its outline being on its own tab, the same switch and panel), Order, and Object (Rename, Duplicate, Delete); then
   Animation, on slides and props. The colour in a box is set in one place: a text box's on the
   Text tab's Behind, a shape's on its Shape tab's Fill, and a box that shows a picture on its
   own tab's Behind. Box and Animation stay open when another
   object is picked. Every row has its name in small capitals at the left; colours are a row of
   swatches with a well for any other colour at its end; and a row that belongs to a switch
-  (a shape's gradient, a build) stays in place, greyed, while the switch is off, so
+  (a build) stays in place, greyed, while the switch is off, so
   nothing moves when a key is clicked. Copy style and Paste style are at the foot of the Text
-  tab, with Back to theme and Clear word styles under the dots beside them. A shape's tab has a menu to change which shape it is. In a template, a
+  tab, with Back to theme and Clear word styles under the dots beside them (on a stage layout,
+  Back to stage look, which gives the box the look a new box of its kind starts with: an item
+  its look in the first built-in layout that shows it, so a clock goes back to 64 points on the
+  right and a timer to green, wherever it is and however big; greyed when the box has that
+  look already). A shape's tab has a menu to change which shape it is, with each shape's picture, Fill, ending in the ramp to its gradient, Outline (a switch saying On or Off, with the Box tab's dots and panel), and Corners for a rectangle. In a template, a
   text box's tab has Holds: which of a slide's words it takes (the main language, the
-  translation, a reference). With nothing picked on a song's slide, the column
+  translation, a reference), or Fixed text, or a new kind of words named there. With nothing picked on a song's slide, the column
   shows the group the slide is in, with its colour and Change… (which opens the groups to choose
   from: the slide and the slides after it in its group become that group, as with Group in the
   slide's own menu, and Undo takes it back), then the slide's own Label, Template and Go to
   Next. A picture's or a video's tab names its
   file. The own tab of a box that shows a picture (a picture, video, web page, NDI source,
   AirPlay or screen) ends with Behind, the colour of the box itself: it shows in the bars beside
-  the picture and while it hasn't arrived (Gradient and To are there too for a box saved with
-  a gradient). With several objects picked, a row is there only if it applies to
+  the picture and while it hasn't arrived (for a box saved with a gradient, a ramp at its end
+  opens it, as on a shape's Fill). With several objects picked, a row is there only if it applies to
   them all, and a change goes to them all.
 - The keys over the Edit view's lists (Add, Duplicate, Delete, ↑, ↓) show their names where the
   three fit the column at the usual size. In a language whose words are too long for that, all
@@ -1779,7 +2098,35 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
 - **Linked Text**: a text box can show the clock, the date, a timer, the song's title, the
   slide's group, label or notes, the next slide's words, the stage message or the copyright line
   instead of its own words; the screens keep the time and timers up to date. Linked Text in the
-  Add toolbar adds a box already linked to what is chosen.
+  Add toolbar adds a box already linked to what is chosen, with the same choices in the slide,
+  prop, theme and stage editors (a stage adds its own item for each where it has one). The box's
+  Shows menu in the inspector, under Behind, offers the same, and opens as tall as the window
+  has room for, so every choice is in view without scrolling; the timers sit together at the end
+  under a Timers heading: the first one running, then each by name. What a link has to set is in
+  the rows under Shows, the same in every editor.
+  A theme layout's linked text shows each slide's own value (its song's title, its notes, the
+  time…), and is never the layout's fixed text.
+  For a clock, Hours selects Automatic (the computer’s 12- or 24-hour setting), 12-hour or
+  24-hour, and Seconds switches seconds on or off. Every clock keeps its own choices, on
+  slides, announcements, props, theme layouts and stage layouts. New clocks start with
+  Automatic and seconds off.
+  Older slide clocks open with Hours set to 12-hour and seconds off. Older stage layouts
+  keep their saved choices.
+  For a box linked to a timer, Format under Shows selects Automatic, hours, minutes and seconds,
+  minutes and seconds, minutes only or seconds only. Minutes only shows whole minutes, so a
+  timer less than a minute past zero still shows 0. Each box keeps its own choice. The box
+  shows the timer's time and never its name. On the screens it shows the time now. Where
+  nothing is kept up to date (the slides' pictures and words, a prop's picture, the phone
+  page's pictures) it shows the time the timer starts from, in the box's Format: a five-minute
+  countdown shows 05:00. If the timer has been deleted, the screens show nothing there and
+  those pictures show [Timer]. A box set to the first one running shows nothing while no timer
+  runs, and [Timer] in those pictures. On the stage, a layout's timer shows its time alone, in the
+  Format chosen for it in the layout's editor (the same menu, Automatic to begin with).
+  For a box showing the slide's notes, Lines sets how many show, from the top (0, the first,
+  shows all of them). For a box showing the next slide, Songs and Bible set which words it
+  shows, as for the stage's current and next slide. The
+  words of the slide on screen and the next one show their linked text filled in, as the
+  screens do, and so does the Announcements layer.
 - **The Add toolbar** over the slide, in every editor (a song's slides, props, templates and
   stage layouts): one rounded well floating over the slide, with the caption ADD and
   a flat key for each kind of thing the editor can add, its picture beside its name: Text,
@@ -1795,6 +2142,11 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   only on the window's size and the language, never on a click. Zoomed in, the well stays at
   the top left of the canvas while the slide moves under it. Undo takes back anything it
   added.
+- Copy and Paste work with pictures, videos, shapes, text boxes and mixed selections across
+  song slides, templates, props and stage layouts. A box that shows an audience screen can
+  only be pasted onto a stage layout. Objects keep their position when pasted into a
+  different slide or layout. Another paste on the same canvas moves the copies a little
+  down and right, and Undo removes one whole paste.
 - In the Edit view: rulers numbered in the slide's pixels, showing the selected object's
   extent; Zoom (Fit, 25% to 200%, or pinch) with two-finger scrolling around a zoomed slide; and
   Grid, which shows a grid that boxes snap to.
@@ -1821,6 +2173,32 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   main theme (or a song's own). Under the main theme, the screens that draw with it are ticked
   and greyed, "Follows the main theme", since unticking one would leave it on the main theme;
   one on another theme can be ticked, which puts it back on the main theme.
+- **A screen shows only the boxes its theme has.** Words go in the box made for them, by its
+  name (Main, Translation, Reference, or one of your own, as a Bible row chooses): words a
+  screen's template has no box for are left off that screen, on every kind of slide and every
+  screen, rather than drawn in the Main box over its words (a third Bible translation on a
+  lower third made for two; a song's translation under a template with only a Main box). A
+  text box added to a slide (one with no role) and a box moved to a place of its own show as
+  ever, in the Main box's look. Under a template whose Main box was deleted and replaced by one
+  of your own, words with no box of their own go in that box, the main words first, if no other
+  words have it; never over the translation or the reference. So a template whose only box is
+  one of your own (a lower third made with a text box added in the Theme Editor, even one named
+  Main) shows the main words in it and leaves a song's translation off, rather than drawing it
+  over them (GitHub #3); used for Bible slides, it shows a passage's first translation only,
+  without its reference or the other translations, and Not shown with this template's Add a
+  Box (below) brings each back. A template with no boxes at all leaves nothing out. The main
+  words keep their box (Main, or the one of your own that took its place) even on a slide
+  where they were moved to a place of their own, hidden or left empty, so other words never
+  fall into it, as under a template with only a Main box. Nothing is saved for it: it works on every theme as it is (`ThemeTemplate::shown`,
+  drawn by `sp-render`'s `draw_objects`). The Theme Editor says what a template leaves out: with
+  nothing picked, the theme's own rows have Not shown with this template, naming each kind of
+  words in use that the template has no box for (as the main theme calls its box: "Spanish
+  verse", or Translation), each with Add a Box, which adds a box for them as the Add toolbar's
+  A Box for Words does. In use are the boxes the Bible page's translations go in, for the
+  template a Bible slide would be drawn with, and a song's two languages when a song has both,
+  for the template such a slide would be drawn with (so One language says nothing while Two
+  languages is there). A template that leaves nothing out has no such rows, and a version's
+  templates are not asked (`left_out.rs`).
 - **SoftPresenter Sans** is the default typeface for slides: Regular, Bold, Italic and Bold Italic
   are built into the program (an open licence, [docs/licences/softpresenter-sans.md](licences/softpresenter-sans.md)),
   with Latin, Cyrillic (Russian, Ukrainian) and Greek, so slides wrap the same on a Mac, Windows
@@ -1829,7 +2207,10 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
 - The built-in theme has a template for each: two languages and one for songs, and one for
   Bible slides (the Russian Synodal verse and its reference on top, the King James Version and
   its reference below, in SoftPresenter Sans on black; its settings live in
-  `crates/sp-model/themes/bible.sptheme`). It can be changed and saved, and not deleted.
+  `crates/sp-model/themes/bible.sptheme`). The **Blank** template adds no boxes or background.
+  It comes first when choosing a template for slides. Choose it for free-form slides. It shows
+  the slide's own objects, including text boxes you add or move to a place of their own. The
+  built-in theme can be changed and saved, and not deleted.
 - The built-in theme's words are white and bold for the main language and a warm light grey
   ("Stone", `#D2CEC6`) for the second, each with a thin black outline (2) and a soft black
   shadow falling straight down, so they hold on a bright or busy picture and stay quiet on a
@@ -1866,9 +2247,45 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   front of them all, since the words on a slide are the slide's own, so the list's ink line
   shows the nearer of the two, and Bring Forward and Send Backward take it past all the boxes
   at once. A new one starts behind the words.
+  **What a box holds is never made from its name.** In the Theme Editor every text box has a
+  small grey tag in its top left corner saying what it holds (Main, Translation, Reference, a
+  kind of the template's own, or Fixed text); the tag is drawn by the window, never on a screen
+  or in a thumbnail. A new text box (the T key, Add Text, a paste, Duplicate) holds the first
+  that is free of Main, then Translation (on a template Bible slides are drawn with: Main, then
+  Reference). With both taken it is fixed text: words typed into the template itself
+  (double-click the box), the same on every slide drawn with it, kept in the theme's file among
+  the template's shapes and pictures with a whole look of its own (themes saved before read as
+  they did). A pasted or duplicated box keeps what it held when the template has no box for
+  that; otherwise it follows the same rule. A kind of the template's own is made only on
+  purpose: the Text tab's Holds menu ends with Fixed text and New kind of words…, with a name
+  to type. The boxes the Bible page puts each translation in are as they were. A box of a
+  template's own whose name is one of the app's boxes' (from a theme saved before) is called
+  so wherever it is named by its role ("Main (own box)"). A template saved with such a box
+  named Main and no Main box (a copy of the Main box, the original then deleted) has that box
+  made its Main box when the theme is read, so a version drawn with it no longer leaves a
+  song's main words off the screen. A template Bible slides are drawn with is left as it is,
+  since the Bible page keeps the boxes its translations go in by their names.
+  **A line under the canvas** says, in plain words, what the open template leaves off the
+  screens, with a key that mends it: a template for songs with no Main box ("No Main box: songs
+  shown with this template won't show their main words", Add a Main Box, or, where a box of the
+  template's own is called as the Main box is, Make "Main (own box)" the Main Box; or, where the usual
+  look still puts the main words in another box, which box, with Make It Main), and a version's
+  template that leaves out words the usual template for the same slides shows ("This version
+  leaves out Translation, which the usual template shows", Add a Box). Each is worked out by the
+  functions the screens draw with (`left_out.rs`). The line's room is always there, so nothing
+  moves when it has something to say.
+  **Real song**, at the right of the status line, shows a slide of a song from the library on
+  the canvas, drawn by the function the audience screens draw with, in the version whose
+  templates are open: words the template has no box for are missing there as on the screen,
+  while the boxes' outlines and tags stay and the template can still be changed. The menu after
+  it chooses the song (the song open, or else the first with a translation, until one is
+  chosen). The slide is the song's first that the screens would draw with the open template
+  (one with a translation, if there is one); when they draw the song with another template,
+  the line says which, and the canvas keeps the sample words. A template songs are not drawn
+  with has both keys greyed (`theme_preview.rs`).
 - Templates can be added, duplicated, renamed and deleted. Changes save as you make them.
-- A theme can have a background colour and a picture behind all its slides (shown while no
-  media is on), set when no box is selected in the theme editor.
+- A theme can have a background colour and a picture behind its slides, set when no box is
+  selected in the theme editor. The picture shows while no media is on. Blank skips both.
 - **Theme versions.** A theme can keep a named version of its templates beside its usual ones,
   for a moment in the service: "Offering", say, with the words moved up and a giving picture
   where the translation was. The name is shared across themes, so one switch changes every
@@ -1896,8 +2313,10 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
     orange while the item is on screen in it), or the **Version** section of its ⋯ and
     right-click menus (in the playlist and on its title bar): the usual look or a version, picked
     with one click, and Keep It After This Item. When it goes on screen it brings
-    the version, and its tiles are drawn in it. Its row in the playlist has the version's name
-    in a small pill under its title, lit orange while it is on screen in it. This is the
+    the version, and its tiles are drawn in it. If you change the setting while the item is on
+    screen, the next slide you show from that item takes the new look. Its row in the playlist
+    has the version's name in a small pill under its title, lit orange while it is on screen
+    in it. This is the
     playlist's; the song itself doesn't change.
   - **By hand**, the button beside Continuous (the theme icon and ▾, lit while a version is on,
     its tooltip naming it) switches the screens to the usual look or a version, keeps it until
@@ -1935,21 +2354,35 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   Elberfelder 1905 next under More Bibles) under For your languages, every
   other under More Bibles, by language, the church's first, then Other languages; with two
   languages each row has On top and Below (the two swap; Below again leaves one), with one
-  language a plain choice of one; John 3:16 shows beside them; one not on the computer says
+  language a plain choice of one; John 3:16 shows beside them (each Bible read for it away from
+  the window, the picture waiting, empty, until it is); one not on the computer says
   Downloads with Continue, starts downloading then and takes its row on the Bible page once it
   is here. **4 Screens:** which display the congregation sees (by name, never the main
   display; the screen goes there at once, and Identify shows each screen's name) and an
   optional stage display; with one display, which is where the operator works and is never
   offered, the audience screen shows in a window until a TV or projector is plugged in (it
   then fills it at once), or goes over NDI. **5 Ready:** what is set, a line each with Change
-  (Languages, Songs, Bibles, Screens; no screen chosen is said in amber, with Choose), anonymous
+  (Languages, Songs, Bibles, Screens; no screen chosen is said in amber, with Choose; a free
+  songbook that didn't download is said in amber, with Try Again, which asks again only for the
+  songbooks chosen with the Songs step's key, or Change when none of those is missing; songs found
+  on this computer that didn't all come in are said there too, in amber, after how many did and
+  in the notices' words, with Change), anonymous
   reports as the last line, and two folds, one open at a time: What macOS will ask (the local
   network, the Documents folder and the app that draws a presentation as pictures) or What
   Windows will ask (the firewall, the first time a screen is sent over NDI or Remote Control is
   switched on: choose Allow for private networks), and What the reports send. Linux asks
   nothing, so it has only the second fold. Its words fit the system: no Mac names or menus
-  off a Mac. A step left with Skip or Back changes nothing, and Skip Setup (or Escape) says
-  where the setup lives. Settings › Set up SoftPresenter… opens it again, as a sheet over the
+  off a Mac. A step left with Skip or Back changes nothing, except Skip on Bibles on a first
+  start with the Bible page as a new install leaves it (none saved before, and the Synodal on
+  top, the King James below; a computer set up before there was a setup keeps its own): the
+  Bible page then takes
+  the recommended Bibles already on the computer (those of the
+  church's first two languages, the first on top; one whose Bible is still to download is left
+  out; nothing is downloaded, and nothing changes once the step was passed with Continue or when
+  none is on the computer, as for a church showing only Spanish, Ukrainian or German, which
+  keeps the Synodal and the King James), and Ready's Bibles line ends "(the recommended)". Skip Setup (or
+  Escape) says where the setup lives. Settings › About › Set up SoftPresenter… (and Help › Set Up SoftPresenter… on a
+  Mac) opens it again, as a sheet over the
   window with the answers as they stand (the languages, where they were never asked, are those of
   the Bibles the Bible page shows; the recommended songbooks are marked but none is ticked);
   closing it, or going through it with Continue and no answer changed, leaves the languages, the
@@ -2076,6 +2509,17 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   the system and the first line filled in. A test's copy shows no window and says the same on
   the standard error. The program ends when a key is pressed. The window has not been tried
   on a screen.
+- **Any other start that fails.** A start stopped by anything else (a display asked for that
+  isn't there, a home window that couldn't be made, the window system refusing) shows the same
+  window, saying what went wrong in the system's words, that starting again (or restarting the
+  computer) may fix it, and where to tell us. Every failed start, the graphics' too, is said in
+  the log (`[start] The start failed: …`) and, on a Mac or Linux (not yet on Windows), where
+  anonymous reports are on and the person was told in an earlier run, sent at once in a report: an event (`start_failed`,
+  `start_failed_no_gpu`, `start_failed_shader`), and for the graphics' failures the line (the
+  others' words are the system's, which may name a display or a file, so only the event goes).
+  The program waits up to three
+  seconds for it to go. Shown in a test with a stand-in for the reports server; the window
+  for the other failures has not been tried on a screen.
 - **Installing NDI.** NDI's runtime is NDI's own software, which SoftPresenter never carries.
   Settings › Integrations has an **NDI** card with NDI's logo: not installed, installed with
   its version (asked of the runtime itself), or, in amber, that an update may be out. Its page
@@ -2179,7 +2623,8 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   the fade. A device that stops, is taken away or has its profile
   changed in Desktop Video Setup is opened again every two seconds until it plays; the operator
   is told when one stops, the Screens window and `sp screens` say what each is doing, and the
-  log has a line each minute for each output: frames played, late and dropped. A quiet run (a
+  log has a line each minute for each output: frames played, late and dropped, and the new
+  pictures it was given. A quiet run (a
   test) never opens a card. Windows has no DeckLink outputs yet.
 - **Keying with a DeckLink card.** Where the card can key (a DeckLink Duo 2 can once Desktop
   Video Setup pairs its connectors: one sub-device, full duplex), keying is one choice, the
@@ -2300,7 +2745,10 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   as for each DeckLink output: the pictures sent (and how many a second, against the rate it
   says it sends), sent again, late, skipped, the longest gap between them while a video plays, not
   drawn, lost on the way back from the GPU (and how long they took to come back), the
-  receivers, and the longest send; or that nobody watched. When a picture comes more than two
+  receivers, and the longest send; or that nobody watched. For NDI, the line also gives the
+  longest unexpected stop over two seconds and logs that minute as a problem even if most
+  pictures went out. A minute with no new picture sent though some were wanted says that
+  first. When a picture comes more than two
   pictures late while a video plays or a fade runs, which somebody watching could see as a
   stutter (the rest on a slide between two fades is not one, however soon the next fade
   comes), one line
@@ -2308,6 +2756,40 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   it up, and what the screens were doing then: a fade, the GPU too slow, a picture lost, the
   video standing still, or a long step, with where its time went. It costs a few readings of
   the clock and counts kept in place, nothing for each picture.
+- A fault on the thread that draws the screens (a panic in the drawing or in the graphics
+  library) no longer ends every screen, NDI source and DeckLink output until the app is started
+  again. It is caught: the thread makes its painter, its textures and all it had drawn anew,
+  keeps the windows (each set up again), the NDI sources and the DeckLink outputs (receivers and
+  switchers never see them go), and draws what is on screen again everywhere, with whatever the
+  operator asked for meanwhile; a fade under way is lost, and the screens show the picture it
+  was going to; a paused video shows its picture again. The window says nothing of one that
+  worked: the log has the fault (`[crash]`, with its place) and a line saying the screens were
+  started again, and a crash report is sent where reports are on.
+  - A fault that comes again after the thread started over, before it has once drawn every
+    screen to the end (or a third within a minute, whatever came between), is most likely made
+    by what is on screen: the slide, the media, the announcement and the props are taken off,
+    the screens show the theme's background, and the operator gets one notice ("The screens
+    could not draw what was on them, so it was taken off. Show a slide to go on."). The window
+    clears the same layers on its side, as Clear does, so nothing is marked live there, the
+    preview agrees with the screens, and nothing sent to the screens later puts it back. Each
+    layer goes by what is on it: one the operator has put something else on meanwhile (Next
+    pressed, a video started or a message put on while the screens were starting over) is left
+    alone, and that goes on, while the slide that was taken off is left off the screens even
+    when the window sends it again with that change. The stage screens keep their timers and
+    the stage message. The next thing shown goes on as usual.
+  - Only faults with nothing on screen are counted towards a limit: at the third within a
+    minute the thread draws no more. It is not ended: every window, NDI source and DeckLink
+    output keeps the last picture it was given until the app is closed, the log says so, and
+    the window says, as before, that the output has stopped and to restart SoftPresenter.
+  - A fault while the app is closing never holds up the quit, and the NDI sources are still
+    stopped first.
+  - A window being taken in at the very moment of the fault is lost until its screen is
+    switched off and on, and a slide being taken in then is not on the screens.
+  - A run with no fault pays nothing for each picture: the catch is entered once, as the thread
+    starts.
+  - The pictures and fonts every drawing thread shares stay usable after a fault on any of them
+    (a lock held then used to fail every later use, so pictures were read again from their
+    files for every drawing).
 - While a video plays, only the screens that show it are drawn again for each of its pictures:
   an audience screen with the media layer on (or with a video in a box on its slide or in its
   announcements), a stage screen that shows a picture of such a screen, and the same screens'
@@ -2521,7 +3003,7 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   is in every language, and nothing already saved is renamed. A new box is listed by its name
   until it has words of its own, in whichever language it was made. The built-in theme's name
   (Built-in, "Incluido"), its templates
-  (Two languages, One language, Bible) and the boxes' roles (Main, Translation, Reference) are
+  (Two languages, One language, Bible, Blank) and the boxes' roles (Main, Translation, Reference) are
   shown in the language set while they keep the name the app gave them, and the Theme Editor's
   boxes say the sample words in it ("Text", "Texto"); their files keep the
   English (a name retyped as the window shows it changes nothing), and the message for words
@@ -2531,7 +3013,7 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   Germany, Austria, Switzerland or anywhere else) starts the app in it. Off a Mac the
   keys are named as the language's keyboards print them (Strg+Umschalt+1 in German, Ctrl+Mayús+1
   in Spanish). Controls take the width of their words in the language set, and a place
-  with a fixed room (a layer key, the find box, All Songs) uses a short form when the usual word
+  with a fixed room (a layer key, the find box, All Presentations) uses a short form when the usual word
   is too long. Songs and Bible text stay as they are. The log and the `sp` command line's replies
   stay in English whatever the window speaks (a notice is logged in English, and a reply that
   repeats what the window said gets its English back, `i18n::english_of`); the window, the
@@ -2551,7 +3033,8 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   end_mark=on|off`; off until switched on): three stars, `*    *    *`, under the words of a
   song's last slide. The card shows a small slide with the first
   song's last words (and the last line of their translation, when it has one) and the mark
-  under them, beside Mark the end of a song, On or Off.
+  under them (under each language, as the main theme's look has it), beside Mark the end of a
+  song, On or Off.
   - **Its look is the theme's.** Which mark (one of seven: `* * *`, `- - -`, `° ° °`,
     `• • •`, `● ● ●`, `▪ ▪ ▪`, `■ ■ ■`), its size (40% to 160% of the words' size in steps of 10,
     80% as it comes), its colour (the words' own, or one of eight), its place (under the
@@ -2566,8 +3049,13 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
     it will be, and Mark, Size, Colour, Place and Under at its right; a change applies at once
     and Done closes it. Under is greyed while Place is Bottom of the screen (its hint: "At the
     bottom of the screen there is one mark"); its choices' hints say what each does with a
-    translation on screen. The small slide still draws one mark, under its last line,
-    whichever is chosen. It opens from Settings › Slides' **Change how it looks…** (the main
+    translation on screen. For a song with a translation, the small slide draws a mark under
+    each language while Under is Each language and Place is under the last line: the main
+    words' mark in the room kept between the two languages (drawn smaller where it doesn't fit
+    there, from about 100% up), in their size and colour, and the translation's under it, in
+    its own; otherwise one mark, in the main words' look. A mark with no room for its size at
+    the foot of the small slide is drawn smaller too. The words stay where they are whichever
+    is chosen. It opens from Settings › Slides' **Change how it looks…** (the main
     theme's) and from **Song end** › Change… among a theme's own rows in Edit › Themes (a song
     template open, nothing picked). Nothing in it moves as choices change. Each mark's chip
     shows three of it, in chips of one width; the window writes the marks in SoftPresenter
@@ -2721,10 +3209,10 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
 - **Integrations** (Settings): the services SoftPresenter works with, each the same card, two
   across where there is room: its logo (VoxLive's and TimelyChurch's, the owner's own; Canva's
   icon for Canva Sync; Worship Leader App's initials), its name and one line, then a light with
-  how it stands in the fixed-width face and one key (Connect, Open, or Soon), and a last, dashed
-  card asking which other app or device the church uses, with **Request an Integration…**
-  (below). Worship Leader App's card shows only where the song catalog is offered,
-  as before; TimelyChurch's is greyed as Coming soon, taking no clicks, unless it is offered. A card opens
+  how it stands in the fixed-width face and one key (Connect or Open), and a last, dashed
+  card asking which other app or device the church uses, with **Request an Integration…**,
+  which opens Report a Problem or Ask for Something (below) at Connect an App or Device. Worship Leader App's card shows only where the song catalog is offered,
+  as before. A card opens
   that service's page in place, every one the same way and in the cards and rows of the rest of
   Settings: the way back to Integrations, its logo, name and how it stands with what it brings,
   the long line saying what it does, then its cards, what the service shows first (VoxLive's
@@ -2753,7 +3241,14 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   change says nothing. A new key given meanwhile goes on with the same outage; Disconnect ends
   it, and its entry goes (nothing is asked then). Two failed answers more than five minutes
   apart (the computer slept) start its two minutes again. Disconnect forgets the key on this computer, after asking ("Disconnect VoxLive? … This can't
-  be undone.").
+  be undone."). A key kept that couldn't be read (the operator said no when macOS asked
+  whether SoftPresenter may have it, or a keyring stayed locked) isn't taken for no key: the
+  card says "Key not read", its page says so with Try Again (and Connect, to paste another),
+  and the notices say it once. The key is read again only when the operator asks, with Try
+  Again or a click on VoxLive's card in the list, never by itself (each read may have the
+  computer ask again); a key read at last takes the entry back. On Linux, VoxLive stays
+  disconnected without a notice if the session has no keyring service or `secret-tool`
+  is missing.
 - **Where keys and sign-ins are kept:** one store for every key and token the app holds
   (VoxLive's key, Canva Sync's secret and sign-in), on every system, never a plain file or the
   log. On a Mac it is the Keychain. On Windows it is the signed-in user's Credential Manager,
@@ -2770,22 +3265,39 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   `SOFTPRESENTER_DATA`) is the one exception, for trying the app only: it keeps its own in
   files in its own data folder that only its user may read (mode 600 on a Mac and on Linux),
   and never reads, changes or asks for anything in the owner's store.
-- **Request an Integration** (the last card of Settings › Integrations, "Don't see what your
-  church uses?"): a window, the same size in every state, asks which app, service or device the
-  church uses and what it should do in SoftPresenter (both needed: Send with either empty is
-  refused, said under Send) and, if wanted, how the church uses it. No name or email is asked
-  for, and nobody writes back: a request that is built shows in What's new. The line under the
-  fields says what is sent, and it is all that is sent: what was typed, the version and the
-  system (macOS, Windows or Linux). Send makes one HTTPS request to the project's own
-  server (`reports.softpresenter.com`, the anonymous reports' server, with no redirects), on a
-  thread of its own; the window says Sending…, then "Sent. Thank you." with what happens next,
-  or in amber why it couldn't be sent (no internet connection, the server didn't answer, or
-  it didn't take it, with "Try again in a minute" when too many came from that network just
-  now) with Try Again. What is typed stays until it is sent (or SoftPresenter quits), however
-  the window is left (Cancel, ✕, Esc, a failure); once sent, the window opens empty. **Open an
-  Issue on GitHub ↗** opens
-  GitHub's idea form in the browser with nothing typed in it, and the window stays. A test copy
-  sends nothing and says so. What the server keeps is in [PRIVACY.md](../PRIVACY.md).
+- **Report a Problem or Ask for Something**: one window, 520 × 530 in every state, opened by
+  **Report or Request…** under Settings' list and in Settings › About ("Something wrong, or an
+  idea?"), both at Something Isn't Working unless words are typed under another kind, and by the
+  last card of Settings › Integrations at Connect an App or Device. Three kinds across the top
+  (Something Isn't Working, An Idea, Connect an App or Device, each on two lines where a
+  language's name needs it) change only the three fields' questions: a few words (needed), what
+  happens or what it should do (needed, with an example in it) and what was being done just
+  before or how the church uses it (optional); what is typed stays. Send with a needed field
+  empty is refused, said under Send. **Include this computer's details and its recent log** is
+  ticked unless unticked: then the request also carries the computer as the anonymous reports
+  describe it (SoftPresenter's version, commit and channel; the system, its version and
+  architecture; the processor and its cores; the memory; the graphics card, its driver, the
+  graphics library and its kind; each display's size, scale, refresh rate and which is the
+  main one; how many screens are set up, on, and going to a display, a window, NDI and DeckLink;
+  whether NDI, DeckLink and FFmpeg are there; the app's language; how long it has been running;
+  no name of anything, no install id) and up to the last 200 lines of the app's log that pass
+  the anonymous reports' cleaning (only the graphics, the screens' drawing, the window and video
+  playing; a line that could hold a name, a quotation, a path, a file's name or a time of day is
+  left out whole), each with the seconds since SoftPresenter started instead of the clock.
+  **See What's Sent** shows all of that in words, in the fields' place, and Send sends exactly
+  what it showed: it is gathered on a thread of its own each time the window opens. Unticked,
+  only what was typed goes, with the version and the system, as the line under the tick says. No
+  name or email is asked for, and nobody writes back: fixes and new things show in What's new.
+  Send makes one HTTPS request (gzip JSON) to the project's own server (`reports.softpresenter.com`,
+  the anonymous reports' server, with no redirects), on a thread of its own; the window says
+  Sending…, then "Sent. Thank you." with what happens next for the kind, or in amber why it
+  couldn't be sent (no internet connection, the server didn't answer, or it didn't take it, with
+  "Try again in a minute" when too many came from that network just now) with Try Again. What is
+  typed stays until it is sent (or SoftPresenter quits), however the window is left (Cancel, ✕,
+  Esc, a failure); once sent, the window opens empty and ticked. **Open an Issue on GitHub ↗**
+  opens GitHub's bug form (for a problem) or idea form in the browser with nothing typed in it,
+  and the window stays. A test copy sends nothing and says so. What the server keeps is in
+  [PRIVACY.md](../PRIVACY.md).
 - **Canva Sync** (Settings › Integrations): keeps the announcements video fresh from the
   church's Canva presentation. It connects with an integration of the church's own, made in
   Canva's developer portal (an open-source app can't carry a secret of its own): the client ID
@@ -2837,29 +3349,70 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   cleanly (a refresh of the sign-in under way is waited out, so its new token is kept). Nothing
   runs while the app is closed; a macro with Sync from Canva and Run When SoftPresenter Opens
   fetches a fresh video at each start.
-- **TimelyChurch** (Settings › Integrations, **hidden until TimelyChurch's Worship API ships**:
-  offered only when `SOFTPRESENTER_TIMELYCHURCH_URL` is set, and nothing is asked of the
-  network without it). Connect to TimelyChurch takes the church's TimelyChurch address and a
-  pairing code an administrator makes there (Setlists › Song Sync), or `sp timelychurch
-  connect` with the code on its standard input; the device token goes into the system's store for
-  secrets (the Keychain, Credential Manager or the Secret Service; a test copy keeps its own in
-  its own folder), only ever in the `Authorization` header, only to that address, over HTTPS. Connected, the page lists the upcoming services (a row each,
+- **TimelyChurch** (Settings › Integrations; for churches on TimelyChurch's plans that include
+  its Worship API). Its address is built in (`https://app.timelychurch.com/api/v1/worship`), so
+  Connect to TimelyChurch takes only a pairing code an administrator makes there (Worship ›
+  Setlists › Devices, the Presentation apps card; two fours of letters and figures with a dash,
+  once, within 15 minutes), or `sp timelychurch connect` with the code on its standard input.
+  The Pairing code field is eight cells in two fours with the dash between: typing fills them
+  from the left in capitals, the dash is never typed, and a code pasted with or without its
+  dash, with spaces or in small letters fills them all; it is sent as `XXXX-XXXX` either way.
+  Filling the last cell, typed or pasted, connects by itself, as Connect does, once for a code:
+  one sent before (refused, then typed again) waits for Connect, and so does one filled in
+  while Connect is greyed. A longer code pasted (up to 12 characters) is in a plain field and
+  sent as it is, with Return or Connect. What can't
+  be a code is never sent (Connect is greyed until the cells are full, and it stays in its
+  field), and neither is any code while TimelyChurch's 429 to pairing lasts (the card says
+  until when, and Connect is greyed until then); the store for secrets is shown to work before a code is spent.
+  Nothing is asked of the network or the secure store until a
+  code is given. The device token goes into the system's
+  store for secrets (the Keychain, Credential Manager or the Secret Service; a test copy keeps
+  its own in its own folder), only ever in the `Authorization` header, only to the address it
+  was paired at, over HTTPS. The church is known by the id TimelyChurch gives it at pairing, so
+  two churches never share a song or playlist. Connected, the page lists the upcoming services (a row each,
   its day and songs, and how it stands at the right: Up to date in green, Changed here, or newer
   in TimelyChurch and removed in amber), then Connection: "Connected to <church> · last checked
-  …", its address, Check Now and Disconnect (which keeps the songs and playlists made). The services of the next four weeks are asked for soon
-  after the start and every five minutes, with the last list's ETag; each becomes a playlist
+  …", Check Now and Disconnect (which keeps the songs and playlists made). A test copy can be
+  pointed at a stand-in with `SOFTPRESENTER_TIMELYCHURCH_URL`, and its page then shows that
+  address; a connection is taken up again only at the address it was made at, and a copy
+  paired elsewhere asks for a new code ("This computer's earlier connection to TimelyChurch
+  can't be used any more. Connect again with a new pairing code."). The services of the next four weeks are asked for soon
+  after the start and then whenever TimelyChurch's answer is stale (its `max-age`: 30 seconds on
+  a day with a service today or tomorrow, else five minutes, plus up to a tenth), with the last
+  list's ETag, one request at a time and no more than 50 a minute, and nothing at all (a check, a
+  song use, Check Now) before a 429's `Retry-After` is over; a song is fetched again when
+  the list's `song_updated_at` for it moves; each service becomes a playlist
   (headings, placeholders for readings and other items) and its songs library songs (in a
   library named TimelyChurch), in groups in the order sung, with the published translation
   under each slide. A song or playlist nobody touched is brought up to date; one the church
   changed is kept and the newer version offered (`sp timelychurch newer`, `use-newer`,
   `keep-mine`); a service removed in TimelyChurch leaves its playlist, noted as removed; changes
-  wait while anything is on screen. A TimelyChurch song put on screen from its service's
+  to songs wait while anything is on screen, and a playlist isn't made again while it holds the
+  song on screen (its row on the card reads Waiting for its song; checks go on meanwhile, the
+  newest kept). A system
+  store for secrets that can't be read (locked, or its question answered Deny) keeps the
+  connection, says so once, and reads it again later while nothing is on screen, or, when the
+  question was turned down, only on Check Now or at the next start; meanwhile the card stands
+  at Not read yet, with why, Check Now and Disconnect. A TimelyChurch song put on screen from its service's
   playlist on the service's day is told to TimelyChurch once per service, queued on disk with
-  its own idempotency key until sent. A disconnected computer says "This computer was
-  disconnected from TimelyChurch" and stops asking. A check that can't reach it is said in the
-  card at once ("TimelyChurch can't be reached. …", why in the log only), and in the notices,
-  as VoxLive's is, only when a check two minutes or more after the first still can't (so the
-  next check, five minutes later), once until a check reaches it or the computer is
+  its own idempotency key until sent (none for a computer whose pairing didn't allow it, and a
+  key longer than TimelyChurch's 8 letters is left out of the use). A computer disconnected in
+  TimelyChurch (`device_revoked`, in a 401 or a 403, in any place a code may be) forgets
+  the token, says "This computer was disconnected from TimelyChurch" and stops asking. Any other
+  401 (`unauthenticated`, or none at all) and any other 403 (the church, its subscription or its
+  plan) keeps the token: the card says Paused with TimelyChurch's own message
+  ("TimelyChurch says: …", plain text on one line, at most 200 letters, control and
+  right-to-left characters taken out, no link made live) or, without one, a sentence of ours for
+  its code, and that the connection is kept; the notices and the log say it once. It asks again
+  by itself, after the 403's `Retry-After` or `max-age` if it gives one, else about every 15
+  minutes, and on Check Now and at the next start; the first answer ends the pause (songs
+  shown meanwhile are still counted, to send later). A song use sends `song_id` and `arrangement_id` as JSON numbers when they are whole
+  numbers up to 2^53 − 1 (the largest a server reading JSON as JavaScript does keeps exactly),
+  as strings otherwise. The church's name from pairing is shown cleaned the same way, 100
+  letters at most. A check that can't reach it is said in the
+  card at once ("TimelyChurch can't be reached. …", why in the log only), asked again after 30
+  seconds, then 60, 120… up to ten minutes, and in the notices, as VoxLive's is, only when a
+  check two minutes or more after the first still can't, once until a check reaches it or the computer is
   disconnected (here or there), when the entry goes. Connecting when TimelyChurch can't be reached says
   so plainly too ("… Check this computer's internet connection and try again."). [timelychurch.md](timelychurch.md) has the
   design.
@@ -2889,14 +3442,25 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   to show it by itself). Clicking one of its slides puts that screen's live captions on the
   screens in place of what was there (a verse, a song); clicking the verse brings it back. The
   **VoxLive tab** beside Timers, Messages and the rest (in the right column, so on the Bible page
-  too) has the same screens as cards, each with Show (On screen while it shows). A screen's live display, which can start a paid
+  too) has the same screens as cards: a click on a card, or on its Show, puts that screen's
+  captions on, and a second click on the card leaves them on (it is no switch); only a click
+  does, or the card's number, never Return or Space on a card or Show that has the keyboard, and
+  the log says what put them on (`[voxlive] on screen: NAME, by a click`, `its number` or `sp`). The card on screen
+  has Off Screen instead of Show, the only key there that takes them off (the slide layer
+  cleared, as Clear does; a verse clicked puts the verse on in their place). Nothing is written
+  under the cards. A screen's live display, which can start a paid
   translation, is opened only on the real screens, and only while a screen going out shows the
   captions (an audience screen whose VoxLive captions are on, or one a stage screen going out
   shows a picture of): with every screen's switch off, it isn't opened at all, and it opens at once
   when one is switched on while the captions are up. Thumbnails and the editor show its free test
-  pattern. Once shown, it keeps running for 15 minutes after it leaves the screens (a screen's
-  switch turned off counts as leaving them), so going back to the captions from a verse is at
-  once, with no reload. A slide of your own with a web page box showing a VoxLive screen's live
+  pattern. It is closed, its window with it, as soon as the captions leave every screen (Off
+  Screen, a clear, another slide, or a screen's switch or the screen itself turned off), and
+  opened anew each time they go back on, so they start again with none of the earlier captions.
+  Put on, the screens keep what they showed until its page has drawn, for at most the 10 seconds
+  a video's first picture is waited for, so the transition goes to the captions themselves rather
+  than to an empty slide they then jump into. A web page's window (a box's page, the free test
+  pattern, a look's preview) is kept far off every display; one the system has moved onto a
+  display is put back at once, and the log says so. A slide of your own with a web page box showing a VoxLive screen's live
   display, or one whose theme layout has such a box, counts as VoxLive's captions too.
 
 ## Remote Control
@@ -2907,8 +3471,8 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   folded under **Port and certificate**, the port with Use, the key fingerprint in two lines and
   Make a New Certificate); **Password** (Set or Not set yet: once set, one row with Change
   Password…, which opens the two fields with Cancel and Change Password; with none, the two
-  fields and Set Password; a saved password too short to be safe, in amber, and wrong ones tried
-  in the last hour, amber from three); **Connected now**; and **Devices remembered**.
+  fields and Set Password; a saved password too short to be safe, in amber, and wrong passwords
+  or pairing codes tried in the last hour, amber from three); **Connected now**; and **Devices remembered**.
 - **Run the show from another device** on the church's network: a computer, tablet or phone
   opens the address Settings › Phone remote shows (`https://` the computer's address and the
   port, 4316 unless changed; 1024 up) and signs in with a password of at least ten characters.
@@ -2916,6 +3480,37 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   on, it stays on the next time the app opens. Off, nothing listens; switching it off closes
   every page's connection at once. While on, the top bar's status line (when no timer runs and
   Canva Sync has nothing to say) reads REMOTE ON · N CONNECTED, and a click opens its pane.
+- **Pair a program with a code**: `sp remote pair` opens a one-time code of six figures, for
+  two minutes, that a program (a button panel's module or plugin) types in to run the show
+  without the password, and says the key fingerprint for the program to pin
+  ([remote-api.md](remote-api.md#programs-pairing-and-the-buttons-role)). The program is
+  remembered as a device of its own, which runs the show: none of the commands it may send
+  makes, deletes, renames, moves, edits or sets anything kept, though a macro it runs does the
+  steps the operator gave it (a Canva sync, say); `sp remote pair --editing` lets it edit too.
+  The code works once; five wrong codes close the pairing, as do `sp remote pair off`,
+  switching Remote Control off, a change of where it listens, a new password and Forget All.
+  `sp remote` lists a paired program with what it may do, and it is forgotten as any device is.
+  Settings has no Pair a Device window yet: it lists a paired program among the devices
+  remembered.
+- **This computer only**: `sp remote listen this-computer` keeps Remote Control listening on
+  this computer alone (127.0.0.1), for a remote that runs on it, such as a button panel's
+  plugin: no other device can connect. Kept through off and on and the next time the app opens;
+  `sp remote` and Settings then give the address as `https://127.0.0.1:4316`, the figures it
+  listens on (never `localhost`, which a browser may look up as `::1` first), and none for other
+  devices, and `sp remote` says where it listens. `sp remote listen network` goes back to every
+  network the computer is on, as it comes. Changing it while on starts it again on the new
+  address, which closes every connection, a page's or a paired program's (`sp` says how many),
+  and a pairing open.
+  Settings has no switch for it yet.
+- **Found on the network** (off for now: only in a copy started with `SOFTPRESENTER_REMOTE_ANNOUNCE=1`,
+  until it has been tried on real networks, so a copy with the phone remote on asks the Mac or
+  the Windows firewall nothing new): while Remote Control is on and listens on the network, it
+  announces itself (Bonjour, `_softpresenter._tcp`) under the computer's own name, with its port and the
+  key's fingerprint, so a program can list this computer instead of someone typing its address
+  ([remote-api.md](remote-api.md#finding-the-computer)). Never on this computer only, nor in a
+  quiet test copy; switching off, or to this computer only, takes it back at once, and a new
+  port or certificate announces the new one. When it can't be announced, Remote Control stays
+  on and the log says so. Not yet tried with a program on a real network.
 - **The page** is the design work's: one page for a computer, a tablet and a phone (the left
   playlist and the right column fold away on narrow screens, with Audience and Stage staying
   in the top bar). It shows whether it is connected, what is on screen with a live picture of
@@ -2946,9 +3541,14 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
 - **The page keeps its own open item and picks**, so two computers never fight over the
   window's: it names the item each time (`next --aim ITEM`, `go --aim ITEM SLIDE`), and the
   window's open item, picks and chosen song stay as they are.
-- **What it is sent**: the whole state when it connects, then only what changed, at most twenty
-  times a second and nothing while nothing changes, each change with a version number, so a
-  page that reconnects is sent exactly what it missed. Times are sent as times of day (when a
+- **What it is sent**: the whole state when it connects, then only what changed, about twenty
+  times a second at most (and once more for each command) and nothing while nothing changes,
+  each change with a version number, so a page that reconnects is sent exactly what it missed.
+  A command's change (the page's own, or one from `sp`) goes as soon as the command is done,
+  without waiting for the window to be drawn again; the seldom-changing parts (the playlists,
+  the library, the theme versions) go when they are next due. A key or a click in the window, a
+  clock, and what follows from a command go once the app has done what it was doing, drawing
+  the window among it. Times are sent as times of day (when a
   timer started, when a video would have been at its start), never as a ticking count.
   Pictures of slides are drawn by the window's own painter when a page asks for one, and kept
   while the slide looks the same; the live preview is the window's own Program preview, read
@@ -3049,7 +3649,8 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   `macro move NAME N to M`, `macro remove`, `macro delete`), audio (`audio add FILE…
   [to PLAYLIST]`, `audio playlist new|delete`, `audio next|previous`, `audio shuffle|through|loop
   on|off`, `audio crossfade SECONDS`, `audio seek TIME`) and media playlists (`media-playlist new`, `add ITEM… to`,
-  `remove ITEM… from`, `follow NAME FOLDER|off`, `delete`). `stage layouts` lists the stage
+  `remove ITEM… from`, `items NAME`, `off|on ITEM… in NAME`, `seconds NAME N|usual`,
+  `item-seconds ITEM… in NAME N|usual`, `follow NAME FOLDER|off`, `delete`). `stage layouts` lists the stage
   layouts and the screens showing each.
 - The Bible page, themes and arrangements from the command line: `bible text REF` (a passage's
   verses, leaving the page as it is), `bible search WORDS` (also leaving the page's own search), `bible
@@ -3122,13 +3723,14 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   Colour bars, Grid, White: everyone watching sees them), and its cards open the Screens window;
   Settings › Song files has Find songs on this computer, then Read them
   again (Reload songs) and says what happens when a song was changed elsewhere; Settings › Keys
-  has Show keys on buttons; Settings has Set up SoftPresenter… under its list (Settings steps
-  aside so the setup opens over the home window); Settings › Command line has the sp command's
+  has Show keys on buttons; Settings has Report or Request… under its list (the Report a Problem
+  or Ask for Something window, over Settings); Settings › Command line has the sp command's
   row, saying where it stands, with Install, Use This Copy and Remove (quiet while sp is where it
   should be), and what a click did under it; Settings › About has a card with the version and a
   row each for Updates (Check for Updates, below; in a pre-release a row under it says so, as
   the setup does), What's new, Help (Open the guide), Something
-  wrong? (Report an issue…, a new issue with the version filled in) and Licences…; a click on the
+  wrong, or an idea? (Report or Request…), First-time setup (Set up SoftPresenter…, Settings
+  stepping aside so the setup opens over the home window) and Licences…; a click on the
   readout under the preview goes to the slide on screen (opens its item and brings the slide
   into view), and a group and song too long for it end in …, and show whole on hover. The media strip has its fold button (a chevron at the right of its heading).
 - **What's new.** Settings › About › What's new (and Help › What's New in SoftPresenter on a Mac,
@@ -3139,8 +3741,10 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   Then Earlier versions to scroll through, each an outlined panel with its date, 20 versions at
   most, and "The first version listed here" at the end; a version from before the changelog had the
   three parts shows one part, Changes. "↓ Scroll for earlier versions" at the foot goes once the end
-  is in view, and Done stays where it is. Esc, Enter, Done, the × or a click outside close it. The
-  changelog's words are in English; the window's own are in the app's language.
+  is in view, and Done stays where it is. Esc, Enter, Done, the × or a click outside close it. Each
+  version's notes are in the app's language where that language's translation of the changelog,
+  built in too, has the version (Spanish, Russian, Ukrainian and German), and in English where it
+  hasn't; the window's own words are always in the app's language.
 - On Windows the little triangle on menu buttons (Advanced, Shapes, Add, + Add's arrow) is drawn
   from Segoe UI Symbol; before, it showed as an empty box. The list of fonts no longer shows a
   Mac's private faces (names beginning with a dot).
@@ -3189,7 +3793,7 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   its version, and the About panel leaves out the bundle's number after it, so it reads 0.9.0-dev.15
   alone.
 - A Mac's menu bar has six short menus, only what a Mac user expects: SoftPresenter (About,
-  Check for Updates…, Settings…, Services, Hide, Quit), File (New Song, Import…, which opens the import menu over the
+  Check for Updates…, Settings…, Services, Hide, Quit), File (New Presentation…, Import…, which opens the import menu over the
   left column, Close Window), Edit (Undo, Redo, Cut, Copy, Paste, Paste and Match Style, Delete,
   Select All, Find…), View (Service, Bible, Edit, with ⌘1, ⌘2, ⌘3, and Enter Full Screen), Window
   (the system's) and Help (SoftPresenter Help, What's New in SoftPresenter, Keys…, Report an
@@ -3198,6 +3802,7 @@ mouse wheel (with Shift for sideways) or the keys, and the whole width is the co
   ⇧⌘S ⌃A ⌃V): their jobs are in the window (the inspector, Edit's Add, the right column's tabs
   with ⌥1 to ⌥7, the bar under the slides, the media strip's fold button, Settings). Keys that
   stay work in the window itself: ⌘B, I and U (the words typed in, or the picked objects' text), T,
-  ⌘D, the arrows, ⇧⌘1 and ⇧⌘2, ⇧⌘M, ⌘P. Escape in the editor lets go of the picked objects.
+  ⌘D (the picked objects in the editor, else the picked slides or the song open), the arrows, ⇧⌘1
+  and ⇧⌘2, ⇧⌘M, ⌘P. Escape in the editor lets go of the picked objects.
   `sp menu` still lists and chooses every command by id, the old ones too, so scripts keep
   working. The key list shows the menu's keys as the computer writes them (Ctrl+N off a Mac).

@@ -4,8 +4,8 @@
 //!
 //! Reading a Bible for the first time and searching all its verses take too long for the thread
 //! that draws the window, so both are done on a thread of the find box's own ([`Asker`], which
-//! the song catalog's part of the find box uses too). The window asks with what is typed and
-//! takes the answer when it comes; meanwhile it shows the songs found. The reference is read,
+//! the library and song catalog parts of the find box use too). The window asks with what is
+//! typed and takes the answer when it comes. The reference is read,
 //! and the verses searched, by `sp-bible`, as the Bible view does.
 
 use std::sync::mpsc::{Sender, channel};
@@ -109,7 +109,7 @@ pub fn search_bibles(typed: &str, bibles: &[(String, Arc<Bible>)], reading: &Rea
     let order = search_order(typed, session, &languages).unwrap_or_else(|| (0..bibles.len()).collect());
     for at in order {
         let (short, bible) = &bibles[at];
-        for (place, words) in bible.search(typed, VERSES_LISTED - rows.len()) {
+        for (place, words) in verses_holding(bible, typed, VERSES_LISTED - rows.len()) {
             // Opened as the first Bible numbers it, which the slides follow.
             let there = sp_bible::convert(place, bible.info.numbering, lead.info.numbering);
             let (quoted, (short, line)) = in_chosen(reading, &languages, bibles, there, at, (short, words));
@@ -131,6 +131,33 @@ pub fn search_bibles(typed: &str, bibles: &[(String, Arc<Bible>)], reading: &Rea
         }
     }
     rows
+}
+
+/// The first verses of a Bible that hold every one of the words typed, compared as the library's
+/// search compares words (`catalog::fold_for_search`: case, ё and е, accents, stress marks and
+/// punctuation make no difference): those holding the words together as typed come first, then
+/// those holding each of them somewhere, each in Bible order.
+pub fn verses_holding<'a>(bible: &'a Bible, typed: &str, limit: usize) -> Vec<(sp_bible::VerseRef, &'a str)> {
+    let phrase = crate::catalog::fold_for_search(typed);
+    if phrase.is_empty() {
+        return Vec::new();
+    }
+    let wanted: Vec<&str> = phrase.split(' ').collect();
+    let (mut together, mut apart) = (Vec::new(), Vec::new());
+    for (place, text) in bible.all() {
+        let folded = crate::catalog::fold_for_search(text);
+        if folded.contains(&phrase) {
+            together.push((place, text));
+        } else if wanted.len() > 1 && apart.len() < limit && wanted.iter().all(|word| folded.contains(word)) {
+            apart.push((place, text));
+        }
+        if together.len() >= limit {
+            break;
+        }
+    }
+    together.extend(apart);
+    together.truncate(limit);
+    together
 }
 
 /// How many verses the Bible view's Search lists.
@@ -169,7 +196,8 @@ fn in_chosen<'a>(
 /// in use written in the words' alphabet (the session's language first), or, with none, in the
 /// first translation, up to [`PAGE_VERSES`]. Each verse is named in the language of the Bible
 /// it was found in (or in the language chosen, quoted from its Bible), with the numbers of the
-/// Bible quoted; it is opened as the first translation numbers it.
+/// Bible quoted; it is opened as the first translation numbers it. Where the words typed stand
+/// in the words quoted goes with each (`FoundVerse::matched`), for the list to draw them lighter.
 pub fn search_page(typed: &str, bibles: &[(String, Arc<Bible>)], reading: &Reading) -> PageFound {
     use crate::bible_language::{language_of, search_order};
     let session = reading.session.as_str();
@@ -189,7 +217,7 @@ pub fn search_page(typed: &str, bibles: &[(String, Arc<Bible>)], reading: &Readi
         let (_, bible) = &bibles[at];
         searched.push(bible.info.name.clone());
         let language = &languages[at];
-        for (place, words) in bible.search(typed, PAGE_VERSES - found.verses.len()) {
+        for (place, words) in verses_holding(bible, typed, PAGE_VERSES - found.verses.len()) {
             // The verse as the first translation numbers it, which the slides follow.
             let there = sp_bible::convert(place, bible.info.numbering, lead.info.numbering);
             let as_found = (bible.info.short.as_str(), words);
@@ -200,6 +228,7 @@ pub fn search_page(typed: &str, bibles: &[(String, Arc<Bible>)], reading: &Readi
             found.verses.push(crate::bible::FoundVerse {
                 reference: sp_bible::reading_label(named, at_quoted, at_quoted),
                 chapter: format!("{} {}", sp_bible::reading_book_name(at_quoted.book, named, true), at_quoted.chapter),
+                matched: crate::catalog::found_in(words, typed),
                 words: words.to_owned(),
                 bible: short.to_owned(),
                 language: language.clone(),
@@ -276,8 +305,8 @@ impl Finder {
         reading: &Reading,
         bibles: impl FnOnce() -> Vec<BibleReader>,
         wake: &egui::Context,
-    ) -> Option<&[BibleRow]> {
-        self.answer(typed, in_use, reading, bibles, wake).map(Vec::as_slice)
+    ) -> Result<Option<&[BibleRow]>, SearchFailed> {
+        self.answer(typed, in_use, reading, bibles, wake).map(|rows| rows.map(Vec::as_slice))
     }
 }
 
@@ -287,7 +316,7 @@ impl<T: Send + 'static> Finder<T> {
         Finder { asker: Asker::new("find"), search }
     }
 
-    /// The results for what is typed, or `None` while they are still being found. Asks for
+    /// The results for what is typed, `Ok(None)` while still looking, or `Err` on failure. Asks for
     /// them when the words, the Bibles in use or the operator's language have changed (`bibles`
     /// is called only then). Never waits.
     pub fn answer(
@@ -297,7 +326,7 @@ impl<T: Send + 'static> Finder<T> {
         reading: &Reading,
         bibles: impl FnOnce() -> Vec<BibleReader>,
         wake: &egui::Context,
-    ) -> Option<&T> {
+    ) -> Result<Option<&T>, SearchFailed> {
         let current = |asked: &Asked| asked.0 == typed && asked.1 == in_use && asked.2 == *reading;
         let search = self.search;
         let ask = || {
@@ -305,78 +334,148 @@ impl<T: Send + 'static> Finder<T> {
             let job = Job { asked: asked.clone(), bibles: bibles(), search };
             (asked, Box::new(move || answer(job)) as Work<Answer<T>>)
         };
-        self.asker.answer(current, ask, wake).map(|answer| &answer.rows)
+        self.asker.answer(current, ask, wake).map(|answer| answer.map(|answer| &answer.rows))
     }
 
     /// The Bibles read for the first time by the last answer, for the shelf to keep so they are
     /// not read again.
     pub fn take_read(&mut self) -> Vec<(String, Arc<Bible>)> {
-        self.asker.have.as_mut().map(|(_, answer)| std::mem::take(&mut answer.read)).unwrap_or_default()
+        self.asker.have.as_mut().map(|answer| std::mem::take(&mut answer.read)).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+impl<T: Send + 'static> Finder<T> {
+    pub(crate) fn hold_worker(&mut self) -> impl FnMut() + use<T> {
+        let mut reply = self.asker.hold_worker();
+        move || reply(None)
     }
 }
 
 /// What works out a question's answer, on the asker's thread.
 pub type Work<T> = Box<dyn FnOnce() -> T + Send>;
 
+type Reply<T> = (u64, Option<T>);
+
+#[derive(Debug)]
+pub struct SearchFailed;
+
 /// A question for an asker's thread: what is asked, the work that answers it, and the window
 /// to wake when it is answered.
-struct Question<Q, T> {
-    asked: Q,
+struct Question<T> {
+    number: u64,
     work: Work<T>,
     wake: egui::Context,
 }
 
+impl<T> Question<T> {
+    fn run(self, arrived: &Mutex<Option<Reply<T>>>) {
+        let Self { number, work, wake } = self;
+        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).ok();
+        if let Ok(mut arrived) = arrived.lock() {
+            *arrived = Some((number, found));
+        }
+        wake.request_repaint();
+    }
+}
+
 /// Answers worked out on a thread of their own, for a window that must never wait: asked for
 /// when the question changes and taken when they come. The thread sleeps between questions,
-/// answers only the newest of those waiting, and ends when the window does. The find box's
-/// Bible results ([`Finder`]) and the song catalog's songs (`catalog_songs`) are each found this
-/// way, each on a thread of its own.
+/// answers only the newest of those waiting, and ends when the window does.
 pub struct Asker<Q, T> {
     /// The thread's name.
     name: &'static str,
     /// What was last asked.
     asked: Option<Q>,
-    /// The latest answer, once the window has taken it, with the question it answers.
-    have: Option<(Q, T)>,
-    arrived: Arc<Mutex<Option<(Q, T)>>>,
-    questions: Option<Sender<Question<Q, T>>>,
+    number: u64,
+    /// The current question's answer, once the window has taken it.
+    have: Option<T>,
+    failed: bool,
+    arrived: Arc<Mutex<Option<Reply<T>>>>,
+    questions: Option<Sender<Question<T>>>,
+    #[cfg(test)]
+    inline: bool,
 }
 
-impl<Q: Clone + Send + 'static, T: Send + 'static> Asker<Q, T> {
+impl<Q, T: Send + 'static> Asker<Q, T> {
     /// An asker whose thread, once started, is named `name`.
     pub fn new(name: &'static str) -> Asker<Q, T> {
-        Asker { name, asked: None, have: None, arrived: Arc::new(Mutex::new(None)), questions: None }
+        Asker {
+            name,
+            asked: None,
+            number: 0,
+            have: None,
+            failed: false,
+            arrived: Arc::new(Mutex::new(None)),
+            questions: None,
+            #[cfg(test)]
+            inline: true,
+        }
     }
 
-    /// The answer to the question `current` recognises, or `None` while it is still being
-    /// worked out. When the question last asked is another, `ask` gives this one and the work
-    /// that answers it (it is called only then). Never waits.
+    #[cfg(test)]
+    pub(crate) fn use_worker(&mut self) {
+        self.inline = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_worker(&mut self) -> impl FnMut(Option<Work<T>>) + use<Q, T> {
+        self.use_worker();
+        let (questions, waiting) = channel::<Question<T>>();
+        self.questions = Some(questions);
+        let arrived = self.arrived.clone();
+        move |work| {
+            let mut question = waiting.try_recv().expect("a question is waiting");
+            if let Some(work) = work {
+                question.work = work;
+            }
+            question.run(&arrived);
+        }
+    }
+
+    /// Forget the current question so asking it again requires a fresh reply.
+    pub fn clear(&mut self) {
+        self.asked = None;
+        self.have = None;
+        self.failed = false;
+    }
+
+    /// The answer to the question `current` recognises, `Ok(None)` while still looking, or
+    /// `Err` on failure. When the question last asked is another, `ask` gives this one and the
+    /// work that answers it (it is called only then). Never waits.
     pub fn answer(
         &mut self,
         current: impl Fn(&Q) -> bool,
         ask: impl FnOnce() -> (Q, Work<T>),
         wake: &egui::Context,
-    ) -> Option<&mut T> {
+    ) -> Result<Option<&mut T>, SearchFailed> {
         if !self.asked.as_ref().is_some_and(&current) {
             let (asked, work) = ask();
-            self.asked = Some(asked.clone());
-            if cfg!(test) {
-                // Tests have their answer at once, on their own thread.
-                self.have = Some((asked, work()));
-            } else {
-                self.send(Question { asked, work, wake: wake.clone() });
+            self.asked = Some(asked);
+            self.number += 1;
+            self.have = None;
+            self.failed = false;
+            #[cfg(test)]
+            if self.inline {
+                // Window tests have their answer at once by default.
+                self.have = Some(work());
+                return Ok(self.have.as_mut());
             }
+            self.failed = !self.send(Question { number: self.number, work, wake: wake.clone() });
         }
-        if let Some(answer) = self.arrived.lock().ok().and_then(|mut arrived| arrived.take()) {
-            self.have = Some(answer);
+        if let Some((number, answer)) = self.arrived.lock().ok().and_then(|mut arrived| arrived.take())
+            && number == self.number
+        {
+            self.failed = answer.is_none();
+            self.have = answer;
         }
-        self.have.as_mut().filter(|(asked, _)| current(asked)).map(|(_, answer)| answer)
+        if self.failed { Err(SearchFailed) } else { Ok(self.have.as_mut()) }
     }
 
-    /// Hands a question to the thread, starting it the first time.
-    fn send(&mut self, question: Question<Q, T>) {
+    /// Hands a question to the thread, starting it when needed. Says whether it was sent.
+    fn send(&mut self, question: Question<T>) -> bool {
         if self.questions.is_none() {
-            let (questions, waiting) = channel::<Question<Q, T>>();
+            let (questions, waiting) = channel::<Question<T>>();
             let arrived = self.arrived.clone();
             let spawned = std::thread::Builder::new().name(self.name.to_owned()).spawn(move || {
                 while let Ok(mut question) = waiting.recv() {
@@ -384,20 +483,18 @@ impl<Q: Clone + Send + 'static, T: Send + 'static> Asker<Q, T> {
                     while let Ok(newer) = waiting.try_recv() {
                         question = newer;
                     }
-                    let Question { asked, work, wake } = question;
-                    let found = work();
-                    if let Ok(mut arrived) = arrived.lock() {
-                        *arrived = Some((asked, found));
-                    }
-                    wake.request_repaint();
+                    question.run(&arrived);
                 }
             });
             if spawned.is_ok() {
                 self.questions = Some(questions);
             }
         }
-        if let Some(questions) = &self.questions {
-            let _ = questions.send(question);
+        if self.questions.as_ref().is_some_and(|questions| questions.send(question).is_ok()) {
+            true
+        } else {
+            self.questions = None;
+            false
         }
     }
 }
@@ -405,6 +502,53 @@ impl<Q: Clone + Send + 'static, T: Send + 'static> Asker<Q, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_reply_never_replaces_the_current_reply() {
+        let ctx = egui::Context::default();
+        let mut asker = Asker::new("test find");
+        asker.use_worker();
+        // Control the order in which the window sees replies without scheduling a thread.
+        let (questions, waiting) = channel();
+        asker.questions = Some(questions);
+        let ask = |typed| (typed, Box::new(|| "unused") as Work<&str>);
+        assert_eq!(asker.answer(|typed| *typed == "a", || ask("a"), &ctx).unwrap(), None);
+        let first = waiting.try_recv().unwrap().number;
+        assert_eq!(asker.answer(|typed| *typed == "ab", || ask("ab"), &ctx).unwrap(), None);
+        let second = waiting.try_recv().unwrap().number;
+        *asker.arrived.lock().unwrap() = Some((first, Some("first")));
+        assert_eq!(asker.answer(|typed| *typed == "ab", || panic!("already asked"), &ctx).unwrap(), None);
+        *asker.arrived.lock().unwrap() = Some((second, Some("second")));
+        assert_eq!(
+            asker.answer(|typed| *typed == "ab", || panic!("already asked"), &ctx).unwrap().copied(),
+            Some("second")
+        );
+        *asker.arrived.lock().unwrap() = Some((first, Some("first")));
+        assert_eq!(
+            asker.answer(|typed| *typed == "ab", || panic!("already asked"), &ctx).unwrap().copied(),
+            Some("second")
+        );
+        // Backspacing to an earlier query still calls for a fresh reply.
+        *asker.arrived.lock().unwrap() = Some((first, Some("first")));
+        assert_eq!(asker.answer(|typed| *typed == "a", || ask("a"), &ctx).unwrap(), None);
+    }
+
+    #[test]
+    fn a_failed_answer_stops_waiting_and_the_next_question_can_succeed() {
+        let ctx = egui::Context::default();
+        let mut asker = Asker::new("test find");
+        let mut reply = asker.hold_worker();
+        let ask = |typed| (typed, Box::new(|| "found") as Work<&str>);
+        assert!(matches!(asker.answer(|typed| *typed == "a", || ask("a"), &ctx), Ok(None)));
+        reply(Some(Box::new(|| panic!("search failed"))));
+        assert!(matches!(asker.answer(|typed| *typed == "a", || panic!("already asked"), &ctx), Err(SearchFailed)));
+        assert!(matches!(asker.answer(|typed| *typed == "ab", || ask("ab"), &ctx), Ok(None)));
+        reply(None);
+        assert_eq!(
+            asker.answer(|typed| *typed == "ab", || panic!("already asked"), &ctx).unwrap().copied(),
+            Some("found")
+        );
+    }
 
     /// The Bibles that come with the app, read.
     fn shipped() -> Vec<(String, Arc<Bible>)> {
@@ -582,6 +726,76 @@ mod tests {
         assert_eq!(search_page("долиною смертной тени", &bibles, &Reading::auto("en")).verses[0].bible, "SYN");
     }
 
+    #[test]
+    fn a_search_wants_every_word_whatever_the_case_the_accents_or_the_punctuation() {
+        let (_, bible) = made(
+            "T",
+            "en",
+            "GEN 1:1 The lamp was lit, and the room was bright\nGEN 1:2 Bright was the lamp; lit was the room\n\
+             GEN 1:3 A room with no lamp\nGEN 1:4 Ещё светит свет\nGEN 1:5 La canción del niño",
+        );
+        let verses = |typed: &str, limit: usize| -> Vec<u16> {
+            verses_holding(&bible, typed, limit).into_iter().map(|(place, _)| place.verse).collect()
+        };
+        assert_eq!(verses("LAMP room", 10), [1, 2, 3], "every word, whatever its case");
+        assert_eq!(verses("lamp bright", 10), [1, 2]);
+        // Words together as typed come before words that are only both there; punctuation
+        // between them is no matter.
+        assert_eq!(verses("lamp lit", 10), [2, 1]);
+        assert_eq!(verses("lit and", 10), [1]);
+        assert_eq!(verses("lamp", 1), [1]);
+        assert_eq!(verses("lamp lit", 1), [2]);
+        // ё typed as е, and accents typed or not.
+        assert_eq!(verses("еще светит", 10), [4]);
+        assert_eq!(verses("ЕЩЁ", 10), [4]);
+        assert_eq!(verses("cancion del nino", 10), [5]);
+        assert_eq!(verses("Canción", 10), [5]);
+        assert!(verses("  ", 10).is_empty());
+        assert!(verses("...", 10).is_empty());
+    }
+
+    #[test]
+    fn the_pages_verses_say_where_the_words_typed_stand_in_them() {
+        let english = made(
+            "ET",
+            "en",
+            "GEN 1:1 At first, the lamp was lit\nGEN 1:2 The lamp was lit at first light\nGEN 1:3 First, at the door",
+        );
+        let russian = made("RT", "ru", "GEN 1:1 Ещё светит свет\nGEN 1:2 Свет ещё не погас\nGEN 1:3 Света еще нет");
+        let spanish = made("ST", "es", "GEN 1:1 La canción del niño\nGEN 1:2 El niño canta");
+        let bibles = vec![english, russian, spanish];
+        // What of each verse is matched, in order, with the Bible quoted.
+        let matched = |typed: &str, reading: &Reading| -> Vec<(String, Vec<String>)> {
+            search_page(typed, &bibles, reading)
+                .verses
+                .into_iter()
+                .map(|verse| {
+                    let places = verse.matched.iter().map(|place| verse.words[place.clone()].to_owned()).collect();
+                    (verse.bible, places)
+                })
+                .collect()
+        };
+        let from = |bible: &str, pieces: &[&str]| {
+            (bible.to_owned(), pieces.iter().map(|piece| (*piece).to_owned()).collect::<Vec<_>>())
+        };
+        let auto = Reading::auto("en");
+        // The phrase where a verse has it, punctuation and case no matter; else each word.
+        assert_eq!(
+            matched("at first the", &auto),
+            [from("ET", &["At first, the"]), from("ET", &["The", "at", "first"]), from("ET", &["First", "at", "the"])]
+        );
+        // Russian: ё found by е, and е by ё.
+        assert_eq!(matched("еще", &auto), [from("RT", &["Ещё"]), from("RT", &["ещё"]), from("RT", &["еще"])]);
+        assert_eq!(matched("ещё", &auto)[2], from("RT", &["еще"]));
+        // Spanish: accents typed or not.
+        assert_eq!(matched("cancion del nino", &auto), [from("ST", &["canción del niño"])]);
+        assert_eq!(matched("niño", &auto)[1], from("ST", &["niño"]));
+        // Read in another language than the words were found in, the verse quoted does not have
+        // them: nothing in it is matched.
+        let in_english = Reading { session: "ru".to_owned(), chosen: Some("en".to_owned()) };
+        assert_eq!(matched("светит свет", &in_english), [from("ET", &[])]);
+    }
+
     /// Not a check: says how long a one-word search of the Bibles that come with the app takes.
     /// `cargo test --release -p sp-app find::tests::how_long -- --ignored --nocapture`
     #[test]
@@ -594,6 +808,23 @@ mod tests {
             let started = std::time::Instant::now();
             let rows = search_bibles(typed, &bibles, &Reading::auto("en"));
             eprintln!("{typed:?}: {} rows in {:?}", rows.len(), started.elapsed());
+        }
+        // The Bible page's own list, with where the words stand in each verse; then the same in
+        // a Bible whose every verse has a letter with an accent, which the search takes apart.
+        let lines: String = bibles[0]
+            .1
+            .all()
+            .take(60_000)
+            .enumerate()
+            .map(|(n, (_, words))| format!("GEN {}:1 é {words}\n", n + 1))
+            .collect();
+        let accented = vec![made("AT", "es", &lines)];
+        for (said, bibles) in [("the page", &bibles), ("accents throughout", &accented)] {
+            for typed in ["in the beginning", "zzzqqqxxx", "в начале"] {
+                let started = std::time::Instant::now();
+                let found = search_page(typed, bibles, &Reading::auto("en"));
+                eprintln!("{said}, {typed:?}: {} verses in {:?}", found.verses.len(), started.elapsed());
+            }
         }
     }
 }

@@ -27,14 +27,17 @@ pub use build::{Build, BuildClock, BuildEffect};
 pub use chorus_after::{AS_SUNG, CHORUS_AFTER_EACH_VERSE, Part, part_of, sung_order};
 pub use format::{FORMAT_VERSION, from_json, to_json};
 pub use import::{
-    MOST_LINES, decode_text, import_song_text, section_name, share_out, without_chords, year_and_publisher,
+    MOST_LINES, SongTextMode, decode_text, import_song_text, section_name, share_out, without_chords,
+    year_and_publisher,
 };
-pub use link::TextLink;
+pub use link::{ClockFormat, ClockHours, TextLink, TimerFormat};
 pub use names::{repair_garbled, zip_entry_name};
 #[cfg(any(test, feature = "test-documents"))]
 #[doc(hidden)]
 pub use pro_file::example as pro_example;
-pub use pro_file::{LARGEST_PRO_FILE, ProDocument, ProMedia, read_pro_document, read_pro_file};
+pub use pro_file::{
+    LARGEST_PRO_FILE, ProBox, ProDocument, ProFolder, ProLeftOut, ProMedia, ProShows, read_pro_document, read_pro_file,
+};
 #[cfg(any(test, feature = "test-documents"))]
 #[doc(hidden)]
 pub use reason::one_of_each as reasons_one_of_each;
@@ -57,8 +60,8 @@ pub use song_text::{
     same_part, to_song_text,
 };
 pub use spans::{
-    Drawn, MOST_SPANS, SpanMix, SpanStyle, TextSpan, byte_ranges, clear_in_spans, edit_text, look_of_range, restyle,
-    restyle_range, smallest_edit, style_at,
+    Drawn, DrawnMap, MOST_SPANS, SpanMix, SpanStyle, TextSpan, byte_ranges, clear_in_spans, edit_text, look_of_range,
+    restyle, restyle_range, smallest_edit, style_at,
 };
 pub use theme::{
     Align, BIBLE_TEMPLATE, BIBLE_THEME_ID, BUILTIN_TEMPLATES, BUILTIN_THEME, BoxStyle, Caps, DEFAULT_FONT_FAMILY,
@@ -73,7 +76,8 @@ pub use tidy::{
 pub use transition::{Direction, Transition, TransitionKind};
 pub use types::{
     Arrangement, CatalogOrigin, Copyright, Group, ImageFit, MOST_TIMES, MediaItem, NdiQuality, Object, ObjectKind,
-    Pass, Presentation, Rgba, Role, Run, Shape, Slide, StageShows, StrokeLook, Sung, ndi_computer, ndi_short_name,
+    Pass, Presentation, Rgba, Role, Run, Shape, Slide, StageShows, StageWords, StrokeLook, Sung, ndi_computer,
+    ndi_short_name,
 };
 pub use uuid::Uuid;
 

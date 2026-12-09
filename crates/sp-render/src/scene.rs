@@ -186,14 +186,19 @@ fn paint_theme_and_media(
     let (x, y, w, _) = fit_rect(target_w, target_h);
     let to_target = Affine::translate((x, y)) * Affine::scale(w / f64::from(SLIDE_WIDTH));
 
-    // The theme's background colour fills the slide, under the media. A cleared screen stays black.
-    if let (Some(background), Some(_), true) = (theme.background, layers.slide, colour) {
+    let themed_slide = layers.slide.filter(|slide| {
+        (theme.background.is_some() || theme.background_picture.is_some())
+            && theme.template_for(slide).is_none_or(|template| !template.free_form)
+    });
+
+    // The theme's background colour fills the slide, under the media.
+    if let (Some(background), Some(_), true) = (theme.background, themed_slide, colour) {
         let slide_area = Rect::new(0.0, 0.0, f64::from(SLIDE_WIDTH), f64::from(SLIDE_HEIGHT));
         scene.fill(Fill::NonZero, to_target, color(background), None, &slide_area);
     }
 
     // The media, or while none is showing, the theme's own picture behind its slides.
-    let theme_picture = match (layers.media, layers.slide, theme.background_picture.as_deref()) {
+    let theme_picture = match (layers.media, themed_slide, theme.background_picture.as_deref()) {
         (None, Some(_), Some(file)) => crate::pictures::picture_at(file, w),
         _ => None,
     };
@@ -250,7 +255,9 @@ fn paint_over(
     }
     if let Some((announcement, own_theme)) = layers.announcement {
         // Its theme's background covers what is under it, as an announcement takes the screen.
-        if let Some(background) = own_theme.background {
+        if let Some(background) = own_theme.background
+            && own_theme.template_for(announcement).is_none_or(|template| !template.free_form)
+        {
             let slide_area = Rect::new(0.0, 0.0, f64::from(SLIDE_WIDTH), f64::from(SLIDE_HEIGHT));
             scene.fill(Fill::NonZero, to_target, color(background), None, &slide_area);
         }
@@ -301,7 +308,13 @@ fn layout_slide(slide: &Slide, theme: &Theme, in_front: Option<bool>) -> Option<
         .iter()
         .filter(|object| in_front.is_none_or(|front| template.in_front.contains(&object.id) == front))
         .filter(|object| !object.hidden && !slide.objects.iter().any(|own| own.id == object.id))
-        .cloned()
+        .map(|object| {
+            let mut object = object.clone();
+            if let Some((_, text)) = slide.layout_link_text.iter().find(|(id, _)| *id == object.id) {
+                object.set_text(text);
+            }
+            object
+        })
         .collect();
     if objects.is_empty() {
         return None;
@@ -807,12 +820,17 @@ fn draw_objects(
     time: f32,
 ) -> Painted {
     let mut overflow = false;
-    // Where the words lie is kept only for a slide that gets the mark.
-    let marking = (slide.end_mark.is_some() && !slide.words_hidden) || cfg!(test);
-    let mut words = Vec::new();
     // The slide is drawn with one of the theme's templates: the one it names, or the one
     // that suits what is on it.
     let template = theme.template_for(slide);
+    // Without the words the template has no box for, on every screen: they would otherwise be
+    // drawn in another's box, over its words (`ThemeTemplate::shown`). Everything below sees
+    // the slide as it is shown.
+    let shown = template.map(|template| template.shown(slide));
+    let slide: &Slide = shown.as_deref().unwrap_or(slide);
+    // Where the words lie is kept only for a slide that gets the mark.
+    let marking = (slide.end_mark.is_some() && !slide.words_hidden) || cfg!(test);
+    let mut words = Vec::new();
     // Where the marks go. A last slide too full for one: the words it goes under are fitted to
     // a shorter box, so they move up in theirs, or come out a little smaller, and leave it room.
     let plan = match (slide.end_mark, template) {
@@ -825,19 +843,18 @@ fn draw_objects(
         let Some(template) = template else { continue };
         let rect = object.frame.unwrap_or_else(|| template.place_for(object.role.as_ref()));
         // A text box set to fit its text grows or shrinks about its middle to the text's height.
-        let rect = match &object.kind {
-            ObjectKind::Text { text, style, spans } => match template.text_style(object.role.as_ref(), style) {
-                Some(look) if look.scaling == Scaling::ContainerUpOrDown => {
-                    fitted_container(fonts, text, spans, &look, rect)
-                }
-                _ => rect,
-            },
-            ObjectKind::Shape { .. }
-            | ObjectKind::Image { .. }
-            | ObjectKind::Web { .. }
-            | ObjectKind::Ndi { .. }
-            | ObjectKind::Mirror { .. }
-            | ObjectKind::Screen { .. } => rect,
+        let text_look = object.text_style().and_then(|style| {
+            if object.is_linked_text() {
+                template.object_text_base(object).map(|base| style.over(&base))
+            } else {
+                template.text_style(object.role.as_ref(), style)
+            }
+        });
+        let rect = match (&object.kind, &text_look) {
+            (ObjectKind::Text { text, spans, .. }, Some(look)) if look.scaling == Scaling::ContainerUpOrDown => {
+                fitted_container(fonts, text, spans, look, rect)
+            }
+            _ => rect,
         };
         // Turn the object about its own centre.
         let centre = (f64::from(rect.x + rect.w / 2.0), f64::from(rect.y + rect.h / 2.0));
@@ -852,7 +869,7 @@ fn draw_objects(
         }
         // The object's outline: its shape, or the box a text object sits in.
         let outline = match &object.kind {
-            ObjectKind::Shape { shape } => shape_path(*shape, rect),
+            ObjectKind::Shape { shape, corner } => shape_path(*shape, *corner, rect),
             ObjectKind::Screen { corner, .. } if *corner > 0.0 => {
                 let (x, y) = (f64::from(rect.x), f64::from(rect.y));
                 let radius = f64::from(corner.min(rect.w.min(rect.h) / 2.0));
@@ -885,8 +902,13 @@ fn draw_objects(
                 }
             }
         }
-        if let Some(fill) = object.fill {
-            match object.gradient.filter(sp_model::Gradient::on) {
+        // A box's own fill and gradient replace the template's together.
+        let (fill, gradient) = match (&text_look, object.fill) {
+            (Some(look), None) => (look.background, look.background_gradient),
+            _ => (object.fill, object.gradient),
+        };
+        if let Some(fill) = fill {
+            match gradient.filter(sp_model::Gradient::on) {
                 Some(gradient) => {
                     let (x, y) = (f64::from(rect.x), f64::from(rect.y));
                     let area = Rect::new(x, y, x + f64::from(rect.w), y + f64::from(rect.h));
@@ -898,7 +920,7 @@ fn draw_objects(
         if let Some(line) = object.stroke.filter(|line| line.width > 0.0) {
             scene.stroke(&Stroke::new(f64::from(line.width)), placed, color(line.color), None, &outline);
         }
-        if let ObjectKind::Image { file, fit } = &object.kind {
+        if let ObjectKind::Image { file, fit, .. } = &object.kind {
             draw_picture(scene, placed, file, *fit, rect, &outline);
         }
         if let ObjectKind::Web { .. } = &object.kind {
@@ -919,11 +941,10 @@ fn draw_objects(
         // While the slide's words are hidden, the box (its place, worked out from its words when
         // it is fitted to them, and its own fill, outline and shadow) is drawn as ever, and its
         // words are not: their fill, outline and shadow, and the bands behind their lines.
-        if let ObjectKind::Text { text, style, spans } = &object.kind
+        if let ObjectKind::Text { text, spans, .. } = &object.kind
+            && let Some(style) = text_look
             && !slide.words_hidden
         {
-            // The theme's style for the object's role, with the object's own settings over it.
-            let Some(style) = template.text_style(object.role.as_ref(), style) else { continue };
             // The words that make room for the mark are fitted to a shorter box than theirs
             // (the box itself, drawn above, is as ever).
             let words_rect = match plan.as_ref().and_then(|plan| plan.cut_for(at)) {
@@ -1532,8 +1553,11 @@ fn fitted_container(fonts: &mut Fonts, text: &str, spans: &[TextSpan], style: &B
     SlideRect { y: rect.y + (rect.h - height) / 2.0, h: height.max(1.0), ..rect }
 }
 
-/// A shape filling a place on the slide, as a path in slide units.
-fn shape_path(shape: Shape, rect: SlideRect) -> BezPath {
+/// A shape filling a place on the slide, as a path in slide units. `corner` is what a rounded
+/// rectangle sets for its corners, a share of its shorter side (the `corner` of
+/// [`ObjectKind::Shape`]): with none set it has its usual corner, and set to 0 it is drawn as a
+/// plain rectangle.
+fn shape_path(shape: Shape, corner: Option<f32>, rect: SlideRect) -> BezPath {
     let (x, y, w, h) = (f64::from(rect.x), f64::from(rect.y), f64::from(rect.w), f64::from(rect.h));
     let bounds = Rect::new(x, y, x + w, y + h);
     match (shape, shape.corners()) {
@@ -1551,7 +1575,19 @@ fn shape_path(shape: Shape, rect: SlideRect) -> BezPath {
             path
         }
         (Shape::Ellipse, None) => Ellipse::from_rect(bounds).to_path(0.1),
-        (_, None) => RoundedRect::from_rect(bounds, w.min(h) * 0.12).to_path(0.1),
+        (_, None) => {
+            // The usual corner is written out, so a shape that sets none is drawn to the last
+            // bit as it always was.
+            let share = match corner {
+                None => 0.12,
+                Some(corner) => f64::from(corner.clamp(0.0, Shape::CORNER_MOST)),
+            };
+            if share > 0.0 {
+                RoundedRect::from_rect(bounds, w.min(h) * share).to_path(0.1)
+            } else {
+                bounds.to_path(0.1)
+            }
+        }
     }
 }
 
@@ -1923,9 +1959,11 @@ fn scrolled(way: sp_model::Scroll, time: f32, room: f32, length: f32) -> f32 {
 
 /// True when a slide has text that scrolls, so it is drawn again at each refresh.
 pub fn scrolls(slide: &Slide, theme: &Theme) -> bool {
+    // Words left off the screen are not drawn, so they never scroll there.
+    let slide = theme.shown(slide);
     slide.objects.iter().filter(|object| !object.hidden).any(|object| match &object.kind {
         ObjectKind::Text { style, .. } => theme
-            .text_style_on(slide, object.role.as_ref(), style)
+            .text_style_on(&slide, object.role.as_ref(), style)
             .is_some_and(|look| look.scroll != sp_model::Scroll::None),
         _ => false,
     })
@@ -2082,18 +2120,42 @@ fn measure_text_box(
     text_box(None, fonts, Affine::IDENTITY, words, style, rect, time, paragraphs)
 }
 
-/// [`draw_text_box`], or with no scene only its fitting and placing ([`measure_text_box`]).
-#[allow(clippy::too_many_arguments)]
-fn text_box(
-    scene: Option<&mut Scene>,
+/// A box's words fitted to their box and placed in it: what [`text_box`] draws, and what a caret
+/// typed among them is placed by ([`crate::edit`]), so the two can never differ.
+pub(crate) struct Placed {
+    /// The words as they are drawn (lines changed, list marks put in, caps).
+    pub text: String,
+    pub layout: Layout<Ink>,
+    pub overflow: bool,
+    /// The size the words came to.
+    pub size: f32,
+    /// The box inside its margins.
+    pub rect: SlideRect,
+    /// Where the layout's own corner lies on the slide.
+    pub left: f64,
+    pub top: f64,
+    /// The paragraph spacing at that size: each line lies lower by one for each line break
+    /// above it.
+    pub spacing: f64,
+    /// The height of the words, their paragraph spacing with them.
+    pub block_height: f32,
+}
+
+impl Placed {
+    /// How much lower than the layout says a line starting at `line_start` lies.
+    pub fn gap_before(&self, line_start: usize) -> f64 {
+        self.spacing * paragraph_of(&self.text, line_start) as f64
+    }
+}
+
+/// Fits a box's words to `rect` and places them in it, `time` seconds after they were put on.
+pub(crate) fn place_text(
     fonts: &mut Fonts,
-    to_target: Affine,
     words: (&str, &[TextSpan]),
     style: &BoxStyle,
     rect: SlideRect,
     time: f32,
-    paragraphs: Option<usize>,
-) -> (bool, Option<Laid>) {
+) -> Placed {
     // Text moving sideways runs on one long line.
     let drawn = style.drawn(words.0, words.1, style.scroll.sideways());
     let (text, spans) = (&*drawn.text, &*drawn.spans);
@@ -2115,9 +2177,6 @@ fn text_box(
     // Paragraph spacing moves each line down by a gap for each line break above it.
     let spacing = f64::from(spacing_at(style, size));
     let block_height = layout.height() + gaps_total(text, style, size);
-    let gap_before = |line_start: usize| spacing * paragraph_of(text, line_start) as f64;
-    // A build delivered bullet by bullet shows only the paragraphs it has reached.
-    let shows = |line_start: usize| paragraphs.is_none_or(|shown| paragraph_of(text, line_start) < shown);
     // Place the text block in its box (in the middle it may spill both ways when it overflows).
     let spare = f64::from(rect.h) - f64::from(block_height);
     let mut left = f64::from(rect.x);
@@ -2134,6 +2193,63 @@ fn text_box(
     }
     // The baseline raises (or lowers) the whole block, in proportion to the size it is drawn at.
     top -= f64::from(style.baseline * size / style.size.max(1.0));
+    Placed { text: drawn.text.into_owned(), layout, overflow, size, rect, left, top, spacing, block_height }
+}
+
+/// The words of one text object of a slide, fitted and placed as [`draw_objects`] draws them:
+/// in the slide's template, without the words the template has no box for, in the box fitted to
+/// its text when it is set so, and in the shorter box that makes room for the end of a song's
+/// mark. With them, the look they are drawn in, the box, and the object as it is shown. `None`
+/// for an object that isn't there, isn't text, or has no look in the template.
+pub(crate) fn place_object_words(
+    fonts: &mut Fonts,
+    slide: &Slide,
+    theme: &Theme,
+    id: sp_model::Uuid,
+    time: f32,
+) -> Option<(Placed, BoxStyle, SlideRect, Object)> {
+    let template = theme.template_for(slide)?;
+    let shown = template.shown(slide);
+    let slide: &Slide = &shown;
+    let (at, object) = slide.objects.iter().enumerate().find(|(_, object)| object.id == id)?;
+    let ObjectKind::Text { text, style, spans } = &object.kind else { return None };
+    let look = template.text_style(object.role.as_ref(), style)?;
+    let rect = object.frame.unwrap_or_else(|| template.place_for(object.role.as_ref()));
+    let rect = if look.scaling == Scaling::ContainerUpOrDown {
+        fitted_container(fonts, text, spans, &look, rect)
+    } else {
+        rect
+    };
+    let plan = match slide.end_mark {
+        Some(floor) if !slide.words_hidden => Some(end_mark_plan(fonts, slide, template, &theme.end_look, floor, time)),
+        _ => None,
+    };
+    let words_rect = match plan.as_ref().and_then(|plan| plan.cut_for(at)) {
+        Some(cut) => SlideRect { h: (rect.h - cut).max(1.0), ..rect },
+        None => rect,
+    };
+    let placed = place_text(fonts, (text, spans), &look, words_rect, time);
+    Some((placed, look, rect, object.clone()))
+}
+
+/// [`draw_text_box`], or with no scene only its fitting and placing ([`measure_text_box`]).
+#[allow(clippy::too_many_arguments)]
+fn text_box(
+    scene: Option<&mut Scene>,
+    fonts: &mut Fonts,
+    to_target: Affine,
+    words: (&str, &[TextSpan]),
+    style: &BoxStyle,
+    rect: SlideRect,
+    time: f32,
+    paragraphs: Option<usize>,
+) -> (bool, Option<Laid>) {
+    let Placed { text, layout, overflow, size, rect, left, top, spacing, block_height } =
+        place_text(fonts, words, style, rect, time);
+    let (text, layout, scroll) = (text.as_str(), &layout, style.scroll);
+    let gap_before = |line_start: usize| spacing * paragraph_of(text, line_start) as f64;
+    // A build delivered bullet by bullet shows only the paragraphs it has reached.
+    let shows = |line_start: usize| paragraphs.is_none_or(|shown| paragraph_of(text, line_start) < shown);
     // Where the words lie: from the first line shown to the last, each with the gaps above it.
     let mut laid: Option<Laid> = None;
     if scroll == sp_model::Scroll::None && !text.trim().is_empty() {
@@ -2368,6 +2484,34 @@ mod tests {
     }
 
     #[test]
+    fn a_templates_fixed_text_is_drawn_with_its_layout_on_every_slide_it_draws() {
+        // As the Theme Editor leaves it: a text box with no role, added last, so in front.
+        let mut theme = Theme::builtin();
+        let mut label = Object::text(Role::primary(), "Welcome");
+        label.role = None;
+        label.frame = Some(SlideRect { x: 100.0, y: 40.0, w: 600.0, h: 90.0 });
+        let mut edited = theme.templates[0].as_slide("Text");
+        edited.objects.push(label.clone());
+        theme.templates[0] = theme.templates[0].with_slide(&edited);
+        let song = slide("Words", Some("Слова"));
+        // It is among what the layout draws in front of the song's words, with its own words,
+        // and has a look to be drawn with.
+        let in_front = layout_layer(&song, &theme, true).expect("the layout has something in front");
+        let [drawn] = in_front.objects.as_slice() else { panic!("one object") };
+        assert_eq!((drawn.id, drawn.as_text()), (label.id, Some("Welcome")));
+        let template = theme.template_for(&in_front).expect("the layout's template");
+        assert_eq!(template.id, theme.templates[0].id);
+        assert!(template.text_style(None, drawn.text_style().expect("text")).is_some());
+        // The picture with it is not the picture without it.
+        let runs_of_letters = |theme: &Theme| {
+            build_scene(&mut Fonts::new(), Some(&song), theme, 1920, 1080).scene.encoding().resources.patches.len()
+        };
+        assert!(runs_of_letters(&theme) > runs_of_letters(&Theme::builtin()));
+        // A song in one language is drawn with another template, which has none.
+        assert!(layout_layer(&slide("Words", None), &theme, true).is_none());
+    }
+
+    #[test]
     fn fit_rect_same_shape() {
         assert_eq!(fit_rect(1920, 1080), (0.0, 0.0, 1920.0, 1080.0));
     }
@@ -2492,6 +2636,127 @@ mod tests {
         assert!(!build_scene(&mut fonts, None, &theme, 1920, 1080).overflow);
         assert!(!build_scene(&mut fonts, Some(&Slide::new(vec![])), &theme, 1920, 1080).overflow);
         assert!(!build_scene(&mut fonts, None, &theme, 0, 0).overflow);
+    }
+
+    #[test]
+    fn a_screen_draws_no_words_its_template_has_no_box_for() {
+        // What is drawn: how many shapes, and how many runs of letters.
+        let drawn_under = |slide: &Slide, theme: &Theme| {
+            let built = build_scene(&mut Fonts::new(), Some(slide), theme, 1920, 1080);
+            (built.scene.encoding().n_paths, built.scene.encoding().resources.patches.len())
+        };
+        // A passage in three languages, and the same without the third.
+        let (words, reference) = (Role("spanish".to_owned()), Role("spanish-reference".to_owned()));
+        let objects = [
+            (Role::primary(), "Words of the first"),
+            (Role::translation(), "Words of the second"),
+            (words.clone(), "Words of the third"),
+            (Role::reference(), "First 1:1"),
+            (Role::translation_reference(), "Second 1:1"),
+            (reference.clone(), "Third 1:1"),
+        ];
+        let passage = Slide {
+            template: Some(sp_model::BIBLE_TEMPLATE),
+            ..Slide::new(objects.into_iter().map(|(role, text)| Object::text(role, text)).collect())
+        };
+        let third = |object: &Object| object.role == Some(words.clone()) || object.role == Some(reference.clone());
+        let two = Slide { objects: passage.objects.iter().filter(|o| !third(o)).cloned().collect(), ..passage.clone() };
+        // Two languages with their references: the third is drawn nowhere, not in the main box.
+        let four = Theme::builtin_bible();
+        assert_eq!(four.templates[0].boxes.len(), 4);
+        assert_eq!(drawn_under(&passage, &four), drawn_under(&two, &four), "the third language is left off");
+        // Six boxes: it is drawn, in its own.
+        let mut six = four.clone();
+        let more = [(Role::translation(), words.clone()), (Role::translation_reference(), reference.clone())]
+            .map(|(like, role)| BoxStyle { role, ..six.templates[0].style_for(&like).unwrap().clone() });
+        six.templates[0].boxes.extend(more);
+        let (all, without) = (drawn_under(&passage, &six), drawn_under(&two, &six));
+        assert!(all.1 > without.1, "drawn in boxes of its own: {all:?} {without:?}");
+        // A text box with no role is drawn as ever, in the main box.
+        let mut own = Object::text(Role::primary(), "A box of my own");
+        own.role = None;
+        let with_own = Slide { objects: passage.objects.iter().cloned().chain([own]).collect(), ..passage.clone() };
+        let (mine, theirs) = (drawn_under(&with_own, &four), drawn_under(&passage, &four));
+        assert!(mine.1 > theirs.1, "{mine:?} {theirs:?}");
+    }
+
+    #[test]
+    fn a_slide_on_blank_draws_only_its_own_objects() {
+        let plain = Theme::builtin();
+        let blank = plain.templates.iter().find(|template| template.free_form).unwrap();
+        let mut theme = plain.clone();
+        theme.background = Some(Rgba::rgb(20, 40, 60));
+        theme.templates[0].objects.push(Object::shape(sp_model::Shape::Ellipse));
+        let mut slide = slide("Theme words", Some("More theme words"));
+        slide.template = Some(blank.id);
+        let empty = blank.as_slide("Sample");
+        assert_eq!(drawn_scene(&slide, &theme), drawn_scene(&empty, &plain));
+        assert!(theme.left_out_of(&slide).unwrap().1.contains(&Role::primary()));
+
+        let mut placed = Object::text(Role::primary(), "Placed words");
+        placed.frame = Some(SlideRect { x: 10.0, y: 20.0, w: 700.0, h: 150.0 });
+        let mut unassigned = Object::text(Role::primary(), "Added words");
+        unassigned.role = None;
+        let own =
+            Slide { objects: vec![placed, unassigned, Object::shape(sp_model::Shape::Rectangle)], ..empty.clone() };
+        slide.objects.extend(own.objects.iter().cloned());
+        assert_eq!(drawn_scene(&slide, &theme), drawn_scene(&own, &plain));
+        let without = |index| {
+            let mut objects = own.objects.clone();
+            objects.remove(index);
+            Slide { objects, ..own.clone() }
+        };
+        for index in 0..own.objects.len() {
+            assert_ne!(drawn_scene(&own, &plain), drawn_scene(&without(index), &plain));
+        }
+
+        slide.objects[0].build_in = Some(sp_model::Build::of(sp_model::BuildEffect::Zoom));
+        let clock = sp_model::BuildClock { step: 0, since_on: Some(0.1), since_step: 0.0 };
+        let (building, _) = slide.built(&theme, clock);
+        assert_eq!(drawn_scene(&building, &theme), drawn_scene(&own, &plain));
+    }
+
+    #[test]
+    fn a_text_box_draws_its_own_fill_in_place_of_the_templates_fill() {
+        let plain = Theme::builtin();
+        let mut theme = plain.clone();
+        let inherited = Rgba::rgb(20, 40, 60);
+        for template in &mut theme.templates {
+            for style in &mut template.boxes {
+                style.background = Some(inherited);
+            }
+        }
+        let original = slide("Words", None);
+        let mut filled = original.clone();
+        filled.objects[0].fill = Some(inherited);
+        assert_eq!(drawn_scene(&original, &theme), drawn_scene(&filled, &plain));
+        assert_ne!(drawn_scene(&original, &theme), drawn_scene(&original, &plain));
+
+        for template in &mut theme.templates {
+            for style in &mut template.boxes {
+                style.background_gradient =
+                    Some(sp_model::Gradient { kind: sp_model::GradientKind::Linear, ..sp_model::Gradient::default() });
+            }
+        }
+        filled.objects[0].fill = Some(Rgba::rgb(80, 100, 160));
+        assert_eq!(drawn_scene(&filled, &theme), drawn_scene(&filled, &plain));
+        assert_ne!(drawn_scene(&filled, &theme), drawn_scene(&original, &theme));
+    }
+
+    #[test]
+    fn a_songs_translation_is_not_drawn_under_a_template_with_only_a_main_box() {
+        // A song with a translation, on a screen whose template has only a main box: the main
+        // language's words alone are drawn.
+        let mut main_only = Theme::builtin();
+        let main = main_only.templates[1].style_for(&Role::primary()).unwrap().clone();
+        main_only.templates = vec![sp_model::ThemeTemplate { boxes: vec![main], ..main_only.templates[1].clone() }];
+        let song = slide("Words", Some("Palabras"));
+        let drawn = |theme: &Theme| {
+            let painted = draw_objects(&mut Scene::new(), &mut Fonts::new(), Affine::IDENTITY, &song, theme, 0.0);
+            painted.words.iter().map(|(at, _, _)| song.objects[*at].role.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(drawn(&main_only), [Some(Role::primary())]);
+        assert_eq!(drawn(&Theme::builtin()), [Some(Role::primary()), Some(Role::translation())]);
     }
 
     #[test]
@@ -2710,6 +2975,60 @@ mod tests {
         assert!(grown.h > 300.0, "{grown:?}");
         assert!((grown.y + grown.h / 2.0 - 450.0).abs() < 0.5, "about its middle");
         assert_eq!((grown.x, grown.w), (place.x, place.w));
+    }
+
+    /// Words typed on the slide get their caret from [`crate::edit::text_place`]: it must say the
+    /// words lie where a drawing of the slide laid them, at the size it fitted them to.
+    #[test]
+    fn words_typed_on_the_slide_lie_where_the_slide_draws_them() {
+        let paragraph = "and every valley sings ".repeat(14);
+        let spaced = {
+            let mut theme = tall(Scaling::TextDown);
+            for look in theme.templates.iter_mut().flat_map(|template| &mut template.boxes) {
+                look.paragraph_spacing = 30.0;
+                look.caps = sp_model::Caps::AllCaps;
+                look.list = sp_model::ListStyle::Bullets;
+            }
+            theme
+        };
+        let marked = |words: &str| Slide { end_mark: Some(FLOOR), ..slide(words, None) };
+        let cases: Vec<(&str, Slide, Theme)> = vec![
+            ("one line", slide("Light rises over the hills", None), Theme::builtin()),
+            (
+                "two languages",
+                slide("Light rises\nover the hills", Some("Other words\nfor the same")),
+                Theme::builtin(),
+            ),
+            ("a paragraph that wraps", slide(paragraph.trim(), None), tall(Scaling::None)),
+            ("a paragraph made smaller", slide(&paragraph.repeat(3), None), tall(Scaling::TextDown)),
+            ("words made bigger", slide("Light", None), tall(Scaling::TextUp)),
+            ("a full last slide with its mark", marked(&lines(10)), tall(Scaling::TextDown)),
+            ("a last slide with room for its mark", marked(&lines(3)), tall(Scaling::TextDown)),
+            ("a box fitted to its text", slide("One\nTwo\nThree", None), tall(Scaling::ContainerUpOrDown)),
+            ("spaced, in capitals, with bullets", slide("One\nTwo and more\nThree", None), spaced),
+        ];
+        for (said, song, theme) in cases {
+            let drawn = draw_objects(&mut Scene::new(), &mut Fonts::new(), Affine::IDENTITY, &song, &theme, 0.0);
+            assert!(!drawn.words.is_empty(), "{said}: words were drawn");
+            for (at, laid, _) in &drawn.words {
+                let shown = theme.shown(&song);
+                let id = shown.objects[*at].id;
+                let place = crate::edit::text_place(&mut Fonts::new(), &song, &theme, id)
+                    .unwrap_or_else(|| panic!("{said}: the words are placed"));
+                let rows = place.lines();
+                let left = rows.iter().map(|row| row.left).fold(f32::INFINITY, f32::min);
+                let right = rows.iter().map(|row| row.right).fold(f32::NEG_INFINITY, f32::max);
+                assert!((place.size() - laid.size).abs() < 0.001, "{said}: sized {} for {laid:?}", place.size());
+                for (edge, typed, drawn) in [
+                    ("top", rows[0].top, laid.top),
+                    ("bottom", rows[rows.len() - 1].bottom, laid.bottom),
+                    ("left", left, laid.left),
+                    ("right", right, laid.right),
+                ] {
+                    assert!((typed - drawn).abs() < 0.01, "{said}: the {edge} is {typed}, drawn at {drawn}");
+                }
+            }
+        }
     }
 
     /// A song's last slide as an audience screen draws it with the end of a song marked, the
@@ -3770,11 +4089,49 @@ mod tests {
         }
     }
 
+    /// A rounded rectangle with its corner set to 0 is the plain rectangle's four straight
+    /// sides; with none set it has the corner it always had, 12% of its shorter side; set
+    /// rounder, the corner is that share of the shorter side at any size, to ends fully round.
+    #[test]
+    fn a_rounded_rectangle_is_drawn_with_the_corner_it_sets() {
+        use vello::kurbo::PathEl;
+        let rect = SlideRect { x: 100.0, y: 200.0, w: 400.0, h: 300.0 };
+        let bounds = Rect::new(100.0, 200.0, 500.0, 500.0);
+        let sharp = shape_path(Shape::RoundedRect, Some(0.0), rect);
+        assert!(
+            sharp.elements().iter().all(|el| matches!(el, PathEl::MoveTo(_) | PathEl::LineTo(_) | PathEl::ClosePath))
+        );
+        assert_eq!(sharp.bounding_box(), bounds);
+        assert!((sharp.area().abs() - 400.0 * 300.0).abs() < 1e-6, "{}", sharp.area());
+        // What it always was, to the last bit.
+        let usual = shape_path(Shape::RoundedRect, None, rect);
+        assert_eq!(usual.elements(), RoundedRect::from_rect(bounds, 300.0 * 0.12).to_path(0.1).elements());
+        // The very corner is inside the sharp one alone; the middle of a side is inside all.
+        let corner = vello::kurbo::Point::new(102.0, 202.0);
+        let half = shape_path(Shape::RoundedRect, Some(0.5), rect);
+        assert!(sharp.contains(corner) && !usual.contains(corner) && !half.contains(corner));
+        for path in [&sharp, &usual, &half] {
+            assert!(path.contains(vello::kurbo::Point::new(300.0, 201.0)));
+        }
+        // Fully round: the short ends are half circles, so the middle of one is its outermost point.
+        assert!(half.contains(vello::kurbo::Point::new(101.0, 350.0)));
+        assert!(!half.contains(vello::kurbo::Point::new(110.0, 215.0)));
+        // A share of the shorter side: twice the size, twice the corner.
+        let twice = shape_path(Shape::RoundedRect, Some(0.25), SlideRect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 });
+        let once = shape_path(Shape::RoundedRect, Some(0.25), SlideRect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 });
+        assert_eq!(twice.elements(), RoundedRect::new(0.0, 0.0, 800.0, 600.0, 150.0).to_path(0.1).elements());
+        assert_eq!(once.elements(), RoundedRect::new(0.0, 0.0, 400.0, 300.0, 75.0).to_path(0.1).elements());
+        // Past its range it is held there, and a plain rectangle takes no corner.
+        assert_eq!(shape_path(Shape::RoundedRect, Some(4.0), rect).elements(), half.elements());
+        assert_eq!(shape_path(Shape::Rectangle, Some(0.4), rect).bounding_box(), bounds);
+        assert!((shape_path(Shape::Rectangle, Some(0.4), rect).area().abs() - 120_000.0).abs() < 1e-6);
+    }
+
     #[test]
     fn every_shape_is_drawn_inside_its_place() {
         for shape in Shape::ALL {
             let rect = SlideRect { x: 100.0, y: 200.0, w: 400.0, h: 300.0 };
-            let bounds = shape_path(shape, rect).bounding_box();
+            let bounds = shape_path(shape, None, rect).bounding_box();
             assert!(bounds.width() > 300.0 && bounds.height() > 200.0, "{shape:?} is too small: {bounds:?}");
             assert!(bounds.x0 >= 99.9 && bounds.y0 >= 199.9 && bounds.x1 <= 500.1 && bounds.y1 <= 500.1, "{shape:?}");
         }

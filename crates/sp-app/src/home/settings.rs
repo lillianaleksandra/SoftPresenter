@@ -145,6 +145,10 @@ struct Readout {
     words: String,
     /// The same, shorter, for a row whose name leaves too little room.
     short: String,
+    /// The shortest, for a row whose name leaves room for neither: the number alone for a count
+    /// ("1", "1/2"), On for what the AI assistants may do, else the short form. A row always says
+    /// how its page stands.
+    least: String,
     /// Something is on: the row's light is lit.
     lit: bool,
 }
@@ -152,7 +156,7 @@ struct Readout {
 impl Readout {
     fn of(words: impl Into<String>, lit: bool) -> Readout {
         let words = words.into();
-        Readout { short: words.clone(), words, lit }
+        Readout { short: words.clone(), least: words.clone(), words, lit }
     }
 }
 
@@ -167,6 +171,7 @@ fn readout(pane: Pane, state: &HomeState, show: &Show) -> Option<Readout> {
             Some(Readout {
                 words: tf("settings.state.screens", "{on} of {all} on", &counts),
                 short: tf("settings.state.screens.short", "{on}/{all} on", &counts),
+                least: format!("{}/{}", counts[0].1, counts[1].1),
                 lit: on > 0,
             })
         }
@@ -185,6 +190,7 @@ fn readout(pane: Pane, state: &HomeState, show: &Show) -> Option<Readout> {
             Some(Readout {
                 words: tn("settings.state.connected", n, "{n} connected", "{n} connected", &[]),
                 short: tn("settings.state.connected.short", n, "{n} on", "{n} on", &[]),
+                least: crate::i18n::count(n),
                 lit: n > 0,
             })
         }
@@ -195,9 +201,11 @@ fn readout(pane: Pane, state: &HomeState, show: &Show) -> Option<Readout> {
                 (true, false) => tk("settings.state.ai.prepare", "Can prepare"),
                 (true, true) => tk("settings.state.ai.run", "Runs screens"),
             };
+            // Its shortest is On: the light says as much, and the hover the whole.
             Some(Readout {
                 words: t(key, english).to_owned(),
                 short: crate::i18n::ts(key, english).to_owned(),
+                least: t("settings.on", "On").to_owned(),
                 lit: true,
             })
         }
@@ -206,6 +214,7 @@ fn readout(pane: Pane, state: &HomeState, show: &Show) -> Option<Readout> {
             Some(Readout {
                 words: tn("settings.state.people", n, "{n} person", "{n} people", &[]),
                 short: tn("settings.state.people.short", n, "{n} on", "{n} on", &[]),
+                least: crate::i18n::count(n),
                 lit: true,
             })
         }
@@ -237,8 +246,11 @@ fn screens_on(state: &HomeState, show: &Show) -> (usize, usize) {
 fn connected_services(state: &HomeState) -> usize {
     let voxlive = matches!(state.voxlive.status, crate::voxlive::Status::Connected);
     let canva = matches!(state.canva.status, crate::canva::Status::Connected);
-    let timelychurch =
-        state.timelychurch.offered && matches!(state.timelychurch.status, crate::timelychurch::Status::Connected);
+    // Refused for now, the connection is kept: still connected.
+    let timelychurch = matches!(
+        state.timelychurch.status,
+        crate::timelychurch::Status::Connected | crate::timelychurch::Status::Refused
+    );
     let songbooks = crate::catalog::offered() && crate::songbooks::state_words(&state.songbooks).0;
     [voxlive, canva, timelychurch, songbooks].into_iter().filter(|on| *on).count()
 }
@@ -273,7 +285,7 @@ pub fn settings_ui(ui: &mut egui::Ui, state: &mut HomeState, show: &Show) {
         // Testing aid: SOFTPRESENTER_CAPTURE_PREFERENCES=end-look opens Slides with the window
         // of the main theme's end mark open, to see it in a capture.
         static OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if std::env::var("SOFTPRESENTER_CAPTURE_PREFERENCES").as_deref() == Ok("end-look")
+        if crate::testing_aids::capture_var("SOFTPRESENTER_CAPTURE_PREFERENCES").as_deref() == Some("end-look")
             && !OPENED.swap(true, std::sync::atomic::Ordering::Relaxed)
         {
             crate::end_look::open(state, state.theme_for_songs, crate::end_look::Door::Settings);
@@ -286,11 +298,12 @@ pub fn settings_ui(ui: &mut egui::Ui, state: &mut HomeState, show: &Show) {
     crate::whats_new::window(ui.ctx(), &mut state.whats_new);
     // The Install NDI window, from NDI's card.
     crate::ndi_download::window::window(ui.ctx(), &mut state.ndi_download, crate::ndi_download::Place::Settings);
-    // The Request an Integration window, from the last card of Integrations.
-    crate::integration_request::window(ui.ctx(), &mut state.integration_request);
+    // The Report a Problem or Ask for Something window: from Report or Request… under the list,
+    // About's row, and the last card of Integrations.
+    crate::report_request::window(ui.ctx(), &mut state.report_request, crate::report_request::Place::Settings);
 }
 
-/// The list: "Settings", the groups and their rows, and Set up SoftPresenter under them.
+/// The list: "Settings", the groups and their rows, and Report or Request… under them.
 fn pane_list(ui: &mut egui::Ui, state: &mut HomeState, show: &Show) {
     let panel = ui.max_rect();
     egui::ScrollArea::vertical().id_salt("settings list").auto_shrink([false, false]).show(ui, |ui| {
@@ -330,64 +343,84 @@ fn pane_list(ui: &mut egui::Ui, state: &mut HomeState, show: &Show) {
                 ui.add_space(1.0);
             }
         }
-        // The setup a fresh install starts with, run again. It opens over the home window, so
-        // Settings steps aside.
+        // Report a Problem or Ask for Something, over Settings, at Something Isn't Working
+        // (unless words are typed under another kind). The setup run again is in About.
         ui.add_space(13.0);
         let font = FontId::proportional(12.5);
         let room = width - 20.0 - 26.0;
-        let (key, english) = tk("settings.set_up", "Set up SoftPresenter\u{2026}");
+        let (key, english) = tk("settings.report", "Report or Request\u{2026}");
         let words = within(ui, key, english, font.clone(), 0.0, room, false);
         let wide = ui.painter().layout_no_wrap(words.clone(), font.clone(), TEXT).size().x + 26.0;
         let (place, _) = ui.allocate_exact_size(vec2(panel.width(), 30.0), Sense::hover());
         let button = Rect::from_min_size(pos2(left + 10.0, place.min.y), vec2(wide, 30.0));
-        let hint = t("settings.set_up.hint_five", "Run the first-start setup again: languages, songs, Bibles, screens");
-        if flat_button(ui, button, ui.scope_id().with("set up"), &words, font, Flat::Plain, true).hint(hint).clicked() {
-            state.preferences_open = false;
-            state.menu_asked = Some(crate::menubar::Action::SetUp);
+        let hint = t("settings.report.hint", "Tell us what isn\u{2019}t working or what you\u{2019}d like");
+        if flat_button(ui, button, ui.scope_id().with("report or request"), &words, font, Flat::Plain, true)
+            .hint(hint)
+            .clicked()
+        {
+            state.report_request.open(None);
         }
         ui.add_space(16.0);
     });
+}
+
+/// The faces a row's name and its state are written in: the chosen row's heavier.
+fn row_faces(chosen: bool) -> (FontId, FontId) {
+    if chosen { (semibold(13.5), fixed_semibold(11.0)) } else { (FontId::proportional(13.5), fixed(11.0)) }
+}
+
+/// The room a row `wide` across leaves its state beside its name: what the name (from 34 in),
+/// the gap after it, the light when it is lit and the 10 at the row's end leave.
+fn state_room(ui: &egui::Ui, pane: Pane, chosen: bool, lit: bool, wide: f32) -> f32 {
+    let name_wide = ui.painter().layout_no_wrap(pane.name().to_owned(), row_faces(chosen).0, TEXT).size().x;
+    wide - 34.0 - 10.0 - name_wide - 8.0 - if lit { 15.0 } else { 0.0 }
+}
+
+/// How wide a row's state is written, in its capitals.
+fn state_wide(ui: &egui::Ui, words: &str, chosen: bool) -> f32 {
+    spaced(ui, &words.to_uppercase(), row_faces(chosen).1, TEXT_FAINT, 0.44).size().x
 }
 
 /// One row of the list: its icon, its name, and how its page stands (a light when something is
 /// on, and a word or two in the fixed-width face). True when clicked.
 fn list_row(ui: &mut egui::Ui, row: Rect, pane: Pane, state: &HomeState, show: &Show) -> bool {
     let chosen = state.preferences_pane == pane;
+    let ink = if chosen { TEXT } else { TEXT_DIM };
+    let name_at = row.min.x + 34.0;
+    let (font, caps) = row_faces(chosen);
+    let mut right = row.max.x - 10.0;
+    // The readout has the room the name leaves it: its usual words, else its short form, else
+    // its shortest (a count's number alone), which it shows even where that doesn't fit, so a
+    // row never hides how its page stands; its hover then says the usual words.
+    let said = readout(pane, state, show).map(|Readout { words, short, least, lit }| {
+        let room = state_room(ui, pane, chosen, lit, row.width());
+        let fits = |words: &str| state_wide(ui, words, chosen) <= room;
+        let shown = [&words, &short].into_iter().find(|form| fits(form)).unwrap_or(&least).clone();
+        let whole = (shown != words).then_some(words);
+        (shown, whole, lit)
+    });
+    let whole = said.as_ref().and_then(|(_, whole, _)| whole.clone());
     let response = ui
         .interact(row, ui.scope_id().with(("settings pane", pane as u8)), Sense::click())
-        .hint(t("quickhelp.settings.page", "Open this page of Settings."));
+        .full_name_and_hint(t("quickhelp.settings.page", "Open this page of Settings."), whole.as_deref());
     if chosen {
         ui.painter().rect_filled(row, RADIUS, CARD);
     } else if response.hovered() {
         ui.painter().rect_filled(row, RADIUS, ROW_HOVER);
     }
-    let ink = if chosen { TEXT } else { TEXT_DIM };
     let icon = Rect::from_center_size(pos2(row.min.x + 18.0, row.center().y), vec2(13.0, 13.0));
     icons::paint(ui.painter(), pane.icon(), icon, if chosen { TEXT } else { TEXT_FAINT });
-    let name_at = row.min.x + 34.0;
-    let font = if chosen { semibold(13.5) } else { FontId::proportional(13.5) };
-    let name_wide = ui.painter().layout_no_wrap(pane.name().to_owned(), font.clone(), ink).size().x;
-    // The readout has the room the name leaves it, in its short form when the usual is too long.
-    let mut right = row.max.x - 10.0;
-    if let Some(Readout { words, short, lit }) = readout(pane, state, show) {
-        let caps = if chosen { fixed_semibold(11.0) } else { fixed(11.0) };
-        let room = right - name_at - name_wide - 8.0 - if lit { 15.0 } else { 0.0 };
-        let fits = |words: &str| spaced(ui, &words.to_uppercase(), caps.clone(), TEXT_FAINT, 0.44).size().x <= room;
-        // Where not even the short form fits beside the name, the name is whole and a lit row
-        // keeps only its light.
-        let words = if fits(&words) { Some(words) } else { (fits(&short) || !lit).then_some(short) };
-        if let Some(words) = words {
-            let drawn = paint_spaced(
-                ui,
-                pos2(right, row.center().y),
-                Align2::RIGHT_CENTER,
-                &words.to_uppercase(),
-                caps,
-                TEXT_FAINT,
-                0.44,
-            );
-            right = drawn.min.x - 8.0;
-        }
+    if let Some((shown, _, lit)) = said {
+        let drawn = paint_spaced(
+            ui,
+            pos2(right, row.center().y),
+            Align2::RIGHT_CENTER,
+            &shown.to_uppercase(),
+            caps,
+            TEXT_FAINT,
+            0.44,
+        );
+        right = drawn.min.x - 8.0;
         if lit {
             paint_light(ui.painter(), pos2(right - 3.5, row.center().y), Some(READY));
             right -= 7.0 + 8.0;
@@ -450,7 +483,7 @@ fn pane_contents(ui: &mut egui::Ui, state: &mut HomeState, show: &Show, pane: Pa
                 songbooks,
                 &mut state.timelychurch,
                 ndi,
-                &mut state.integration_request,
+                &mut state.report_request,
             ) {
                 state.preferences_pane = Pane::Screens;
             }
@@ -488,17 +521,18 @@ fn slides_page(ui: &mut egui::Ui, state: &mut HomeState, show: &Show) {
         ui,
         t("settings.transition.title", "Between slides"),
         t("settings.transition.about", "How one slide gives way to the next"),
-        Some(t("settings.transition.own", "A song or a slide can have its own")),
+        Some(t("settings.transition.own", "A presentation or a slide can have its own")),
         |ui| {
             transitions(ui, state);
             let size = on_off_size(ui);
             row(
                 ui,
                 t("settings.continuous", "Carry on to the next item"),
-                t("settings.continuous.about", "Next at the end of a song opens the one after it"),
+                t("settings.continuous.about", "Next at the end of a presentation opens the one after it"),
                 size,
                 |ui, place| {
-                    let note = t("settings.continuous.about", "Next at the end of a song opens the one after it");
+                    let note =
+                        t("settings.continuous.about", "Next at the end of a presentation opens the one after it");
                     if on_off(ui, place, ui.scope_id().with("continuous"), state.continuous).hint(note).clicked() {
                         state.continuous = !state.continuous;
                     }
@@ -938,7 +972,7 @@ fn keys_page(ui: &mut egui::Ui, state: &mut HomeState) {
     let groups = fixed_groups();
     // Testing aid: SOFTPRESENTER_CAPTURE_PREFERENCES=keys-fixed opens Keys scrolled on to Always
     // the same, which is under the table of keys, to see it in a capture.
-    if std::env::var("SOFTPRESENTER_CAPTURE_PREFERENCES").as_deref() == Ok("keys-fixed") {
+    if crate::testing_aids::capture_var("SOFTPRESENTER_CAPTURE_PREFERENCES").as_deref() == Some("keys-fixed") {
         ui.scroll_to_cursor(Some(egui::Align::TOP));
     }
     // Every key opens the list of keys (`?`), in the operator's window.
@@ -1169,9 +1203,19 @@ fn song_files_page(ui: &mut egui::Ui, state: &mut HomeState) {
     );
 }
 
+/// What a key of About's first card opens.
+#[derive(Clone, Copy)]
+enum AboutKey {
+    Page(Page),
+    Ask,
+    SetUp,
+}
+
 /// Settings › About: the version, updates (and under them, in a pre-release, a row saying so),
-/// what's new (the What's new window, over this one: `whats_new.rs`), the guide, reporting a
-/// problem and the licences, each a row with its key; then the anonymous reports' card.
+/// what's new (the What's new window, over this one: `whats_new.rs`), the guide, Report or
+/// Request (the Report a Problem or Ask for Something window, over this one: `report_request`),
+/// the first-start setup again and the licences, each a row with its key; then the anonymous
+/// reports' card.
 fn about_page(ui: &mut egui::Ui, state: &mut HomeState) {
     let version = tf(
         "settings.about.version",
@@ -1197,19 +1241,36 @@ fn about_page(ui: &mut egui::Ui, state: &mut HomeState) {
                 t("settings.about.help", "Help"),
                 t("settings.about.guide", "Open the guide"),
                 t("settings.about.guide.about", "How to set up the screens, run a service and more, on the web"),
-                Some(Page::Guide),
+                Some(AboutKey::Page(Page::Guide)),
             ),
             (
-                t("settings.about.wrong", "Something wrong?"),
-                t("settings.about.report", "Report an issue\u{2026}"),
-                t("settings.about.report.about", "Opens a new issue on GitHub, with the version filled in"),
-                Some(Page::ReportIssue),
+                t("settings.about.ask.label", "Something wrong, or an idea?"),
+                t("settings.about.ask", "Report or Request\u{2026}"),
+                t(
+                    "settings.about.ask.about",
+                    "Tell us what isn\u{2019}t working or what you\u{2019}d like, with this computer\u{2019}s details if you choose",
+                ),
+                Some(AboutKey::Ask),
+            ),
+            (
+                t("settings.about.setup.label", "First-time setup"),
+                t("settings.set_up", "Set up SoftPresenter\u{2026}"),
+                // A Mac has it in the Help menu too; Windows and Linux have no menu bar.
+                if cfg!(target_os = "macos") {
+                    t(
+                        "settings.about.setup.about",
+                        "Go through the setup again; your answers are filled in. Also in the Help menu",
+                    )
+                } else {
+                    t("settings.about.setup.about.other", "Go through the setup again; your answers are filled in")
+                },
+                Some(AboutKey::SetUp),
             ),
             (
                 t("settings.about.licences.label", "Licences"),
                 t("settings.about.licences", "Licences\u{2026}"),
                 t("settings.about.licences.about", "SoftPresenter\u{2019}s and those of the parts it carries"),
-                Some(Page::Licences),
+                Some(AboutKey::Page(Page::Licences)),
             ),
         ] {
             let size = parts::key_size(ui, key);
@@ -1220,9 +1281,16 @@ fn about_page(ui: &mut egui::Ui, state: &mut HomeState) {
             });
         }
     });
-    // A web page, or (with none) the What's new window on the version running.
+    // A web page, the window for a report or a request, the setup (which opens over the home
+    // window, so Settings steps aside), or (with none) the What's new window on the version
+    // running.
     match opened {
-        Some(Some(page)) => open_page(state, page),
+        Some(Some(AboutKey::Page(page))) => open_page(state, page),
+        Some(Some(AboutKey::Ask)) => state.report_request.open(None),
+        Some(Some(AboutKey::SetUp)) => {
+            state.preferences_open = false;
+            state.menu_asked = Some(crate::menubar::Action::SetUp);
+        }
         Some(None) => crate::whats_new::open_over_about(state),
         None => {}
     }
@@ -1513,8 +1581,17 @@ mod tests {
         state.end_mark = true;
         let drawn = crate::studio::tests::drawn(&ctx, vec![], |ui| settings_ui(ui, &mut state, &show));
         let place = |words: &str| crate::studio::tests::place_of(&drawn, words);
-        let [light, translated, stars] = ["light", "svitlo", mark].map(|words| place(words).expect(words));
-        assert!(light.y < translated.y && translated.y < stars.y, "{light:?} {translated:?} {stars:?}");
+        let [light, translated] = ["light", "svitlo"].map(|words| place(words).expect(words));
+        // A mark under each language, as a theme has it unless it chose the last words only: the
+        // words' between the two languages, the translation's under it.
+        let mut stars: Vec<f32> =
+            words_drawn(&drawn).into_iter().filter(|(words, _)| words == mark).map(|(_, at)| at.center().y).collect();
+        stars.sort_by(f32::total_cmp);
+        assert_eq!(stars.len(), 2, "{stars:?}");
+        assert!(
+            light.y < stars[0] && stars[0] < translated.y && translated.y < stars[1],
+            "{light:?} {stars:?} {translated:?}"
+        );
         for absent in ["Left out", "One", "Ranok"] {
             assert!(place(absent).is_none(), "{absent}");
         }
@@ -1546,24 +1623,27 @@ mod tests {
         let ctx = crate::studio::tests::styled();
         let show = Show::new(Vec::new());
         let mut state = HomeState { preferences_pane: Pane::Integrations, ..HomeState::default() };
-        state.timelychurch.offered = false;
         let drawn = crate::studio::tests::drawn(&ctx, vec![], |ui| settings_ui(ui, &mut state, &show));
-        for name in ["VoxLive", "Canva Sync", "TimelyChurch", "Don\u{2019}t see what your church uses?", "COMING SOON"]
-        {
+        for name in ["VoxLive", "Canva Sync", "TimelyChurch", "Don\u{2019}t see what your church uses?"] {
             assert!(crate::studio::tests::place_of(&drawn, name).is_some(), "{name}");
         }
+        assert!(crate::studio::tests::place_of(&drawn, "COMING SOON").is_none(), "every service works");
         drawn.drop_without_applying_deltas();
-        // TimelyChurch, not offered yet, is greyed and takes no clicks.
+        // TimelyChurch, with no testing switch, opens its page as every card does.
         assert!(click(&ctx, &mut state, &show, "TimelyChurch"));
+        assert!(state.timelychurch.open);
+        assert!(click_last(&ctx, &mut state, &show, "Integrations"));
         assert!(!state.timelychurch.open);
         assert!(click(&ctx, &mut state, &show, "Canva Sync"));
         assert!(state.canva.open, "a card opens its service's page");
         // The page has the way back.
         assert!(click_last(&ctx, &mut state, &show, "Integrations"));
         assert!(!state.canva.open);
-        // The last card asks for requests, and opens the window for one over Settings.
+        // The last card asks for requests, and opens the window for one over Settings, at
+        // Connect an App or Device.
         assert!(click(&ctx, &mut state, &show, "Request an Integration\u{2026}"));
-        assert!(state.integration_request.shown);
+        assert!(state.report_request.shown);
+        assert_eq!(state.report_request.kind, crate::report_request::Kind::Integration);
         let drawn = crate::studio::tests::drawn(&ctx, vec![], |ui| settings_ui(ui, &mut state, &show));
         assert!(crate::studio::tests::place_of(&drawn, "What should it do in SoftPresenter?").is_some());
         drawn.drop_without_applying_deltas();
@@ -1798,6 +1878,118 @@ mod tests {
             crate::i18n::with_language(crate::i18n::Language::Spanish, || settings_with(1100.0, Pane::Groups, &show));
         assert!(spanish.iter().any(|(words, _)| words == "2 DIAPOSITIVAS"));
         assert!(spanish.iter().any(|(words, _)| words == "SIN USAR"));
+    }
+
+    #[test]
+    fn every_rows_state_is_shown_and_never_over_its_name_in_every_language() {
+        use crate::i18n::Language;
+        // States as long as they get: twelve screens all going out, AI assistants that run the
+        // screens, a service connected, and one person or twenty-two on the phone remote (in
+        // Russian «1 человек», «22 человека»), which in Russian at 1100 left only the light.
+        let show = Show::new(Vec::new());
+        let mut state = HomeState {
+            screens: (0..12)
+                .map(|n| crate::screens::Screen::new(format!("Screen {n}"), crate::screens::Output::Window))
+                .collect(),
+            screen_status: (0..12).map(|_| (String::new(), true)).collect(),
+            ..HomeState::default()
+        };
+        state.mcp.switches.allowed = true;
+        state.mcp.switches.screens = true;
+        state.voxlive.status = crate::voxlive::Status::Connected;
+        state.remote.on = true;
+        let page = |id: u64| crate::remote::server::Page {
+            id,
+            device: format!("device {id}"),
+            name: "A phone".to_owned(),
+            ip: std::net::IpAddr::from([192, 168, 1, 31]),
+            since: std::time::SystemTime::now(),
+        };
+        // Every piece of words drawn: its words, the room it was laid out in, and its clip.
+        fn texts(output: &egui::FullOutput) -> Vec<(String, Rect, Rect)> {
+            fn walk(shape: &egui::Shape, clip: Rect, into: &mut Vec<(String, Rect, Rect)>) {
+                match shape {
+                    egui::Shape::Text(text) => {
+                        into.push((
+                            text.galley.text().to_owned(),
+                            text.galley.rect.translate(text.pos.to_vec2()),
+                            clip,
+                        ));
+                    }
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, clip, into)),
+                    _ => {}
+                }
+            }
+            let mut into = Vec::new();
+            output.shapes.iter().for_each(|clipped| walk(&clipped.shape, clipped.clip_rect, &mut into));
+            into
+        }
+        let with_readouts: Vec<Pane> = Pane::all().filter(|pane| readout(*pane, &state, &show).is_some()).collect();
+        let mut wrong = Vec::new();
+        assert!(with_readouts.len() >= 7, "{with_readouts:?}");
+        for language in Language::ALL {
+            crate::i18n::with_language(language, || {
+                // 80% and 100% interface size, on a display of one pixel to the point and of two.
+                for points in [0.8, 1.0, 1.6, 2.0] {
+                    for people in [1, 22] {
+                        state.remote.pages = (0..people).map(page).collect();
+                        // A chosen row's name is drawn in the heavier face, wider.
+                        for chosen in &with_readouts {
+                            state.preferences_pane = *chosen;
+                            let ctx = crate::studio::tests::styled();
+                            ctx.set_pixels_per_point(points);
+                            let mut drawn = Vec::new();
+                            for _ in 0..2 {
+                                let raw = egui::RawInput {
+                                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 700.0))),
+                                    ..egui::RawInput::default()
+                                };
+                                let output = ctx.run_ui(raw, |ui| settings_ui(ui, &mut state, &show));
+                                drawn = texts(&output);
+                                output.drop_without_applying_deltas();
+                            }
+                            let in_list = |rect: &Rect| rect.min.x < LIST_WIDTH + GAP;
+                            for pane in &with_readouts {
+                                let said = format!(
+                                    "{language:?} at {points} points, {people} people, {chosen:?} chosen: {pane:?}"
+                                );
+                                let Readout { words, short, least, .. } =
+                                    readout(*pane, &state, &show).expect("a readout");
+                                let (_, name, clip) = drawn
+                                    .iter()
+                                    .find(|(text, rect, _)| text == pane.name() && in_list(rect))
+                                    .unwrap_or_else(|| panic!("{said}: its name isn't drawn"));
+                                // A name is cut only to make room for the shortest form: how much room a
+                                // name leaves depends on the system's interface font (a Mac's fits
+                                // every name whole here, Linux's DejaVu Sans is wider), so whether it
+                                // is cut isn't asked, only that nothing longer than needed was shown.
+                                let cut = name.max.x > clip.max.x + 0.5;
+                                let least_shown = least.to_uppercase();
+                                let forms = [words, short, least].map(|form| form.to_uppercase());
+                                let shown = drawn.iter().find(|(text, rect, _)| {
+                                    forms.contains(text)
+                                        && in_list(rect)
+                                        && (rect.center().y - name.center().y).abs() < ROW / 2.0
+                                });
+                                // What of the name is drawn: up to its clip, where it is cut.
+                                let name_ends = name.max.x.min(clip.max.x);
+                                match shown {
+                                    None => wrong.push(format!("{said}: its state isn't shown")),
+                                    Some((_, at, _)) if at.min.x < name_ends => {
+                                        wrong.push(format!("{said}: {at:?} over the name {name:?}"));
+                                    }
+                                    Some((text, _, _)) if cut && *text != least_shown => {
+                                        wrong.push(format!("{said}: the name is cut at {} for {text:?}", clip.max.x));
+                                    }
+                                    Some(_) => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        assert!(wrong.is_empty(), "{} rows wrong:\n{}", wrong.len(), wrong.join("\n"));
     }
 
     #[test]

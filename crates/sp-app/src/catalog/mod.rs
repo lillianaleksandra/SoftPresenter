@@ -34,7 +34,7 @@ mod store;
 
 pub use books::{SONGBOOKS, Songbook, in_name_order, recommended, songbook};
 pub use fetch::{Have, Progress, Reply, base_url};
-pub use fold::fold;
+pub use fold::{alphabet_key, fold, fold_for_search, found_in};
 pub use present::{
     CREDIT, Credit, Pairing, Presented, Source, Verdict, fingerprint, judge, kept, marked, present, refreshed,
     refreshed_song,
@@ -56,7 +56,9 @@ pub fn offered() -> bool {
     static OFFERED: OnceLock<bool> = OnceLock::new();
     // Testing aid: SOFTPRESENTER_CATALOG_OFFERED=1 offers the catalog's windows in a build that
     // isn't a development build, to try them.
-    *OFFERED.get_or_init(|| DEV_BUILD || std::env::var("SOFTPRESENTER_CATALOG_OFFERED").is_ok_and(|v| v == "1"))
+    *OFFERED.get_or_init(|| {
+        DEV_BUILD || crate::testing_aids::var("SOFTPRESENTER_CATALOG_OFFERED").is_some_and(|v| v == "1")
+    })
 }
 
 /// The catalog's name inside the data folder and in a song's mark.

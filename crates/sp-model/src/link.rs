@@ -4,62 +4,248 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::StageWords;
+
+/// Which parts of a timer's value a linked text box shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimerFormat {
+    #[default]
+    Automatic,
+    HoursMinutesSeconds,
+    MinutesSeconds,
+    MinutesOnly,
+    SecondsOnly,
+}
+
+/// Which hour cycle a clock uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClockHours {
+    #[default]
+    Automatic,
+    TwelveHour,
+    TwentyFourHour,
+}
+
+/// How a clock box shows the time of day.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClockFormat {
+    pub hours: ClockHours,
+    pub seconds: bool,
+}
+
+impl ClockFormat {
+    pub const AUTOMATIC: Self = Self { hours: ClockHours::Automatic, seconds: false };
+    pub const LEGACY: Self = Self { hours: ClockHours::TwelveHour, seconds: false };
+}
+
+/// A timer's id as a link to it keeps it: `None` is the first timer that is running. That is
+/// written as the nil id, so a build from before it reads the link and finds no such timer (it
+/// shows nothing there), rather than failing to read the file.
+mod timer_id {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use uuid::Uuid;
+
+    pub fn serialize<S: Serializer>(id: &Option<Uuid>, to: S) -> Result<S::Ok, S::Error> {
+        id.unwrap_or(Uuid::nil()).serialize(to)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Uuid>, D::Error> {
+        let id = Uuid::deserialize(from)?;
+        Ok((!id.is_nil()).then_some(id))
+    }
+}
+
+/// What a linked text box shows, and how. The settings each link has are written only when they
+/// are not the usual ones, so a box saved with those reads as before anywhere; a build from
+/// before a setting reads the link and leaves the setting out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "to", rename_all = "snake_case")]
 pub enum TextLink {
     /// The time of day.
-    Clock,
+    Clock {
+        // Omitted by older linked clocks, which always drew unpadded 12-hour time.
+        // The inspector shows that same 12-hour format with seconds off.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<ClockFormat>,
+    },
     /// Today's date.
     Date,
-    /// A timer's time, by the timer's id.
-    Timer { id: Uuid },
+    /// A timer's time: the timer by its id, running or not, or (`None`) the first timer that is
+    /// running, and nothing while none is.
+    Timer {
+        #[serde(with = "timer_id")]
+        id: Option<Uuid>,
+        #[serde(default)]
+        format: TimerFormat,
+    },
     /// The title of the song on screen.
     SongTitle,
     /// The group of the slide on screen.
     Group,
     /// The label of the slide on screen.
     SlideLabel,
-    /// The words of the next slide.
-    NextSlide,
-    /// The notes of the slide on screen.
-    Notes,
+    /// The words of the next slide: which of a song's languages, and which of a Bible passage's
+    /// translations.
+    NextSlide {
+        #[serde(default, skip_serializing_if = "StageWords::is_all")]
+        songs: StageWords,
+        #[serde(default, skip_serializing_if = "StageWords::is_all")]
+        bible: StageWords,
+    },
+    /// The notes of the slide on screen: their first `lines` lines, or all of them for 0.
+    Notes {
+        #[serde(default, skip_serializing_if = "is_zero")]
+        lines: u8,
+    },
     /// The stage message, while it is showing.
     StageMessage,
     /// The song's copyright line.
     Copyright,
 }
 
+fn is_zero(lines: &u8) -> bool {
+    *lines == 0
+}
+
 impl TextLink {
+    pub const CLOCK: Self = Self::Clock { format: Some(ClockFormat::AUTOMATIC) };
+    /// The next slide's words, every language of them.
+    pub const NEXT_SLIDE: Self = Self::NextSlide { songs: StageWords::All, bible: StageWords::All };
+    /// The slide's notes, all of them.
+    pub const NOTES: Self = Self::Notes { lines: 0 };
+    /// The first timer that is running.
+    pub const FIRST_TIMER: Self = Self::Timer { id: None, format: TimerFormat::Automatic };
+    /// The most lines of the notes a box can be set to show (0 shows them all).
+    pub const MOST_LINES: u8 = 40;
+
     /// The links that need nothing more to choose, in menu order. A timer is chosen by name.
     pub const SIMPLE: [TextLink; 9] = [
-        TextLink::Clock,
+        Self::CLOCK,
         TextLink::Date,
         TextLink::SongTitle,
         TextLink::Group,
         TextLink::SlideLabel,
-        TextLink::NextSlide,
-        TextLink::Notes,
+        Self::NEXT_SLIDE,
+        Self::NOTES,
         TextLink::StageMessage,
         TextLink::Copyright,
     ];
 
     pub fn name(self) -> &'static str {
         match self {
-            TextLink::Clock => "Clock",
+            TextLink::Clock { .. } => "Clock",
             TextLink::Date => "Date",
             TextLink::Timer { .. } => "Timer",
             TextLink::SongTitle => "Song Title",
             TextLink::Group => "Group",
             TextLink::SlideLabel => "Slide Label",
-            TextLink::NextSlide => "Next Slide",
-            TextLink::Notes => "Slide Notes",
+            TextLink::NextSlide { .. } => "Next Slide",
+            TextLink::Notes { .. } => "Slide Notes",
             TextLink::StageMessage => "Stage Message",
             TextLink::Copyright => "Copyright",
         }
     }
 
+    /// True when the two show the same kind of thing, whatever their settings: two clocks in
+    /// different forms, two boxes showing a timer (any timer).
+    pub fn same_kind(self, other: TextLink) -> bool {
+        std::mem::discriminant(&self) == std::mem::discriminant(&other)
+    }
+
     /// True when what it shows changes as time passes, so the screens redraw it each second.
     pub fn ticks(self) -> bool {
-        matches!(self, TextLink::Clock | TextLink::Timer { .. })
+        matches!(self, TextLink::Clock { .. } | TextLink::Timer { .. })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Object;
+
+    #[test]
+    fn a_saved_timer_text_box_without_a_format_loads_as_automatic() {
+        let saved = r#"{
+            "id": "00000000-0000-0000-0000-000000000001",
+            "name": "Countdown",
+            "kind": "text",
+            "text": "[Timer: Countdown]",
+            "link": { "to": "timer", "id": "00000000-0000-0000-0000-000000000002" }
+        }"#;
+        let mut object: Object = serde_json::from_str(saved).unwrap();
+        let id = Some(Uuid::from_u128(2));
+        assert_eq!(object.link, Some(TextLink::Timer { id, format: TimerFormat::Automatic }));
+
+        object.link = Some(TextLink::Timer { id, format: TimerFormat::SecondsOnly });
+        let saved = serde_json::to_string(&object).unwrap();
+        assert_eq!(serde_json::from_str::<Object>(&saved).unwrap(), object);
+    }
+
+    /// How dev.33 read a link (the last version before links had settings): every link written
+    /// now must still read there, or it would set the whole file aside.
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(tag = "to", rename_all = "snake_case")]
+    enum Dev33Link {
+        Clock,
+        Date,
+        Timer {
+            id: Uuid,
+            #[serde(default)]
+            format: TimerFormat,
+        },
+        SongTitle,
+        Group,
+        SlideLabel,
+        NextSlide,
+        Notes,
+        StageMessage,
+        Copyright,
+    }
+
+    #[test]
+    fn links_with_their_settings_read_as_before_and_in_dev33() {
+        let sermon = Uuid::from_u128(7);
+        // Links saved before they had settings read with the usual ones, and are written as before
+        // (a timer with its format, as it always was).
+        for (saved, link, written) in [
+            (r#"{"to":"notes"}"#, TextLink::NOTES, r#"{"to":"notes"}"#),
+            (r#"{"to":"next_slide"}"#, TextLink::NEXT_SLIDE, r#"{"to":"next_slide"}"#),
+            (
+                r#"{"to":"timer","id":"00000000-0000-0000-0000-000000000007"}"#,
+                TextLink::Timer { id: Some(sermon), format: TimerFormat::Automatic },
+                r#"{"to":"timer","id":"00000000-0000-0000-0000-000000000007","format":"automatic"}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::from_str::<TextLink>(saved).unwrap(), link, "{saved}");
+            assert_eq!(serde_json::to_string(&link).unwrap(), written);
+        }
+        // Each setting is kept, and dev.33 reads the link without it: the notes, the next slide,
+        // a timer, and the first timer running (a timer it has no such one of).
+        let with_settings = [
+            (TextLink::Notes { lines: 3 }, Dev33Link::Notes),
+            (TextLink::NextSlide { songs: StageWords::Translation, bible: StageWords::Main }, Dev33Link::NextSlide),
+            (
+                TextLink::Timer { id: Some(sermon), format: TimerFormat::MinutesOnly },
+                Dev33Link::Timer { id: sermon, format: TimerFormat::MinutesOnly },
+            ),
+            (TextLink::FIRST_TIMER, Dev33Link::Timer { id: Uuid::nil(), format: TimerFormat::Automatic }),
+            (
+                TextLink::Timer { id: None, format: TimerFormat::SecondsOnly },
+                Dev33Link::Timer { id: Uuid::nil(), format: TimerFormat::SecondsOnly },
+            ),
+            (TextLink::CLOCK, Dev33Link::Clock),
+        ];
+        for (link, old) in with_settings {
+            let saved = serde_json::to_string(&link).unwrap();
+            assert_eq!(serde_json::from_str::<TextLink>(&saved).unwrap(), link, "{saved}");
+            assert_eq!(serde_json::from_str::<Dev33Link>(&saved).unwrap(), old, "{saved}");
+        }
+        // Two links of one kind, whatever their settings.
+        assert!(TextLink::NOTES.same_kind(TextLink::Notes { lines: 2 }));
+        assert!(TextLink::FIRST_TIMER.same_kind(TextLink::Timer { id: Some(sermon), format: TimerFormat::Automatic }));
+        assert!(!TextLink::NOTES.same_kind(TextLink::NEXT_SLIDE));
     }
 }

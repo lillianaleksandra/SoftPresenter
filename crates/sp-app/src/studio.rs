@@ -5,8 +5,9 @@
 //! lighter grey for "on" and "chosen", and one colour, orange, kept only for what is on screen
 //! right now.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use egui::{
     Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Rect, Sense, Stroke, StrokeKind,
@@ -19,6 +20,7 @@ use crate::home::{HomeState, SlideView, ThumbOf, matches_filter};
 use crate::i18n::{t, tf, tk, tn, ts};
 use crate::icons::{self, Icon};
 use crate::quick_help::Hint;
+use crate::timers::Timer;
 
 // A dark, quiet window built like a piece of equipment: greys in steps, each thing that sits on
 // another a step lighter than it, and one colour, orange, kept for what is on screen.
@@ -153,7 +155,14 @@ fn spaced_in(ctx: &egui::Context, text: &str, font: FontId, ink: Color32, spacin
 /// [`spaced`] on one line at most `room` wide: words that are wider are cut short with "…"
 /// after the last letter that fits, never in the middle of one, and the galley says so
 /// (`elided`), so the whole of them can be shown on hover.
-fn spaced_within(ui: &egui::Ui, text: &str, font: FontId, ink: Color32, spacing: f32, room: f32) -> Arc<egui::Galley> {
+pub fn spaced_within(
+    ui: &egui::Ui,
+    text: &str,
+    font: FontId,
+    ink: Color32,
+    spacing: f32,
+    room: f32,
+) -> Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::default();
     let format = egui::TextFormat { font_id: font, color: ink, extra_letter_spacing: spacing, ..Default::default() };
     job.append(text, 0.0, format);
@@ -533,6 +542,18 @@ pub fn raised_key(ui: &egui::Ui, rect: Rect, id: egui::Id, fill: Color32, edge: 
     (response, face)
 }
 
+/// Whether a control that changes what the screens show was pressed by the pointer alone: by a
+/// click, never by Return or Space on it while it has the keyboard (Tab gives a key that), since
+/// during a service those go on to the next slide, and a press meant for the show must not clear
+/// or blank the screens, show a message or a prop, run a macro or start the announcements. The
+/// app's own keys still work as before: a number that picks the card, a key of Settings › Keys,
+/// Return in a text box. (The toolkit counts a screen reader's Click with Return and Space, so
+/// that is not taken either.) Every key that clears a layer, Clear All, the Audience and Stage
+/// keys, a card's Show, Hide and Run and the announcements' Play are read through this.
+pub fn clicked_by_pointer(response: &egui::Response) -> bool {
+    response.clicked_by(egui::PointerButton::Primary)
+}
+
 /// A small round button that is only its icon, as the keys of the video on screen are: `fill`
 /// under it, lighter under the pointer; `on` gives it the lighter grey of a choice that is on.
 pub fn round_key(ui: &egui::Ui, centre: egui::Pos2, side: f32, id: &str, fill: Color32, on: bool) -> egui::Response {
@@ -551,6 +572,9 @@ pub fn round_key(ui: &egui::Ui, centre: egui::Pos2, side: f32, id: &str, fill: C
 /// A card whose thing is running or playing (a timer, a track): the green mixed 13% into a
 /// card's grey. A timer is not on screen, so it is never orange.
 pub const CARD_RUNNING: Color32 = Color32::from_rgb(0x25, 0x3a, 0x2c);
+/// The same under the pointer: the green mixed 13% into the hover grey, as a plain card lightens
+/// from [`CARD`] to [`HOVER`].
+pub const CARD_RUNNING_HOVER: Color32 = Color32::from_rgb(0x2c, 0x41, 0x33);
 
 /// A card whose thing is on screen (a message, a prop): the on-screen orange mixed 16% into a
 /// card's grey. Its button stays the grey of a choice that is on.
@@ -1056,7 +1080,7 @@ fn screens_key(ui: &egui::Ui, bar: Rect, right: f32, id: &str, name: &str, on: b
         .max(spaced(ui, &off_word, state_font.clone(), TEXT, 0.6).size().x);
     let wide = PAD + 7.0 + BETWEEN + name_wide + BETWEEN + state_wide + PAD;
     let rect = Rect::from_min_size(pos2(right - wide, bar.center().y - 16.0), vec2(wide, 32.0));
-    let response = ui.interact(rect, ui.scope_id().with(("screens key", id)), Sense::click());
+    let response = ui.interact(rect, egui::Id::unique(("screens key", id)), Sense::click());
     let fill = match (on, response.hovered()) {
         (true, false) => SCREENS_ON,
         (true, true) => SCREENS_ON_HOVER,
@@ -1071,6 +1095,184 @@ fn screens_key(ui: &egui::Ui, bar: Rect, right: f32, id: &str, name: &str, on: b
     let (word, ink) = if on { (on_word, READY) } else { (off_word, TEXT_FAINT) };
     paint_spaced(ui, pos2(rect.max.x - PAD - state_wide, y), Align2::LEFT_CENTER, &word, state_font, ink, 0.6);
     (response, rect.min.x)
+}
+
+fn pick_running_timer<'a>(
+    timers: &'a [Timer],
+    on_screen: &HashSet<sp_model::Uuid>,
+    now: Instant,
+    into_day: Duration,
+) -> Option<&'a Timer> {
+    timers
+        .iter()
+        .filter_map(|timer| timer.run.started.map(|started| (timer, started)))
+        .min_by_key(|(timer, started)| {
+            let remaining = timer.countdown_remaining(now, into_day);
+            (!on_screen.contains(&timer.id), remaining.is_none(), remaining.unwrap_or_default(), *started)
+        })
+        .map(|(timer, _)| timer)
+}
+
+/// The timer a box shown on a screen shows: the one it is linked to, or the first one running
+/// for a box linked to that (a stage's Timer item too).
+fn linked_timer(object: &sp_model::Object, timers: &[Timer]) -> Option<sp_model::Uuid> {
+    match object.link {
+        Some(sp_model::TextLink::Timer { id, .. }) if !object.hidden && object.as_text().is_some() => {
+            id.or_else(|| crate::links::timer_for(timers, None).map(|timer| timer.id))
+        }
+        _ => None,
+    }
+}
+
+/// Timer references in the current content routed to active outputs.
+fn timers_on_screen(show: &Show, state: &HomeState) -> HashSet<sp_model::Uuid> {
+    use crate::screens::Kind;
+    use crate::stage;
+
+    let mut ids = HashSet::new();
+    if state.output_stopped {
+        return ids;
+    }
+    let (mut messages, mut props, mut slides) = (false, false, false);
+    let captions = show.live().is_some_and(|at| Some(at.presentation) == state.voxlive_slot);
+    for (screen, (_, shown)) in state.screens.iter().zip(&state.screen_status) {
+        if !shown || screen.is_off() {
+            continue;
+        }
+        match screen.kind {
+            Kind::Stage if state.stage_on => {
+                let layout = stage::layout_for(&state.stage_layouts, screen.stage_layout);
+                ids.extend(stage::objects(&layout).iter().filter_map(|object| linked_timer(object, &state.timers)));
+            }
+            Kind::Audience if show.output_enabled() && state.test_pattern.is_none() && screen.look.key_of.is_none() => {
+                messages |= screen.look.messages;
+                props |= screen.look.props;
+                slides |= screen.look.slides && (screen.look.voxlive || !captions);
+            }
+            _ => {}
+        }
+    }
+    if messages && let Some((message, _)) = state.message_live.as_ref() {
+        ids.extend(
+            state.timers.iter().filter_map(|timer| {
+                message.text.contains(&crate::messages::timer_token(&timer.name)).then_some(timer.id)
+            }),
+        );
+    }
+    if props {
+        let objects = state.props_live.iter().map(|(prop, _)| prop);
+        ids.extend(
+            objects.flat_map(|prop| &prop.slide.objects).filter_map(|object| linked_timer(object, &state.timers)),
+        );
+    }
+    if slides
+        && !show.words_hidden()
+        && let Some((_, slide)) = show.live_slide()
+    {
+        ids.extend(slide.objects.iter().filter_map(|object| linked_timer(object, &state.timers)));
+    }
+    ids
+}
+
+fn timer_name(timer: &Timer) -> String {
+    timer.name.replace(['\r', '\n'], " ")
+}
+
+fn running_timer_hint(timers: &[Timer], now: Instant, seconds_into_day: u32, key: &str) -> String {
+    let lines = timers
+        .iter()
+        .filter(|timer| timer.running())
+        .map(|timer| format!("{} {}", timer_name(timer), timer.text(now, seconds_into_day)))
+        .collect::<Vec<_>>();
+    let (several, lines) = (lines.len() > 1, lines.join("\n"));
+    let words = [("timers", lines.as_str()), ("key", key)];
+    if several {
+        tf("topbar.timer.hint.several", "{timers}\nA click shows the next running timer\nTimers tab ({key})", &words)
+    } else {
+        tf("topbar.timer.hint", "{timers}\nTimers tab ({key})", &words)
+    }
+}
+
+/// The first timer running after the one at `at`, in the Timers tab's order, round to the
+/// first and on up to it: `None` when no other runs.
+fn running_after(timers: &[Timer], at: usize) -> Option<sp_model::Uuid> {
+    timers[at + 1..].iter().chain(&timers[..at]).find(|timer| timer.running()).map(|timer| timer.id)
+}
+
+/// Which running timer the top bar shows, and the choice it keeps: the one `chosen` there by a
+/// click, for as long as it runs. Once that one stops, the next one running after it in the
+/// Timers tab takes its place and is the choice from then on (the bar doesn't jump back when
+/// the first is started again). With no choice, or once the timer chosen is deleted, it is
+/// `usual` (one on screen first, then the one with the least time left) and no choice is kept.
+fn top_bar_timer(
+    timers: &[Timer],
+    chosen: Option<sp_model::Uuid>,
+    usual: impl FnOnce() -> Option<sp_model::Uuid>,
+) -> (Option<sp_model::Uuid>, Option<sp_model::Uuid>) {
+    match chosen.and_then(|id| timers.iter().position(|timer| timer.id == id)) {
+        Some(at) if timers[at].running() => (chosen, chosen),
+        Some(at) => {
+            let next = running_after(timers, at);
+            (next, next)
+        }
+        None => (usual(), None),
+    }
+}
+
+/// The running timer a click on the top bar's timer moves to from `shown`: the next one in the
+/// Timers tab's order, and after the last the first again. `None` when no other runs.
+fn next_running_timer(timers: &[Timer], shown: sp_model::Uuid) -> Option<sp_model::Uuid> {
+    running_after(timers, timers.iter().position(|timer| timer.id == shown)?)
+}
+
+/// Which of the running timers `shown` is, and how many run: "2/3", said small before the top
+/// bar's timer while more than one runs. Counted in the Timers tab's order.
+fn running_timer_place(timers: &[Timer], shown: sp_model::Uuid) -> Option<String> {
+    let running: Vec<_> = timers.iter().filter(|timer| timer.running()).collect();
+    let at = running.iter().position(|timer| timer.id == shown)?;
+    (running.len() > 1).then(|| format!("{}/{}", at + 1, running.len()))
+}
+
+/// What the top bar's timer goes by.
+fn running_timer_id() -> egui::Id {
+    egui::Id::unique("top bar running timer")
+}
+
+/// How far the place among the running timers ("2/3") is from the timer's name.
+const RUNNING_TIMER_PLACE_APART: f32 = 8.0;
+
+const RUNNING_TIMER_MIN_WIDTH: f32 = 48.0;
+const RUNNING_TIMER_MAX_WIDTH: f32 = 280.0;
+
+/// Paints the timer's name and time at the right end of `room`. Whether the name was cut
+/// short, and where what was painted begins.
+fn paint_running_timer(ui: &egui::Ui, room: Rect, timer: &Timer, time: &str) -> (bool, f32) {
+    let font = fixed(12.0);
+    let name = timer_name(timer).to_uppercase();
+    let lay = |line: &str| spaced(ui, line, font.clone(), READY, 0.6);
+    let words = format!("{name} {time}");
+    let label = lay(&words);
+    let cut = label.size().x > room.width();
+    let painter = ui.painter().with_clip_rect(room);
+    let mut begins = room.max.x;
+    let mut paint = |left: f32, galley: Arc<egui::Galley>| {
+        begins = begins.min(left);
+        painter.galley(pos2(left, room.center().y - galley.size().y / 2.0), galley, READY);
+    };
+    if cut {
+        // Keep the time readable for as long as it fits.
+        let figures = lay(time);
+        let name_right = room.max.x - figures.size().x - lay(" ").size().x;
+        if name_right > room.min.x {
+            let short = spaced_within(ui, &name, font, READY, 0.6, name_right - room.min.x);
+            paint(name_right - short.size().x, short);
+        }
+        // When even the figures are too wide, clip their end so the minus sign stays visible.
+        paint((room.max.x - figures.size().x).max(room.min.x), figures);
+    } else {
+        paint(room.max.x - label.size().x, label);
+    }
+    (cut, begins)
 }
 
 /// The bar along the top, lying on the window itself: the mark and the name; the switch
@@ -1228,10 +1430,11 @@ pub fn toolbar(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands: 
         if crate::keys::tags_shown(state) {
             crate::keys::corner_tag(ui.painter(), response.rect, &crate::keys::stage_key());
         }
-        if response
-            .hint(crate::keys::hint(t("topbar.screens.stage.hint", "Stage screens on or off"), "2", true))
-            .clicked()
-        {
+        // Each is pressed by the pointer alone: never Return or Space on it while it has the
+        // keyboard (its key, Shift-Command-1 and -2, still switches it).
+        let pressed =
+            response.hint(crate::keys::hint(t("topbar.screens.stage.hint", "Stage screens on or off"), "2", true));
+        if clicked_by_pointer(&pressed) {
             state.stage_on = !stage_on;
         }
         let on = show.output_enabled();
@@ -1240,10 +1443,12 @@ pub fn toolbar(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands: 
         if crate::keys::tags_shown(state) {
             crate::keys::corner_tag(ui.painter(), response.rect, &crate::keys::audience_key());
         }
-        if response
-            .hint(crate::keys::hint(t("topbar.screens.audience.hint", "Audience screens on or off"), "1", true))
-            .clicked()
-        {
+        let pressed = response.hint(crate::keys::hint(
+            t("topbar.screens.audience.hint", "Audience screens on or off"),
+            "1",
+            true,
+        ));
+        if clicked_by_pointer(&pressed) {
             commands.push(Command::SetOutputEnabled(!on));
         }
 
@@ -1295,29 +1500,57 @@ pub fn toolbar(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands: 
             free_from = place.max.x + 10.0;
         }
         // A running timer, just before the clock: it takes only room nobody else uses, so
-        // nothing moves when one starts or stops, and none is kept for it while none runs.
-        if let Some(timer) = state.timers.iter().find(|timer| timer.running()) {
-            let words =
-                format!("{} {}", timer.name, timer.text(std::time::Instant::now(), crate::timers::seconds_into_day()));
+        // nothing moves when one starts or stops, and none is kept for it while none runs. Up
+        // to RUNNING_TIMER_MAX_WIDTH, so a name such as "30 min countdown" shows whole. While
+        // several run, which of them it is goes before it, small ("2/3"), and a click moves to
+        // the next one running, round to the first again; the one clicked to stays while it
+        // runs (`top_bar_timer`).
+        let mut running = state.timers.iter().filter(|timer| timer.running());
+        if let Some(first) = running.next() {
+            let several = running.next().is_some();
             let right = clock.min.x - 10.0;
-            let wide = (right - free_from).min(150.0);
-            if wide >= 48.0 {
+            let timer_now = Instant::now();
+            let seconds_into_day = chrono::Timelike::num_seconds_from_midnight(&now);
+            let into_day = Duration::new(u64::from(seconds_into_day), into_second as u32);
+            let (shown, kept) = top_bar_timer(&state.timers, state.top_timer, || {
+                if !several {
+                    return Some(first.id);
+                }
+                pick_running_timer(&state.timers, &timers_on_screen(show, state), timer_now, into_day)
+                    .map(|timer| timer.id)
+            });
+            state.top_timer = kept;
+            let timer = shown.and_then(|id| state.timers.iter().find(|timer| timer.id == id)).unwrap_or(first);
+            // The place among them takes room of its own, left of the name, and only room the
+            // time doesn't need: as the room runs out the name is cut short first, then the
+            // place goes, and the time is the last to be cut.
+            let time = timer.text(timer_now, seconds_into_day);
+            let time_wide = spaced(ui, &time, fixed(12.0), READY, 0.6).size().x.max(RUNNING_TIMER_MIN_WIDTH);
+            let place = running_timer_place(&state.timers, timer.id)
+                .map(|place| spaced(ui, &place, fixed(11.0), TEXT_FAINT, 0.6))
+                .filter(|place| right - free_from >= time_wide + place.size().x + RUNNING_TIMER_PLACE_APART);
+            let place_wide = place.as_ref().map_or(0.0, |place| place.size().x + RUNNING_TIMER_PLACE_APART);
+            let wide = (right - free_from).min(RUNNING_TIMER_MAX_WIDTH + place_wide);
+            if wide >= RUNNING_TIMER_MIN_WIDTH {
                 let room = Rect::from_min_max(pos2(right - wide, bar.min.y), pos2(right, bar.max.y));
-                let galley = spaced(ui, &words.to_uppercase(), fixed(12.0), READY, 0.6);
-                // Too long for its room, its end (the time) is cut off: its whole always shows.
-                let cut = galley.size().x > wide;
-                let at = pos2((right - galley.size().x).max(room.min.x), middle - galley.size().y / 2.0);
-                let shown = ui.interact(room, ui.scope_id().with("running timer"), Sense::hover());
-                ui.painter().with_clip_rect(room).galley(at, galley, READY);
-                let said = tf(
-                    "topbar.timer.hint",
-                    "{timer} (the Timers tab: {key})",
-                    &[("timer", &words), ("key", &crate::keys::with_modifier("1"))],
-                );
-                if cut {
-                    shown.full_name(said);
-                } else {
-                    shown.status(said);
+                let words = Rect::from_min_max(pos2(room.min.x + place_wide, room.min.y), room.max);
+                let (cut, begins) = paint_running_timer(ui, words, timer, &time);
+                if let Some(place) = place {
+                    let at = pos2(begins - place_wide, room.center().y - place.size().y / 2.0);
+                    ui.painter().with_clip_rect(room).galley(at, place, TEXT_FAINT);
+                }
+                let sense = if several { Sense::click() } else { Sense::hover() };
+                let shown = ui.interact(room, running_timer_id(), sense);
+                if several {
+                    let name = format!("{} {time}", timer_name(timer));
+                    shown.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+                }
+                let said =
+                    running_timer_hint(&state.timers, timer_now, seconds_into_day, &crate::keys::with_modifier("1"));
+                let shown = if cut { shown.full_name(said) } else { shown.hint(said) };
+                if several && shown.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    let next = next_running_timer(&state.timers, timer.id);
+                    state.top_timer = next.or(state.top_timer);
                 }
             }
         } else if let Some(words) = state.canva.quiet.clone() {
@@ -1445,7 +1678,7 @@ fn open_edit_kind(show: &Show, state: &mut HomeState) {
 fn no_song_to_edit() -> String {
     tf(
         "edit.no_song",
-        "There is no song to edit yet. Make one with New Song ({key}), or import some.",
+        "There is nothing to edit yet. Make a presentation with New Presentation ({key}), or import songs or slides.",
         &[("key", &crate::keys::hint_key("N"))],
     )
 }
@@ -1467,7 +1700,7 @@ pub fn edit_kinds(ui: &mut egui::Ui, show: &Show, state: &mut HomeState) {
     let no_song = open != Some(0) && song_to_edit(show, state).is_none();
     let why = no_song_to_edit();
     let hints: [&str; 4] = [
-        if no_song { why.as_str() } else { t("edit.kind.slides.hint", "Edit a song's slides") },
+        if no_song { why.as_str() } else { t("edit.kind.slides.hint", "Edit a presentation's slides") },
         t("edit.kind.themes.hint", "Edit the themes and their templates"),
         t("edit.kind.props.hint", "Make and edit the props"),
         t("edit.kind.stage.hint", "Edit the stage screens' layouts"),
@@ -1787,6 +2020,50 @@ const LIST_STRIP: f32 = 24.0;
 /// Between one picture of the list and the next.
 pub const LIST_BETWEEN: f32 = 6.0;
 
+fn list_picture_height(width: f32) -> f32 {
+    LIST_PICTURE_INSET + (width - 2.0 * LIST_PICTURE_INSET) * 9.0 / 16.0 + LIST_STRIP
+}
+
+/// Starts drawing at the requested offset, clearing any motion left from the previous content.
+pub fn scroll_at(ui: &egui::Ui, id: egui::Id, area: egui::ScrollArea, offset: f32) -> egui::ScrollArea {
+    egui::scroll_area::State::default().store(ui.ctx(), id);
+    area.vertical_scroll_offset(offset)
+}
+
+/// The Edit picture lists have fixed-height rows, so the open row can be placed before drawing.
+pub fn picture_list(
+    ui: &egui::Ui,
+    salt: impl egui::AsIdSalt + Copy,
+    side: egui::Margin,
+    count: usize,
+    open: Option<usize>,
+) -> egui::ScrollArea {
+    let area = egui::ScrollArea::vertical()
+        .id_salt(salt)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .min_scrolled_height(0.0)
+        .auto_shrink([false, false]);
+    let id = ui.make_persistent_id(egui::IdSalt::new(salt));
+    let last = id.with("open picture");
+    if ui.data(|data| data.get_temp::<usize>(last)) == open {
+        return area;
+    }
+    let Some(open) = open.filter(|open| *open < count) else {
+        ui.data_mut(|data| data.remove::<usize>(last));
+        return area;
+    };
+    ui.data_mut(|data| data.insert_temp(last, open));
+    let height = ui.available_height();
+    let row = list_picture_height(ui.available_width() - f32::from(side.left) - f32::from(side.right));
+    let step = row + LIST_BETWEEN;
+    let total = f32::from(side.top) + count as f32 * step - LIST_BETWEEN + f32::from(side.bottom);
+    let offset = egui::scroll_area::State::load(ui.ctx(), id).map_or(0.0, |state| state.clamped_offset().y);
+    let top = f32::from(side.top) + open as f32 * step;
+    let bottom = top + row;
+    let to = offset.max(bottom - height).min(top).clamp(0.0, (total - height).max(0.0));
+    scroll_at(ui, id, area, to)
+}
+
 /// How a list picture's name is set: the fixed-width face, heavier, in capitals, with half a
 /// point between the letters, as a slide tile's strip is set.
 pub fn list_name_look(ink: Color32) -> Lettering {
@@ -1807,9 +2084,8 @@ fn list_caption(name: &str, kind: Option<&str>, fits: impl Fn(&str) -> bool) -> 
 /// One picture of a list in the Edit view's left column, as wide as the room there is, 16 to 9
 /// with a strip under it: its number, its dot if it has one, its name and its kind
 /// ([`list_caption`]: a name too long ends in "…", and the picture's hover text has it whole).
-/// `list` names the list, and the picture is the `index`th of it. When another picture becomes
-/// the open one, the list scrolls it into sight. Returns what the pointer did on it, and where
-/// its parts are; the response's rect is the whole tile.
+/// `list` names the list, and the picture is the `index`th of it. Returns what the pointer did
+/// on it, and where its parts are; the response's rect is the whole tile.
 ///
 /// It takes clicks and drags. A list whose pictures can be dragged to another place moves them
 /// as the playlist's items are moved, with [`drag_let_go`], [`drop_slot`], [`paint_rows_moving`]
@@ -1824,7 +2100,7 @@ pub fn list_picture(
     let width = ui.available_width();
     let inner = width - 2.0 * LIST_PICTURE_INSET;
     let size = vec2(inner, inner * 9.0 / 16.0);
-    let (tile, _) = ui.allocate_exact_size(vec2(width, LIST_PICTURE_INSET + size.y + LIST_STRIP), Sense::hover());
+    let (tile, _) = ui.allocate_exact_size(vec2(width, list_picture_height(width)), Sense::hover());
     let mut response = ui.interact(tile, list.with(("picture", index)), Sense::click_and_drag());
     if look.open {
         ui.painter().rect_filled(tile, 9.0, CARD);
@@ -1866,12 +2142,6 @@ pub fn list_picture(
         }
     }
     response = response.full_name_and_hint(look.hint, whole.as_deref());
-    // The open one is brought into sight when it changes (added, copied, moved, opened).
-    let shown = list.with("open");
-    if look.open && ui.data(|data| data.get_temp::<usize>(shown)) != Some(index) {
-        ui.data_mut(|data| data.insert_temp(shown, index));
-        response.scroll_to_me(None);
-    }
     (response, ListPlaces { picture, name: pos2(start, middle), name_right: right })
 }
 
@@ -2524,7 +2794,7 @@ impl Carried {
             return Some(Carried::Songs(songs.0.clone()));
         }
         if let Some(media) = DragAndDrop::payload::<crate::home::MediaDrag>(ctx) {
-            return Some(Carried::Media(media.0));
+            return Some(Carried::Media(media.primary));
         }
         DragAndDrop::payload::<crate::home::FoundDrag>(ctx).map(|found| Carried::Found((*found).clone()))
     }
@@ -2594,6 +2864,19 @@ fn let_go_over(ctx: &egui::Context, area: Rect) -> bool {
     ctx.input(|input| input.pointer.any_released() && input.pointer.interact_pos().is_some_and(|at| area.contains(at)))
 }
 
+fn media_on_song_row(ui: &egui::Ui, show: &Show, state: &mut HomeState, song: usize, row: Rect) {
+    if let Some(drag) = egui::DragAndDrop::payload::<crate::home::MediaDrag>(ui.ctx())
+        && !state.app_made(song)
+        && ui.rect_contains_pointer(row)
+    {
+        ui.painter().rect_stroke(row, RADIUS, Stroke::new(2.0, TEXT), StrokeKind::Inside);
+        if let_go_over(ui.ctx(), row) {
+            egui::DragAndDrop::clear_payload(ui.ctx());
+            crate::home::append_media_slides(state, show, song, &drag);
+        }
+    }
+}
+
 /// What is carried over `response` (a row it could be dropped on): `Some(true)` when it lands
 /// there, which an ink outline shows, `Some(false)` when it doesn't, which the pointer shows;
 /// `None` with nothing carried, or the pointer elsewhere.
@@ -2635,22 +2918,20 @@ fn add_to_library(state: &mut HomeState, id: sp_model::Uuid, keys: &[String]) ->
 }
 
 /// A result of the find box (`found`) has been dropped on a playlist in the chooser (`index`
-/// among the playlists) and added at its end (`added`), or found there already. The search
-/// stays, for the next one (its box has given the keyboard back), and nothing is opened: with the chooser over the list, the notices
-/// say where it went, or a cue that it was there already. A song of the song catalog that went
-/// in joins the library.
-fn found_added_to_playlist(state: &mut HomeState, index: usize, added: bool, found: &crate::home::FoundDrag) {
-    if added {
-        crate::home::found_placed(state, found);
-    }
+/// among the playlists) and added at its end, `again` when it was in it already. The search
+/// stays, for the next one (its box has given the keyboard back), and nothing is opened: with
+/// the chooser over the list, the notices say where it went ("Added Joy to Sunday again." when it
+/// was there already). A song of the song catalog that went in joins the library.
+fn found_added_to_playlist(state: &mut HomeState, index: usize, again: bool, found: &crate::home::FoundDrag) {
+    crate::home::found_placed(state, found);
     let name = found.name.as_str();
     let Some(playlist) = state.services.list.get(index) else { return };
     let list = playlist.name.clone();
-    if added {
-        state.notices.info(tf("left.added", "Added {item} to {list}.", &[("item", name), ("list", &list)]));
-    } else {
-        state.notices.refuse(tf("left.already_in", "{item} is already in {list}.", &[("item", name), ("list", &list)]));
-    }
+    let said = match said_again(&[name], 1, &list).filter(|_| again) {
+        Some(again) => again,
+        None => tf("left.added", "Added {item} to {list}.", &[("item", name), ("list", &list)]),
+    };
+    state.notices.info(said);
 }
 
 /// A song found with the find box (`found`) has been dropped on a library (`added` to it, or
@@ -2749,68 +3030,83 @@ pub fn paint_rows_moving(
     slot: usize,
     ground: Color32,
 ) {
-    paint_moving(painter, rows, moving, slot, ground, false);
+    paint_moving(painter, rows, moving, slot, ground);
 }
 
-/// Where among tiles side by side (left to right) one dragged with the pointer at `x` would go:
-/// how many tiles are left of that place, by which half of a tile the pointer is over.
-pub fn drop_slot_across(tiles: &[Rect], x: f32) -> usize {
-    tiles.iter().filter(|tile| tile.center().x < x).count()
+/// Where among tiles laid in rows (left to right, row under row) one dragged with the pointer
+/// at `at` would go, and where the ink line stands for it. The row is the one the pointer is
+/// in (the nearest, above the first or below the last); the place in it is by which half of a
+/// tile the pointer is over. At a wrap the same place can be shown two ways, after the last
+/// tile of a row or before the first of the next: the line is on whichever the pointer is over.
+/// Returns how many tiles are before that place, and the line (none with no tiles).
+pub fn drop_slot_in_rows(tiles: &[Rect], at: egui::Pos2) -> (usize, Option<Rect>) {
+    let Some(first) = tiles.first() else { return (0, None) };
+    // Each row: where it starts among the tiles, and how many it has (rows share their tops).
+    let mut rows: Vec<(usize, usize)> = Vec::new();
+    for (place, tile) in tiles.iter().enumerate() {
+        match rows.last_mut() {
+            Some((start, count)) if (tiles[*start].min.y - tile.min.y).abs() < 0.5 => *count += 1,
+            _ => rows.push((place, 1)),
+        }
+    }
+    let middle = |row: &(usize, usize)| tiles[row.0].center().y;
+    let (start, count) = rows
+        .iter()
+        .copied()
+        .min_by(|a, b| (middle(a) - at.y).abs().total_cmp(&(middle(b) - at.y).abs()))
+        .unwrap_or((0, tiles.len()));
+    let row = &tiles[start..start + count];
+    let before = row.iter().filter(|tile| tile.center().x < at.x).count();
+    let x = match (before.checked_sub(1).and_then(|left| row.get(left)), row.get(before)) {
+        (Some(left), Some(right)) => (left.max.x + right.min.x) / 2.0,
+        (None, Some(right)) => right.min.x - MEDIA_TILE_APART / 2.0,
+        (Some(left), None) => left.max.x + MEDIA_TILE_APART / 2.0,
+        (None, None) => first.min.x,
+    };
+    let line =
+        Rect::from_min_max(pos2(x - TILE_INK_LINE / 2.0, row[0].min.y), pos2(x + TILE_INK_LINE / 2.0, row[0].max.y));
+    (start + before, Some(line))
 }
 
-/// As [`paint_rows_moving`], for tiles side by side (the media strip's): the ink line stands
-/// upright, midway between two tiles (`slot`, from [`drop_slot_across`]), 3 wide and as tall as
-/// the tiles, and the tiles being moved show at 35%.
-pub fn paint_tiles_moving(
+/// The tiles being moved in the media section show at 35%, and the ink line stands where they
+/// would go (`line`, from [`drop_slot_in_rows`]).
+pub fn paint_tiles_moving_in_rows(
     painter: &egui::Painter,
     tiles: &[Rect],
     moving: impl Fn(usize) -> bool,
-    slot: usize,
+    line: Option<Rect>,
     ground: Color32,
 ) {
-    paint_moving(painter, tiles, moving, slot, ground, true);
+    for (at, tile) in tiles.iter().enumerate() {
+        if moving(at) {
+            painter.rect_filled(tile.expand(3.0), RADIUS, ground.gamma_multiply(1.0 - TILE_MOVING_SHOWS));
+        }
+    }
+    if let Some(line) = line {
+        painter.rect_filled(line, 2.0, TEXT);
+    }
 }
 
-/// How wide the ink line between the media strip's tiles is, and how much of a tile being
+/// How wide the ink line between the media section's tiles is, and how much of a tile being
 /// moved still shows.
 pub const TILE_INK_LINE: f32 = 3.0;
 const TILE_MOVING_SHOWS: f32 = 0.35;
 
-/// The things being moved go faint, and the ink line goes between the two either side of `slot`:
-/// across a list, or (`across`) upright between tiles side by side.
-fn paint_moving(
-    painter: &egui::Painter,
-    rows: &[Rect],
-    moving: impl Fn(usize) -> bool,
-    slot: usize,
-    ground: Color32,
-    across: bool,
-) {
+/// The rows being moved go faint, and the ink line goes between the two either side of `slot`.
+fn paint_moving(painter: &egui::Painter, rows: &[Rect], moving: impl Fn(usize) -> bool, slot: usize, ground: Color32) {
     for (at, row) in rows.iter().enumerate() {
         if moving(at) {
-            let covered = if across { 1.0 - TILE_MOVING_SHOWS } else { 0.6 };
-            painter.rect_filled(row.expand(if across { 3.0 } else { 0.0 }), RADIUS, ground.gamma_multiply(covered));
+            painter.rect_filled(*row, RADIUS, ground.gamma_multiply(0.6));
         }
     }
-    let start = |row: &Rect| if across { row.min.x } else { row.min.y };
-    let end = |row: &Rect| if across { row.max.x } else { row.max.y };
     let at = match (slot.checked_sub(1).and_then(|before| rows.get(before)), rows.get(slot)) {
-        (Some(before), Some(after)) => (end(before) + start(after)) / 2.0,
-        (None, Some(after)) => start(after),
-        (Some(before), None) => end(before),
+        (Some(before), Some(after)) => (before.max.y + after.min.y) / 2.0,
+        (None, Some(after)) => after.min.y,
+        (Some(before), None) => before.max.y,
         (None, None) => return,
     };
-    let stroke = Stroke::new(2.0, TEXT);
     let Some(first) = rows.first() else { return };
-    if across {
-        let line = Rect::from_min_max(
-            pos2(at - TILE_INK_LINE / 2.0, first.min.y),
-            pos2(at + TILE_INK_LINE / 2.0, first.max.y),
-        );
-        painter.rect_filled(line, 2.0, TEXT);
-    } else {
-        painter.line_segment([pos2(first.min.x + 4.0, at), pos2(first.max.x - 4.0, at)], stroke);
-    }
+    painter.line_segment([pos2(first.min.x + 4.0, at), pos2(first.max.x - 4.0, at)], Stroke::new(2.0, TEXT));
 }
 
 /// The left column: a small label saying whether a playlist or a library is listed, the name
@@ -2912,7 +3208,7 @@ pub fn library(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands: 
         let title = if !state.playlist_open
             && state.library_shown.and_then(|id| state.libraries.iter().find(|library| library.id == id)).is_none()
         {
-            within(ui, "left.all_songs", "All Songs", semibold(19.0), -0.38, clip.width(), false)
+            within(ui, "left.all_presentations", "All Presentations", semibold(19.0), -0.38, clip.width(), false)
         } else {
             source_name(state)
         };
@@ -2977,7 +3273,7 @@ fn source_name(state: &HomeState) -> String {
     match library {
         Some(library) if library.name.trim().is_empty() => t("left.untitled", "Untitled").to_owned(),
         Some(library) => library.name.clone(),
-        None => t("left.all_songs", "All Songs").to_owned(),
+        None => t("left.all_presentations", "All Presentations").to_owned(),
     }
 }
 
@@ -2985,7 +3281,17 @@ fn source_name(state: &HomeState) -> String {
 /// for a playlist Add to playlist; then the filter.
 fn left_foot(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands: &mut Vec<Command>) {
     let library = !state.playlist_open;
-    let height = 8.0 + if library { 26.8 + 8.0 } else { 0.0 } + 30.0 + 10.0 + 32.0;
+    // With songs and presentations that aren't songs both listed, one kind can be listed alone;
+    // with only one kind there is nothing to choose, and the row isn't there.
+    let kinds = library && {
+        let list = listed_songs(show, state);
+        list.songs > 0 && list.songs < list.total
+    };
+    if !kinds {
+        state.list_kind = crate::kept::ListKind::All;
+    }
+    let row_high = |there: bool| if there { 26.8 + 8.0 } else { 0.0 };
+    let height = 8.0 + row_high(kinds) + row_high(library) + 30.0 + 10.0 + 32.0;
     let foot = egui::Panel::bottom("left foot")
         .resizable(false)
         .show_separator_line(false)
@@ -2994,6 +3300,28 @@ fn left_foot(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands: &m
     foot.show(ui, |ui| {
         let area = ui.max_rect();
         let mut top = area.min.y + 8.0;
+        if kinds {
+            let row = Rect::from_min_size(pos2(area.min.x, top), vec2(area.width(), 26.8));
+            let label =
+                cap(ui, pos2(row.min.x, row.center().y), Align2::LEFT_CENTER, t("left.kind", "Show"), TEXT_DIM);
+            let track = Rect::from_min_max(pos2(label.max.x + 8.0, row.min.y), row.max);
+            let all = crate::kept::ListKind::ALL;
+            let chosen = all.iter().position(|kind| *kind == state.list_kind);
+            let labels =
+                [t("left.kind.all", "All"), t("left.kind.songs", "Songs"), t("left.kind.other", "Other")];
+            let hints = [
+                t("left.kind.all.hint", "Every presentation in the library"),
+                t("left.kind.songs.hint", "Only the songs: the presentations with words to sing"),
+                t(
+                    "left.kind.other.hint",
+                    "Only what isn\u{2019}t a song: pictures, a PDF\u{2019}s pages, a presentation file\u{2019}s slides, blank slides",
+                ),
+            ];
+            if let Some(at) = even_switch(ui, "list kind", track, &labels, &hints, chosen, FontId::proportional(11.0)) {
+                state.list_kind = all[at];
+            }
+            top += 26.8 + 8.0;
+        }
         if library {
             let row = Rect::from_min_size(pos2(area.min.x, top), vec2(area.width(), 26.8));
             let label =
@@ -3004,7 +3332,7 @@ fn left_foot(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands: &m
             let hints = [
                 t("left.order.listed.hint", "As the library has them"),
                 t("left.order.az.hint", "By title"),
-                t("left.order.longest.hint", "The songs with the most slides first"),
+                t("left.order.longest.hint", "Those with the most slides first"),
             ];
             let font = FontId::proportional(11.0);
             let usual = [
@@ -3033,11 +3361,11 @@ fn left_foot(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands: &m
                 ui,
                 add,
                 ui.scope_id().with("new song"),
-                t("left.new_song", "New song"),
+                t("left.new_presentation", "New presentation"),
                 Some(Icon::Plus),
                 false,
             );
-            if button.hint(crate::keys::hint(t("left.new_song", "New song"), "N", false)).clicked() {
+            if button.hint(crate::keys::hint(t("left.new_presentation", "New presentation"), "N", false)).clicked() {
                 state.new_song = true;
             }
         } else {
@@ -3051,7 +3379,7 @@ fn left_foot(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands: &m
             );
             let button = button.hint(t(
                 "quickhelp.left.add_to_playlist",
-                "Add a song, a Bible passage, a header, a placeholder or media to this playlist.",
+                "Add a presentation, a Bible passage, a header, a placeholder or media to this playlist.",
             ));
             egui::Popup::menu(&button).show(|ui| add_to_playlist_menu(ui, show, state, commands));
         }
@@ -3086,7 +3414,7 @@ fn left_foot(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands: &m
 fn add_to_playlist_menu(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands: &mut Vec<Command>) {
     use crate::service::Item;
     let mut made: Option<(Item, bool)> = None;
-    ui.menu_button(t("left.add.song", "A Song"), |ui| {
+    ui.menu_button(t("left.add.song", "A Presentation"), |ui| {
         if let Some(song) = song_picker(ui, show, state)
             && let (Some(key), Some(found)) = (state.song_keys.get(song), show.presentations().get(song))
         {
@@ -3164,8 +3492,7 @@ fn add_to_playlist_menu(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, c
     }
     let Some((item, rename)) = made else { return };
     let name = item.title().to_owned();
-    // As every add: after the open item, which it becomes (a song already in the playlist is
-    // not added twice, and a refusal's cue says so).
+    // As every add: after the open item, which it becomes.
     let added = add_items(state, state.services.front_at(), vec![item]) > 0;
     if added
         && rename
@@ -3316,12 +3643,23 @@ fn chooser(ui: &mut egui::Ui, show: &Show, state: &mut HomeState) {
         if let Some(carried) = dropped_on(&response, &target) {
             let items = carried.items(show, state);
             state.item_picks.check(&state.services);
-            let added: Vec<bool> = items.iter().map(|item| state.services.add_to(index, item.clone())).collect();
+            // One the playlist has already goes in again, and a quiet notice says so.
+            let again = there_already(state, index, &items);
+            let titles: Vec<String> = items.iter().map(|item| item.title().to_owned()).collect();
+            for item in items {
+                state.services.add_to(index, item);
+            }
             if let Some(found) = carried.found() {
                 // At the end, under every item picked out, which stay picked.
                 state.item_picks.kept_across(None, &state.services);
                 crate::home::rest_search(ui.ctx(), state);
-                found_added_to_playlist(state, index, added == [true], found);
+                found_added_to_playlist(state, index, again == [true], found);
+            } else {
+                let again: Vec<&str> =
+                    titles.iter().zip(&again).filter(|(_, again)| **again).map(|(t, _)| t.as_str()).collect();
+                if let Some(said) = said_again(&again, titles.len(), &state.services.list[index].name) {
+                    state.notices.info(said);
+                }
             }
         }
         let several = playlists.len() > 1;
@@ -3360,7 +3698,7 @@ fn chooser(ui: &mut egui::Ui, show: &Show, state: &mut HomeState) {
     if let Some(index) = delete {
         state.delete_playlist(index);
     }
-    if chooser_head(ui, t("left.libraries", "Song libraries"), t("left.libraries.new", "New library"), true) {
+    if chooser_head(ui, t("left.libraries", "Libraries"), t("left.libraries.new", "New library"), true) {
         let made = crate::libraries::Library::new(crate::libraries::new_name(&state.libraries));
         state.renaming_library = Some((made.id, made.name.clone()));
         state.rename_started = true;
@@ -3376,12 +3714,12 @@ fn chooser(ui: &mut egui::Ui, show: &Show, state: &mut HomeState) {
     let everything = crate::file_drop::DropTarget::Library(None);
     let (all, ..) = ui
         .push_id("all songs", |ui| {
-            let songs_in = |n| tn("left.songs", n, "{n} song", "{n} songs", &[]);
+            let songs_in = |n| tn("left.songs", n, "{n} presentation", "{n} presentations", &[]);
             chooser_row(
                 ui,
                 Icon::Library,
                 LIBRARY_TINT,
-                t("left.all_songs", "All Songs"),
+                t("left.all_presentations", "All Presentations"),
                 songs,
                 &songs_in,
                 on,
@@ -3413,7 +3751,7 @@ fn chooser(ui: &mut egui::Ui, show: &Show, state: &mut HomeState) {
         let target = crate::file_drop::DropTarget::Library(Some(id));
         let (response, more, start, right) = ui
             .push_id(("library", id), |ui| {
-                let songs_in = |n| tn("left.songs", n, "{n} song", "{n} songs", &[]);
+                let songs_in = |n| tn("left.songs", n, "{n} presentation", "{n} presentations", &[]);
                 chooser_row(ui, Icon::Library, LIBRARY_TINT, shown, count, &songs_in, on, true, &target)
             })
             .inner;
@@ -3474,7 +3812,7 @@ fn chooser(ui: &mut egui::Ui, show: &Show, state: &mut HomeState) {
             ui.separator();
             if ui
                 .button(t("left.library.delete", "Delete Library"))
-                .hint(t("left.library.delete.hint", "The songs stay in All Songs"))
+                .hint(t("left.library.delete.hint", "They stay in All Presentations"))
                 .clicked()
             {
                 delete = Some(id);
@@ -3516,10 +3854,14 @@ fn song_list(show: &Show, state: &HomeState, library: Option<&crate::libraries::
     });
     let mut total = 0;
     let mut shown = Vec::new();
+    let filter = crate::home::TitleFilter::new(&state.filter);
+    let mut songs = 0;
     for (index, song) in show.presentations().iter().enumerate() {
         if listed(index) && in_library.as_ref().is_none_or(|places| places.contains_key(&index)) {
             total += 1;
-            if matches_filter(&song.title, &state.filter) {
+            let is_song = crate::kept::is_song(song);
+            songs += usize::from(is_song);
+            if state.list_kind.lists(is_song) && filter.matches(&song.title) {
                 shown.push(index);
             }
         }
@@ -3538,7 +3880,7 @@ fn song_list(show: &Show, state: &HomeState, library: Option<&crate::libraries::
             }
         }
     }
-    crate::kept::SongList { total, shown }
+    crate::kept::SongList { total, shown, songs }
 }
 
 /// What a song's menu asked for that changes a playlist: songs (by their places among the
@@ -3596,10 +3938,11 @@ pub fn playlist_in_sight(state: &HomeState, playlist: usize) -> bool {
 /// Adds items to a playlist (by its place), as every add does (a song's menu, the find box's
 /// Command-Return, the Bible page's Add): in the playlist in front just after the open item (or
 /// at the end, with none open), in their order, the last of them becoming the open one; in
-/// another playlist at its end. A song or passage the playlist has already isn't added again.
-/// A notice only when they went out of sight (another playlist, or the one in front while it
-/// isn't listed); when one was there already, a refusal's cue says so. Returns how many went
-/// in.
+/// another playlist at its end. A song or passage the playlist has already goes in again, as
+/// another item (a song sung again later in the service). A notice when they went out of sight
+/// (another playlist, or the one in front while it isn't listed), and a quiet one when any was
+/// in it already, so a second click by mistake is noticed ([`said_again`]). Returns how many
+/// went in.
 pub fn add_items(state: &mut HomeState, playlist: usize, items: Vec<crate::service::Item>) -> usize {
     use crate::service::Item;
     let Some(name) = state.services.list.get(playlist).map(|list| list.name.clone()) else { return 0 };
@@ -3608,33 +3951,31 @@ pub fn add_items(state: &mut HomeState, playlist: usize, items: Vec<crate::servi
     let after = front.then(|| state.services.chosen.or(count.checked_sub(1))).flatten();
     let songs = items.iter().all(|item| matches!(item, Item::Song { .. }));
     let titles: Vec<String> = items.iter().map(|item| item.title().to_owned()).collect();
-    let went = state.services.put_in(playlist, after, items);
+    let again = there_already(state, playlist, &items);
+    let Some(went) = state.services.put_in(playlist, after, items) else { return 0 };
+    // Into the playlist in front after an item, those that went in went one after another just
+    // after it: everything that names one of its items by its place moves down past each
+    // ([`HomeState::item_put_in`]), so the item on screen below, and the one a theme version is
+    // on for, are still known as themselves, and Next keeps the version. The last one put in is
+    // open now, so the items picked out are let go first, as whenever the playlist changes
+    // under them ([`crate::home::ItemPicks::check`]).
+    if let (true, Some(_)) = (front, after) {
+        state.item_picks.check(&state.services);
+        went.clone().for_each(|at| state.item_put_in(at));
+    }
     // Into an empty playlist in front, the last one put in is the open one too.
-    if front && after.is_none() && went.contains(&true) {
+    if front && after.is_none() && !went.is_empty() {
         state.services.chosen = state.services.front().items.len().checked_sub(1);
     }
-    let added: Vec<&str> = titles.iter().zip(&went).filter(|(_, went)| **went).map(|(t, _)| t.as_str()).collect();
-    let already: Vec<&str> = titles.iter().zip(&went).filter(|(_, went)| !**went).map(|(t, _)| t.as_str()).collect();
-    let there = match already.as_slice() {
-        [] => None,
-        [one] => Some(tf("left.already_in", "{item} is already in {list}.", &[("item", one), ("list", &name)])),
-        many => Some(tn(
-            "left.some_already_in",
-            many.len() as u64,
-            "{n} of them is already in {list}.",
-            "{n} of them are already in {list}.",
-            &[("list", &name)],
-        )),
-    };
-    let out_of_sight = match added.as_slice() {
+    let out_of_sight = match titles.as_slice() {
         [] => None,
         _ if playlist_in_sight(state, playlist) => None,
         [one] => Some(tf("left.added", "Added {item} to {list}.", &[("item", one), ("list", &name)])),
         many if songs => Some(tn(
             "left.added_songs",
             many.len() as u64,
-            "Added {n} song to {list}.",
-            "Added {n} songs to {list}.",
+            "Added {n} presentation to {list}.",
+            "Added {n} presentations to {list}.",
             &[("list", &name)],
         )),
         many => Some(tn(
@@ -3645,12 +3986,46 @@ pub fn add_items(state: &mut HomeState, playlist: usize, items: Vec<crate::servi
             &[("list", &name)],
         )),
     };
-    match (out_of_sight, there) {
-        (Some(said), _) => state.notices.info(said),
-        (None, Some(there)) => state.notices.refuse(there),
+    let again: Vec<&str> = titles.iter().zip(&again).filter(|(_, again)| **again).map(|(t, _)| t.as_str()).collect();
+    match (said_again(&again, titles.len(), &name), out_of_sight) {
+        (Some(again), Some(added)) if titles.len() > 1 => state.notices.info(format!("{added} {again}")),
+        (Some(again), _) => state.notices.info(again),
+        (None, Some(added)) => state.notices.info(added),
         (None, None) => {}
     }
-    added.len()
+    went.len()
+}
+
+/// For each of `items`, whether the playlist (by its place) has it already: the same song, or the
+/// same passage in the same translations ([`crate::service::Services::place_of`]); and each also
+/// counts the ones before it in `items`, which go in first.
+fn there_already(state: &HomeState, playlist: usize, items: &[crate::service::Item]) -> Vec<bool> {
+    (0..items.len())
+        .map(|at| {
+            state.services.place_of(playlist, &items[at]).is_some()
+                || items[..at].iter().any(|before| before.same_as(&items[at]))
+        })
+        .collect()
+}
+
+/// What a quiet notice says when a song or passage a playlist (`list`) had already went in again,
+/// so a second click by mistake is noticed: "Added Amazing Grace to Sunday again." for the one
+/// item added, or how many of those added (`added` in all) it had already. `None` when none of
+/// them was there.
+pub fn said_again(again: &[&str], added: usize, list: &str) -> Option<String> {
+    match again {
+        [] => None,
+        [one] if added == 1 => {
+            Some(tf("left.added_again", "Added {item} to {list} again.", &[("item", one), ("list", list)]))
+        }
+        many => Some(tn(
+            "left.some_added_again",
+            many.len() as u64,
+            "{n} of those added was already in {list}.",
+            "{n} of those added were already in {list}.",
+            &[("list", list)],
+        )),
+    }
 }
 
 /// The songs the left column lists for the library chosen (or every song, with none chosen),
@@ -3666,17 +4041,58 @@ pub fn listed_songs(show: &Show, state: &mut HomeState) -> std::sync::Arc<crate:
     let songs_of =
         |at: Option<usize>| at.and_then(|at| state.libraries.get(at)).map(|library| library.songs.as_slice());
     let order = state.song_order;
-    let kept = state.lists.song_list.get(|(made_in, made_of, filter, in_order)| {
-        *made_in == epoch && made_of.as_deref() == songs_of(library) && *filter == state.filter && *in_order == order
+    let kind = state.list_kind;
+    let kept = state.lists.song_list.get(|(made_in, made_of, filter, in_order, of_kind)| {
+        *made_in == epoch
+            && made_of.as_deref() == songs_of(library)
+            && *filter == state.filter
+            && *in_order == order
+            && *of_kind == kind
     });
     match kept {
         Some(list) => list,
         None => {
             let made = song_list(show, state, library.and_then(|at| state.libraries.get(at)));
             let made_of = songs_of(library).map(<[String]>::to_vec);
-            state.lists.song_list.keep((epoch, made_of, state.filter.clone(), order), made)
+            state.lists.song_list.keep((epoch, made_of, state.filter.clone(), order, kind), made)
         }
     }
+}
+
+/// The library's song files that couldn't be read at start, after the songs of the list: those
+/// the library shown has (all of them in All Songs) that the filter lets through, each a faint
+/// row marked "can't be read". Pointing at one says why, always; a click says it in a cue under
+/// it. Nothing opens, nothing is dragged and nothing is on its menu: the song isn't in the show.
+/// How many were listed.
+fn unreadable_song_rows(ui: &mut egui::Ui, state: &mut HomeState) -> usize {
+    let keys: Option<&[String]> = state
+        .library_shown
+        .and_then(|id| state.libraries.iter().find(|library| library.id == id))
+        .map(|library| library.songs.as_slice());
+    let listed: Vec<(String, String)> = state
+        .unreadable_songs
+        .iter()
+        .filter(|song| keys.is_none_or(|keys| song.key().is_some_and(|key| keys.contains(&key))))
+        .filter(|song| matches_filter(&song.title, &state.filter))
+        .map(|song| (song.title.clone(), song.why()))
+        .collect();
+    for (title, why) in &listed {
+        let look = ListRow {
+            title,
+            tag: Some(t("left.unreadable", "can't be read")),
+            faint: true,
+            hint: t(
+                "quickhelp.left.unreadable",
+                "This presentation's file can't be read. It stays listed so it isn't lost, and its file is never written over.",
+            ),
+            ..ListRow::default()
+        };
+        let (response, _) = list_row(ui, &look);
+        if response.greyed(why.as_str()).clicked() {
+            state.notices.refuse(why.clone());
+        }
+    }
+    listed.len()
 }
 
 /// The songs of the library chosen (or every song): a click opens a song, its "more" button
@@ -3785,12 +4201,13 @@ fn library_songs(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands
                 count: Some(song.slide_count()),
                 hint: t(
                     "quickhelp.left.song",
-                    "Open this song. Its slides show in the middle; nothing changes on screen.",
+                    "Open this presentation. Its slides show in the middle; nothing changes on screen.",
                 ),
                 ..ListRow::default()
             };
             let (response, more) = list_row(ui, &look);
             rows.push((index, response.rect));
+            media_on_song_row(ui, show, state, index, response.rect);
             // A drag starting on a song picks out the songs it passes over, and carries them
             // once it leaves the list; on one of several already picked, it carries them all.
             if response.drag_started()
@@ -3833,24 +4250,25 @@ fn library_songs(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands
             response.context_menu(|ui| song_menu(ui, show, state, commands, index, &mut asks, None));
         }
         ui.add_space(tops[shown.len()] - tops[end]);
+        let unreadable_listed = unreadable_song_rows(ui, state);
         let ctx = ui.ctx().clone();
         sweep_rows(ui, state, crate::home::Picking::Songs, &rows, shown, list, pointer, down, |picked| {
             egui::DragAndDrop::set_payload(&ctx, SongDrag(picked));
         });
-        if total == 0 {
+        if total == 0 && unreadable_listed == 0 {
             let empty = if in_library {
                 t(
                     "left.empty.library",
-                    "No songs here yet. Make one, import some, or drag songs onto this library\u{2019}s name.",
+                    "Nothing here yet. Make a presentation, import some, or drag them onto this library\u{2019}s name.",
                 )
             } else {
-                t("left.empty.all", "No songs yet. Make one, or import some.")
+                t("left.empty.all", "Nothing here yet. Make a presentation, or import songs or slides.")
             };
             ui.add_space(12.0);
             ui.label(egui::RichText::new(empty).size(12.5).color(TEXT_FAINT));
-        } else if shown.is_empty() {
+        } else if shown.is_empty() && unreadable_listed == 0 {
             ui.add_space(12.0);
-            ui.label(egui::RichText::new(t("left.empty.filter", "No songs match.")).size(12.5).color(TEXT_FAINT));
+            ui.label(egui::RichText::new(t("left.empty.filter", "Nothing matches.")).size(12.5).color(TEXT_FAINT));
         }
     });
     heights.tops = tops;
@@ -3898,7 +4316,7 @@ fn library_songs(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, commands
         let words = match songs.as_slice() {
             [] => String::new(),
             [one] => show.presentations().get(*one).map_or_else(String::new, |song| song.title.clone()),
-            many => tn("left.songs", many.len() as u64, "{n} song", "{n} songs", &[]),
+            many => tn("left.songs", many.len() as u64, "{n} presentation", "{n} presentations", &[]),
         };
         paint_carried(ui.ctx(), &words);
     }
@@ -4247,7 +4665,7 @@ fn songs_menu_adds(show: &Show, state: &HomeState, index: usize, item: Option<us
 
 /// A song's right-click menu, in the library or for an item of the playlist in front (`item`,
 /// its place there), which then isn't offered as a playlist to add it to, and acts on this song
-/// alone but for Add to Playlist. From a playlist its Delete is "Delete Song from Library…", at
+/// alone but for Add to Playlist. From a playlist its Delete is "Delete from Library…", at
 /// the foot of the item's menu (see [`delete_song_from_library`]), so it is never taken for
 /// Remove from Playlist.
 pub fn song_menu(
@@ -4272,7 +4690,7 @@ pub fn song_menu(
     if others.is_empty() {
         if ui
             .button(t("left.song.add_to_new", "Add to New Playlist\u{2026}"))
-            .hint(t("left.song.add_to_new.hint", "A new playlist with this song in it"))
+            .hint(t("left.song.add_to_new.hint", "A new playlist with this in it"))
             .clicked()
         {
             asks.add_to = Some((adds, None));
@@ -4331,8 +4749,16 @@ pub fn song_menu(
         state.rename_started = true;
         ui.close();
     }
-    // A copy beside it: from a playlist's item, a new item just after it too.
-    if ui.button(t("left.song.duplicate", "Duplicate")).clicked() {
+    // A copy beside it: from a playlist's item, a new item just after it too. Command-D does
+    // the same to the song open in a library, or to the playlist's item open, so the key is
+    // written only on the menu of the one it copies.
+    let keyed = match item {
+        Some(item) => state.services.chosen == Some(item),
+        None => index == show.selected(),
+    };
+    let duplicate = egui::Button::new(t("left.song.duplicate", "Duplicate"));
+    let duplicate = if keyed { duplicate.shortcut_text(crate::keys::with_modifier("D")) } else { duplicate };
+    if ui.add(duplicate).clicked() {
         state.song_request = Some((index, crate::home::SongRequest::Duplicate { item }));
         ui.close();
     }
@@ -4383,7 +4809,8 @@ pub fn song_menu(
         let before = look;
         transition_picker(ui, &mut look, "song");
         if look != before
-            || (own_transition.is_none() && ui.button(t("left.song.transition.use", "Use This for the Song")).clicked())
+            || (own_transition.is_none()
+                && ui.button(t("left.song.transition.use", "Use This for the Presentation")).clicked())
         {
             state.song_transition_request = Some((index, Some(look)));
         }
@@ -4393,7 +4820,7 @@ pub fn song_menu(
     ui.menu_button(t("left.song.theme", "Theme"), |ui| {
         if ui
             .add(egui::Button::selectable(own.is_none(), t("left.song.theme.main", "Main Theme")))
-            .hint(t("left.song.theme.main.hint", "The theme songs use unless they set their own"))
+            .hint(t("left.song.theme.main.hint", "The theme presentations use unless they set their own"))
             .clicked()
         {
             state.song_theme_request = Some((index, None));
@@ -4414,7 +4841,7 @@ pub fn song_menu(
         commands.push(Command::Select(index));
         state.bible_open = false;
         state.editing = None;
-        state.reflow = Some((index, sp_model::to_song_text(song)));
+        state.open_words(index, || sp_model::to_song_text(song));
         ui.close();
     }
     // In a library, Delete deletes every song picked out, when this is one of them.
@@ -4428,8 +4855,9 @@ pub fn song_menu(
 /// (from the library, every playlist and every library), after asking. After Remove from
 /// Playlist, which only takes the item out.
 fn delete_song_from_library(ui: &mut egui::Ui, state: &mut HomeState, song: usize) {
-    let hint = t("left.song.delete_from_library.hint", "Deletes the song itself, not just this item, after asking");
-    if ui.button(t("left.song.delete_from_library", "Delete Song from Library\u{2026}")).hint(hint).clicked() {
+    let hint =
+        t("left.song.delete_from_library.hint", "Deletes the presentation itself, not just this item, after asking");
+    if ui.button(t("left.song.delete_from_library", "Delete from Library\u{2026}")).hint(hint).clicked() {
         state.confirm_delete_songs = songs_menu_acts_on(state, song, true);
         ui.close();
     }
@@ -4466,7 +4894,7 @@ pub fn song_picker(ui: &mut egui::Ui, show: &Show, state: &HomeState) -> Option<
     let mut typed = ui.data_mut(|data| data.get_temp::<String>(id)).unwrap_or_default();
     let field = ui.add(
         egui::TextEdit::singleline(&mut typed)
-            .hint_text(t("left.song_picker.search", "Search songs"))
+            .hint_text(t("left.song_picker.search", "Search the library"))
             .desired_width(220.0),
     );
     if typed.is_empty() && !field.has_focus() {
@@ -4476,13 +4904,14 @@ pub fn song_picker(ui: &mut egui::Ui, show: &Show, state: &HomeState) -> Option<
     ui.data_mut(|data| data.insert_temp(id, typed));
     let hidden = state.hidden_slots();
     let mut picked = None;
+    let filter = crate::home::TitleFilter::new(&wanted);
     egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
         let mut shown = 0;
         for (index, song) in show.presentations().iter().enumerate() {
             if hidden.contains(&index) || state.removed_songs.contains(&index) || state.song_keys.get(index).is_none() {
                 continue;
             }
-            if !wanted.is_empty() && !song.title.to_lowercase().contains(&wanted) {
+            if !wanted.is_empty() && !filter.matches(&song.title) {
                 continue;
             }
             // A song the playlist in front has already says so, at its right.
@@ -4500,7 +4929,7 @@ pub fn song_picker(ui: &mut egui::Ui, show: &Show, state: &HomeState) -> Option<
             }
         }
         if shown == 0 {
-            ui.label(egui::RichText::new(t("left.song_picker.none", "No song has that in its title.")).color(TEXT_DIM));
+            ui.label(egui::RichText::new(t("left.song_picker.none", "Nothing has that in its title.")).color(TEXT_DIM));
         }
     });
     if picked.is_some() {
@@ -4530,7 +4959,7 @@ pub enum ItemAsk {
 /// (a header's too), and the ⋯ or a right-click on its title bar over the slides. For a song,
 /// Add Slide and the song's own menu under Song; Play on Announcements Layer for a picture, a
 /// video or a media playlist; the Version section; then what [`item_moves`] offers (filling a
-/// placeholder, renaming, the moves, Remove); for a song, Delete Song from Library… last.
+/// placeholder, renaming, the moves, Remove); for a song, Delete from Library… last.
 #[allow(clippy::too_many_arguments)]
 pub fn item_menu(
     ui: &mut egui::Ui,
@@ -4555,7 +4984,9 @@ pub fn item_menu(
             state.add_slide = Some(song);
             ui.close();
         }
-        ui.menu_button(t("left.item.song", "Song"), |ui| song_menu(ui, show, state, commands, song, asks, Some(index)));
+        ui.menu_button(t("left.item.song", "Presentation"), |ui| {
+            song_menu(ui, show, state, commands, song, asks, Some(index))
+        });
         ui.separator();
     }
     let announced = match state.services.front().items.get(index) {
@@ -4564,13 +4995,10 @@ pub fn item_menu(
         _ => None,
     };
     if let Some(what) = announced {
-        // A media playlist with nothing in it: Play is greyed, saying so.
+        // A media playlist with nothing in it to play (every item off, or none in the bin): Play
+        // is greyed, saying so.
         let empty = match what {
-            crate::announcements::Announce::MediaPlaylist(id) => state
-                .media_playlists
-                .iter()
-                .find(|playlist| playlist.id == id)
-                .is_none_or(|playlist| crate::media::playlist_places(&playlist.files, show.media()).is_empty()),
+            crate::announcements::Announce::MediaPlaylist(id) => playlist_has_nothing_on(state, show.media(), id),
             _ => false,
         };
         let hint = t("left.item.announce.hint", "It goes round by itself over the slides until it is cleared");
@@ -4642,7 +5070,7 @@ pub fn show_with_menu(ui: &mut egui::Ui, state: &mut HomeState, index: usize, he
             false,
             egui::Button::new(t(
                 "left.item.version.only_here",
-                "It applies in this playlist only; the song itself doesn\u{2019}t change",
+                "It applies in this playlist only; the presentation itself doesn\u{2019}t change",
             )),
         );
     }
@@ -4674,7 +5102,9 @@ pub fn announce_button(
     };
     let can = announcing || nothing.is_none();
     let button = ui.add_enabled(can, egui::Button::new(label)).hint(hint);
-    if button.reason(nothing.unwrap_or_default()).clicked() {
+    // Only the pointer's click starts or stops them: never Return or Space on it while it has
+    // the keyboard.
+    if clicked_by_pointer(&button.reason(nothing.unwrap_or_default())) {
         state.announcement_request = Some((!announcing).then_some(what));
         ui.close();
     }
@@ -4687,7 +5117,7 @@ pub fn nothing_to_play() -> &'static str {
 
 /// Why a song's Play on Announcements Layer is greyed, in the words the app refuses with.
 fn no_slide_on() -> &'static str {
-    t("left.song.no_slide_on", "That song has no slide that is on")
+    t("left.song.no_slide_on", "That presentation has no slide that is on")
 }
 
 /// The part of a playlist item's menu that is about its place in the playlist: filling a
@@ -4697,7 +5127,7 @@ fn item_moves(ui: &mut egui::Ui, show: &Show, state: &HomeState, index: usize, a
     let items = &state.services.front().items;
     let item = items.get(index);
     if matches!(item, Some(Item::Placeholder { .. })) {
-        ui.menu_button(t("left.item.fill", "Fill with Song"), |ui| {
+        ui.menu_button(t("left.item.fill", "Fill from the Library"), |ui| {
             if let Some(song) = song_picker(ui, show, state) {
                 *ask = Some(ItemAsk::Fill(index, song));
                 ui.close();
@@ -4824,8 +5254,8 @@ pub fn carry_out_item_ask(show: &Show, state: &mut HomeState, commands: &mut Vec
             let earlier = matches!(ask, ItemAsk::Earlier(_));
             let these = items_acted_on(state, index);
             if these.len() == 1 {
-                state.services.nudge(index, earlier);
-            } else if let Some(now) = state.services.nudge_many(&these, earlier) {
+                state.move_items_with(|services| services.nudge(index, earlier));
+            } else if let Some(now) = state.move_items_with(|services| services.nudge_many(&these, earlier)) {
                 state.item_picks.places = now;
                 state.item_picks.made_in(&state.services);
             }
@@ -4840,19 +5270,21 @@ pub fn carry_out_item_ask(show: &Show, state: &mut HomeState, commands: &mut Vec
 
 /// Fills a placeholder of the playlist in front (by its place) with an item, as its menu's Fill
 /// with Song, its tile and a drop onto it do; it becomes the open item. A song (or passage) the
-/// playlist has already, elsewhere, isn't moved into it: it stays where it is, and a refusal's cue
-/// says so ("Harbour Lights is already in Sunday."). True when it was filled.
+/// playlist has already, elsewhere, goes in all the same (sung again), the one there staying
+/// where it is, and a quiet notice says so ("Added Harbour Lights to Sunday again."). True when
+/// it was filled.
 pub fn fill_placeholder(state: &mut HomeState, index: usize, item: crate::service::Item) -> bool {
     let front = state.services.front_at();
-    if state.services.place_of(front, &item).is_some_and(|was| was != index) {
-        state.notices.refuse(tf(
-            "left.already_in",
-            "{item} is already in {list}.",
-            &[("item", item.title()), ("list", &state.services.front().name)],
-        ));
-        return false;
+    let title = item.title().to_owned();
+    let again = state.services.place_of(front, &item).is_some_and(|was| was != index);
+    let filled = state.services.fill(index, item);
+    if filled
+        && again
+        && let Some(said) = said_again(&[title.as_str()], 1, &state.services.front().name)
+    {
+        state.notices.info(said);
     }
-    state.services.fill(index, item)
+    filled
 }
 
 /// A result of the find box (`found`, as `item`) has been let go over the playlist in front:
@@ -4860,8 +5292,8 @@ pub fn fill_placeholder(state: &mut HomeState, index: usize, item: crate::servic
 /// without being opened, and the search stays for the next one, its box giving the keyboard
 /// back to the show: the open item stays open, what is picked stays picked, and the slides stay
 /// on what they show. Its row flashes, and is brought into view. A song or passage the playlist
-/// has already is refused with a cue. A song of the song catalog that went in joins the
-/// library.
+/// has already goes in again, and a quiet notice says so. A song of the song catalog that went
+/// in joins the library.
 fn found_dropped_in_playlist(
     ctx: &egui::Context,
     state: &mut HomeState,
@@ -4874,22 +5306,20 @@ fn found_dropped_in_playlist(
     state.item_picks.check(&state.services);
     let front = state.services.front_at();
     let top_before = state.slides_top.map(|(top, _)| top);
+    let again = state.services.place_of(front, &item).is_some();
     // Where it went, and where the items under it moved down from (none for a placeholder).
     let (went, pushed) = match onto {
         Some(onto) => (state.services.fill_in(front, onto, item), None),
         None => {
             let at = state.services.put_at(slot, item);
-            (at, at)
+            (Some(at), Some(at))
         }
     };
-    let Some(at) = went else {
-        state.notices.refuse(tf(
-            "left.already_in",
-            "{item} is already in {list}.",
-            &[("item", &found.name), ("list", &state.services.front().name)],
-        ));
-        return;
-    };
+    let Some(at) = went else { return };
+    // In the playlist already, it goes in again (sung again later), and a quiet notice says so.
+    if again && let Some(said) = said_again(&[found.name.as_str()], 1, &state.services.front().name) {
+        state.notices.info(said);
+    }
     match pushed {
         Some(pushed) => state.item_put_in(pushed),
         None => state.item_picks.kept_across(None, &state.services),
@@ -4994,6 +5424,16 @@ fn playlist_items(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, command
     });
     let shows_passage =
         |lookup: &str| live_passage.as_ref().is_some_and(|(title, kept)| lookup == title || lookup == kept);
+    // The item the slide on screen is from: of a song or passage the playlist has twice, only
+    // the copy it went on screen from is marked ([`HomeState::item_on_screen`]).
+    let slide_holds: Vec<usize> = (0..items.len())
+        .filter(|index| match &items[*index] {
+            Item::Song { .. } => live_in.is_some() && looked_up.get(*index).and_then(|(found, _)| *found) == live_in,
+            Item::Passage(saved) => shows_passage(&saved.lookup),
+            _ => false,
+        })
+        .collect();
+    let slide_live = state.item_on_screen(&slide_holds);
     let filtering = !state.filter.trim().is_empty();
     // Items picked out let go once the playlist has changed under them.
     state.item_picks.check(&state.services);
@@ -5033,8 +5473,7 @@ fn playlist_items(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, command
     let mut rename_started = std::mem::take(&mut state.rename_started);
     // The row of the item on screen is brought into view when another item goes on screen.
     let on_screen = items.iter().enumerate().position(|(index, item)| match item {
-        Item::Song { .. } => live_in.is_some() && looked_up.get(index).and_then(|(found, _)| *found) == live_in,
-        Item::Passage(saved) => shows_passage(&saved.lookup),
+        Item::Song { .. } | Item::Passage(_) => Some(index) == slide_live,
         Item::Media { id, .. } => {
             show.live_media().and_then(|at| show.media().get(at)).is_some_and(|m| m.id == *id)
                 || crate::announcements::shows_item(state, *id)
@@ -5056,7 +5495,7 @@ fn playlist_items(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, command
             ui.label(
                 egui::RichText::new(t(
                     "left.empty.playlist",
-                    "Nothing yet. Use Add to playlist below, drag songs here from a library, or drag a \
+                    "Nothing yet. Use Add to playlist below, drag presentations here from a library, or drag a \
                          picture or video here from the media strip.",
                 ))
                 .size(12.5)
@@ -5127,11 +5566,16 @@ fn playlist_items(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, command
             // Each kind's mark; whether what it names is still here, and on screen now.
             let (icon, missing, live, gone) = match item {
                 Item::Song { .. } => {
-                    let live = song.is_some() && song == live_in;
-                    (None, song.is_none(), live, t("left.item.gone.song", "This song is not open in the library"))
+                    let live = Some(index) == slide_live;
+                    (
+                        None,
+                        song.is_none(),
+                        live,
+                        t("left.item.gone.song", "This presentation is not open in the library"),
+                    )
                 }
-                Item::Passage(saved) => {
-                    let live = shows_passage(&saved.lookup);
+                Item::Passage(_) => {
+                    let live = Some(index) == slide_live;
                     (Some(Icon::Book), false, live, "")
                 }
                 Item::Media { id, .. } => {
@@ -5195,6 +5639,10 @@ fn playlist_items(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, command
                 ..ListRow::default()
             };
             let (mut response, more) = list_row(ui, &look);
+            if let Some(song) = song {
+                // Leave room between rows for inserting media as a playlist item.
+                media_on_song_row(ui, show, state, song, response.rect.shrink2(vec2(0.0, 4.0)));
+            }
             // A placeholder is renamed in place, as a header is. The words are set as the row
             // sets its title, in a line as high as the title's and on the middle of it, so they
             // stay on the same pixels whatever the face (the system's, whose own line may be
@@ -5235,7 +5683,7 @@ fn playlist_items(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, command
             if matches!(item, Item::Placeholder { .. }) {
                 response = response.hint(t(
                     "left.item.placeholder.hint",
-                    "A place kept for something to come: fill it with a song from its menu, or drag a \
+                    "A place kept for something to come: fill it with a presentation from its menu, or drag a \
                      picture or video onto it",
                 ));
             }
@@ -5339,8 +5787,8 @@ fn playlist_items(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, command
                         fill_placeholder(state, onto, item.clone());
                     }
                     None => {
-                        state.services.insert(place, item.clone());
-                        state.item_put_in(place);
+                        let at = state.services.insert(place, item.clone());
+                        state.item_put_in(at);
                     }
                 },
             }
@@ -5363,13 +5811,18 @@ fn playlist_items(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, command
     if let (Some(index), Some(slot)) = (dropped, slot) {
         if let [_, _, ..] = moving.as_slice() {
             // Still picked out where they have gone.
-            if let Some(now) = state.services.move_items(&moving, slot) {
+            if let Some(now) = state.move_items_with(|services| services.move_items(&moving, slot)) {
+                let count = state.services.front().items.len();
+                let to = now.get(moving[0]).copied().unwrap_or_default();
+                crate::applog::event("playlist", &crate::service::moved_words(&moving, to, count));
                 let picks = &mut state.item_picks;
                 picks.places = picks.places.iter().filter_map(|at| now.get(*at).copied()).collect();
                 picks.anchor = picks.anchor.and_then(|at| now.get(at).copied());
                 picks.made_in(&state.services);
             }
-        } else if state.services.move_item(index, slot) {
+        } else if state.move_items_with(|services| services.move_item(index, slot)) {
+            let (count, to) = (state.services.front().items.len(), state.services.chosen.unwrap_or_default());
+            crate::applog::event("playlist", &crate::service::moved_words(&[index], to, count));
             state.item_picks.places = state.services.chosen.into_iter().collect();
             state.item_picks.anchor = state.services.chosen;
             state.item_picks.made_in(&state.services);
@@ -5545,7 +5998,7 @@ pub fn right_column(
             let corner = pos2(left + (each + 7.0) * (place % 3) as f32, keys_top + 54.0 * (place / 3) as f32);
             let rect = Rect::from_min_size(corner, vec2(each, 44.0));
             let (fill, edge) = if lit { (KEY_LIT, KEY_LIT_EDGE) } else { (BUTTON, KEY_EDGE) };
-            let (response, face) = raised_key(ui, rect, ui.scope_id().with(("layer key", place)), fill, edge);
+            let (response, face) = raised_key(ui, rect, egui::Id::unique(("layer key", place)), fill, edge);
             paint_light(ui.painter(), pos2(face.min.x + 12.5, face.center().y), lit.then_some(TALLY));
             let ink = if lit { TEXT } else { TEXT_FAINT };
             let at = pos2(face.min.x + 23.0, face.center().y);
@@ -5553,10 +6006,11 @@ pub fn right_column(
             // usual word is too long for the key, its short form stands in.
             let name = within(ui, name_key, name_english, fixed_semibold(11.0), 0.6, face.max.x - 8.0 - at.x, true);
             paint_spaced(ui, at, Align2::LEFT_CENTER, &name, fixed_semibold(11.0), ink, 0.6);
-            if response
-                .hint_or_greyed(hint.as_str(), (!lit).then_some(t("right.layer.idle", "Nothing showing")))
-                .clicked()
-            {
+            // Only the pointer's click clears: never Return or Space on a key that has the
+            // keyboard (its own key, Settings › Keys has it, still clears).
+            let pressed =
+                response.hint_or_greyed(hint.as_str(), (!lit).then_some(t("right.layer.idle", "Nothing showing")));
+            if clicked_by_pointer(&pressed) {
                 commands.push(Command::Clear(layer));
             }
         }
@@ -5567,12 +6021,11 @@ pub fn right_column(
         let rect = Rect::from_min_size(pos2(left, keys_top + 98.0 + 13.0), vec2(width, 50.0));
         let (fill, edge, ink) =
             if any_live { (TALLY, CLEAR_ALL_EDGE, Color32::WHITE) } else { (BUTTON, KEY_EDGE, TEXT_FAINT) };
-        let (response, face) = raised_key(ui, rect, ui.scope_id().with("clear all"), fill, edge);
+        let (response, face) = raised_key(ui, rect, egui::Id::unique("clear all"), fill, edge);
         ui.painter().text(face.center(), Align2::CENTER_CENTER, t("right.clear_all", "Clear All"), semibold(15.0), ink);
-        if response
-            .hint(hint(t("right.clear_all.hint", "Clear All: take everything off the screens"), KeyAction::ClearAll))
-            .clicked()
-        {
+        let pressed = response
+            .hint(hint(t("right.clear_all.hint", "Clear All: take everything off the screens"), KeyAction::ClearAll));
+        if clicked_by_pointer(&pressed) {
             commands.push(Command::ClearAll);
         }
 
@@ -5965,7 +6418,7 @@ fn playing_line(ui: &egui::Ui, row: Rect, what: &str, name: &str, key: &str, hin
     let font = FontId::proportional(12.0);
     let key_wide = ui.painter().layout_no_wrap(key.to_owned(), font.clone(), TEXT).size().x + 18.0;
     let button = Rect::from_min_size(pos2(row.max.x - key_wide, row.center().y - 13.0), vec2(key_wide, 26.0));
-    let response = ui.interact(button, ui.scope_id().with(("playing line", what)), Sense::click());
+    let response = ui.interact(button, egui::Id::unique(("playing line", what)), Sense::click());
     let fill = if response.hovered() { BUTTON_HOVER } else { Color32::from_rgb(0x1e, 0x1e, 0x1e) };
     ui.painter().rect_filled(button, 13.0, fill);
     ui.painter().text(button.center(), Align2::CENTER_CENTER, key, font.clone(), TEXT);
@@ -5973,7 +6426,9 @@ fn playing_line(ui: &egui::Ui, row: Rect, what: &str, name: &str, key: &str, hin
     let painter = ui.painter().with_clip_rect(words);
     let said = painter.text(words.left_center(), Align2::LEFT_CENTER, what, font, SCREEN_DIM);
     painter.text(pos2(said.max.x + 5.0, words.center().y), Align2::LEFT_CENTER, name, semibold(12.0), TEXT);
-    response.hint(hint).clicked()
+    // Only the pointer's click takes it off the screens: never Return or Space on the key while
+    // it has the keyboard.
+    clicked_by_pointer(&response.hint(hint))
 }
 
 /// How far Forward goes in the video on screen, in seconds.
@@ -6025,20 +6480,20 @@ fn video_row(ui: &mut egui::Ui, video: &crate::home::VideoLive, row: Rect) -> Op
     let nudge = if video.playing { 0.0 } else { 1.0 };
     let glyph = Rect::from_center_size(play_at + vec2(nudge, 0.0), egui::Vec2::splat(12.0));
     icons::paint(ui.painter(), play, glyph, Color32::from_gray(17));
-    if big.hint(words).clicked() {
+    if clicked_by_pointer(&big.hint(words)) {
         asked = Some(VideoRequest::TogglePause);
     }
     // Start Over, and Forward ten seconds.
     let start_at = pos2(row.min.x + 45.0, y);
     let start = round_key(ui, start_at, 26.0, "video start", dark, false);
     icons::paint(ui.painter(), Icon::ToStart, Rect::from_center_size(start_at, egui::Vec2::splat(12.0)), TEXT);
-    if start.hint(t("right.video.restart", "Start over, from the beginning")).clicked() {
+    if clicked_by_pointer(&start.hint(t("right.video.restart", "Start over, from the beginning"))) {
         asked = Some(VideoRequest::Restart);
     }
     let forward_at = pos2(row.min.x + 75.0, y);
     let forward = round_key(ui, forward_at, 26.0, "video forward", dark, false);
     icons::paint(ui.painter(), Icon::Forward, Rect::from_center_size(forward_at, egui::Vec2::splat(15.0)), TEXT);
-    if forward.hint(t("right.video.forward", "Forward 10 seconds")).clicked()
+    if clicked_by_pointer(&forward.hint(t("right.video.forward", "Forward 10 seconds")))
         && let Some(length) = length
     {
         asked = Some(VideoRequest::Seek((video.position + VIDEO_STEP).min(length)));
@@ -6053,7 +6508,7 @@ fn video_row(ui: &mut egui::Ui, video: &crate::home::VideoLive, row: Rect) -> Op
     let response = round_key(ui, sound_at, 26.0, "video sound", dark, !video.muted);
     let ink = if video.muted { TEXT_FAINT } else { TEXT };
     icons::paint(ui.painter(), sound, Rect::from_center_size(sound_at, egui::Vec2::splat(14.0)), ink);
-    if response.hint(sound_hint).clicked() {
+    if clicked_by_pointer(&response.hint(sound_hint)) {
         asked = Some(VideoRequest::Muted(!video.muted));
     }
     let loop_at = pos2(row.max.x - 43.0, y);
@@ -6065,7 +6520,7 @@ fn video_row(ui: &mut egui::Ui, video: &crate::home::VideoLive, row: Rect) -> Op
     let response = round_key(ui, loop_at, 26.0, "video loop", dark, video.looping);
     let ink = if video.looping { TEXT } else { TEXT_FAINT };
     icons::paint(ui.painter(), Icon::Loop, Rect::from_center_size(loop_at, egui::Vec2::splat(14.0)), ink);
-    if response.hint(loop_hint).clicked() {
+    if clicked_by_pointer(&response.hint(loop_hint)) {
         asked = Some(VideoRequest::Looping(!video.looping));
     }
     // The bar between them, and the time left at its right.
@@ -6078,7 +6533,67 @@ fn video_row(ui: &mut egui::Ui, video: &crate::home::VideoLive, row: Rect) -> Op
 
 /// How tall the open media strip is: its top margin, its head, the room under that, a picture
 /// with the room round it for its ring, its name, and the room under them.
-const MEDIA_STRIP_HEIGHT: f32 = 4.0 + 30.0 + 6.0 + 3.0 + 72.0 + 22.2 + 3.0 + 14.0;
+/// A media tile's picture: 16 by 9.
+pub const MEDIA_PICTURE: egui::Vec2 = vec2(128.0, 72.0);
+/// A media tile: its picture, with its name under it.
+pub const MEDIA_TILE: egui::Vec2 = vec2(MEDIA_PICTURE.x, MEDIA_PICTURE.y + 22.2);
+/// How far apart tiles are in a row, and from one row's top to the next row's.
+const MEDIA_TILE_APART: f32 = 10.0;
+pub const MEDIA_ROW: f32 = 104.0;
+/// How near the section's top or bottom edge a dragged tile is held for its rows to scroll.
+pub const MEDIA_SCROLL_EDGE: f32 = 14.0;
+/// The fewest and the most whole rows the media section shows (with half of the next).
+pub const MEDIA_ROWS: std::ops::RangeInclusive<u8> = 1..=3;
+
+/// How tall the part of the media section its tiles are in is, showing `rows` whole rows and
+/// some of the next, which says there is more: a row and a half is 148.
+pub fn media_bin_height(rows: u8) -> f32 {
+    f32::from(rows.clamp(*MEDIA_ROWS.start(), *MEDIA_ROWS.end())) * MEDIA_ROW + 44.0
+}
+
+/// How tall the media section is: its heading, then its tiles.
+fn media_strip_height(rows: u8) -> f32 {
+    4.0 + 30.0 + 6.0 + media_bin_height(rows) + 14.0
+}
+
+/// How tall the bar over the media section is (the transition, Continuous, the views).
+const DOCK_BAR: f32 = 49.0;
+/// The least room the slides keep over that bar, about two rows of them: the media section never
+/// shows more rows than leave it.
+pub const MEDIA_SLIDES_KEEP: f32 = 224.0;
+
+/// The most whole rows the media section can show in a middle column `column` high and leave
+/// the slides their room: three and a half where there is room, down to a row and a half, which
+/// it always has.
+pub fn media_rows_that_fit(column: f32) -> u8 {
+    MEDIA_ROWS
+        .rev()
+        .find(|rows| column - media_strip_height(*rows) - GAP - DOCK_BAR >= MEDIA_SLIDES_KEEP)
+        .unwrap_or(*MEDIA_ROWS.start())
+}
+
+/// How much taller the media section is for a media playlist's own line of keys
+/// ([`PLAYLIST_BAR`]) when it shows `rows` rows in a middle column `column` high: all of the
+/// line's height where the slides still keep their room over the bar ([`MEDIA_SLIDES_KEEP`],
+/// the least [`media_rows_that_fit`] leaves them), and otherwise only what leaves them that,
+/// down to nothing. The slides are never shorter for the line than they could already be.
+pub fn playlist_bar_room(column: f32, rows: u8) -> f32 {
+    let spare = column - media_strip_height(rows) - GAP - DOCK_BAR - MEDIA_SLIDES_KEEP;
+    spare.clamp(0.0, PLAYLIST_BAR)
+}
+
+/// How many tiles go in a row `width` wide (never none), each its own size, with the room
+/// round the row that keeps a ring from being cut off.
+pub fn media_columns(width: f32) -> usize {
+    (((width - 6.0 + MEDIA_TILE_APART) / (MEDIA_TILE.x + MEDIA_TILE_APART)).floor() as usize).max(1)
+}
+
+/// How many whole rows the media section shows once its top edge, at `rows` when the drag
+/// began, has been dragged `up` (down: less than nothing): a whole row for each row's height.
+pub fn media_rows_dragged(rows: u8, up: f32) -> u8 {
+    let now = i32::from(rows) + (up / MEDIA_ROW).round() as i32;
+    now.clamp(i32::from(*MEDIA_ROWS.start()), i32::from(*MEDIA_ROWS.end())) as u8
+}
 
 /// The ring round media items picked out to change several at once.
 const PICKED: Color32 = Color32::from_rgb(0x6a, 0xa5, 0xff);
@@ -6099,7 +6614,7 @@ pub fn dock_bar(ui: &mut egui::Ui, state: &mut HomeState) {
     let panel = egui::Panel::bottom("slide bar")
         .resizable(false)
         .show_separator_line(false)
-        .exact_size(49.0)
+        .exact_size(DOCK_BAR)
         .frame(Frame::new().fill(SHELF));
     panel.show(ui, |ui| {
         let bar = ui.max_rect();
@@ -6244,7 +6759,10 @@ pub fn dock_bar(ui: &mut egui::Ui, state: &mut HomeState) {
                 None,
                 state.continuous,
             );
-            if button.hint(t("dock.continuous.hint", "Next at the end of a song goes on to the next song")).clicked() {
+            if button
+                .hint(t("dock.continuous.hint", "Next at the end of a presentation goes on to the next one"))
+                .clicked()
+            {
                 state.continuous = !state.continuous;
             }
             x += continuous_button;
@@ -6414,11 +6932,69 @@ fn menu_pill(ui: &egui::Ui, id: &str, left: f32, middle: f32, words: &str, right
 /// lower right corner: small fixed-width figures, white on a dark plate, so the picture keeps its
 /// room and the width doesn't jump as the figures change. A picture has none.
 pub fn length_chip(painter: &egui::Painter, picture: Rect, seconds: f64) {
-    let galley = painter.layout_no_wrap(crate::media::length_words(seconds), fixed(9.0), Color32::WHITE);
+    corner_chip(painter, picture, crate::media::length_words(seconds), false);
+}
+
+/// A few words on a media tile's picture, as a video's length is: small fixed-width figures,
+/// white on a dark plate, in the lower right corner, or (`left`) the lower left one (the upper
+/// corners are the menu's button's and, while the numbers show, the number's).
+fn corner_chip(painter: &egui::Painter, picture: Rect, words: String, left: bool) {
+    let galley = painter.layout_no_wrap(words, fixed(9.0), Color32::WHITE);
     let size = galley.size() + vec2(10.0, 4.0);
-    let chip = Rect::from_min_size(picture.max - vec2(6.0, 6.0) - size, size);
+    let min = if left {
+        pos2(picture.min.x + 6.0, picture.max.y - 6.0 - size.y)
+    } else {
+        picture.max - vec2(6.0, 6.0) - size
+    };
+    let chip = Rect::from_min_size(min, size);
     painter.rect_filled(chip, 3.0, Color32::from_black_alpha(178));
     painter.galley(chip.min + vec2(5.0, 2.0), galley, Color32::WHITE);
+}
+
+/// What a media playlist's own view says on a tile of what the playlist keeps of it: one
+/// switched off is dimmed and says OFF (it is passed over when the playlist plays, and stays
+/// where it is, so nobody wonders where it went), and a picture with a time of its own says
+/// it where a video says its length (a video with a time of its own says both there:
+/// [`video_chip`]). While the playlist plays (`playing`), every picture that
+/// is on says the time it gets, the playlist's too.
+fn playlist_marks(
+    painter: &egui::Painter,
+    picture: Rect,
+    playlist: &crate::media::Playlist,
+    item: &sp_model::MediaItem,
+    playing: bool,
+) {
+    let off = playlist.is_off(&item.path);
+    if off {
+        painter.rect_filled(picture, RADIUS, PANEL.gamma_multiply(0.65));
+    }
+    // A video's corner has its length: one with a time of its own says the time before it
+    // (`video_chip`), so the tile has one plate there.
+    let video = crate::media::is_video(&item.path);
+    let shown = playing && !off && !video;
+    let time = playlist.own_seconds(&item.path).or_else(|| shown.then(|| playlist.picture_seconds(&item.path)));
+    if let Some(seconds) = time.filter(|_| !video) {
+        corner_chip(painter, picture, seconds_chip(seconds), false);
+    }
+    if off {
+        corner_chip(painter, picture, t("slides.tag.off", "Off").to_uppercase(), true);
+    }
+}
+
+/// What a video's tile says in its corner: its length ("1:12"), or nothing until that is known;
+/// in a media playlist's own view where it has a time of its own (`own`), that time first and
+/// then its length ("30 s · 1:12"), since the playlist goes on at whichever comes first.
+fn video_chip(length: Option<f64>, own: Option<u32>) -> Option<String> {
+    let length = length.map(crate::media::length_words);
+    match (own.map(seconds_chip), length) {
+        (Some(own), Some(length)) => Some(format!("{own} \u{b7} {length}")),
+        (own, length) => own.or(length),
+    }
+}
+
+/// A picture's time in a media playlist, as its tile says it: "5 s".
+fn seconds_chip(seconds: u32) -> String {
+    tf("media.seconds_chip", "{n} s", &[("n", &seconds.to_string())])
 }
 
 /// Puts a picture or video of the media bin on screen, as a click on it does (in the media strip
@@ -6426,6 +7002,12 @@ pub fn length_chip(painter: &egui::Painter, picture: Rect, seconds: f64) {
 /// `announcements::for_media`), otherwise behind the words.
 pub fn show_media_item(show: &Show, state: &mut HomeState, index: usize, commands: &mut Vec<Command>) {
     let Some(item) = show.media().get(index) else { return };
+    // One missing, or that can't be read, goes nowhere (the media layer or the announcements):
+    // a cue says why, and the screens stay as they are.
+    if let Some(why) = state.media_unavailable.get(&item.id) {
+        state.notices.refuse(why.refusal(&item.name));
+        return;
+    }
     match crate::announcements::for_media(state, item) {
         Some(click) => state.announcement_click = Some(click),
         None => commands.push(Command::ShowMedia(index)),
@@ -6455,7 +7037,23 @@ pub fn media_strip(
     // opened by itself while a file is being dropped.
     let folded = state.media_hidden && !crate::file_drop::media_coming(state);
     let empty = show.media().is_empty();
-    let height = if folded { 30.0 } else { MEDIA_STRIP_HEIGHT } + GAP;
+    // As many rows as were chosen, but never more than leave the slides their room in this
+    // window: a choice the window can't afford is shown as what fits, and comes back in a taller
+    // window.
+    // A media playlist's own view has a line of its own keys under the heading (Play, and its
+    // pictures' time): the section is that much taller for it, so the tiles keep their room,
+    // as far as the slides keep theirs (`playlist_bar_room`); in a window with less, the line
+    // takes the rest from the part of the next row of tiles that shows.
+    let playlist_at = state
+        .media_playlist_shown
+        .and_then(|id| state.media_playlists.iter().position(|playlist| playlist.id == id))
+        .filter(|_| !folded && !empty);
+    let bar = if playlist_at.is_some() { PLAYLIST_BAR } else { 0.0 };
+    let column = ui.available_height();
+    state.media_rows_fit = media_rows_that_fit(column - bar);
+    let rows = state.media_rows.min(state.media_rows_fit);
+    let taller = if playlist_at.is_some() { playlist_bar_room(column, rows) } else { 0.0 };
+    let height = if folded { 30.0 } else { media_strip_height(rows) + taller } + GAP;
     let margin =
         if folded { egui::Margin::symmetric(20, 0) } else { egui::Margin { left: 20, right: 20, top: 4, bottom: 14 } };
     // The foot of the middle column: its lower corners are the column's.
@@ -6476,6 +7074,9 @@ pub fn media_strip(
                 state,
                 crate::file_drop::Place::onto(area, crate::file_drop::DropTarget::MediaStrip),
             );
+        }
+        if !folded {
+            media_grip(ui, state, area);
         }
         let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
         let middle = head.center().y;
@@ -6529,13 +7130,17 @@ pub fn media_strip(
         // From the left: the menu of media playlists.
         media_playlist_picker(ui, show, state, label.max.x + 12.0, middle);
         ui.add_space(6.0);
+        let add_hint = t("media.empty", "Click or drag pictures and videos here to add them");
         // Nothing in it yet: a big place to click, or to drop files on, and beside it a smaller
         // one that adds the sample backgrounds.
         if empty && !crate::file_drop::media_coming(state) {
-            empty_media_place(ui, show, state);
+            empty_media_place(ui, show, state, add_hint);
         }
         if !empty {
-            let image_size = vec2(128.0, 72.0);
+            if let Some(at) = playlist_at {
+                playlist_bar(ui, show, state, at);
+            }
+            let image_size = MEDIA_PICTURE;
             // The strip the items sit in: a drag that starts between them draws a box, and
             // picks out every item it touches, as in the Finder; a click there picks nothing.
             let bin = ui.available_rect_before_wrap();
@@ -6573,31 +7178,43 @@ pub fn media_strip(
                 Some(playlist) => crate::media::playlist_places(&playlist.files, show.media()),
                 None => (0..show.media().len()).collect(),
             };
+            let offers_add = shown.is_none();
             let reorders = shown.as_ref().is_none_or(crate::media::Playlist::arranged_by_hand);
+            // While the playlist shown plays (on either layer), every picture's tile says its time.
+            let playing = shown.as_ref().is_some_and(|playlist| {
+                state.media_playing == Some(playlist.id) || crate::announcements::plays_playlist(state, playlist.id)
+            });
             state.picked_media.retain(|at| order.contains(at));
-            // A mouse's wheel turns only up and down, and the window has no scroll bars: the row
-            // scrolls only along, so the wheel scrolls it along (the toolkit's own switch for an
-            // area that scrolls one way), and every picture can be reached without a trackpad.
-            ui.style_mut().always_scroll_the_only_direction = true;
+            // Tiles keep their size and wrap into rows from the left (the right edge is ragged:
+            // none is stretched). The section shows whole rows and some of the next, and scrolls
+            // up and down by the wheel or a swipe; the window has no scroll bars.
             let scroll = egui::scroll_area::ScrollSource::MOUSE_WHEEL | egui::scroll_area::ScrollSource::SCROLL_BAR;
-            egui::ScrollArea::horizontal().id_salt("media row").scroll_source(scroll).auto_shrink([false, false]).show(
+            egui::ScrollArea::vertical().id_salt("media rows").scroll_source(scroll).auto_shrink([false, false]).show(
                 ui,
                 |ui| {
                     let mut placed: Vec<(usize, Rect)> = Vec::new();
-                    // Room round the row, so the ring of an item on screen or picked out is
+                    let columns = media_columns(ui.available_width());
+                    let rows = (order.len() + usize::from(offers_add)).div_ceil(columns);
+                    // Room round the rows, so the ring of an item on screen or picked out is
                     // not cut off at the edges.
-                    ui.add_space(3.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(3.0);
-                        ui.spacing_mut().item_spacing.x = 10.0;
+                    let tall = 6.0 + rows as f32 * MEDIA_ROW - (MEDIA_ROW - MEDIA_TILE.y);
+                    let (whole, _) = ui.allocate_exact_size(vec2(ui.available_width(), tall), Sense::hover());
+                    let tile_rect = |place: usize| {
+                        let at = vec2(
+                            3.0 + (place % columns) as f32 * (MEDIA_TILE.x + MEDIA_TILE_APART),
+                            3.0 + (place / columns) as f32 * MEDIA_ROW,
+                        );
+                        Rect::from_min_size(whole.min + at, MEDIA_TILE)
+                    };
+                    {
                         let several = state.picked_media.len() > 1;
-                        for (index, item) in order.iter().map(|at| (*at, &show.media()[*at])) {
+                        for (place, (index, item)) in order.iter().map(|at| (*at, &show.media()[*at])).enumerate() {
                             // A tile, its ⋯ and the menus they open go by the item, not by its
                             // place: a menu open while the bin is put in another order from
                             // elsewhere (the phone, `sp`, a folder followed) stays with its
                             // picture, and closes if the picture leaves the bin.
-                            let (_, rect) = ui.allocate_space(image_size + vec2(0.0, 22.2));
-                            let response = ui.interact(rect, media_tile_id(ui, item.id), Sense::click_and_drag());
+                            let rect = tile_rect(place);
+                            let response = ui.interact(rect, media_tile_id(item.id), Sense::click_and_drag());
                             placed.push((index, rect));
                             // Its number, after Shift-modifier-M: the number shows it.
                             let numbers = &state.numbers;
@@ -6606,9 +7223,8 @@ pub fn media_strip(
                             }
                             // A drag starting on an item moves it to another place in the strip
                             // (in a media playlist that follows a folder, whose order is the
-                            // folder's, it picks out the items it passes over); dragged out onto
-                            // a slide it becomes what the slide shows, onto the space under the
-                            // slides a slide of its own.
+                            // folder's, it picks out the items it passes over). Dragged out of
+                            // the strip, it can go into a song or playlist.
                             if response.drag_started()
                                 && let Some(start) = pointer
                             {
@@ -6629,7 +7245,7 @@ pub fn media_strip(
                             // A click shows it behind the words (or on the Announcements layer,
                             // when it is one of the announcements); with Command or Shift it is only
                             // picked out (to delete several at once).
-                            if response.clicked() {
+                            if clicked_by_pointer(&response) {
                                 state.picking = crate::home::Picking::Media;
                                 crate::home::pick(
                                     &mut state.picked_media,
@@ -6647,17 +7263,52 @@ pub fn media_strip(
                             }
                             let image = Rect::from_min_size(rect.min, image_size);
                             ui.painter().rect_filled(image, RADIUS, Color32::BLACK);
-                            match thumb(ThumbOf::Media(index)) {
-                                Some((texture, _)) => {
+                            // One that can't be shown now (missing, or can't be read): what it is,
+                            // in place of its picture, in amber so a file gone before a service
+                            // stands out, and Locate… to find its file.
+                            let unavailable = state.media_unavailable.get(&item.id).copied();
+                            match (unavailable, thumb(ThumbOf::Media(index))) {
+                                (Some(why), _) => {
+                                    ui.painter().text(
+                                        pos2(image.center().x, image.min.y + 22.0),
+                                        Align2::CENTER_CENTER,
+                                        why.word(),
+                                        FontId::proportional(12.0),
+                                        CARE,
+                                    );
+                                    let key = Rect::from_center_size(
+                                        pos2(image.center().x, image.max.y - 19.0),
+                                        vec2(image.width() - 28.0, 24.0),
+                                    );
+                                    let id = ui.scope_id().with(("media locate", item.id));
+                                    let locate = labelled_button(ui, key, id, t("media.locate", "Locate\u{2026}"), None, false)
+                                        .hint(t(
+                                            "quickhelp.media.locate",
+                                            "Choose where this picture or video is now. The slides and playlists that show it go on showing it.",
+                                        ));
+                                    if locate.clicked() {
+                                        state.media_request = Some(crate::home::MediaRequest::Locate(item.id));
+                                    }
+                                }
+                                (None, Some((texture, _))) => {
                                     egui::Image::from_texture((texture, image_size))
                                         .corner_radius(RADIUS)
                                         .paint_at(ui, image);
                                 }
-                                None => ui.ctx().request_repaint(),
+                                (None, None) => ui.ctx().request_repaint(),
                             }
-                            // A video says how long it is in its corner; a picture says nothing.
-                            if let Some(seconds) = state.media_lengths.get(&item.id) {
-                                length_chip(ui.painter(), image, *seconds);
+                            // A video says how long it is in its corner (and before that, in a
+                            // media playlist's own view, the time it has of its own there); a
+                            // picture says nothing.
+                            let own = shown.as_ref().and_then(|playlist| playlist.own_seconds(&item.path));
+                            let own = own.filter(|_| crate::media::is_video(&item.path));
+                            if let Some(words) = video_chip(state.media_lengths.get(&item.id).copied(), own) {
+                                corner_chip(ui.painter(), image, words, false);
+                            }
+                            // In a media playlist's own view: one switched off in it is dimmed
+                            // and says so, and a picture with a time of its own says it.
+                            if let Some(playlist) = &shown {
+                                playlist_marks(ui.painter(), image, playlist, item, playing);
                             }
                             let live =
                                 show.live_media() == Some(index) || crate::announcements::shows_item(state, item.id);
@@ -6686,16 +7337,38 @@ pub fn media_strip(
                             );
                             ui.painter().rect_filled(place, 6.0, Color32::from_black_alpha(178));
                             let more = more_button(ui, place, ui.scope_id().with(("media more", item.id)), near);
+                            // Testing aid: SOFTPRESENTER_CAPTURE_MEDIA_ITEM_MENU=N opens the menu
+                            // of the strip's Nth tile once, for a capture.
+                            static ITEM_MENU_OPENED: std::sync::atomic::AtomicBool =
+                                std::sync::atomic::AtomicBool::new(false);
+                            let asked = crate::testing_aids::capture_var("SOFTPRESENTER_CAPTURE_MEDIA_ITEM_MENU");
+                            if asked.and_then(|n| n.parse::<usize>().ok()) == Some(placed.len())
+                                && !ITEM_MENU_OPENED.swap(true, std::sync::atomic::Ordering::Relaxed)
+                            {
+                                egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&more));
+                            }
                             egui::Popup::menu(&more).show(|ui| media_item_menu(ui, show, state, index, item));
                             let hint = t(
                                 "quickhelp.media.tile",
                                 "Show this picture or video on the media layer, behind the words.",
                             );
-                            response.full_name_and_hint(hint, cut.then_some(item.name.as_str())).context_menu(|ui| {
+                            let response = response.full_name_and_hint(hint, cut.then_some(item.name.as_str()));
+                            // Why it can't be shown, always, on one that can't.
+                            let response = match unavailable {
+                                Some(why) => response.greyed(why.refusal(&item.name)),
+                                None => response,
+                            };
+                            response.context_menu(|ui| {
                                 media_item_menu(ui, show, state, index, item);
                             });
                         }
-                    });
+                    }
+                    if offers_add {
+                        // The Add tile is a picture's size and stands where the next one's
+                        // picture would: it has no name under it.
+                        let place = Rect::from_min_size(tile_rect(order.len()).min, MEDIA_PICTURE);
+                        media_add_tile(ui, state, place, add_hint);
+                    }
                     if crate::keys::Numbers::showing(&state.numbers, crate::keys::NumbersOf::Media) {
                         for (place, (_, rect)) in placed.iter().take(9).enumerate() {
                             crate::keys::number_badge(ui.painter(), *rect, place + 1);
@@ -6720,33 +7393,69 @@ pub fn media_strip(
         }
     });
 }
-/// What a media strip tile's clicks, drags and right-click menu go by: the item itself, wherever
-/// it is in the bin.
-pub(crate) fn media_tile_id(ui: &egui::Ui, item: sp_model::Uuid) -> egui::Id {
-    ui.scope_id().with(("media tile", item))
+/// The media section's top edge is a grip: a short bar shows while the pointer is on it, and
+/// dragging it up or down gives the section a row more or a row fewer, a whole row at a time,
+/// between a row and a half and three and a half, or as many as leave the slides their room in
+/// this window. `area` is the section.
+fn media_grip(ui: &egui::Ui, state: &mut HomeState, area: Rect) {
+    let grip = Rect::from_min_max(pos2(area.min.x, area.min.y - 3.0), pos2(area.max.x, area.min.y + 6.0));
+    let response = ui
+        .interact(grip, ui.scope_id().with("media grip"), Sense::drag())
+        .on_hover_cursor(egui::CursorIcon::ResizeVertical)
+        .hint(t("media.grip", "Drag to give the media more rows, or fewer"));
+    let at = ui.input(|input| input.pointer.interact_pos());
+    if response.drag_started()
+        && let Some(at) = at
+    {
+        state.media_grip = Some((at.y, state.media_rows.min(state.media_rows_fit)));
+    }
+    if response.dragged()
+        && let (Some((from, rows)), Some(at)) = (state.media_grip, at)
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        // (Rows the window can't afford aren't offered.)
+        state.media_rows = media_rows_dragged(rows, from - at.y).min(state.media_rows_fit);
+    }
+    if response.drag_stopped() {
+        state.media_grip = None;
+    }
+    state.media_grip_place = Some(grip);
+    if response.hovered() || response.dragged() {
+        let bar = Rect::from_center_size(pos2(grip.center().x, grip.min.y + 4.5), vec2(36.0, 3.0));
+        ui.painter().rect_filled(bar, 2.0, BUTTON_HOVER);
+    }
 }
 
-/// A rounded-looking dashed outline: short dashes along each side of `rect`.
-fn dashed_rect(painter: &egui::Painter, rect: Rect, stroke: Stroke) {
+/// What a media strip tile's clicks, drags and right-click menu go by: the item itself, wherever
+/// it is in the bin.
+fn media_tile_id(item: sp_model::Uuid) -> egui::Id {
+    egui::Id::unique(("media tile", item))
+}
+
+/// Which dashes go round `rect` with corners of `radius`: the outline's points (closed, the
+/// corners' arcs among them), then how long a dash is and the gap after it. Near 7 and 5, made
+/// a little longer or shorter so that a whole number of them goes round: the dashes follow the
+/// corners, as far apart all the way round and where the outline closes.
+fn dashed_outline(rect: Rect, radius: f32) -> (Vec<egui::Pos2>, f32, f32) {
     let (dash, gap) = (7.0, 5.0);
-    let corners = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()];
-    for side in 0..4 {
-        let (from, to) = (corners[side], corners[(side + 1) % 4]);
-        let length = from.distance(to);
-        let along = (to - from) / length.max(1.0);
-        let mut at = 8.0;
-        while at < length - 8.0 {
-            let end = (at + dash).min(length - 8.0);
-            painter.line_segment([from + along * at, from + along * end], stroke);
-            at += dash + gap;
-        }
-    }
+    let mut outline = crate::home::settings::parts::rounded_outline(rect, radius);
+    outline.extend(outline.first().copied());
+    let round: f32 = outline.windows(2).map(|pair| pair[0].distance(pair[1])).sum();
+    let dashes = (round / (dash + gap)).round().max(1.0);
+    let fit = round / (dashes * (dash + gap));
+    (outline, dash * fit, gap * fit)
+}
+
+/// A dashed outline round `rect`, its dashes following corners of `radius`.
+fn dashed_rect(painter: &egui::Painter, rect: Rect, radius: f32, stroke: Stroke) {
+    let (outline, dash, gap) = dashed_outline(rect, radius);
+    painter.extend(egui::Shape::dashed_line(&outline, stroke, dash, gap));
 }
 
 /// Carries on a drag across the media bin (see `Sweep`): while the pointer is in the bin, a box
 /// from where it started to the pointer picks out every item it touches, and the row scrolls
-/// at its ends; once a drag that started on an item leaves the bin, that item is carried to be
-/// dropped on a slide. With `reorders` (All Media, or a media playlist put together by hand, is
+/// at its ends; once a drag that started on an item leaves the bin, the items picked with it
+/// are carried in bin order. With `reorders` (All Media, or a media playlist put together by hand, is
 /// shown), a drag that started on an item moves it instead, with the others picked out with it:
 /// they go faint, an ink line shows where they would go, no tile moves meanwhile, and letting go
 /// in the strip puts them there. What is on screen stays on screen.
@@ -6760,18 +7469,19 @@ fn sweep_media(
     reorders: bool,
 ) {
     let Some(mut sweep) = state.sweep.filter(|sweep| sweep.list == crate::home::Picking::Media) else { return };
-    let moving = sweep.from.filter(|_| reorders).map(|from| {
-        let several = state.picked_media.len() > 1 && state.picked_media.contains(&from);
+    let picked_with = |from| {
+        let several = state.picked_media.contains(&from);
         let picked = |index: &usize| if several { state.picked_media.contains(index) } else { *index == from };
         placed.iter().map(|(index, _)| *index).filter(picked).collect::<Vec<usize>>()
-    });
+    };
+    let moving = sweep.from.filter(|_| reorders).map(&picked_with);
     let tiles: Vec<Rect> = placed.iter().map(|(_, rect)| *rect).collect();
     let moved = |at: egui::Pos2| !sweep.carried && bin.contains(at) && at.distance(sweep.start) >= 3.0;
     if !down {
         if let (Some(moving), Some(at)) = (moving, pointer)
             && moved(at)
         {
-            let slot = drop_slot_across(&tiles, at.x);
+            let (slot, _) = drop_slot_in_rows(&tiles, at);
             move_in_strip(state, show, placed, &moving, slot);
         }
         state.sweep = None;
@@ -6783,7 +7493,10 @@ fn sweep_media(
     }
     if !bin.contains(at) {
         if let Some(from) = sweep.from {
-            egui::DragAndDrop::set_payload(ui.ctx(), crate::home::MediaDrag(from));
+            egui::DragAndDrop::set_payload(
+                ui.ctx(),
+                crate::home::MediaDrag { primary: from, items: picked_with(from) },
+            );
             sweep.carried = true;
             state.sweep = Some(sweep);
         }
@@ -6791,8 +7504,8 @@ fn sweep_media(
     }
     if let Some(moving) = moving {
         if moved(at) {
-            let slot = drop_slot_across(&tiles, at.x);
-            paint_tiles_moving(ui.painter(), &tiles, |place| moving.contains(&placed[place].0), slot, SHELF);
+            let (_, line) = drop_slot_in_rows(&tiles, at);
+            paint_tiles_moving_in_rows(ui.painter(), &tiles, |place| moving.contains(&placed[place].0), line, SHELF);
             let words = match moving.as_slice() {
                 [one] => show.media().get(*one).map(|item| item.name.clone()).unwrap_or_default(),
                 many => tn("media.items", many.len() as u64, "{n} item", "{n} items", &[]),
@@ -6854,9 +7567,9 @@ fn media_shown(show: &Show, state: &HomeState) -> Vec<usize> {
     }
 }
 
-/// Where Move Left and Move Right in a tile's menu would put the bin's item `index`, as the
+/// Where Move Earlier and Move Later in a tile's menu would put the bin's item `index`, as the
 /// place among the strip's items [`move_shown_media`] takes: none for the one that can't be
-/// chosen (the first has no left, the last no right; a media playlist that follows a folder
+/// chosen (the first has nothing earlier, the last nothing later; a media playlist that follows a folder
 /// has neither).
 pub(crate) fn media_moves(show: &Show, state: &HomeState, index: usize) -> (Option<usize>, Option<usize>) {
     let by_hand = state
@@ -6869,14 +7582,14 @@ pub(crate) fn media_moves(show: &Show, state: &HomeState, index: usize) -> (Opti
 }
 
 /// Why nothing in the strip can be moved, when the media playlist shown follows a folder: what
-/// its greyed Move Left and Move Right say under the pointer. None when things can be moved.
+/// its greyed Move Earlier and Move Later say under the pointer. None when things can be moved.
 pub(crate) fn media_order_fixed(state: &HomeState) -> Option<&'static str> {
     let shown = state.media_playlist_shown.and_then(|id| state.media_playlists.iter().find(|p| p.id == id))?;
     (!shown.arranged_by_hand())
         .then(|| t("media.move.follows_a_folder", "This playlist follows a folder; its order is the folder\u{2019}s."))
 }
 
-/// Move Left (or, `right`, Move Right) for the bin's item `index`, as its menu does it; whether
+/// Move Earlier (or, `right`, Move Later) for the bin's item `index`, as its menu does it; whether
 /// there was a place to go.
 pub(crate) fn move_media_one(state: &mut HomeState, show: &Show, index: usize, right: bool) -> bool {
     let (left, to_right) = media_moves(show, state, index);
@@ -6885,14 +7598,16 @@ pub(crate) fn move_media_one(state: &mut HomeState, show: &Show, index: usize, r
     true
 }
 
-/// While something is dragged in the media strip, it scrolls when the pointer is near its ends.
+/// While something is dragged in the media section, its rows scroll when the pointer is near
+/// its top or bottom edge: a narrow band, and slowly, since the part of the next row that shows
+/// at the foot is itself a place to drop on, and is not much taller.
 fn scroll_strip_at_ends(ui: &mut egui::Ui, bin: Rect, at: egui::Pos2) {
-    let edge = 30.0;
-    if at.x < bin.min.x + edge {
-        ui.scroll_with_delta(vec2(10.0, 0.0));
+    let (edge, step) = (MEDIA_SCROLL_EDGE, 4.0);
+    if at.y < bin.min.y + edge {
+        ui.scroll_with_delta(vec2(0.0, step));
         ui.ctx().request_repaint();
-    } else if at.x > bin.max.x - edge {
-        ui.scroll_with_delta(vec2(-10.0, 0.0));
+    } else if at.y > bin.max.y - edge {
+        ui.scroll_with_delta(vec2(0.0, -step));
         ui.ctx().request_repaint();
     }
 }
@@ -7058,7 +7773,7 @@ fn video_bar(ui: &mut egui::Ui, video: &crate::home::VideoLive, bar: Rect) -> (f
         Some(to) if response.drag_stopped() => Some(VideoRequest::Seek(to)),
         Some(to) => Some(VideoRequest::Scrub(to)),
         None => length
-            .zip(response.interact_pointer_pos().filter(|_| response.clicked()))
+            .zip(response.interact_pointer_pos().filter(|_| clicked_by_pointer(&response)))
             .map(|(length, at)| VideoRequest::Seek(seconds_at(at.x, length))),
     };
     (shown, asked)
@@ -7085,9 +7800,51 @@ pub(crate) fn samples_button_id() -> egui::Id {
     egui::Id::unique("use the sample backgrounds")
 }
 
+pub(crate) fn media_add_tile_id() -> egui::Id {
+    egui::Id::unique("media add tile")
+}
+
+/// The outline (with corners of `radius`), hint and file picker shared by both places to add
+/// media.
+fn add_media_place(
+    ui: &egui::Ui,
+    state: &mut HomeState,
+    response: egui::Response,
+    radius: f32,
+    label: &str,
+    hint: &'static str,
+) -> (egui::Painter, Color32) {
+    let place = response.rect;
+    let hot = response.hovered() || response.has_focus();
+    let painter = ui.painter().with_clip_rect(place);
+    painter.rect_filled(place, radius, if hot { CARD } else { PANEL });
+    dashed_rect(&painter, place.shrink(1.0), radius - 1.0, Stroke::new(1.5, if hot { TEXT_DIM } else { LINE }));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), label));
+    if response.hint(hint).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        state.media_request = Some(crate::home::MediaRequest::Choose);
+    }
+    (painter, if hot { TEXT } else { TEXT_DIM })
+}
+
+/// The Add tile after the last item of All Media, in `place`: a picture's size and corners,
+/// with a dashed edge, a plus and "Add".
+fn media_add_tile(ui: &egui::Ui, state: &mut HomeState, place: Rect, hint: &'static str) {
+    // Catch drags here so they don't start a selection box on the bin's background.
+    let response = ui.interact(place, media_add_tile_id(), Sense::click_and_drag());
+    if response.gained_focus() && !ui.clip_rect().contains_rect(place) {
+        response.scroll_to_me(None);
+    }
+    let label = t("media.add_tile", "Add");
+    let (painter, ink) = add_media_place(ui, state, response, RADIUS, label, hint);
+    let middle = place.center();
+    let icon = Rect::from_center_size(middle - vec2(0.0, 9.0), egui::Vec2::splat(24.0));
+    icons::paint(&painter, Icon::Plus, icon, ink);
+    painter.text(middle + vec2(0.0, 14.0), Align2::CENTER_CENTER, label, semibold(13.0), ink);
+}
+
 /// The empty media bin: a big place to click for the file picker (or to drop files on), and, while
 /// the sample backgrounds are not in it, a smaller one beside it that adds them.
-fn empty_media_place(ui: &mut egui::Ui, show: &Show, state: &mut HomeState) {
+fn empty_media_place(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, add_hint: &'static str) {
     let room = ui.available_size() - vec2(0.0, 2.0);
     let (whole, _) = ui.allocate_exact_size(room, Sense::hover());
     let samples = crate::samples::offered(show.media());
@@ -7098,16 +7855,13 @@ fn empty_media_place(ui: &mut egui::Ui, show: &Show, state: &mut HomeState) {
     let beside = if samples { words_width + 2.0 * pad + apart } else { 0.0 };
     let place = Rect::from_min_max(whole.min, pos2((whole.max.x - beside).max(whole.min.x), whole.max.y));
     let response = ui.interact(place, ui.scope_id().with("add media place"), Sense::click());
-    let hot = response.hovered();
-    let painter = ui.painter().with_clip_rect(place);
-    painter.rect_filled(place, RADIUS_CARD, if hot { CARD } else { PANEL });
-    dashed_rect(&painter, place.shrink(1.0), Stroke::new(1.5, if hot { TEXT_DIM } else { LINE }));
-    let ink = if hot { TEXT } else { TEXT_DIM };
+    let (painter, ink) =
+        add_media_place(ui, state, response, RADIUS_CARD, t("media.add", "Add pictures or videos"), add_hint);
     // The icon, and beside it what to do and what comes after, centred together; in a narrow
     // place the icon goes and the words wrap, so none is cut off.
     let (icon_side, gap) = (28.0, 14.0);
     let (title_words, hint_words) = (
-        t("media.empty", "Click or drag pictures and videos here to add them").to_owned(),
+        add_hint.to_owned(),
         t("media.empty.then", "Then click one to put it behind the words, or drag it onto a slide").to_owned(),
     );
     let wide = |painter: &egui::Painter| {
@@ -7138,9 +7892,6 @@ fn empty_media_place(ui: &mut egui::Ui, show: &Show, state: &mut HomeState) {
     let title_height = title.size().y;
     painter.galley(pos2(text_left, top), title, ink);
     painter.galley(pos2(text_left, top + title_height + 3.0), hint, TEXT_FAINT);
-    if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-        state.media_request = Some(crate::home::MediaRequest::Choose);
-    }
     if !samples {
         return;
     }
@@ -7149,7 +7900,7 @@ fn empty_media_place(ui: &mut egui::Ui, show: &Show, state: &mut HomeState) {
     let hot = response.hovered();
     let painter = ui.painter();
     painter.rect_filled(button, RADIUS_CARD, if hot { CARD } else { PANEL });
-    dashed_rect(painter, button.shrink(1.0), Stroke::new(1.5, if hot { TEXT_DIM } else { LINE }));
+    dashed_rect(painter, button.shrink(1.0), RADIUS_CARD - 1.0, Stroke::new(1.5, if hot { TEXT_DIM } else { LINE }));
     painter.text(button.center(), Align2::CENTER_CENTER, words, semibold(13.0), if hot { TEXT } else { TEXT_DIM });
     if response
         .hint(t(
@@ -7176,7 +7927,7 @@ fn media_playlist_picker(ui: &egui::Ui, show: &Show, state: &mut HomeState, left
     let place = picker.rect;
     // Testing aid: SOFTPRESENTER_CAPTURE_MEDIA_MENU=1 opens this menu once, for a capture.
     static MENU_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if std::env::var_os("SOFTPRESENTER_CAPTURE_MEDIA_MENU").is_some()
+    if crate::testing_aids::capture_set("SOFTPRESENTER_CAPTURE_MEDIA_MENU")
         && !MENU_OPENED.swap(true, std::sync::atomic::Ordering::Relaxed)
     {
         egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&picker));
@@ -7260,26 +8011,10 @@ fn media_playlist_menu(show: &Show, state: &mut HomeState, picker: &egui::Respon
                     state.services.add(crate::service::Item::MediaPlaylist { id, name });
                     ui.close();
                 }
-                // Played item after item on the media layer, round and round; greyed, with the
-                // reason, while it has nothing in it to play.
-                let empty = crate::media::playlist_places(&state.media_playlists[at].files, show.media()).is_empty();
-                if state.media_playing == Some(id) {
-                    if ui.button(t("media.stop_playing", "Stop Playing")).clicked() {
-                        state.media_request = Some(crate::home::MediaRequest::PlayPlaylist(None));
-                        ui.close();
-                    }
-                } else if ui
-                    .add_enabled(!empty, egui::Button::new(t("media.play_playlist", "Play This Playlist")))
-                    .hint(t(
-                        "media.play_playlist.hint",
-                        "Its pictures (8 seconds each) and videos (to their end) in turn, round and round",
-                    ))
-                    .reason(nothing_to_play())
-                    .clicked()
-                {
-                    state.media_request = Some(crate::home::MediaRequest::PlayPlaylist(Some(id)));
-                    ui.close();
-                }
+                // Over the slides, round and round; greyed, with the reason, while it has nothing
+                // in it to play. (Play on the media layer, and its pictures' time, are in its
+                // view's own line: `playlist_bar`.)
+                let empty = nothing_on(&state.media_playlists[at], show.media());
                 announce_button(
                     ui,
                     state,
@@ -7357,11 +8092,153 @@ fn media_playlist_menu(show: &Show, state: &mut HomeState, picker: &egui::Respon
         });
 }
 
+/// Whether a media playlist has nothing to play: no item of it that is in the bin and on.
+fn nothing_on(playlist: &crate::media::Playlist, bin: &[sp_model::MediaItem]) -> bool {
+    !playlist.files_on().any(|file| bin.iter().any(|item| &item.path == file))
+}
+
+/// The same for the media playlist `id`, by its id (as a playlist's item names it): one
+/// deleted has nothing to play either.
+fn playlist_has_nothing_on(state: &HomeState, bin: &[sp_model::MediaItem], id: sp_model::Uuid) -> bool {
+    state.media_playlists.iter().find(|playlist| playlist.id == id).is_none_or(|playlist| nothing_on(playlist, bin))
+}
+
+/// "5 Seconds", as the menus of a media playlist's times say it.
+fn seconds_words(seconds: u32) -> String {
+    tf("media.seconds", "{n} Seconds", &[("n", &seconds.to_string())])
+}
+
+/// How tall the line of a media playlist's own keys is, with the room under it.
+pub const PLAYLIST_BAR: f32 = 32.0;
+
+/// The line of its own a media playlist's view has under the section's heading: Play, which
+/// plays it round and round on the media layer (Stop, lit, while it does), then how long it
+/// shows each picture, a menu of times, and where there is room a few faint words on what Play
+/// does. `at` is the playlist's place among the media playlists.
+fn playlist_bar(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, at: usize) {
+    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), PLAYLIST_BAR), Sense::hover());
+    // The keys line up with the tiles under them, which keep 3 points for their rings.
+    let (left, middle) = (bar.min.x + 3.0, bar.min.y + 12.0);
+    let id = state.media_playlists[at].id;
+    let empty = nothing_on(&state.media_playlists[at], show.media());
+    let key = media_playlist_play_key(ui, state, id, empty, pos2(left, middle));
+    let pill = each_picture_pill(ui, state, at, key.max.x + 8.0, middle);
+    let words = t("media.playlist.round", "Goes round until you stop it");
+    let said = ui.painter().layout_no_wrap(words.to_owned(), FontId::proportional(11.5), TEXT_FAINT);
+    let from = pill.max.x + 12.0;
+    if from + said.size().x <= bar.max.x {
+        ui.painter().galley(pos2(from, middle - said.size().y / 2.0), said, TEXT_FAINT);
+    }
+}
+
+/// How long the media playlist shown shows each picture when it plays, in its view's own line:
+/// a pill named with the time it has (8 seconds until one is chosen) that opens the menu of
+/// times. A picture or video with a time of its own (its own menu's Show For) keeps that.
+fn each_picture_pill(ui: &mut egui::Ui, state: &mut HomeState, at: usize, left: f32, middle: f32) -> Rect {
+    let now = state.media_playlists[at].seconds.unwrap_or(crate::media::PICTURE_SECONDS);
+    let name = tf("media.each_picture", "Each Picture: {time}", &[("time", &seconds_chip(now))]);
+    let pill = menu_pill(ui, "media each picture", left, middle, &name, false).hint(t(
+        "media.each_picture.hint",
+        "How long this playlist shows each picture while it plays; a picture with a time of its own (Show For, in its menu) keeps that, and a video plays to its end unless it has a time of its own",
+    ));
+    egui::Popup::menu(&pill).show(|ui| {
+        for seconds in crate::media::PICTURE_TIMES {
+            if ui.add(egui::Button::selectable(seconds == now, seconds_words(seconds))).clicked() {
+                // The usual time is kept as no time at all, as a playlist never given one.
+                let chosen = (seconds != crate::media::PICTURE_SECONDS).then_some(seconds);
+                state.media_playlists_changed |= state.media_playlists[at].seconds != chosen;
+                state.media_playlists[at].seconds = chosen;
+                ui.close();
+            }
+        }
+    });
+    pill.rect
+}
+
+/// What the Play key of a media playlist's own line goes by.
+fn media_playlist_play_id(ui: &egui::Ui) -> egui::Id {
+    ui.scope_id().with("play media playlist")
+}
+
+/// Play, in a media playlist's own line: plays it on the media layer, behind the words, item
+/// after item, round and round: always there, whatever the playlist was last played on (a click
+/// on one of its tiles may go to the Announcements layer; this key never does, so a slide's
+/// words are never covered by pressing it; Play on Announcements Layer is in the menu beside
+/// MEDIA). While it plays there the key is lit and says Stop, which stops it going round (what
+/// is on screen stays). Greyed, with the reason, while it has nothing in it to play. One width
+/// whichever it says, its left edge at `at.x` and its middle at `at.y`.
+fn media_playlist_play_key(
+    ui: &egui::Ui,
+    state: &mut HomeState,
+    id: sp_model::Uuid,
+    empty: bool,
+    at: egui::Pos2,
+) -> Rect {
+    const TALL: f32 = 24.0;
+    const MARK: f32 = 9.0;
+    let playing = state.media_playing == Some(id);
+    let (play, stop) = (t("media.playlist.play", "Play"), t("media.playlist.stop", "Stop"));
+    let font = FontId::proportional(12.5);
+    let wide = flat_button_width(ui, &[play, stop], &font, 12.0) + MARK + 7.0;
+    let rect = Rect::from_min_size(pos2(at.x, at.y - TALL / 2.0), vec2(wide, TALL));
+    let enabled = playing || !empty;
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let response = ui.interact(rect, media_playlist_play_id(ui), sense);
+    let painter = ui.painter();
+    let ink = if enabled { TEXT } else { TEXT_FAINT };
+    if playing {
+        painter.rect_filled(rect, RADIUS, mixed(TALLY, BUTTON, if response.hovered() { 0.5 } else { 0.4 }));
+        painter.rect_stroke(rect, RADIUS, Stroke::new(1.0, TALLY), StrokeKind::Inside);
+    } else if enabled {
+        paint_flat(painter, rect, RADIUS, Flat::Plain, response.hovered());
+    } else {
+        painter.rect_filled(rect, RADIUS, BUTTON.gamma_multiply(0.5));
+    }
+    let words = painter.layout_no_wrap(if playing { stop } else { play }.to_owned(), font, ink);
+    let left = rect.center().x - (MARK + 7.0 + words.size().x) / 2.0;
+    let mark = Rect::from_min_size(pos2(left, rect.center().y - MARK / 2.0), egui::Vec2::splat(MARK));
+    if playing {
+        painter.rect_filled(mark.shrink(0.5), 1.5, ink);
+    } else {
+        icons::paint(painter, Icon::Play, mark.expand(1.5), ink);
+    }
+    painter.galley(pos2(mark.max.x + 7.0, rect.center().y - words.size().y / 2.0), words, ink);
+    let response = if playing {
+        response.hint(t("media.playlist.stop.hint", "Stop going round: what is on screen stays up"))
+    } else {
+        response.hint_or_greyed(
+            t(
+                "media.play_playlist.hint",
+                "Plays it behind the words, on the media layer: its pictures (each for its time) and videos (to their end, or for a time of their own) in turn, round and round",
+            ),
+            empty.then_some(nothing_to_play()),
+        )
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, if playing { stop } else { play }));
+    if clicked_by_pointer(&response) {
+        state.media_request = Some(crate::home::MediaRequest::PlayPlaylist((!playing).then_some(id)));
+    }
+    rect
+}
+
 /// A media item's right-click menu: how it fills the screen, whether a video loops, the media
 /// playlists it is in, and last Delete… (from the media bin, after asking); in a media
 /// playlist's own view, Remove from that playlist instead, at once.
 fn media_item_menu(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, index: usize, item: &sp_model::MediaItem) {
     use crate::home::MediaRequest;
+    // One missing, or that can't be read: Locate… first.
+    if state.media_unavailable.contains_key(&item.id)
+        && ui
+            .button(t("media.locate", "Locate\u{2026}"))
+            .hint(t(
+                "quickhelp.media.locate",
+                "Choose where this picture or video is now. The slides and playlists that show it go on showing it.",
+            ))
+            .clicked()
+    {
+        state.media_request = Some(MediaRequest::Locate(item.id));
+        ui.close();
+    }
     ui.menu_button(t("media.scaling", "Scaling"), |ui| {
         for (fit, name, hint) in [
             (
@@ -7396,10 +8273,10 @@ fn media_item_menu(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, index:
         ui.close();
     }
     if ui
-        .button(t("media.add_as_slide", "Add to Song as Slide"))
+        .button(t("media.add_as_slide", "Add to Presentation as Slide"))
         .hint(t(
             "media.add_as_slide.hint",
-            "A slide that shows this when it goes on screen, after the song's chosen slide",
+            "A slide that shows this when it goes on screen, after the presentation's chosen slide",
         ))
         .clicked()
     {
@@ -7447,7 +8324,7 @@ fn media_item_menu(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, index:
     let (left, right) = media_moves(show, state, index);
     let why = media_order_fixed(state);
     for (to, right, words) in
-        [(left, false, t("media.move_left", "Move Left")), (right, true, t("media.move_right", "Move Right"))]
+        [(left, false, t("media.move_earlier", "Move Earlier")), (right, true, t("media.move_later", "Move Later"))]
     {
         let key = ui.add_enabled(to.is_some(), egui::Button::new(words));
         // Greyed because the folder keeps the order: it says so, as other greyed controls do.
@@ -7466,6 +8343,8 @@ fn media_item_menu(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, index:
     let shown = state.media_playlist_shown.and_then(|id| state.media_playlists.iter().find(|p| p.id == id));
     match shown {
         Some(playlist) => {
+            let playlist = playlist.clone();
+            in_playlist_menu(ui, show, state, &playlist, &these, item);
             let words = remove_words(&these, &playlist.name);
             if !playlist.arranged_by_hand() {
                 ui.add_enabled(false, egui::Button::new(words)).reason(follows_a_folder());
@@ -7481,6 +8360,83 @@ fn media_item_menu(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, index:
             }
         }
     }
+}
+
+/// What a tile's menu offers in a media playlist's own view for the item in that playlist (and
+/// every item picked out with it): Turn Off, or Turn On again, so the playlist passes over it
+/// when it plays without it being taken out; and, for a picture, Show For, how long the playlist
+/// shows it (the playlist's time, or one of its own).
+fn in_playlist_menu(
+    ui: &mut egui::Ui,
+    show: &Show,
+    state: &mut HomeState,
+    playlist: &crate::media::Playlist,
+    these: &[usize],
+    item: &sp_model::MediaItem,
+) {
+    let paths: Vec<std::path::PathBuf> =
+        these.iter().filter_map(|at| show.media().get(*at)).map(|item| item.path.clone()).collect();
+    let change = |state: &mut HomeState, change: &dyn Fn(&mut crate::media::Playlist, &std::path::Path) -> bool| {
+        let Some(playlist) = state.media_playlists.iter_mut().find(|have| have.id == playlist.id) else { return };
+        for path in &paths {
+            state.media_playlists_changed |= change(playlist, path);
+        }
+    };
+    let name = crate::i18n::quoted(&playlist.name);
+    let off = playlist.is_off(&item.path);
+    let words = if off {
+        tf("media.turn_on", "Turn On in {name}", &[("name", &name)])
+    } else {
+        tf("media.turn_off", "Turn Off in {name}", &[("name", &name)])
+    };
+    let hint = t("media.turn_off.hint", "Off, it stays in this playlist and is passed over when the playlist plays");
+    if ui.button(words).hint(hint).clicked() {
+        change(state, &|playlist, path| playlist.set_off(path, !off));
+        ui.close();
+    }
+    // Show For: a picture's time (the playlist's, or one of its own), and a video's (to its
+    // end, or a time after which the playlist goes on if the video's end hasn't come first).
+    // A time chosen is given to every item picked out that is of the clicked one's kind.
+    let video = crate::media::is_video(&item.path);
+    let own = playlist.own_seconds(&item.path);
+    let usual = playlist.seconds.unwrap_or(crate::media::PICTURE_SECONDS);
+    ui.menu_button(t("media.show_for", "Show For"), |ui| {
+        let unset = if video {
+            t("media.show_for.end", "To Its End").to_owned()
+        } else {
+            tf("media.show_for.playlist", "The Playlist\u{2019}s Time ({time})", &[("time", &seconds_words(usual))])
+        };
+        if ui.add(egui::Button::selectable(own.is_none(), unset)).clicked() {
+            change(state, &|playlist, path| {
+                crate::media::is_video(path) == video && playlist.set_own_seconds(path, None)
+            });
+            ui.close();
+        }
+        ui.separator();
+        for seconds in crate::media::PICTURE_TIMES {
+            if ui.add(egui::Button::selectable(own == Some(seconds), seconds_words(seconds))).clicked() {
+                change(state, &|playlist, path| {
+                    crate::media::is_video(path) == video && playlist.set_own_seconds(path, Some(seconds))
+                });
+                ui.close();
+            }
+        }
+        // Where the time counts, for someone who has just set one: not for an item clicked on
+        // its own, which stays up.
+        ui.separator();
+        let note = t("media.show_for.note", "Counts while the playlist plays");
+        ui.label(egui::RichText::new(note).size(11.5).color(TEXT_DIM));
+    })
+    .response
+    .hint(if video {
+        t(
+            "media.show_for.video.hint",
+            "How long this playlist shows this video when it plays: to its end, or a time after which the playlist goes on (at the video\u{2019}s end, if that comes first)",
+        )
+    } else {
+        t("media.show_for.hint", "How long this playlist shows this picture when it plays")
+    });
+    ui.separator();
 }
 
 /// Why nothing is taken out of, or moved in, a media playlist that follows a folder.
@@ -7540,6 +8496,386 @@ pub mod tests {
 
     use super::*;
     use crate::home::{Picking, Sweep};
+
+    #[test]
+    fn top_bar_prefers_a_running_timer_on_screen() {
+        let now = Instant::now();
+        let mut countdown = Timer::new("Countdown".to_owned());
+        countdown.start(now);
+        let mut elapsed =
+            Timer { kind: crate::timers::Kind::Elapsed { start: 0, end: None }, ..Timer::new("Talk".to_owned()) };
+        elapsed.start(now);
+        let stopped = Timer::new("Stopped".to_owned());
+        let on_screen = HashSet::from([stopped.id, elapsed.id]);
+        let wanted = elapsed.id;
+        let timers = [stopped, countdown, elapsed];
+        assert_eq!(pick_running_timer(&timers, &on_screen, now, Duration::ZERO).map(|timer| timer.id), Some(wanted));
+    }
+
+    #[test]
+    fn top_bar_picks_the_countdown_that_will_reach_zero_first() {
+        use crate::timers::Kind;
+
+        let start = Instant::now();
+        let now = start + Duration::from_millis(2500);
+        let mut elapsed = Timer { kind: Kind::Elapsed { start: 0, end: None }, ..Timer::new("Talk".to_owned()) };
+        let mut overrun =
+            Timer { kind: Kind::Countdown { seconds: 1 }, allow_overrun: true, ..Timer::new("Late".to_owned()) };
+        let mut countdown = Timer { kind: Kind::Countdown { seconds: 5 }, ..Timer::new("Offering".to_owned()) };
+        let mut to =
+            Timer { kind: Kind::CountdownTo { hour: 10, minute: 0, second: 0 }, ..Timer::new("Start".to_owned()) };
+        for timer in [&mut elapsed, &mut overrun, &mut countdown, &mut to] {
+            timer.start(start);
+        }
+        let wanted = to.id;
+        let timers = [elapsed, overrun, countdown, to];
+        let into_day = Duration::from_secs(10 * 3600) - Duration::from_millis(2250);
+        assert_eq!(pick_running_timer(&timers, &HashSet::new(), now, into_day).map(|timer| timer.id), Some(wanted));
+    }
+
+    #[test]
+    fn top_bar_falls_back_to_the_earliest_start() {
+        use crate::timers::Kind;
+
+        let start = Instant::now();
+        let now = start + Duration::from_secs(1);
+        let mut later = Timer { kind: Kind::Elapsed { start: 0, end: None }, ..Timer::new("Second".to_owned()) };
+        let mut earlier = Timer { kind: later.kind, ..Timer::new("First".to_owned()) };
+        let wanted = earlier.id;
+        let on_screen = HashSet::new();
+        assert!(pick_running_timer(&[], &on_screen, now, Duration::ZERO).is_none());
+        assert!(pick_running_timer(std::slice::from_ref(&later), &on_screen, now, Duration::ZERO).is_none());
+        later.start(now);
+        earlier.start(start);
+        assert_eq!(
+            pick_running_timer(&[later, earlier], &on_screen, now, Duration::ZERO).map(|timer| timer.id),
+            Some(wanted)
+        );
+    }
+
+    #[test]
+    fn top_bar_hover_lists_every_running_timer_on_its_own_line() {
+        use crate::timers::Kind;
+
+        let start = Instant::now();
+        let now = start + Duration::from_secs(5);
+        let mut countdown = Timer::new("Welcome".to_owned());
+        countdown.start(start);
+        let paused = Timer::new("Paused".to_owned());
+        let mut elapsed = Timer { kind: Kind::Elapsed { start: 0, end: None }, ..Timer::new("Talk\ntime".to_owned()) };
+        elapsed.start(start);
+        let timers = [countdown, paused, elapsed];
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let hint = running_timer_hint(&timers, now, 0, "Ctrl+1");
+            assert_eq!(
+                hint.lines().collect::<Vec<_>>(),
+                [
+                    "Welcome 00:04:55",
+                    "Talk time 00:00:05",
+                    "A click shows the next running timer",
+                    "Timers tab (Ctrl+1)"
+                ]
+            );
+            // One alone: nothing to click to.
+            let hint = running_timer_hint(&timers[..1], now, 0, "Ctrl+1");
+            assert_eq!(hint.lines().count(), 2, "{hint}");
+        });
+    }
+
+    /// Timers named in order, each running or not.
+    fn timers_running(running: &[(&str, bool)]) -> Vec<Timer> {
+        let now = Instant::now();
+        let timers = running.iter().map(|(name, runs)| {
+            let mut timer = Timer::new((*name).to_owned());
+            if *runs {
+                timer.start(now);
+            }
+            timer
+        });
+        timers.collect()
+    }
+
+    #[test]
+    fn a_click_on_the_top_bars_timer_goes_round_the_running_ones_in_the_tabs_order() {
+        let timers = timers_running(&[("A", true), ("B", false), ("C", true), ("D", true)]);
+        let id = |name: &str| timers.iter().find(|timer| timer.name == name).map(|timer| timer.id);
+        let next = |name: &str| next_running_timer(&timers, id(name).expect("a timer"));
+        // The next one running, past one that is stopped, and after the last the first again.
+        assert_eq!(next("A"), id("C"));
+        assert_eq!(next("C"), id("D"));
+        assert_eq!(next("D"), id("A"));
+        assert_eq!(next("B"), id("C"), "from a stopped one, the next running after it");
+        assert_eq!(next_running_timer(&timers, sp_model::Uuid::new_v4()), None, "none after one that is gone");
+        // Which of them is shown, said in the same order.
+        let place = |name: &str| running_timer_place(&timers, id(name).expect("a timer"));
+        assert_eq!(place("A").as_deref(), Some("1/3"));
+        assert_eq!(place("C").as_deref(), Some("2/3"));
+        assert_eq!(place("D").as_deref(), Some("3/3"));
+        assert_eq!(place("B"), None, "a stopped one has no place");
+        // One alone: nothing to go to, and no place said.
+        let alone = timers_running(&[("A", false), ("B", true)]);
+        assert_eq!(next_running_timer(&alone, alone[1].id), None);
+        assert_eq!(running_timer_place(&alone, alone[1].id), None);
+    }
+
+    #[test]
+    fn the_top_bars_timer_stays_the_one_clicked_to_while_it_runs_and_moves_on_when_it_stops() {
+        let mut timers = timers_running(&[("A", true), ("B", true), ("C", true)]);
+        let ids: Vec<_> = timers.iter().map(|timer| timer.id).collect();
+        let (a, b, c) = (Some(ids[0]), Some(ids[1]), Some(ids[2]));
+        // No choice: what the bar picks by itself, and none is kept.
+        assert_eq!(top_bar_timer(&timers, None, || c), (c, None));
+        // Clicked to B: B, whatever the bar would pick.
+        assert_eq!(top_bar_timer(&timers, b, || c), (b, b));
+        // B stops: the next one running after it, which is the choice from then on, so the bar
+        // doesn't go back when B is started again.
+        timers[1].stop(Instant::now(), 0);
+        assert_eq!(top_bar_timer(&timers, b, || a), (c, c));
+        timers[1].start(Instant::now());
+        assert_eq!(top_bar_timer(&timers, c, || a), (c, c));
+        // The last one stops: round to the first.
+        timers[2].stop(Instant::now(), 0);
+        assert_eq!(top_bar_timer(&timers, c, || b), (a, a));
+        // The only one left stops: nothing is shown, and no choice is kept.
+        timers[1].stop(Instant::now(), 0);
+        timers[0].stop(Instant::now(), 0);
+        assert_eq!(top_bar_timer(&timers, a, || None), (None, None));
+        // The one clicked to is deleted: the bar picks by itself again.
+        let timers = timers_running(&[("A", true), ("C", true)]);
+        let c = Some(timers[1].id);
+        assert_eq!(top_bar_timer(&timers, b, || c), (c, None));
+    }
+
+    #[test]
+    fn the_top_bar_says_which_running_timer_it_shows_and_a_click_moves_to_the_next() {
+        use crate::timers::Kind;
+        // What the top bar drew of the timers: the place ("2/3") if any and where; where the
+        // timer's own words are (its name, where there is room for it, and its time); and which
+        // of the three it is, by its time (they count up from 10, 20 and 30 minutes).
+        type Drawn = (Option<(String, Rect)>, Rect, usize);
+        type Words = Vec<(String, Rect, Color32)>;
+        fn draw(ctx: &egui::Context, state: &mut HomeState, wide: f32, events: Vec<Event>) -> Words {
+            fn walk(shape: &egui::Shape, into: &mut Vec<(String, Rect, Color32)>) {
+                match shape {
+                    egui::Shape::Text(text) => {
+                        let ink =
+                            text.galley.job.sections.first().map_or(Color32::PLACEHOLDER, |part| part.format.color);
+                        let ink = if ink == Color32::PLACEHOLDER { text.fallback_color } else { ink };
+                        let place = Rect::from_min_size(text.pos, text.galley.size());
+                        into.push((text.galley.text().to_owned(), place, ink));
+                    }
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, into)),
+                    _ => {}
+                }
+            }
+            let show = Show::new(Vec::new());
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(wide, 800.0))),
+                events,
+                ..RawInput::default()
+            };
+            let output = ctx.run_ui(raw, |ui| toolbar(ui, &show, state, &mut Vec::new()));
+            let mut words = Vec::new();
+            output.shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut words));
+            output.drop_without_applying_deltas();
+            words
+        }
+        fn frame(ctx: &egui::Context, state: &mut HomeState, wide: f32, events: Vec<Event>) -> Drawn {
+            let words = draw(ctx, state, wide, events);
+            let room = ctx.read_response(running_timer_id()).expect("the timer's place").rect.expand(0.5);
+            let is_place = |said: &str| {
+                said.split_once('/').is_some_and(|(at, of)| at.parse::<u8>().is_ok() && of.parse::<u8>().is_ok())
+            };
+            let place = words.iter().find(|(said, _, _)| is_place(said)).map(|(said, place, _)| (said.clone(), *place));
+            let own: Vec<_> =
+                words.iter().filter(|(_, place, ink)| *ink == READY && room.contains_rect(*place)).collect();
+            // The timer's words are whole in its room: no figure of the time is cut off.
+            assert!(!own.is_empty(), "a timer shown whole in {room:?}: {words:?}");
+            let label = own.iter().fold(Rect::NOTHING, |all, (_, place, _)| all.union(*place));
+            let shown = ["00:10:", "00:20:", "00:30:"]
+                .iter()
+                .position(|time| own.iter().any(|(said, _, _)| said.contains(time)))
+                .unwrap_or_else(|| panic!("one of the three: {own:?}"));
+            (place, label, shown)
+        }
+        fn click(ctx: &egui::Context, state: &mut HomeState, wide: f32) -> Drawn {
+            let at = ctx.read_response(running_timer_id()).expect("the timer's place").rect.center();
+            for events in [vec![Event::PointerMoved(at)], vec![press(at, true)], vec![press(at, false)]] {
+                frame(ctx, state, wide, events);
+            }
+            frame(ctx, state, wide, vec![])
+        }
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let ctx = styled();
+            let mut timers = timers_running(&[("One", false), ("Two", false), ("Three", false)]);
+            for (timer, start) in timers.iter_mut().zip([600, 1200, 1800]) {
+                timer.kind = Kind::Elapsed { start, end: None };
+                timer.reset(0);
+                timer.start(Instant::now());
+            }
+            let mut state = HomeState { timers, ..HomeState::default() };
+            // A window with little room before the clock: the time is whole (`frame` looks),
+            // the place is said only if it and the time both fit, and a click still moves on.
+            // The narrowest leaves about 76 points: room for the time ("00:10:00" is 60 to 62
+            // points with each system's fonts) but not for the place as well, with a margin
+            // either way, so no system's text widths decide the result.
+            for narrow in [1296.0, 1320.0, 1360.0, 1440.0] {
+                state.top_timer = None;
+                // The bar takes two frames to find its sizes in a window of another width.
+                draw(&ctx, &mut state, narrow, vec![]);
+                draw(&ctx, &mut state, narrow, vec![]);
+                let before = frame(&ctx, &mut state, narrow, vec![]);
+                if let Some((_, place)) = &before.0 {
+                    assert!(place.max.x < before.1.min.x, "at {narrow}: {place:?} before {:?}", before.1);
+                }
+                let after = click(&ctx, &mut state, narrow);
+                assert_eq!(after.2, (before.2 + 1) % 3, "at {narrow}");
+            }
+            state.top_timer = None;
+            let wide = 1700.0;
+            let click = |ctx: &egui::Context, state: &mut HomeState| click(ctx, state, wide);
+            let frame = |ctx: &egui::Context, state: &mut HomeState, events| frame(ctx, state, wide, events);
+            draw(&ctx, &mut state, wide, vec![]);
+            draw(&ctx, &mut state, wide, vec![]);
+            let first = frame(&ctx, &mut state, vec![]);
+            let start = first.2;
+            assert_eq!(state.top_timer, None, "no choice until it is clicked");
+            let said = |drawn: &Drawn| drawn.0.as_ref().map(|(said, _)| said.clone());
+            assert_eq!(said(&first), Some(format!("{}/3", start + 1)));
+            // The place is small, before the timer's words, apart from them, on their line, and
+            // both are in the timer's room; the time ends where the room does, as with one timer.
+            let room = ctx.read_response(running_timer_id()).expect("the timer's place").rect;
+            let (place, label) = (first.0.clone().expect("a place").1, first.1);
+            assert!(place.max.x < label.min.x, "{place:?} before {label:?}");
+            assert!((label.min.x - place.max.x - RUNNING_TIMER_PLACE_APART).abs() < 1.0, "{place:?}, {label:?}");
+            assert!(place.height() < label.height(), "smaller than the timer's words");
+            assert!((place.center().y - label.center().y).abs() < 1.0, "on their line");
+            assert!(room.min.x <= place.min.x + 0.01 && label.max.x <= room.max.x + 0.01, "{place:?}, {label:?}");
+            assert!((label.max.x - room.max.x).abs() < 0.01, "the time ends at the room's end");
+            // Each click: the next one in the tab's order, round to the first; it is kept.
+            let mut at = start;
+            for _ in 0..4 {
+                let now = click(&ctx, &mut state);
+                at = (at + 1) % 3;
+                assert_eq!(now.2, at);
+                assert_eq!(said(&now), Some(format!("{}/3", at + 1)));
+                assert_eq!(state.top_timer, Some(state.timers[at].id));
+                assert!((now.1.max.x - room.max.x).abs() < 0.01, "nothing at the room's end moves");
+            }
+            // The one shown stops: the next one running is shown, and counted among two.
+            state.timers[at].stop(Instant::now(), 0);
+            let now = frame(&ctx, &mut state, vec![]);
+            let next = (at + 1) % 3;
+            assert_eq!(now.2, next);
+            let among_two = if next < at { next + 1 } else { next };
+            assert_eq!(said(&now), Some(format!("{among_two}/2")));
+            // One alone: no place is said, a click changes nothing, and the time ends where it did.
+            state.timers[(at + 2) % 3].stop(Instant::now(), 0);
+            let alone = frame(&ctx, &mut state, vec![]);
+            assert_eq!((said(&alone), alone.2), (None, next));
+            let kept = state.top_timer;
+            let after = click(&ctx, &mut state);
+            assert_eq!((said(&after), after.2, state.top_timer), (None, next, kept));
+            assert!((after.1.max.x - room.max.x).abs() < 0.01);
+        });
+    }
+
+    #[test]
+    fn a_usual_timer_name_fits_the_top_bar_whole() {
+        // The owner's "30min countdown" was cut to "30MIN COU…" when the top bar kept only
+        // 150 points for the timer.
+        let ctx = styled();
+        let time = crate::timers::clock_text(-(59 * 60 + 59));
+        let output = drawn(&ctx, Vec::new(), |ui| {
+            for name in ["30min countdown", "Sermon countdown", "Offering timer"] {
+                let words = format!("{} {time}", name.to_uppercase());
+                let width = spaced(ui, &words, fixed(12.0), READY, 0.6).size().x;
+                assert!(width <= RUNNING_TIMER_MAX_WIDTH, "{words}: {width}");
+            }
+        });
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn top_bar_shows_one_time_and_clips_the_end_of_an_overrun() {
+        let ctx = styled();
+        let timer = Timer::new("Talk".to_owned());
+        let time = crate::timers::clock_text(-12);
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let words = format!("TALK {time}");
+            for (fits, expected) in [(true, words.as_str()), (false, time.as_str())] {
+                let mut room = Rect::NOTHING;
+                let output = drawn(&ctx, Vec::new(), |ui| {
+                    let width = if fits {
+                        spaced(ui, expected, fixed(12.0), READY, 0.6).size().x.ceil()
+                    } else {
+                        RUNNING_TIMER_MIN_WIDTH
+                    };
+                    room = Rect::from_min_size(pos2(100.0, 100.0), vec2(width, TOP_BAR));
+                    let (cut, begins) = paint_running_timer(ui, room, &timer, &time);
+                    assert_eq!(cut, !fits);
+                    assert!(begins >= room.min.x && begins < room.max.x, "{begins} in {room:?}");
+                });
+                let texts: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::Shape::Text(text) => Some((text, clipped.clip_rect)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(texts.len(), 1, "one line in {room:?}");
+                let (text, clip) = texts[0];
+                assert_eq!(text.galley.text(), expected, "in {room:?}");
+                assert_eq!(clip, room);
+                if !fits {
+                    let row = &text.galley.rows[0];
+                    let sign = &row.row.glyphs[0];
+                    assert_eq!(sign.chr, '-');
+                    let sign_left = text.pos.x + row.pos.x + sign.pos.x;
+                    assert!(sign_left >= clip.min.x && sign_left + sign.advance_width <= clip.max.x);
+                    assert!(text.pos.x + text.galley.size().x > clip.max.x, "the end of the time is clipped");
+                }
+                output.drop_without_applying_deltas();
+            }
+        });
+    }
+
+    #[test]
+    fn top_bar_finds_timers_in_active_stage_layouts_and_messages() {
+        use crate::screens::{Kind, Output, Screen};
+
+        let now = Instant::now();
+        let mut first = Timer::new("First".to_owned());
+        first.start(now);
+        let other = Timer::new("Other".to_owned());
+        let (first_id, other_id) = (first.id, other.id);
+        let mut message = crate::messages::Message::new("Notice".to_owned());
+        message.text = crate::messages::timer_token(&other.name);
+        let mut stage = Screen::new("Stage".to_owned(), Output::Window);
+        stage.kind = Kind::Stage;
+        let audience = Screen::new("Audience".to_owned(), Output::Window);
+        let show = Show::new(Vec::new());
+        let mut state = HomeState {
+            screens: vec![stage, audience],
+            screen_status: vec![(String::new(), true); 2],
+            timers: vec![first, other],
+            messages: vec![message.clone()],
+            message_live: Some((message, now)),
+            ..HomeState::default()
+        };
+        assert_eq!(timers_on_screen(&show, &state), HashSet::from([first_id, other_id]));
+        let item = state.stage_layouts[0]
+            .objects
+            .iter_mut()
+            .find(|object| crate::stage::item_of(object) == Some(crate::stage::TIMER))
+            .expect("the first built-in stage layout has a timer box");
+        item.link = Some(sp_model::TextLink::Timer { id: Some(other_id), format: sp_model::TimerFormat::Automatic });
+        state.screens[1].look.messages = false;
+        assert_eq!(timers_on_screen(&show, &state), HashSet::from([other_id]));
+        state.stage_on = false;
+        assert!(timers_on_screen(&show, &state).is_empty());
+    }
 
     #[test]
     fn menus_and_dropdowns_stay_dark_when_the_computer_is_light() {
@@ -7699,6 +9035,56 @@ pub mod tests {
     }
 
     #[test]
+    fn a_library_lists_every_presentation_its_songs_or_what_is_not_a_song() {
+        // A song, a presentation just made (one empty box for words) and slides made from
+        // pictures: only the first is a song.
+        let pictures = {
+            let mut deck = sp_model::parse_song_text("Welcome slides", "");
+            let picture = sp_model::Object::image("one.png".to_owned(), "one".to_owned(), 16, 9);
+            deck.groups = vec![sp_model::Group {
+                id: sp_model::Uuid::new_v4(),
+                name: String::new(),
+                color: sp_model::group_color(""),
+                slides: vec![sp_model::Slide::new(vec![picture]), sp_model::Slide::new(Vec::new())],
+            }];
+            deck.arrangements.clear();
+            deck
+        };
+        let empty_song = {
+            let mut song = sp_model::parse_song_text("New", "");
+            let words = sp_model::Object::text(sp_model::Role::primary(), "");
+            song.groups = vec![sp_model::Group {
+                id: sp_model::Uuid::new_v4(),
+                name: "Verse 1".to_owned(),
+                color: sp_model::group_color("Verse 1"),
+                slides: vec![sp_model::Slide::new(vec![words])],
+            }];
+            song.arrangements.clear();
+            song
+        };
+        assert!(!crate::kept::is_song(&pictures) && !crate::kept::is_song(&empty_song));
+        let hymn = sp_model::parse_song_text("Hymn", "[Verse 1]\nLines\n");
+        let show = Show::new(vec![Arc::new(hymn), Arc::new(pictures.clone()), Arc::new(empty_song)]);
+        let mut state = HomeState::default();
+        let all = song_list(&show, &state, None);
+        assert_eq!((all.total, all.songs, all.shown.as_slice()), (3, 1, [0, 1, 2].as_slice()));
+        state.list_kind = crate::kept::ListKind::Songs;
+        let songs = song_list(&show, &state, None);
+        assert_eq!((songs.total, songs.songs, songs.shown.as_slice()), (3, 1, [0].as_slice()));
+        state.list_kind = crate::kept::ListKind::Other;
+        assert_eq!(song_list(&show, &state, None).shown, [1, 2]);
+        // The filter still applies within the kind.
+        state.filter = "wel".to_owned();
+        assert_eq!(song_list(&show, &state, None).shown, [1]);
+        state.list_kind = crate::kept::ListKind::Songs;
+        assert!(song_list(&show, &state, None).shown.is_empty());
+        // A song's details make a song of slides without a box for words.
+        let mut credited = pictures;
+        credited.copyright.author = "Someone".to_owned();
+        assert!(crate::kept::is_song(&credited));
+    }
+
+    #[test]
     fn the_song_list_is_in_the_order_chosen_and_the_filter_still_applies() {
         let song = |title: &str, slides: usize| {
             let words = (0..slides).map(|n| format!("Line {n}\n")).collect::<Vec<_>>().join("\n");
@@ -7716,6 +9102,21 @@ pub mod tests {
         assert_eq!((list.total, list.shown.as_slice()), (3, &[1, 2, 0][..]), "every title has an n");
         state.filter = "noon".to_owned();
         assert_eq!(song_list(&show, &state, None).shown, [2]);
+        // A–Z follows the alphabets: Ґ after Г, Є after Е, І and Ї after И, Ё with Е, Ñ after N,
+        // Á with A, where code points put every one of them after the rest.
+        let titles = ["Їжак", "Ґанок", "Гора", "Іній", "Ирій", "Ёлка", "Ель", "Ñandú", "Nube", "Ángel", "Amor"];
+        let show = Show::new(titles.iter().map(|title| song(title, 1)).collect());
+        let mut state = HomeState { song_order: crate::kept::SongOrder::AZ, ..HomeState::default() };
+        let listed = |state: &HomeState| -> Vec<&str> {
+            song_list(&show, state, None).shown.iter().map(|at| titles[*at]).collect()
+        };
+        assert_eq!(
+            listed(&state),
+            ["Amor", "Ángel", "Nube", "Ñandú", "Гора", "Ґанок", "Ёлка", "Ель", "Ирій", "Іній", "Їжак"]
+        );
+        // And the filter folds as the search does.
+        state.filter = "елка".to_owned();
+        assert_eq!(listed(&state), ["Ёлка"]);
     }
 
     #[test]
@@ -8020,7 +9421,7 @@ pub mod tests {
         assert!(carried, "the song is carried once it leaves the list");
         let chips = words.iter().filter(|text| text.as_str() == "Morning Song").count();
         assert_eq!(chips, 2, "the row and the chip beside the pointer: {words:?}");
-        assert!(words.iter().any(|text| text == "SONG LIBRARIES"), "the chooser is up: {words:?}");
+        assert!(words.iter().any(|text| text == "LIBRARIES"), "the chooser is up: {words:?}");
     }
 
     #[test]
@@ -8029,7 +9430,7 @@ pub mod tests {
         assert!(carried, "the song is carried once it leaves the list");
         let chips = words.iter().filter(|text| text.as_str() == "Morning Song").count();
         assert_eq!(chips, 2, "the row and the chip beside the pointer: {words:?}");
-        assert!(words.iter().any(|text| text == "SONG LIBRARIES"), "the chooser is up: {words:?}");
+        assert!(words.iter().any(|text| text == "LIBRARIES"), "the chooser is up: {words:?}");
     }
 
     #[test]
@@ -8127,7 +9528,7 @@ pub mod tests {
         output.shapes.iter().for_each(|clipped| words(&clipped.shape, &mut drawn_words));
         output.drop_without_applying_deltas();
         let last: Vec<&str> = drawn_words.iter().rev().take(2).rev().map(String::as_str).collect();
-        assert_eq!(last, ["Remove from Playlist", "Delete Song from Library\u{2026}"]);
+        assert_eq!(last, ["Remove from Playlist", "Delete from Library\u{2026}"]);
         // The song's own part, from a playlist, has no Delete of its own.
         let mut drawn_words = Vec::new();
         let output = drawn(&ctx, vec![], |ui| {
@@ -8149,6 +9550,23 @@ pub mod tests {
         output.shapes.iter().for_each(|clipped| words(&clipped.shape, &mut drawn_words));
         output.drop_without_applying_deltas();
         assert!(drawn_words.iter().any(|words| words == "Add to Playlist"), "another playlist: {drawn_words:?}");
+        // Command-D's key is written beside Duplicate only on the menu of what it copies: the
+        // playlist's item open, or in a library the song open.
+        let key = crate::keys::with_modifier("D");
+        let keyed = |state: &mut HomeState, item: Option<usize>| {
+            let mut drawn_words = Vec::new();
+            let output = drawn(&ctx, vec![], |ui| {
+                song_menu(ui, &show, state, &mut Vec::new(), 0, &mut SongAsks::default(), item);
+            });
+            output.shapes.iter().for_each(|clipped| words(&clipped.shape, &mut drawn_words));
+            output.drop_without_applying_deltas();
+            drawn_words.contains(&key)
+        };
+        state.services.chosen = Some(0);
+        assert!(keyed(&mut state, Some(0)), "the item open");
+        state.services.chosen = Some(1);
+        assert!(!keyed(&mut state, Some(0)), "another item open: Command-D wouldn't copy this one");
+        assert!(keyed(&mut state, None), "in a library, the song open");
     }
 
     #[test]
@@ -8179,10 +9597,10 @@ pub mod tests {
             Item::Header { name: "Worship".to_owned() },
         ];
         let song = drawn_words(&mut state, &show, 0);
-        assert_eq!(song[..2], ["Add Slide", "Song"], "a song: Add Slide, then Song ▸");
+        assert_eq!(song[..2], ["Add Slide", "Presentation"], "a song: Add Slide, then Presentation ▸");
         let media = drawn_words(&mut state, &show, 1);
         assert_eq!(media[0], "Play on Announcements Layer");
-        assert!(!media.iter().any(|words| words == "Add Slide" || words == "Song"));
+        assert!(!media.iter().any(|words| words == "Add Slide" || words == "Presentation"));
         let header = drawn_words(&mut state, &show, 2);
         assert_eq!(header, ["Rename", "Move Up", "Move Down", "Remove from Playlist"]);
         // With several picked, the clicked one among them, the menu acts on them all.
@@ -8194,8 +9612,29 @@ pub mod tests {
         assert!(song.iter().any(|words| words == "Move Up"), "not among them: just it {song:?}");
     }
 
+    /// A media playlist item's Play on Announcements Layer is greyed when the playlist has
+    /// nothing to play: every item switched off counts, as in the media strip's menu.
     #[test]
-    fn the_song_picker_marks_songs_in_this_playlist_and_a_placeholder_never_moves_one() {
+    fn a_media_playlist_with_every_item_off_has_nothing_to_play() {
+        let bin = vec![
+            sp_model::MediaItem::new("Red.png".to_owned(), "/m/Red.png".into()),
+            sp_model::MediaItem::new("Blue.png".to_owned(), "/m/Blue.png".into()),
+        ];
+        let mut playlist = crate::media::Playlist::new("Loop".to_owned());
+        playlist.files = vec!["/m/Red.png".into(), "/m/Blue.png".into()];
+        let id = playlist.id;
+        let mut state = HomeState { media_playlists: vec![playlist], ..HomeState::default() };
+        assert!(!playlist_has_nothing_on(&state, &bin, id));
+        state.media_playlists[0].set_off(std::path::Path::new("/m/Red.png"), true);
+        assert!(!playlist_has_nothing_on(&state, &bin, id), "Blue is still on");
+        state.media_playlists[0].set_off(std::path::Path::new("/m/Blue.png"), true);
+        assert!(playlist_has_nothing_on(&state, &bin, id), "every item off");
+        assert!(playlist_has_nothing_on(&state, &[], id), "none of them in the bin");
+        assert!(playlist_has_nothing_on(&state, &bin, sp_model::Uuid::new_v4()), "a playlist deleted since");
+    }
+
+    #[test]
+    fn the_song_picker_marks_songs_in_this_playlist_and_a_placeholder_takes_one_again() {
         use crate::service::Item;
         let titles = ["One", "Two", "Three"];
         let show =
@@ -8206,7 +9645,7 @@ pub mod tests {
             ..HomeState::default()
         };
         state.services.list[0].items = vec![Item::song("two", "Two"), Item::Placeholder { name: "Sermon".to_owned() }];
-        // The picker (A Song, Fill with Song) marks Two, which the playlist has.
+        // The picker (A Presentation, Fill from the Library) marks Two, which the playlist has.
         let ctx = styled();
         let output = drawn(&ctx, vec![], |ui| {
             song_picker(ui, &show, &state);
@@ -8224,16 +9663,21 @@ pub mod tests {
         assert_eq!(said.iter().filter(|words| *words == "In this playlist").count(), 1, "{said:?}");
         let two = said.iter().position(|words| words == "Two").expect("Two is offered");
         assert_eq!(said[two + 1], "In this playlist", "beside Two: {said:?}");
-        // Fill with Song: Two isn't moved into the placeholder; it stays, and a refusal's cue says so.
-        carry_out_item_ask(&show, &mut state, &mut Vec::new(), ItemAsk::Fill(1, 1));
-        assert_eq!(state.services.front().items[0], Item::song("two", "Two"));
-        assert!(matches!(state.services.front().items[1], Item::Placeholder { .. }));
-        assert_eq!(state.notices.take_refused().as_deref(), Some("Two is already in Service."));
-        // Another song fills it, and is opened.
+        // Fill from the Library: Two, which the playlist has already, goes into the placeholder all
+        // the same (sung again), and is opened; the one there stays, and a quiet notice says so.
         let mut commands = Vec::new();
-        carry_out_item_ask(&show, &mut state, &mut commands, ItemAsk::Fill(1, 2));
-        assert_eq!(state.services.front().items[1], Item::song("three", "Three"));
-        assert_eq!((state.services.chosen, commands), (Some(1), vec![Command::Select(2)]));
+        carry_out_item_ask(&show, &mut state, &mut commands, ItemAsk::Fill(1, 1));
+        assert_eq!(state.services.front().items, [Item::song("two", "Two"), Item::song("two", "Two")]);
+        assert_eq!((state.services.chosen, commands), (Some(1), vec![Command::Select(1)]));
+        assert!(state.notices.refused().is_none());
+        assert_eq!(state.notices.take_newest().as_deref(), Some("Added Two to Service again."));
+        // Another song fills a placeholder, and is opened, with nothing said.
+        state.services.list[0].items.push(Item::Placeholder { name: "Closing".to_owned() });
+        let mut commands = Vec::new();
+        carry_out_item_ask(&show, &mut state, &mut commands, ItemAsk::Fill(2, 2));
+        assert_eq!(state.services.front().items[2], Item::song("three", "Three"));
+        assert_eq!((state.services.chosen, commands), (Some(2), vec![Command::Select(2)]));
+        assert!(state.notices.newest().is_none());
     }
 
     #[test]
@@ -8253,8 +9697,16 @@ pub mod tests {
         state.libraries = vec![library, crate::libraries::Library::new("Other".to_owned())];
         state.services.list[0].items =
             vec![Item::song("one", "One"), Item::song("two", "Two"), Item::song("three", "Three")];
+        // Two's item is shown in a theme version: so is its copy's.
+        let lower = crate::service::ShowWith { version: sp_model::Uuid::new_v4(), keep: false };
+        if let Some(show_with) = state.services.list[0].items[1].show_with_mut() {
+            *show_with = Some(lower);
+        }
         state.song_keys.push("two copy".to_owned());
-        state.copy_beside(1, 3, "two copy", Some(1), "Two copy");
+        // Three on screen, from its item, under the new one.
+        state.live_item = Some(2);
+        assert!(state.copy_beside(1, 3, "two copy", Some(1), "Two copy", false), "not on screen: it opens");
+        assert_eq!(state.live_item, Some(3), "Three, on screen, is known where it is now");
         // Next in the song list, as long as it is in its own order.
         assert_eq!(song_list(&show, &state, None).shown, [0, 1, 3, 2]);
         state.song_order = crate::kept::SongOrder::AZ;
@@ -8269,6 +9721,18 @@ pub mod tests {
         let names: Vec<&str> = state.services.front().items.iter().map(Item::title).collect();
         assert_eq!(names, ["One", "Two", "Two copy", "Three"]);
         assert_eq!(state.services.chosen, Some(2));
+        assert_eq!(state.services.front().items[2].show_with(), Some(lower), "in the same version");
+        // From the item on screen (Two's again): its copy goes in just after it, unopened, and
+        // Two's item stays the open one.
+        state.services.chosen = Some(1);
+        state.live_item = Some(1);
+        state.song_keys.push("two copy 2".to_owned());
+        assert!(!state.copy_beside(1, 4, "two copy 2", Some(1), "Two copy", true), "on screen: it doesn't open");
+        assert_eq!(state.live_item, Some(1), "Two's item, on screen above its copy, is still itself");
+        let names: Vec<&str> = state.services.front().items.iter().map(Item::title).collect();
+        assert_eq!(names, ["One", "Two", "Two copy", "Two copy", "Three"]);
+        assert_eq!(state.services.chosen, Some(1));
+        assert_eq!(state.services.front().items[2].show_with(), Some(lower));
     }
 
     #[test]
@@ -8304,7 +9768,7 @@ pub mod tests {
         SongAsks { add_to: Some((vec![1, 3], Some(1))), ..SongAsks::default() }.carry_out(&show, &mut state);
         assert_eq!(names(&state, 1), ["Two", "Four"]);
         let said = state.notices.take_newest();
-        assert_eq!(said.as_deref(), Some("Added 2 songs to Evening."), "out of sight, so it says where");
+        assert_eq!(said.as_deref(), Some("Added 2 presentations to Evening."), "out of sight, so it says where");
         // In a library: the songs picked with the one clicked; Add to the playlist in front puts
         // them after the open item, the last of them opened, and says nothing while it is listed.
         state.picked_songs = vec![2, 0];
@@ -8320,10 +9784,20 @@ pub mod tests {
             state.notices.refused().is_none() && state.notices.newest().is_none(),
             "added where it is seen: nothing said"
         );
-        // Out of sight (the library listed), it says where they went; one there already says so.
+        // Out of sight (the library listed), one there already goes in again, after the open
+        // item, and a quiet notice says so: never a refusal.
         state.playlist_open = false;
         SongAsks { add: vec![1], ..SongAsks::default() }.carry_out(&show, &mut state);
-        assert_eq!(state.notices.take_refused().as_deref(), Some("Two is already in Evening."));
+        assert_eq!(names(&state, 1), ["Four", "Three", "One", "Two", "Two"]);
+        assert!(state.notices.refused().is_none());
+        assert_eq!(state.notices.take_newest().as_deref(), Some("Added Two to Evening again."));
+        // Several, some of them there already: where they went, and how many were there.
+        SongAsks { add: vec![0, 2], ..SongAsks::default() }.carry_out(&show, &mut state);
+        assert_eq!(names(&state, 1), ["Four", "Three", "One", "Two", "One", "Three", "Two"]);
+        assert_eq!(
+            state.notices.take_newest().as_deref(),
+            Some("Added 2 presentations to Evening. 2 of those added were already in Evening.")
+        );
     }
 
     fn press(at: egui::Pos2, pressed: bool) -> Event {
@@ -8698,32 +10172,202 @@ pub mod tests {
         (show, state)
     }
 
-    /// Where the strip drew each item's name, left to right.
-    fn names_in_strip(show: &Show, state: &mut HomeState) -> Vec<(String, egui::Pos2)> {
-        fn walk(shape: &egui::Shape, into: &mut Vec<(String, egui::Pos2)>) {
+    /// Every piece of words the media strip draws in a window `wide` points wide, with its room.
+    fn words_in_strip(show: &Show, state: &mut HomeState, wide: f32) -> Vec<(String, Rect)> {
+        fn walk(shape: &egui::Shape, into: &mut Vec<(String, Rect)>) {
             match shape {
-                egui::Shape::Text(text) => into.push((text.galley.text().to_owned(), text.pos)),
+                egui::Shape::Text(text) => {
+                    into.push((text.galley.text().to_owned(), Rect::from_min_size(text.pos, text.galley.size())))
+                }
                 egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, into)),
                 _ => {}
             }
         }
         let ctx = egui::Context::default();
-        let mut names = Vec::new();
+        let mut words = Vec::new();
         for n in 0..2 {
             let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(wide, 800.0))),
                 time: Some(f64::from(n) * 0.1),
                 ..RawInput::default()
             };
             let output = ctx.run_ui(input, |ui| media_strip(ui, show, state, &mut |_| None, &mut Vec::new()));
-            names.clear();
-            output.shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut names));
+            words.clear();
+            output.shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut words));
             output.drop_without_applying_deltas();
         }
-        let mut names: Vec<(String, egui::Pos2)> =
-            names.into_iter().filter(|(text, _)| matches!(text.as_str(), "A" | "B" | "C")).collect();
+        words
+    }
+
+    /// Where the strip drew each item's name, left to right.
+    fn names_in_strip(show: &Show, state: &mut HomeState) -> Vec<(String, egui::Pos2)> {
+        let mut names: Vec<(String, egui::Pos2)> = words_in_strip(show, state, 1280.0)
+            .into_iter()
+            .filter(|(text, _)| matches!(text.as_str(), "A" | "B" | "C"))
+            .map(|(text, place)| (text, place.min))
+            .collect();
         names.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
         names
+    }
+
+    /// A media playlist's own view has a line of its own under the heading: Play, then its
+    /// pictures' time, in every language side by side and inside a strip as narrow as the
+    /// smallest window's, over the tiles. All Media has no such line, and its tiles are that
+    /// much higher. While the playlist plays the key says Stop.
+    #[test]
+    fn a_media_playlists_view_has_play_and_its_pictures_time_on_a_line_of_its_own() {
+        use crate::i18n::Language;
+        for language in [Language::English, Language::Spanish, Language::Russian, Language::Ukrainian, Language::German]
+        {
+            crate::i18n::with_language(language, || {
+                let (show, mut state) = strip_with_a_playlist(&["c.png", "a.png"]);
+                let id = state.media_playlists[0].id;
+                let (play, stop) = (t("media.playlist.play", "Play"), t("media.playlist.stop", "Stop"));
+                let time = tf("media.each_picture", "Each Picture: {time}", &[("time", &seconds_chip(8))]);
+                let find = |words: &[(String, Rect)], said: &str| {
+                    words
+                        .iter()
+                        .find(|(text, _)| text == said || text.strip_suffix(" \u{25be}") == Some(said))
+                        .map(|w| w.1)
+                };
+                // As narrow as the middle column of the smallest window (1100 wide), and wider.
+                for wide in [456.0, 1280.0] {
+                    let words = words_in_strip(&show, &mut state, wide);
+                    let key = find(&words, play).unwrap_or_else(|| panic!("{language:?}: no {play} at {wide}"));
+                    let pill = find(&words, &time).unwrap_or_else(|| panic!("{language:?}: no {time} at {wide}"));
+                    assert!(key.max.x < pill.min.x, "{language:?} at {wide}: {play} and {time} overlap");
+                    assert!(pill.max.x <= wide - 20.0, "{language:?} at {wide}: {time} passes the strip's edge");
+                    assert!((key.center().y - pill.center().y).abs() < 3.0, "{language:?}: on one line");
+                    let tile = find(&words, "C").expect("the first tile's name");
+                    // A tile's name is under its picture, which is 72 high.
+                    assert!(key.max.y < tile.min.y - 80.0, "{language:?}: the line is over the tiles");
+                }
+                // Playing on the media layer, the key says Stop.
+                let tiles = find(&words_in_strip(&show, &mut state, 1280.0), "C").expect("a tile").min.y;
+                state.media_playing = Some(id);
+                let words = words_in_strip(&show, &mut state, 1280.0);
+                assert!(
+                    find(&words, stop).is_some() && find(&words, play).is_none(),
+                    "{language:?}: Stop while it plays"
+                );
+                // All Media has no line, and is that much less tall.
+                state.media_playing = None;
+                state.media_playlist_shown = None;
+                let words = words_in_strip(&show, &mut state, 1280.0);
+                assert!(
+                    find(&words, play).is_none() && find(&words, &time).is_none(),
+                    "{language:?}: All Media has none"
+                );
+                let all = find(&words, "C").expect("a tile").min.y;
+                assert!((all - tiles).abs() < 0.01, "{language:?}: the tiles keep their room: {all} {tiles}");
+            });
+        }
+    }
+
+    /// In a media playlist's own view a picture with a time of its own always says it, and
+    /// while the playlist plays every picture says the time it gets (the playlist's too); a
+    /// video says no time.
+    #[test]
+    fn while_a_media_playlist_plays_every_picture_says_its_time() {
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let (mut show, mut state) = strip_with_a_playlist(&["a.png", "b.png", "c.png", "d.mp4"]);
+            show.add_media(sp_model::MediaItem::new("d.mp4".into(), "d.mp4".into()));
+            let id = state.media_playlists[0].id;
+            state.media_playlists[0].seconds = Some(10);
+            assert!(state.media_playlists[0].set_own_seconds(std::path::Path::new("b.png"), Some(5)));
+            let times = |state: &mut HomeState| {
+                let mut said: Vec<String> = words_in_strip(&show, state, 1280.0)
+                    .into_iter()
+                    .map(|(text, _)| text)
+                    .filter(|text| text.ends_with(" s") && text.len() <= 5)
+                    .collect();
+                said.sort();
+                said
+            };
+            assert_eq!(times(&mut state), ["5 s"], "only the one with a time of its own");
+            state.media_playing = Some(id);
+            assert_eq!(times(&mut state), ["10 s", "10 s", "5 s"], "each picture's time, and none for the video");
+            state.media_playing = None;
+            state.announcement_live = Some((crate::announcements::Announce::MediaPlaylist(id), "Loop".to_owned()));
+            assert_eq!(times(&mut state), ["10 s", "10 s", "5 s"], "on the Announcements layer too");
+            // One switched off is passed over, so it says no time it would get; its own it keeps.
+            assert!(state.media_playlists[0].set_off(std::path::Path::new("c.png"), true));
+            assert_eq!(times(&mut state), ["10 s", "5 s"]);
+            assert!(state.media_playlists[0].set_off(std::path::Path::new("b.png"), true));
+            assert_eq!(times(&mut state), ["10 s", "5 s"], "a time of its own is still said");
+            // A video given a time of its own says it too (before its length, once that is known).
+            assert!(state.media_playlists[0].set_own_seconds(std::path::Path::new("d.mp4"), Some(30)));
+            assert_eq!(times(&mut state), ["10 s", "30 s", "5 s"]);
+            assert_eq!(video_chip(Some(72.0), Some(30)).as_deref(), Some("30 s \u{b7} 1:12"));
+            assert_eq!(video_chip(Some(72.0), None).as_deref(), Some("1:12"), "as in All Media");
+            assert_eq!((video_chip(None, Some(30)).as_deref(), video_chip(None, None)), (Some("30 s"), None));
+        });
+    }
+
+    /// The Play key of a media playlist's line asks for it to play, and Stop for it to stop;
+    /// with nothing in it to play (every item off) the key takes no click.
+    #[test]
+    fn the_play_key_of_a_media_playlists_line_plays_it_and_stops_it() {
+        use crate::home::MediaRequest;
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let (show, mut state) = strip_with_a_playlist(&["a.png", "b.png"]);
+            let id = state.media_playlists[0].id;
+            let ctx = egui::Context::default();
+            let mut clock = 0.0;
+            let mut frame = |state: &mut HomeState, events: Vec<Event>| {
+                clock += 0.1;
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+                    time: Some(clock),
+                    events,
+                    ..RawInput::default()
+                };
+                ctx.run_ui(input, |ui| media_strip(ui, &show, state, &mut |_| None, &mut Vec::new()))
+                    .drop_without_applying_deltas();
+            };
+            let at = |state: &mut HomeState, said: &str| {
+                words_in_strip(&show, state, 1280.0).into_iter().find(|(text, _)| text == said).expect(said).1.center()
+            };
+            let mut click = |state: &mut HomeState, at: egui::Pos2| {
+                let press = |pressed| Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                frame(state, vec![]);
+                for events in [vec![Event::PointerMoved(at)], vec![press(true)], vec![press(false)], vec![]] {
+                    frame(state, events);
+                }
+            };
+            let play = at(&mut state, "Play");
+            click(&mut state, play);
+            assert_eq!(state.media_request.take(), Some(MediaRequest::PlayPlaylist(Some(id))));
+            state.media_playing = Some(id);
+            let stop = at(&mut state, "Stop");
+            click(&mut state, stop);
+            assert_eq!(state.media_request.take(), Some(MediaRequest::PlayPlaylist(None)));
+            // A playlist that belongs to the announcements (it played there last, or plays there
+            // now) still plays behind the words from this key, never over them: the key says
+            // Play, and asks for the media layer.
+            state.media_playing = None;
+            state.announced_last = Some(crate::announcements::Announce::MediaPlaylist(id));
+            for live in [None, Some((crate::announcements::Announce::MediaPlaylist(id), "Loop".to_owned()))] {
+                state.announcement_live = live;
+                let play = at(&mut state, "Play");
+                click(&mut state, play);
+                assert_eq!(state.media_request.take(), Some(MediaRequest::PlayPlaylist(Some(id))));
+                assert_eq!((state.announcement_click.take(), state.announcement_request.take()), (None, None));
+            }
+            (state.announced_last, state.announcement_live) = (None, None);
+            // Every item off: nothing to play, and the key takes no click.
+            for file in ["a.png", "b.png"] {
+                state.media_playlists[0].set_off(std::path::Path::new(file), true);
+            }
+            let play = at(&mut state, "Play");
+            click(&mut state, play);
+            assert_eq!(state.media_request, None, "greyed: nothing in it to play");
+        });
     }
 
     #[test]
@@ -8737,6 +10381,124 @@ pub mod tests {
         // What the menu offers there in place of Delete…, for one or several picked.
         assert_eq!(remove_words(&[2], "Loop"), "Remove from \u{201c}Loop\u{201d}");
         assert_eq!(remove_words(&[2, 0], "Loop"), "Remove 2 Items from \u{201c}Loop\u{201d}");
+    }
+
+    #[test]
+    fn a_dashed_outline_follows_the_corners_with_even_dashes_all_the_way_round() {
+        fn segments(shape: &egui::Shape, into: &mut Vec<[egui::Pos2; 2]>) {
+            match shape {
+                egui::Shape::LineSegment { points, .. } => into.push(*points),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| segments(shape, into)),
+                _ => {}
+            }
+        }
+        // The Add tile's, the empty bin's place, and one smaller than its corners would be.
+        for (size, radius) in [(MEDIA_PICTURE, RADIUS), (vec2(900.0, 96.0), RADIUS_CARD), (vec2(10.0, 30.0), 11.0)] {
+            let rect = Rect::from_min_size(pos2(40.0, 20.0), size).shrink(1.0);
+            let (outline, dash, gap) = dashed_outline(rect, radius - 1.0);
+            assert_eq!(outline.first(), outline.last(), "the outline closes");
+            assert!(outline.iter().all(|point| rect.expand(0.01).contains(*point)), "inside {rect:?}");
+            // No point is at a corner of the rectangle: the outline goes round them.
+            let corner = (radius - 1.0).min(rect.width() / 2.0).min(rect.height() / 2.0);
+            for sharp in [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()] {
+                let nearest = outline.iter().map(|point| point.distance(sharp)).fold(f32::MAX, f32::min);
+                assert!(nearest > 0.4 * corner, "{nearest} from a corner of {radius}");
+            }
+            // A whole number of dashes and gaps, near 7 and 5, goes round.
+            let round: f32 = outline.windows(2).map(|pair| pair[0].distance(pair[1])).sum();
+            let dashes = round / (dash + gap);
+            assert!((dashes - dashes.round()).abs() < 0.01, "{dashes} dashes round {round}");
+            assert!((dash / gap - 1.4).abs() < 0.001);
+            if round > 100.0 {
+                assert!((6.0..8.0).contains(&dash), "a dash of {dash}");
+            }
+            // Dashes are drawn within every corner, not only along the sides.
+            let mut drawn = Vec::new();
+            segments(
+                &egui::Shape::Vec(egui::Shape::dashed_line(&outline, Stroke::new(1.5, LINE), dash, gap)),
+                &mut drawn,
+            );
+            let inner = rect.shrink(corner);
+            let corners = [
+                |at: egui::Pos2, inner: Rect| at.x < inner.min.x && at.y < inner.min.y,
+                |at: egui::Pos2, inner: Rect| at.x > inner.max.x && at.y < inner.min.y,
+                |at: egui::Pos2, inner: Rect| at.x > inner.max.x && at.y > inner.max.y,
+                |at: egui::Pos2, inner: Rect| at.x < inner.min.x && at.y > inner.max.y,
+            ];
+            if size.x > 4.0 * radius && size.y > 4.0 * radius {
+                for (which, within) in corners.iter().enumerate() {
+                    let ink: f32 = drawn
+                        .iter()
+                        .filter(|ends| within(ends[0], inner) && within(ends[1], inner))
+                        .map(|ends| ends[0].distance(ends[1]))
+                        .sum();
+                    assert!(ink > 1.0, "corner {which} of {size:?} has dashes: {ink}");
+                }
+            }
+            // And as much is drawn as the dashes' share of the way round.
+            let ink: f32 = drawn.iter().map(|ends| ends[0].distance(ends[1])).sum();
+            assert!((ink - round * dash / (dash + gap)).abs() < 0.5, "{ink} drawn of {round}");
+        }
+    }
+
+    #[test]
+    fn the_add_media_tile_follows_the_last_item_and_opens_the_file_picker() {
+        use crate::home::MediaRequest;
+
+        let (show, mut state) = strip_with_a_playlist(&["b.png"]);
+        let playlist = state.media_playlist_shown.take();
+        state.picked_media = vec![1];
+        state.media_anchor = Some(1);
+        let ctx = styled();
+        let frame = |state: &mut HomeState, events| {
+            drawn(&ctx, events, |ui| {
+                let mut commands = Vec::new();
+                media_strip(ui, &show, state, &mut |_| None, &mut commands);
+                assert!(commands.is_empty(), "the Add tile never shows media");
+            })
+        };
+        frame(&mut state, vec![]).drop_without_applying_deltas();
+        let output = frame(&mut state, vec![]);
+        let add = ctx.read_response(media_add_tile_id()).expect("an Add tile after the media").rect;
+        let label = place_of(&output, t("media.add_tile", "Add")).expect("an Add label");
+        assert!(add.contains(label) && label.y > add.center().y);
+        output.drop_without_applying_deltas();
+        assert_eq!(state.media_tiles.len(), show.media().len());
+        // It is as big as the picture of the tile before it (16 by 9), and stands beside it.
+        let last = Rect::from_min_size(state.media_tiles.last().expect("a media tile").min, MEDIA_PICTURE);
+        let beside = last.translate(vec2(MEDIA_TILE.x + MEDIA_TILE_APART, 0.0));
+        assert!((add.min - beside.min).length() < 0.01 && (add.max - beside.max).length() < 0.01, "{add:?}");
+        assert!((add.width() * 9.0 - add.height() * 16.0).abs() < 0.01, "16 by 9: {add:?}");
+
+        let at = add.center();
+        for events in [vec![Event::PointerMoved(at)], vec![press(at, true)], vec![press(at, false)]] {
+            frame(&mut state, events).drop_without_applying_deltas();
+        }
+        assert_eq!(state.media_request.take(), Some(MediaRequest::Choose));
+        ctx.memory_mut(|memory| memory.request_focus(media_add_tile_id()));
+        frame(&mut state, vec![key(egui::Key::Enter)]).drop_without_applying_deltas();
+        assert_eq!(state.media_request.take(), Some(MediaRequest::Choose));
+
+        let to = state.media_tiles[0].center();
+        for events in [vec![press(at, true)], vec![Event::PointerMoved(to)], vec![press(to, false)]] {
+            frame(&mut state, events).drop_without_applying_deltas();
+        }
+        assert!(state.media_request.is_none() && state.sweep.is_none());
+        assert_eq!(state.picked_media, [1]);
+        assert_eq!(state.media_anchor, Some(1));
+
+        state.media_hidden = true;
+        let output = frame(&mut state, vec![]);
+        let count = tn("media.items", show.media().len() as u64, "{n} item", "{n} items", &[]);
+        assert!(place_of(&output, &count).is_some(), "the count only includes media items");
+        output.drop_without_applying_deltas();
+
+        state.media_hidden = false;
+        state.media_playlist_shown = playlist;
+        for _ in 0..2 {
+            frame(&mut state, vec![]).drop_without_applying_deltas();
+        }
+        assert!(ctx.read_response(media_add_tile_id()).is_none());
     }
 
     #[test]
@@ -8778,20 +10540,21 @@ pub mod tests {
             show.add_media(sp_model::MediaItem::new(name.into(), name.into()));
         }
         let mut state = HomeState::default();
-        // Pressed in the empty part of the strip, right of the items, then dragged left over
-        // the first two (each is 144 wide, 12 apart, from 16 in).
-        let start = pos2(1000.0, 740.0);
+        // Pressed in the empty part of the first row, right of the items, then dragged left over
+        // them (the section is a row and a half high: the first row is 48 higher than the one
+        // row was).
+        let start = pos2(1000.0, 692.0);
         let frames = vec![
             vec![Event::PointerMoved(start)],
             vec![press(start, true)],
-            vec![Event::PointerMoved(pos2(900.0, 738.0))],
-            vec![Event::PointerMoved(pos2(100.0, 730.0))],
-            vec![Event::PointerMoved(pos2(100.0, 730.0))],
+            vec![Event::PointerMoved(pos2(900.0, 690.0))],
+            vec![Event::PointerMoved(pos2(100.0, 682.0))],
+            vec![Event::PointerMoved(pos2(100.0, 682.0))],
         ];
         media_frames(&show, &mut state, &frames);
         assert_eq!(state.picked_media, vec![0, 1, 2], "the box from x 1000 to x 100 touches all three");
         assert_eq!(state.picking, Picking::Media, "Delete now deletes from the media bin");
-        let frames = vec![vec![press(pos2(100.0, 730.0), false)], vec![]];
+        let frames = vec![vec![press(pos2(100.0, 682.0), false)], vec![]];
         media_frames(&show, &mut state, &frames);
         assert!(state.sweep.is_none(), "letting go ends the box");
     }
@@ -9303,5 +11066,335 @@ pub mod tests {
             assert_eq!(finder.find(key), playlist_song(&show, &state, key), "key {key:?}");
         }
         assert_eq!(finder.find("alpha.txt"), None, "the first song of the key is taken out");
+    }
+
+    /// Draws the right column, as the home window does in a window 1280 by 800, with these events
+    /// at this time, and what it asked.
+    fn right_column_frame(
+        ctx: &egui::Context,
+        show: &Show,
+        state: &mut HomeState,
+        events: Vec<Event>,
+        time: f64,
+    ) -> Vec<Command> {
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+            time: Some(time),
+            events,
+            ..RawInput::default()
+        };
+        let preview = crate::home::Preview { amount: 1.0, ..Default::default() };
+        let mut commands = Vec::new();
+        let output = ctx.run_ui(raw, |ui| right_column(ui, show, state, preview, &mut commands, |_, _| {}));
+        output.drop_without_applying_deltas();
+        commands
+    }
+
+    /// Draws the top bar the same way, and what it asked.
+    fn toolbar_frame(
+        ctx: &egui::Context,
+        show: &Show,
+        state: &mut HomeState,
+        events: Vec<Event>,
+        time: f64,
+    ) -> Vec<Command> {
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+            time: Some(time),
+            events,
+            ..RawInput::default()
+        };
+        let mut commands = Vec::new();
+        let output = ctx.run_ui(raw, |ui| toolbar(ui, show, state, &mut commands));
+        output.drop_without_applying_deltas();
+        commands
+    }
+
+    /// A key that changes what the screens show is never pressed by Return or Space while it has
+    /// the keyboard (Tab gives it that), only by the pointer: `id` is given the keyboard, Return
+    /// and then Space are pressed on it, and `unchanged` must hold of the state and of what was
+    /// asked after each; then it is clicked, and `changed` must hold. As a VoxLive card's Show
+    /// (`live_tabs::tests`). `frame` draws the state with these events at this time.
+    fn pressed_only_by_the_pointer<S>(
+        ctx: &egui::Context,
+        state: &mut S,
+        id: egui::Id,
+        mut frame: impl FnMut(&mut S, Vec<Event>, f64) -> Vec<Command>,
+        unchanged: impl Fn(&S, &[Command]) -> bool,
+        changed: impl FnOnce(&S, &[Command]) -> bool,
+    ) {
+        let mut time = ctx.input(|input| input.time) + 0.1;
+        let mut draw = |state: &mut S, events: Vec<Event>| {
+            time += 0.1;
+            frame(state, events, time)
+        };
+        draw(state, vec![]);
+        for pressed in [egui::Key::Enter, egui::Key::Space] {
+            ctx.memory_mut(|memory| memory.request_focus(id));
+            draw(state, vec![]);
+            assert!(ctx.memory(|memory| memory.has_focus(id)), "the keyboard is on {id:?}");
+            let asked = draw(state, vec![key(pressed)]);
+            assert!(unchanged(state, &asked), "{pressed:?} on {id:?} changes nothing: {asked:?}");
+        }
+        // The pointer's click on it does.
+        let at = ctx.read_response(id).expect("drawn").rect.center();
+        let press = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mut asked = Vec::new();
+        for events in [vec![Event::PointerMoved(at)], vec![press(true)], vec![press(false)], vec![]] {
+            asked.extend(draw(state, events));
+        }
+        assert!(changed(state, &asked), "a click on {id:?}: {asked:?}");
+    }
+
+    /// The six layer keys and Clear All clear by the pointer's click alone: Return or Space on one
+    /// while it has the keyboard (Tab gives it that) asks for nothing, since during a service those
+    /// go on to the next slide. Their own keys (Settings › Keys) are read before the column draws.
+    #[test]
+    fn the_layer_keys_and_clear_all_clear_by_a_click_never_by_return_or_space_on_a_focused_key() {
+        let show = Show::new(vec![Arc::new(sp_model::parse_song_text("Song", "One\n\nTwo\n"))]);
+        let ctx = egui::Context::default();
+        let mut state = HomeState::default();
+        let column =
+            |state: &mut HomeState, events: Vec<Event>, time: f64| right_column_frame(&ctx, &show, state, events, time);
+        for (place, layer) in [
+            (0usize, Layer::Media),
+            (1, Layer::Slides),
+            (2, Layer::Announcements),
+            (3, Layer::Props),
+            (4, Layer::Messages),
+            (5, Layer::Audio),
+        ] {
+            pressed_only_by_the_pointer(
+                &ctx,
+                &mut state,
+                egui::Id::unique(("layer key", place)),
+                column,
+                |_, asked| asked.is_empty(),
+                |_, asked| asked == [Command::Clear(layer)],
+            );
+        }
+        pressed_only_by_the_pointer(
+            &ctx,
+            &mut state,
+            egui::Id::unique("clear all"),
+            column,
+            |_, asked| asked.is_empty(),
+            |_, asked| asked == [Command::ClearAll],
+        );
+    }
+
+    /// The Audience and Stage keys of the top bar switch the screens by the pointer's click alone:
+    /// Return or Space on one while it has the keyboard blanks nothing. (Their own keys,
+    /// Shift-Command-1 and -2, are read by `keys::frame` before the bar draws.)
+    #[test]
+    fn the_audience_and_stage_keys_switch_by_a_click_never_by_return_or_space_on_a_focused_key() {
+        let show = Show::new(vec![Arc::new(sp_model::parse_song_text("Song", "One\n\nTwo\n"))]);
+        let ctx = egui::Context::default();
+        let mut state = HomeState::default();
+        let bar =
+            |state: &mut HomeState, events: Vec<Event>, time: f64| toolbar_frame(&ctx, &show, state, events, time);
+        pressed_only_by_the_pointer(
+            &ctx,
+            &mut state,
+            egui::Id::unique(("screens key", "Stage")),
+            bar,
+            |state, asked| state.stage_on && asked.is_empty(),
+            |state, _| !state.stage_on,
+        );
+        pressed_only_by_the_pointer(
+            &ctx,
+            &mut state,
+            egui::Id::unique(("screens key", "Audience")),
+            bar,
+            |_, asked| asked.is_empty(),
+            |_, asked| asked == [Command::SetOutputEnabled(false)],
+        );
+    }
+
+    /// Play on Announcements Layer, and Stop Announcements once they play, are pressed by the
+    /// pointer's click alone: Return or Space on the key while it has the keyboard asks for
+    /// nothing. Drawn as the first thing in its window, the key is the toolkit's next id.
+    #[test]
+    fn the_announcements_start_and_stop_by_a_click_never_by_return_or_space_on_the_focused_key() {
+        use crate::announcements::Announce;
+        let ctx = egui::Context::default();
+        let mut state = HomeState::default();
+        let drawn = std::cell::Cell::new(None);
+        let menu = |state: &mut HomeState, events: Vec<Event>, time: f64| {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0))),
+                time: Some(time),
+                events,
+                ..RawInput::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                drawn.set(Some(ui.next_auto_id()));
+                announce_button(ui, state, Announce::Song(0), "It goes round until it is cleared", None);
+            });
+            output.drop_without_applying_deltas();
+            Vec::new()
+        };
+        menu(&mut state, vec![], 0.1);
+        let id = drawn.get().expect("drawn once");
+        pressed_only_by_the_pointer(
+            &ctx,
+            &mut state,
+            id,
+            menu,
+            |state, _| state.announcement_request.is_none(),
+            |state, _| state.announcement_request == Some(Some(Announce::Song(0))),
+        );
+        // Once they play, the same key reads Stop Announcements and is just as pointer-only.
+        state.announcement_request = None;
+        state.announcement_live = Some((Announce::Song(0), "Welcome".to_owned()));
+        pressed_only_by_the_pointer(
+            &ctx,
+            &mut state,
+            id,
+            menu,
+            |state, _| state.announcement_request.is_none(),
+            |state, _| state.announcement_request == Some(None),
+        );
+    }
+
+    #[test]
+    fn media_playlist_play_and_stop_ignore_enter_and_space_when_focused() {
+        use crate::home::MediaRequest;
+        let ctx = egui::Context::default();
+        let mut state = HomeState::default();
+        let id = sp_model::Uuid::new_v4();
+        let drawn = std::cell::Cell::new(None);
+        let menu = |state: &mut HomeState, events: Vec<Event>, time: f64| {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0))),
+                time: Some(time),
+                events,
+                ..RawInput::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                drawn.set(Some(media_playlist_play_id(ui)));
+                media_playlist_play_key(ui, state, id, false, pos2(20.0, 40.0));
+            });
+            output.drop_without_applying_deltas();
+            Vec::new()
+        };
+        menu(&mut state, vec![], 0.1);
+        let button = drawn.get().expect("the play button was drawn");
+        for (playing, request) in [(None, Some(id)), (Some(id), None)] {
+            state.media_playing = playing;
+            state.media_request = None;
+            pressed_only_by_the_pointer(
+                &ctx,
+                &mut state,
+                button,
+                menu,
+                |state, _| state.media_request.is_none(),
+                |state, _| state.media_request == Some(MediaRequest::PlayPlaylist(request)),
+            );
+        }
+    }
+
+    #[test]
+    fn live_video_keys_ignore_enter_and_space_when_focused() {
+        use crate::home::VideoRequest;
+        let ctx = egui::Context::default();
+        let mut video = announced_video("Walk-in");
+        video.position = 5.0;
+        video.duration = Some(100.0);
+        let row = Rect::from_min_size(pos2(20.0, 20.0), vec2(316.0, 30.0));
+        let scope = std::cell::Cell::new(None);
+        let frame = |asked: &mut Vec<VideoRequest>, events: Vec<Event>, time: f64| {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0))),
+                time: Some(time),
+                events,
+                ..RawInput::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                scope.set(Some(ui.scope_id()));
+                asked.extend(video_row(ui, &video, row));
+            });
+            output.drop_without_applying_deltas();
+            Vec::new()
+        };
+        frame(&mut Vec::new(), vec![], 0.1);
+        let scope_id = scope.get().expect("the video keys were drawn");
+        for (name, request) in [
+            ("video play", VideoRequest::TogglePause),
+            ("video start", VideoRequest::Restart),
+            ("video forward", VideoRequest::Seek(15.0)),
+            ("video loop", VideoRequest::Looping(!video.looping)),
+            ("video sound", VideoRequest::Muted(!video.muted)),
+            ("video bar", VideoRequest::Seek(50.0)),
+        ] {
+            pressed_only_by_the_pointer(
+                &ctx,
+                &mut Vec::new(),
+                scope_id.with(name),
+                frame,
+                |asked, _| asked.is_empty(),
+                |asked, _| asked.as_slice() == [request],
+            );
+        }
+    }
+
+    #[test]
+    fn a_media_strip_tile_ignores_enter_and_space_when_focused() {
+        let (show, mut state) = strip_with_a_playlist(&["b.png"]);
+        let ctx = egui::Context::default();
+        let frame = |state: &mut HomeState, events: Vec<Event>, time: f64| {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+                time: Some(time),
+                events,
+                ..RawInput::default()
+            };
+            let mut commands = Vec::new();
+            let output = ctx.run_ui(raw, |ui| media_strip(ui, &show, state, &mut |_| None, &mut commands));
+            output.drop_without_applying_deltas();
+            commands
+        };
+        pressed_only_by_the_pointer(
+            &ctx,
+            &mut state,
+            media_tile_id(show.media()[1].id),
+            frame,
+            |state, asked| asked.is_empty() && state.picked_media.is_empty(),
+            |_, asked| asked == [Command::ShowMedia(1)],
+        );
+    }
+
+    /// The keys that take Identify and the test pattern off the screens, under the preview, are
+    /// pressed by the pointer's click alone.
+    #[test]
+    fn identify_and_the_test_pattern_are_taken_off_by_a_click_never_by_return_or_space_on_the_focused_key() {
+        use crate::props::TestPattern;
+        let show = Show::new(vec![Arc::new(sp_model::parse_song_text("Song", "One\n\nTwo\n"))]);
+        let ctx = egui::Context::default();
+        let mut state = HomeState { test_pattern: Some(TestPattern::ColorBars), ..HomeState::default() };
+        let column =
+            |state: &mut HomeState, events: Vec<Event>, time: f64| right_column_frame(&ctx, &show, state, events, time);
+        pressed_only_by_the_pointer(
+            &ctx,
+            &mut state,
+            egui::Id::unique(("playing line", t("right.playing.pattern", "Test pattern:"))),
+            column,
+            |state, asked| state.test_pattern.is_some() && asked.is_empty(),
+            |state, _| state.test_pattern.is_none(),
+        );
+        state.identify = true;
+        pressed_only_by_the_pointer(
+            &ctx,
+            &mut state,
+            egui::Id::unique(("playing line", t("right.playing.identify", "Identifying the screens:"))),
+            column,
+            |state, asked| state.identify && asked.is_empty(),
+            |state, _| !state.identify,
+        );
     }
 }

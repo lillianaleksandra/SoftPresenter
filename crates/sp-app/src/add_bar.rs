@@ -42,8 +42,9 @@ pub enum Kind {
     Web,
     Ndi,
     Mirror,
-    /// A text box that shows something that changes: the time, a timer, the song's title; on a
-    /// stage layout, one of the stage's items (the words on screen, the next slide…).
+    /// A text box that shows something that changes: the time, a timer, the song's title, the
+    /// next slide… The same choices in every editor; a stage layout adds its items (the words on
+    /// screen now, the NEXT label) among them.
     Linked,
     /// A template's box for the words of one part of a slide: the main language, the
     /// translation, a reference.
@@ -134,14 +135,12 @@ impl Kind {
     }
 }
 
-/// The kinds `editor` can add, in the toolbar's order. A template's text boxes are its boxes
-/// for words, which keep a look and a place but nothing linked, so a template has no Linked
-/// Text; it has its boxes for words instead, and only a stage layout shows a screen's picture.
+/// The kinds `editor` can add, in the toolbar's order. Every editor adds linked text; a
+/// template adds its boxes for words too. Only a stage layout shows a screen's picture.
 pub fn kinds(editor: Editor) -> Vec<Kind> {
     Kind::ALL
         .into_iter()
         .filter(|kind| match kind {
-            Kind::Linked => editor != Editor::Template,
             Kind::WordsBox => editor == Editor::Template,
             Kind::Screen => editor == Editor::Stage,
             _ => true,
@@ -332,7 +331,7 @@ pub fn well_id() -> egui::Id {
 /// edited, or asks for a picture from a file. The well takes presses, so none between its keys
 /// falls through to the slide under it. Keep it inside the Edit view's frame, so what it adds
 /// is handed on with the rest.
-pub fn show(ui: &mut egui::Ui, state: &mut HomeState, editor: Editor, bar: &Bar) {
+pub fn show(ui: &mut egui::Ui, state: &mut HomeState, editor: Editor, bar: &Bar, media: &[sp_model::MediaItem]) {
     #[cfg(test)]
     ui.data_mut(|data| {
         let keys = kinds(editor).into_iter().zip(bar.keys.iter().copied()).collect();
@@ -358,15 +357,20 @@ pub fn show(ui: &mut egui::Ui, state: &mut HomeState, editor: Editor, bar: &Bar)
         key.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, kind.name()));
         match kind {
             Kind::Shape => {
+                // Testing aid: SOFTPRESENTER_CAPTURE_SHAPE_MENU=1 opens this menu once, for a
+                // capture.
+                static MENU_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if crate::testing_aids::capture_var("SOFTPRESENTER_CAPTURE_SHAPE_MENU").as_deref() == Some("1")
+                    && !MENU_OPENED.swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&key));
+                }
                 egui::Popup::menu(&key).show(|ui| shape_menu(ui, state.editing.as_mut()));
-            }
-            Kind::Linked if editor == Editor::Stage => {
-                egui::Popup::menu(&key).show(|ui| stage_items_menu(ui, state.editing.as_mut()));
             }
             Kind::Linked => {
                 let timers: Vec<(sp_model::Uuid, String)> =
                     state.timers.iter().map(|timer| (timer.id, timer.name.clone())).collect();
-                egui::Popup::menu(&key).show(|ui| linked_menu(ui, state.editing.as_mut(), &timers));
+                egui::Popup::menu(&key).show(|ui| linked_menu(ui, state.editing.as_mut(), editor, &timers));
             }
             Kind::WordsBox => {
                 egui::Popup::menu(&key).show(|ui| words_box_menu(ui, state.editing.as_mut()));
@@ -375,9 +379,24 @@ pub fn show(ui: &mut egui::Ui, state: &mut HomeState, editor: Editor, bar: &Bar)
                 let screens = crate::stage_editor::audience_screens(state);
                 egui::Popup::menu(&key).show(|ui| screen_menu(ui, state.editing.as_mut(), &screens));
             }
-            // Today's picker for a picture or video: the file dialog, which puts what is chosen
-            // on the slide (`picture_to_add`).
-            Kind::Picture if key.clicked() => state.picture_request = true,
+            Kind::Picture => {
+                if key.clicked() {
+                    state.picture_request = true;
+                }
+                if !media.is_empty() {
+                    key.context_menu(|ui| {
+                        ui.label(t("editor.add.from_media_bin", "From the Media Bin"));
+                        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                            for item in media {
+                                if ui.button(item.name.as_str()).clicked() {
+                                    state.bin_picture_request = Some(item.id);
+                                    ui.close();
+                                }
+                            }
+                        });
+                    });
+                }
+            }
             Kind::Text | Kind::Web | Kind::Ndi | Kind::Mirror if key.clicked() => {
                 add(ui, state, kind);
             }
@@ -446,60 +465,98 @@ fn add(ui: &egui::Ui, state: &mut HomeState, kind: Kind) {
     }
 }
 
-/// Which shape: each with the key that adds it.
+/// Which shape: each with a small picture of it before its name, and the key that adds it. The
+/// plain rectangle is first; its corners, like the rounded one's, are set in the inspector.
 fn shape_menu(ui: &mut egui::Ui, draft: Option<&mut EditDraft>) {
     let Some(draft) = draft else { return };
     for (shape, key) in sp_model::Shape::ALL.into_iter().zip(crate::home::SHAPE_KEYS) {
         let name = crate::editor::shape_name(shape);
-        if ui.add(egui::Button::new(name).shortcut_text(key.to_string())).clicked() {
+        let choice = egui::Button::new((crate::icons::shape_atom(shape), name)).shortcut_text(key.to_string());
+        if ui.add(choice).clicked() {
             draft.add_shape(shape);
             ui.close();
         }
     }
 }
 
-/// What a new linked text box shows: each thing linked text can show, as the inspector offers
-/// them, then each timer by name.
-fn linked_menu(ui: &mut egui::Ui, draft: Option<&mut EditDraft>, timers: &[(sp_model::Uuid, String)]) {
-    let Some(draft) = draft else { return };
-    let mut chosen = None;
-    for link in sp_model::TextLink::SIMPLE {
-        if ui.button(crate::inspector::link_name(link)).clicked() {
-            chosen = Some((link, crate::inspector::link_name(link).to_owned(), None));
-        }
-    }
-    for (id, name) in timers {
-        let words = crate::inspector::timer_link_name(name);
-        if ui.button(words.as_str()).clicked() {
-            chosen = Some((sp_model::TextLink::Timer { id: *id }, words, Some(name.as_str())));
-        }
-    }
-    if let Some((link, name, timer)) = chosen {
-        add_linked(draft, link, name, timer);
-        ui.close();
-    }
+/// What one of Add › Linked Text's choices adds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Linked {
+    /// Text linked to this: a box on a slide, a prop or a template; on a stage, the stage's item
+    /// that shows it where it has one ([`crate::stage::item_for`]).
+    Link(sp_model::TextLink),
+    /// A stage's item that no link shows, by its role: the words on screen now, the NEXT label.
+    Item(&'static str),
 }
 
-/// Adds a text box linked to `link`, named `name` and saying what it is linked to, as the
-/// inspector's Linked Text does to a box, selected.
-fn add_linked(draft: &mut EditDraft, link: sp_model::TextLink, name: String, timer: Option<&str>) {
+/// What Add › Linked Text lists in `editor`, in order, each with its words: what linked text can
+/// show, the same in every editor and as a box's Shows menu lists it
+/// ([`crate::inspector::link_choices`]: the timers last, the first one running and each by
+/// name). A stage adds its items that no link shows: the words on screen now before the next
+/// slide, and the NEXT label after it.
+pub fn linked_choices(editor: Editor, timers: &[(sp_model::Uuid, String)]) -> Vec<(Linked, String)> {
+    let stage = editor == Editor::Stage;
+    let item =
+        |role: &'static str| (Linked::Item(role), crate::stage::item_name(&sp_model::Role(role.to_owned())).to_owned());
+    let mut choices = Vec::new();
+    for (link, words) in crate::inspector::link_choices(timers) {
+        let next = stage && link.same_kind(sp_model::TextLink::NEXT_SLIDE);
+        if next {
+            choices.push(item(crate::stage::NOW));
+        }
+        choices.push((Linked::Link(link), words));
+        if next {
+            choices.push(item(crate::stage::NEXT_LABEL));
+        }
+    }
+    choices
+}
+
+/// Add › Linked Text: each of [`linked_choices`], the timers apart under their heading, as a
+/// box's Shows menu has them. The box added is selected.
+fn linked_menu(ui: &mut egui::Ui, draft: Option<&mut EditDraft>, editor: Editor, timers: &[(sp_model::Uuid, String)]) {
+    let Some(draft) = draft else { return };
+    let mut chosen = None;
+    for (choice, words) in linked_choices(editor, timers) {
+        if choice == Linked::Link(sp_model::TextLink::FIRST_TIMER) {
+            ui.separator();
+            crate::live_tabs::menu_heading(ui, t("right.tab.timers", "Timers"));
+        }
+        if ui.button(words.as_str()).clicked() {
+            chosen = Some((choice, words));
+        }
+    }
+    let Some((choice, words)) = chosen else { return };
+    match (choice, editor) {
+        (Linked::Item(role), _) => draft.add(crate::stage_editor::item_object(role)),
+        // On a stage, the item that shows it, or a box placed and sized as an item is.
+        (Linked::Link(link), Editor::Stage) => match crate::stage::item_for(link) {
+            Some(role) => {
+                let mut item = crate::stage_editor::item_object(role);
+                item.link = Some(link);
+                // A timer by name is called by it in the list of objects; the others by the item.
+                if matches!(link, sp_model::TextLink::Timer { id: Some(_), .. }) {
+                    item.name = words;
+                }
+                draft.add(item);
+            }
+            None => draft.add(crate::stage_editor::linked_object(link, words)),
+        },
+        (Linked::Link(link), _) => add_linked(draft, link, words),
+    }
+    ui.close();
+}
+
+/// Adds a text box linked to `link`, named `name` (a timer's box by the timer's name, in the
+/// list of objects) and saying what it is linked to, as the inspector's Shows menu does to a
+/// box, selected.
+fn add_linked(draft: &mut EditDraft, link: sp_model::TextLink, name: String) {
     draft.add_text();
     if let Some(object) = draft.selected_object_mut() {
         object.name = name;
         object.link = Some(link);
         if let sp_model::ObjectKind::Text { text, spans, .. } = &mut object.kind {
-            sp_model::edit_text(text, spans, 0, usize::MAX, &crate::links::placeholder(link, timer));
-        }
-    }
-}
-
-/// What a new stage object shows live: each of the stage's items.
-fn stage_items_menu(ui: &mut egui::Ui, draft: Option<&mut EditDraft>) {
-    let Some(draft) = draft else { return };
-    for (role, _, _) in crate::stage::ITEMS {
-        if ui.button(crate::stage::item_name(&sp_model::Role(role.to_owned()))).clicked() {
-            draft.add(crate::stage_editor::item_object(role));
-            ui.close();
+            sp_model::edit_text(text, spans, 0, usize::MAX, &crate::links::placeholder(link));
         }
     }
 }
@@ -512,17 +569,19 @@ fn words_box_menu(ui: &mut egui::Ui, draft: Option<&mut EditDraft>) {
         let taken = draft.slide.objects.iter().any(|object| object.role.as_ref() == Some(&role));
         let button = ui.add_enabled(!taken, egui::Button::new(crate::editor::role_label(&role)));
         if button.reason(t("editor.add.box.taken", "This template has one already")).clicked() {
-            add_words_box(draft, role);
+            let name = role.label();
+            add_words_box(draft, role, name);
             ui.close();
         }
     }
 }
 
-/// Adds a template's box for the words of `role`, named after it, selected.
-fn add_words_box(draft: &mut EditDraft, role: sp_model::Role) {
+/// Adds a template's box for the words of `role`, selected, named `name`: the role's own label
+/// (which a template takes as no name of its own), or what the main theme calls its box for them.
+pub fn add_words_box(draft: &mut EditDraft, role: sp_model::Role, name: String) {
     draft.add_text();
     if let Some(object) = draft.selected_object_mut() {
-        object.name = role.label();
+        object.name = name;
         object.role = Some(role);
     }
 }
@@ -553,11 +612,68 @@ mod tests {
         use Kind::*;
         let common = [Text, Shape, Picture, Web, Ndi, Mirror];
         assert_eq!(kinds(Editor::Slide), [&common[..], &[Linked]].concat());
-        assert_eq!(kinds(Editor::Template), [&common[..], &[WordsBox]].concat());
+        assert_eq!(kinds(Editor::Template), [&common[..], &[Linked, WordsBox]].concat());
         assert_eq!(kinds(Editor::Stage), [&common[..], &[Linked, Screen]].concat());
         // ▾ on the kinds that ask which one first.
         let choosing: Vec<Kind> = Kind::ALL.into_iter().filter(|kind| kind.chooses()).collect();
         assert_eq!(choosing, [Shape, Linked, WordsBox, Screen], "Media's file window is no choice under the key");
+    }
+
+    /// Add › Linked Text lists the same things in the four editors (a slide and a prop share
+    /// one), as a box's Shows menu does: the nine links, then the first timer running and each
+    /// timer. A stage adds its items no link shows beside the next slide, and adds its item for
+    /// each link it has one for.
+    #[test]
+    fn every_editor_offers_the_same_linked_text() {
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let timers = [(sp_model::Uuid::from_u128(1), "Sermon".to_owned())];
+            let links = |editor| -> Vec<(Linked, String)> {
+                linked_choices(editor, &timers)
+                    .into_iter()
+                    .filter(|(choice, _)| matches!(choice, Linked::Link(_)))
+                    .collect()
+            };
+            for editor in [Editor::Slide, Editor::Template, Editor::Stage] {
+                assert!(kinds(editor).contains(&Kind::Linked), "{editor:?}");
+                assert_eq!(links(editor), links(Editor::Slide), "{editor:?}");
+            }
+            let shows: Vec<(Linked, String)> = crate::inspector::link_choices(&timers)
+                .into_iter()
+                .map(|(link, words)| (Linked::Link(link), words))
+                .collect();
+            assert_eq!(links(Editor::Slide), shows, "as the Shows menu lists them");
+            let words: Vec<String> = links(Editor::Slide).into_iter().map(|(_, words)| words).collect();
+            assert_eq!(
+                words,
+                [
+                    "Clock",
+                    "Date",
+                    "Song Title",
+                    "Group",
+                    "Slide Label",
+                    "Next Slide",
+                    "Slide Notes",
+                    "Stage Message",
+                    "Copyright",
+                    "Timer: The first one running",
+                    "Timer: Sermon"
+                ]
+            );
+            // On a stage, the words on screen now and the NEXT label are beside the next slide.
+            let stage: Vec<String> =
+                linked_choices(Editor::Stage, &timers).into_iter().map(|(_, words)| words).collect();
+            assert_eq!(stage[4..9], ["Slide Label", "Current Slide", "Next Slide", "Next Label", "Slide Notes"]);
+            assert_eq!(stage.len(), words.len() + 2);
+            // A stage's item for each link that has one; the date, the slide's label and the
+            // copyright line are plain linked boxes there too.
+            let items: Vec<Option<&str>> = sp_model::TextLink::SIMPLE.into_iter().map(crate::stage::item_for).collect();
+            use crate::stage::{CLOCK, GROUP, MESSAGE, NEXT, NOTES, TITLE};
+            assert_eq!(
+                items,
+                [Some(CLOCK), None, Some(TITLE), Some(GROUP), None, Some(NEXT), Some(NOTES), Some(MESSAGE), None]
+            );
+            assert_eq!(crate::stage::item_for(sp_model::TextLink::FIRST_TIMER), Some(crate::stage::TIMER));
+        });
     }
 
     /// The toolbar's words in each language: there in every table, each on one line.

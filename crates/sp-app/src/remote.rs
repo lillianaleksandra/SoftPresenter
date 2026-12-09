@@ -8,11 +8,13 @@
 //! - `hub`: the state pages are sent, in versioned parts.
 //! - `state`: what the app publishes into the hub, and the pictures it draws for pages.
 //! - `pane`: Settings › Remote Control.
+//! - `announce`: announcing itself on the network while it listens there, for programs to list.
 //!
 //! The page sends the same commands `sp` does; each reaches the main thread as `sp`'s do
 //! (`AppEvent::Remote`) and is carried out by `App::control`. docs/remote-api.md describes the
 //! API, and the security model.
 
+pub mod announce;
 pub mod auth;
 pub mod cert;
 pub mod hub;
@@ -25,13 +27,14 @@ use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use sp_model::Uuid;
 use tokio::sync::oneshot;
 
 use crate::control::Reply;
-use crate::i18n::{t, tf};
+use crate::i18n::{t, tf, tn};
+use policy::Role;
 
 /// What the server asks of the app's main thread.
 pub enum ToApp {
@@ -99,22 +102,31 @@ pub fn folder() -> Option<PathBuf> {
     crate::bible_store::data_dir().map(|dir| dir.join("remote"))
 }
 
-/// The address to bind: every network the computer is on; this computer only in a quiet test
-/// copy, so a test never asks the system's firewall to let the network in.
-fn bind_address() -> IpAddr {
+/// A quiet test copy (`SOFTPRESENTER_QUIET=1`).
+fn quiet() -> bool {
+    std::env::var_os("SOFTPRESENTER_QUIET").is_some_and(|v| !v.is_empty())
+}
+
+/// The address to bind: this computer only (127.0.0.1) when that is chosen (`sp remote listen
+/// this-computer`), for a remote that runs on it, and in a quiet test copy whatever is chosen,
+/// so a test never asks the system's firewall to let the network in; otherwise every network
+/// the computer is on (0.0.0.0).
+fn bind_address(this_computer_only: bool) -> IpAddr {
     // Testing aid: SOFTPRESENTER_QUIET=1 listens on this computer only (127.0.0.1).
-    if std::env::var_os("SOFTPRESENTER_QUIET").is_some_and(|v| !v.is_empty()) {
-        IpAddr::from([127, 0, 0, 1])
-    } else {
-        IpAddr::from([0, 0, 0, 0])
-    }
+    listen_on(this_computer_only, quiet())
+}
+
+/// [`bind_address`], told whether this is a quiet copy.
+fn listen_on(this_computer_only: bool, quiet: bool) -> IpAddr {
+    if this_computer_only || quiet { IpAddr::from([127, 0, 0, 1]) } else { IpAddr::from([0, 0, 0, 0]) }
 }
 
 /// The computer's address on its network, as other devices reach it: the one the system would
-/// send from (no packet is sent to find it).
+/// send from (no packet is sent to find it); 127.0.0.1 in a quiet copy, which listens there.
 pub fn lan_address() -> Option<IpAddr> {
-    if bind_address().is_loopback() {
-        return Some(bind_address());
+    let quiet_here = bind_address(false);
+    if quiet_here.is_loopback() {
+        return Some(quiet_here);
     }
     let socket = std::net::UdpSocket::bind(("0.0.0.0", 0)).ok()?;
     socket.connect(("192.0.2.1", 9)).ok()?;
@@ -152,12 +164,33 @@ impl Default for Clock {
 /// server while it runs, and what is waiting for the main thread.
 pub struct Remote {
     store: Option<Arc<Mutex<auth::Store>>>,
+    /// A quiet test copy, which listens on this computer only whatever is chosen
+    /// ([`bind_address`]). Where it listens is decided each time it is switched on, from this
+    /// and what is kept then.
+    quiet: bool,
+    /// The server running was switched on to listen on this computer only, as chosen then: the
+    /// address to open is `https://127.0.0.1:PORT`, and no other.
+    here_only: bool,
+    /// The responder announcing Remote Control on the network, while it listens there, kept
+    /// across a restart ([`announce`]). Above `running`, so that dropped as the app ends, the
+    /// record is taken back before the server stops.
+    announcer: Option<Box<dyn announce::Responder>>,
     running: Option<server::Running>,
     /// The thread of a server switched off, while it lets its port go.
     stopping: Option<std::thread::JoinHandle<()>>,
     fingerprint: Option<String>,
     /// The computer's own name on its network (`church-mac.local`), as the certificate names it.
     local_name: Option<String>,
+    /// That it couldn't be announced has been logged, and it hasn't been announced since.
+    announce_failure_said: bool,
+    /// The copy was started with `SOFTPRESENTER_REMOTE_ANNOUNCE=1`: without it, Remote Control never
+    /// announces itself ([`announce::SWITCH`]).
+    announce_switched: bool,
+    /// Testing aid (tests only): announcing goes to a stand-in that counts what it is asked and
+    /// sends nothing, as a person's copy named church-mac would announce, though this copy is
+    /// quiet and still listens on this computer only.
+    #[cfg(test)]
+    announcing_for_tests: Option<Arc<Mutex<announce::Asked>>>,
     /// What went wrong at the last switch, to show in Settings.
     pub problem: Option<String>,
     /// What a password being set came to, from its thread.
@@ -182,12 +215,22 @@ pub struct Remote {
     cert_checked: Option<Instant>,
     /// When devices not seen for half a year were last looked for.
     devices_checked: Option<Instant>,
-    /// Wrong passwords have been said in the notices, and not yet stopped for the hour.
+    /// Wrong passwords or pairing codes have been said in the notices, and not yet stopped for
+    /// the hour.
     wrong_said: bool,
 }
 
-/// How many wrong passwords in the hour are said in the notices.
+/// How many wrong passwords or pairing codes in the hour are said in the notices.
 const WRONG_TO_SAY: usize = 3;
+
+/// The notice said when wrong tries keep coming: wrong pairing codes are counted with wrong
+/// passwords, by the same guard, so the words name both.
+fn wrong_notice() -> &'static str {
+    t(
+        "remote.wrong.notice",
+        "Wrong Remote Control passwords or pairing codes were tried several times in the last hour. See Settings › Phone remote.",
+    )
+}
 
 /// Slides drawn for pages each time the event loop goes round, at most.
 pub const DRAW_AT_ONCE: usize = 3;
@@ -203,13 +246,25 @@ impl Default for Remote {
 impl Remote {
     /// Reads Remote Control's settings; nothing listens yet.
     pub fn open() -> Remote {
-        let store = folder().map(|folder| Arc::new(Mutex::new(auth::Store::open(&folder))));
+        Remote::with_store(folder().map(|folder| Arc::new(Mutex::new(auth::Store::open(&folder)))))
+    }
+
+    /// Remote Control with these settings and devices (none without a data folder); nothing
+    /// listens yet.
+    fn with_store(store: Option<Arc<Mutex<auth::Store>>>) -> Remote {
         Remote {
             store,
+            quiet: quiet(),
+            here_only: false,
+            announcer: None,
             running: None,
             stopping: None,
             fingerprint: None,
             local_name: None,
+            announce_failure_said: false,
+            announce_switched: announce::switched_on(),
+            #[cfg(test)]
+            announcing_for_tests: None,
             problem: None,
             password_said: Arc::default(),
             hashing: false,
@@ -240,10 +295,22 @@ impl Remote {
         self.running.is_some()
     }
 
+    /// Whether it is kept to listen on this computer only (`sp remote listen this-computer`).
+    pub fn this_computer_only(&self) -> bool {
+        self.saved().is_some_and(|saved| saved.this_computer_only)
+    }
+
+    /// Whether it listens on this computer only, as the operator is told: while on, what runs
+    /// (the choice it was switched on with); while off, the choice kept.
+    pub fn listens_here(&self) -> bool {
+        if self.is_on() { self.here_only } else { self.this_computer_only() }
+    }
+
     /// Something happened that may have changed the state pages are sent: an event came to the
     /// app (a key, a click, a drawing of a window, a command, a thread's news) or the loop woke at
-    /// a clock's time. The state is published once the loop has done what it came for, so a
-    /// change goes to the pages at once, while a loop that wakes for nothing publishes nothing.
+    /// a clock's time. The state is published once the loop has done what it came for (and right
+    /// after a command: [`state::Pass`]), so a change goes to the pages at once, while a loop that
+    /// wakes for nothing publishes nothing.
     pub fn stir(&mut self) {
         self.stirred = true;
     }
@@ -264,8 +331,16 @@ impl Remote {
     /// The address to open on another device, while on: by the computer's own name
     /// (`https://church-mac.local:4316`) when it has one, which the certificate names and which
     /// stays the same when the network gives the computer another address; otherwise by address.
+    /// Listening on this computer only, the address to open on the computer itself, the figures
+    /// it listens on: `https://127.0.0.1:4316`, which the certificate names as an address and
+    /// the Host check lets in. Never `localhost`: it listens on 127.0.0.1 alone, and a client
+    /// that looks `localhost` up as `::1` first could reach whatever another account of this
+    /// computer has listening on `[::1]` at that port.
     pub fn address(&self) -> Option<String> {
         let running = self.running.as_ref()?;
+        if self.here_only {
+            return Some(format!("https://{}", running.local));
+        }
         match &self.local_name {
             Some(name) => Some(format!("https://{name}:{}", running.local.port())),
             None => self.address_by_ip(),
@@ -273,9 +348,10 @@ impl Remote {
     }
 
     /// The address as figures, while on: it works too, but a browser warns about it, as the
-    /// certificate doesn't name it.
+    /// certificate doesn't name it. None while it listens on this computer only: no other
+    /// device could open it.
     pub fn address_by_ip(&self) -> Option<String> {
-        let running = self.running.as_ref()?;
+        let running = self.running.as_ref().filter(|_| !self.here_only)?;
         let ip = lan_address().unwrap_or(running.local.ip());
         Some(match ip {
             IpAddr::V4(v4) => format!("https://{v4}:{}", running.local.port()),
@@ -287,6 +363,102 @@ impl Remote {
         self.fingerprint.as_deref()
     }
 
+    /// What Remote Control announces on the network as it runs now ([`announce::announcement`]):
+    /// while on, the port the server listens on and the key it presents.
+    fn announcement(&self) -> Result<Option<announce::Announcement>, &'static str> {
+        let (quiet, local_name) = (self.quiet, self.local_name.as_deref());
+        // A test announcing to a stand-in: as a person's copy named church-mac would.
+        #[cfg(test)]
+        let (quiet, local_name) =
+            if self.announcing_for_tests.is_some() { (false, Some("church-mac.local")) } else { (quiet, local_name) };
+        announce::announcement(&announce::State {
+            switched_on: self.announce_switched,
+            listening_on: self.running.as_ref().map(|running| running.local.port()),
+            quiet,
+            this_computer_only: self.here_only,
+            local_name,
+            fingerprint: self.fingerprint.as_deref(),
+        })
+    }
+
+    /// A responder to announce with, started now (a test's stand-in, in a test that asks for
+    /// one).
+    fn new_responder(&self) -> Result<Box<dyn announce::Responder>, &'static str> {
+        #[cfg(test)]
+        if let Some(asked) = &self.announcing_for_tests {
+            return Ok(Box::new(announce::Counted::start(asked)));
+        }
+        Ok(Box::new(announce::Daemon::start()?))
+    }
+
+    /// Announces Remote Control on the network as it runs now, once the server listens: on the
+    /// responder kept across a restart, over the record it announced, or on one started now. When nothing is to be announced
+    /// (this computer only, say), the responder stops. Not being announced never stops Remote
+    /// Control: it is logged, once until it is announced again, and programs can still be given
+    /// the address.
+    fn announce_as_it_runs(&mut self) {
+        let failed = match self.announcement() {
+            Ok(None) => {
+                self.stop_announcing_soon();
+                return;
+            }
+            Ok(Some(wanted)) => {
+                let responder = match self.announcer.take() {
+                    Some(kept) => Ok(kept),
+                    None => self.new_responder(),
+                };
+                match responder {
+                    Ok(mut responder) => match responder.announce(&wanted) {
+                        Ok(()) => {
+                            self.announcer = Some(responder);
+                            self.announce_failure_said = false;
+                            // Asked: the responder sends it on its own thread.
+                            crate::applog::event("remote", "Asked to announce Remote Control on the network.");
+                            return;
+                        }
+                        Err(failed) => {
+                            responder.stop_soon();
+                            failed
+                        }
+                    },
+                    Err(failed) => failed,
+                }
+            }
+            Err(failed) => {
+                self.stop_announcing_soon();
+                failed
+            }
+        };
+        if !self.announce_failure_said {
+            self.announce_failure_said = true;
+            // The words are fixed, with none of the record's fields and no name.
+            crate::applog::problem(
+                "remote",
+                &format!(
+                    "Remote Control is on but not announced on the network ({failed}): programs can't list this computer, though they can still be given its address."
+                ),
+            );
+        }
+    }
+
+    /// Takes the record back now and stops the responder, without waiting for it: as Remote
+    /// Control is switched off, or has nothing to announce.
+    fn stop_announcing_soon(&mut self) {
+        if let Some(responder) = self.announcer.take() {
+            responder.stop_soon();
+            crate::applog::event("remote", "Asked to stop announcing Remote Control on the network.");
+        }
+    }
+
+    /// Takes the record back and stops the responder, waited for here (half a second at most):
+    /// as the app quits, when a thread of its own would race the program's end.
+    pub(crate) fn stop_announcing(&mut self) {
+        if let Some(responder) = self.announcer.take() {
+            responder.stop_now();
+            crate::applog::event("remote", "Asked to stop announcing Remote Control on the network.");
+        }
+    }
+
     /// Switches Remote Control on (listening at once) or off (every connection closed).
     pub fn switch(&mut self, on: bool, bridge: impl FnOnce() -> Bridge) -> Result<(), String> {
         let store = self
@@ -294,19 +466,16 @@ impl Remote {
             .clone()
             .ok_or(t("remote.no_folder.settings", "There is no data folder to keep Remote Control's settings in."))?;
         if !on {
-            if let Some(running) = self.running.take() {
-                self.stopping = running.stop();
-                crate::applog::event("remote", "Switched off.");
-            }
-            self.set_on(false);
+            self.off(false);
             return Ok(());
         }
         if self.running.is_some() {
             return Ok(());
         }
-        let (port, has_password, folder) = {
+        let (port, this_computer_only, has_password, folder) = {
             let store = store.lock().map_err(|_| t("remote.busy", "Busy."))?;
-            (store.saved.port, store.saved.password.is_some(), store.folder().to_owned())
+            let saved = &store.saved;
+            (saved.port, saved.this_computer_only, saved.password.is_some(), store.folder().to_owned())
         };
         if !has_password {
             return Err(t("remote.password.first", "Set a password first.").to_owned());
@@ -336,8 +505,17 @@ impl Remote {
         self.local_name = names.local_name();
         shared.set_local_name(self.local_name.clone());
         shared.set_language(crate::i18n::current());
-        let running = server::start(server::Config { bind: bind_address(), port, cert }, shared)?;
-        crate::applog::event("remote", &format!("Switched on, on port {}.", running.local.port()));
+        // Where it listens is decided here, each time it is switched on (a new port or
+        // certificate switches it off and on too), from what is kept now.
+        let bind = listen_on(this_computer_only, self.quiet);
+        // A test never listens on the network: the computers the tests run on may be live.
+        #[cfg(test)]
+        assert!(bind.is_loopback(), "a test would listen on the network");
+        let running = server::start(server::Config { bind, port, cert }, shared)?;
+        let only = if this_computer_only { ", on this computer only" } else { "" };
+        crate::applog::event("remote", &format!("Switched on, on port {}{only}.", running.local.port()));
+        self.here_only = this_computer_only;
+        self.problem = None;
         self.cert_checked = Some(Instant::now());
         self.running = Some(running);
         self.fingerprint = Some(fingerprint);
@@ -345,8 +523,41 @@ impl Remote {
         self.published_slow = None;
         self.stirred = true;
         self.published_language = None;
+        // Announced with the port it listens on and the key it presents, now that it listens.
+        self.announce_as_it_runs();
         self.set_on(true);
         Ok(())
+    }
+
+    /// Switches off: every connection closes. Switched off for good, announcing stops: the record
+    /// is taken back before the server stops. Switched off to start again at once
+    /// (`restarting`), the responder and its record are kept: once the server listens again, the
+    /// next record is registered over it, in place (`announce_as_it_runs`), so lists keep the
+    /// computer; a restart that ends up announcing nothing stops it then.
+    fn off(&mut self, restarting: bool) {
+        if !restarting {
+            self.stop_announcing_soon();
+        }
+        if let Some(running) = self.running.take() {
+            // A pairing open closes now, while the server's own thread lets its last
+            // requests go, and is never open after: the next switch on starts with none.
+            running.shared.close_pairing();
+            self.stopping = running.stop();
+            crate::applog::event("remote", "Switched off.");
+        }
+        self.here_only = false;
+        self.set_on(false);
+    }
+
+    /// Switches off and on again at once, to listen anew: the responder and its record are kept,
+    /// for the next record to be registered over it, and stop when it doesn't come back on.
+    fn off_and_on(&mut self, bridge: impl FnOnce() -> Bridge) -> Result<(), String> {
+        self.off(true);
+        let on = self.switch(true, bridge);
+        if on.is_err() {
+            self.stop_announcing_soon();
+        }
+        on
     }
 
     fn set_on(&mut self, on: bool) {
@@ -369,14 +580,71 @@ impl Remote {
             if store.saved.port == port {
                 return Ok(());
             }
+            let kept = store.saved.port;
             store.saved.port = port;
-            store.save()?;
+            // Not kept: nothing changes, and what is said stays true.
+            if let Err(problem) = store.save() {
+                store.saved.port = kept;
+                return Err(problem);
+            }
         }
         if self.running.is_some() {
-            self.switch(false, unreachable_bridge)?;
-            self.switch(true, bridge)?;
+            self.restart(bridge)?;
         }
         Ok(())
+    }
+
+    /// Switches off and on again, to listen anew. When it can't listen again it is off, and
+    /// says so with the reason: in the reply, which ends "Remote Control is off.", in the log,
+    /// and in `problem`, as when it can't switch on as the app opens.
+    fn restart(&mut self, bridge: impl FnOnce() -> Bridge) -> Result<(), String> {
+        self.off_and_on(bridge).map_err(|problem| {
+            crate::applog::problem("remote", &format!("Could not switch Remote Control on again: {problem}"));
+            self.problem = Some(problem.clone());
+            format!("{problem}\n{}", t("remote.off", "Remote Control is off."))
+        })
+    }
+
+    /// Where it listens, kept: on this computer only, for a remote that runs on it, or on every
+    /// network the computer is on. With Remote Control on, it listens on the new address at
+    /// once, as for a new port: every connection closes (a page's or a paired program's), and a
+    /// pairing open with it. How many connections were open.
+    pub fn set_this_computer_only(&mut self, only: bool, bridge: impl FnOnce() -> Bridge) -> Result<usize, String> {
+        let store = self.store.clone().ok_or(t("remote.no_folder", "There is no data folder."))?;
+        {
+            let mut store = store.lock().map_err(|_| t("remote.busy", "Busy."))?;
+            if store.saved.this_computer_only != only {
+                store.saved.this_computer_only = only;
+                // Not kept: nothing changes, and what is said stays true.
+                if let Err(problem) = store.save() {
+                    store.saved.this_computer_only = !only;
+                    return Err(problem);
+                }
+                let said = if only { "Listens on this computer only." } else { "Listens on every network." };
+                crate::applog::event("remote", said);
+            }
+        }
+        // A server listening where it was chosen goes on as it is.
+        if self.running.is_none() || self.here_only == only {
+            return Ok(0);
+        }
+        let pages = self.page_count();
+        self.restart(bridge)?;
+        Ok(pages)
+    }
+
+    /// `sp remote listen this-computer|network` (the words after `listen`): where it listens,
+    /// kept ([`Remote::set_this_computer_only`]), and what to say of it: where it listens now,
+    /// and how many connections (pages and paired programs) closed as it started again there.
+    pub fn listen(&mut self, words: &[String], bridge: impl FnOnce() -> Bridge) -> Result<String, String> {
+        let words: Vec<String> = words.iter().map(|word| word.to_lowercase()).collect();
+        let only = match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            ["this-computer"] => true,
+            ["network"] => false,
+            _ => return Err(LISTEN_USAGE.to_owned()),
+        };
+        let disconnected = self.set_this_computer_only(only, bridge)?;
+        Ok(listen_said(only, disconnected))
     }
 
     /// Sets a new password, hashed on a thread of its own; every device is forgotten (and its
@@ -423,8 +691,10 @@ impl Remote {
         self.saved().is_some_and(|saved| saved.password.is_some() && saved.password_short)
     }
 
+    /// Every device remembered: the pages signed in with the password, then the programs paired
+    /// (each with its role).
     pub fn devices(&self) -> Vec<auth::Device> {
-        self.saved().map(|saved| saved.devices).unwrap_or_default()
+        self.saved().map(|saved| saved.devices.into_iter().chain(saved.paired).collect()).unwrap_or_default()
     }
 
     pub fn pages(&self) -> Vec<server::Page> {
@@ -475,6 +745,69 @@ impl Remote {
         }
     }
 
+    /// `sp remote pair` (the words after `pair`): opens a pairing for a program (a button
+    /// panel's module or plugin) to run the show, or with `--editing` to edit too, as a page
+    /// signed in with the password may, closing any open before; with `off`, closes the one
+    /// open. The code is said here once, with the key fingerprint the program is to pin, and is
+    /// never logged. Refused while Remote Control is off: nothing could pair.
+    pub fn pair(&self, words: &[String]) -> Result<Reply, String> {
+        let words: Vec<String> = words.iter().map(|word| word.to_lowercase()).collect();
+        let role = match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            ["off"] => {
+                if let Some(shared) = self.shared() {
+                    shared.close_pairing();
+                    crate::applog::event("remote", "The pairing was closed at the computer.");
+                }
+                return Ok(Reply::done(t("remote.pair.ended", "Pairing is closed.")));
+            }
+            [] => Role::Buttons,
+            ["--editing"] => Role::Control,
+            _ => return Err(PAIR_USAGE.to_owned()),
+        };
+        // The fingerprint said is the key of the server listening now; a new key switches it
+        // off and on, which closes the pairing.
+        let (Some(shared), Some(fingerprint)) = (self.shared(), self.fingerprint()) else {
+            return Err(t("remote.pair.switch_on", "Switch Remote Control on first: sp remote on.").to_owned());
+        };
+        let (code, left) = shared.open_pairing(role)?;
+        crate::applog::event("remote", &format!("A pairing was opened at the computer: {}.", role.word()));
+        Ok(pair_reply(&code, left, role, fingerprint))
+    }
+
+    /// The role of the pairing open and how long its code still works, while Remote Control
+    /// is on; `None` when none is open, or its code has run out or been used.
+    pub fn pairing_left(&self) -> Option<(Role, Duration)> {
+        self.shared()?.pairing_left()
+    }
+
+    /// Makes the certificate again when it must be (it is running out, or the computer's own
+    /// name changed), switching off and on to listen with it: looked at every ten minutes while
+    /// Remote Control is on, and only while no page is connected (`pages`), which would have to
+    /// accept the new one in the middle of a service, and no pairing is open, which switching
+    /// off would close while its code may be being read out. A renewal keeps the key, so it
+    /// loses nothing by waiting: it is looked at again as soon as the pairing has ended (its
+    /// code used, run out or closed). True when it was made again.
+    pub(crate) fn renew_certificate_when_due(
+        &mut self,
+        pages: usize,
+        bridge: impl FnOnce() -> Bridge,
+    ) -> Result<bool, String> {
+        if !self.is_on()
+            || pages > 0
+            || self.pairing_left().is_some()
+            || self.cert_checked.is_some_and(|at| at.elapsed() < CERT_CHECK_EVERY)
+        {
+            return Ok(false);
+        }
+        self.cert_checked = Some(Instant::now());
+        let folder = self.store.as_ref().and_then(|store| store.lock().ok().map(|store| store.folder().to_owned()));
+        if !folder.is_some_and(|folder| cert::needs_making(&folder, &cert::Names::now(cert::own_name()))) {
+            return Ok(false);
+        }
+        self.off_and_on(bridge)?;
+        Ok(true)
+    }
+
     /// Makes a new certificate with a new key; with Remote Control on, it listens again with it
     /// (pages reconnect, and browsers warn again: the fingerprint is new).
     pub fn new_certificate(&mut self, bridge: impl FnOnce() -> Bridge) -> Result<(), String> {
@@ -488,8 +821,7 @@ impl Remote {
         self.fingerprint = Some(cert.fingerprint);
         crate::applog::event("remote", "Made a new certificate.");
         if self.running.is_some() {
-            self.switch(false, unreachable_bridge)?;
-            self.switch(true, bridge)?;
+            self.off_and_on(bridge)?;
         }
         Ok(())
     }
@@ -615,8 +947,130 @@ pub fn reply_for_page(mut reply: Reply) -> Reply {
 const CERT_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Switching off needs no bridge.
+#[cfg(test)]
 fn unreachable_bridge() -> Bridge {
     Bridge::new(|_| false)
+}
+
+/// The server's way to the app through its event loop's waker: each request wakes the loop
+/// with it.
+fn bridge_through(waker: Option<winit::event_loop::EventLoopProxy<crate::AppEvent>>) -> Bridge {
+    let proxy = waker.map(Mutex::new);
+    Bridge::new(move |asked| {
+        proxy
+            .as_ref()
+            .and_then(|proxy| proxy.lock().ok())
+            .is_some_and(|proxy| proxy.send_event(crate::AppEvent::Remote(asked)).is_ok())
+    })
+}
+
+/// The words `sp remote pair` takes.
+const PAIR_USAGE: &str = "remote pair [--editing] | remote pair off";
+
+/// The words `sp remote listen` takes.
+const LISTEN_USAGE: &str = "remote listen this-computer | remote listen network";
+
+/// Where Remote Control listens, as `sp remote` says it.
+fn listening_line(this_computer_only: bool) -> &'static str {
+    if this_computer_only {
+        t(
+            "remote.listen.this_computer",
+            "Remote Control listens on this computer only: a program here can connect; other devices can't.",
+        )
+    } else {
+        t("remote.listen.network", "Remote Control listens on every network this computer is on.")
+    }
+}
+
+/// What `sp remote listen` says: where it listens now, and how many connections closed as it
+/// started again there: pages and paired programs alike, each its own connection.
+fn listen_said(this_computer_only: bool, disconnected: usize) -> String {
+    let said = listening_line(this_computer_only);
+    if disconnected == 0 {
+        return said.to_owned();
+    }
+    let gone = tn(
+        "remote.listen.disconnected",
+        disconnected as u64,
+        "{n} connection was closed.",
+        "{n} connections were closed.",
+        &[],
+    );
+    format!("{said} {gone}")
+}
+
+/// Whole seconds, any part of one counted as one: a code with 119.4 s left has 120.
+fn whole_seconds(left: Duration) -> u64 {
+    left.as_secs() + u64::from(left.subsec_nanos() > 0)
+}
+
+/// What a program paired in `role` may do, as a sentence.
+fn role_sentence(role: Role) -> &'static str {
+    match role {
+        Role::Buttons => t("remote.pair.buttons", "It runs the show only."),
+        Role::Control => t("remote.pair.editing", "It may also edit, as the phone remote does."),
+    }
+}
+
+/// What `sp remote pair` says of the pairing it opened: how long its code works and the code,
+/// what a program that types it may do, and the key fingerprint the program is to pin; the same
+/// as JSON (`code`, `seconds_left`, `role`, `fingerprint`).
+fn pair_reply(code: &str, left: Duration, role: Role, fingerprint: &str) -> Reply {
+    let seconds = whole_seconds(left);
+    let minutes = seconds.div_ceil(60);
+    let open = tn(
+        "remote.pair.open",
+        minutes,
+        "Pairing is open for {n} minute: type {code} into the program being paired.",
+        "Pairing is open for {n} minutes: type {code} into the program being paired.",
+        &[("code", code)],
+    );
+    let key =
+        tf("remote.pair.fingerprint", "Key fingerprint (SHA-256): {fingerprint}", &[("fingerprint", fingerprint)]);
+    Reply::with(
+        format!("{open} {} {key}", role_sentence(role)),
+        serde_json::json!({"code": code, "seconds_left": seconds, "role": role.word(), "fingerprint": fingerprint}),
+    )
+}
+
+/// The pairing open, as `sp remote` says it: how long its code still works and what a program
+/// that types it may do (never the code itself).
+fn pairing_line(role: Role, left: Duration) -> String {
+    let seconds = whole_seconds(left);
+    let open =
+        tn("remote.pair.left", seconds, "Pairing is open: {n} second left.", "Pairing is open: {n} seconds left.", &[]);
+    format!("{open} {}", role_sentence(role))
+}
+
+/// The devices remembered as `sp remote` lists them, the pages signed in with the password
+/// first, then the programs paired: a line each, a program's name followed by what it may do
+/// (a page signed in with the password is Control too, so only the list it is in tells them
+/// apart), and the same as JSON, with each one's role and whether it paired. Never a token's
+/// hash.
+fn listed_devices(saved: &auth::Saved) -> (Vec<String>, Vec<serde_json::Value>) {
+    let every =
+        saved.devices.iter().map(|device| (device, false)).chain(saved.paired.iter().map(|device| (device, true)));
+    every
+        .map(|(device, paired)| {
+            let listed =
+                tf("remote.device.listed", "Device {id}: {name}", &[("id", &device.id), ("name", &device.name)]);
+            let line = match (paired, device.role) {
+                (false, _) => listed,
+                (true, Role::Buttons) => format!("{listed} {}", t("remote.device.runs_the_show", "(runs the show)")),
+                (true, Role::Control) => format!("{listed} {}", t("remote.device.may_edit", "(may edit)")),
+            };
+            let json = serde_json::json!({
+                "id": device.id,
+                "name": device.name,
+                "first_seen": device.first_seen,
+                "last_seen": device.last_seen,
+                "ip": device.ip,
+                "role": device.role.word(),
+                "paired": paired,
+            });
+            (line, json)
+        })
+        .unzip()
 }
 
 impl crate::App {
@@ -634,12 +1088,15 @@ impl crate::App {
         Ok(())
     }
 
-    /// `remote [status] | on | off | port N | password | forget ID|all | disconnect N`: Remote
-    /// Control from the command line (never from a remote page: see `policy`). The password
-    /// comes on the standard input (`sp` reads it, unshown at a terminal), never as an argument
-    /// typed, and the log leaves it out.
+    /// `remote [status] | on | off | port N | listen this-computer|network | password | forget
+    /// ID|all | disconnect N | pair [--editing] | pair off`: Remote Control from the command line
+    /// (never from a remote page: see `policy`). The password comes on the standard input (`sp`
+    /// reads it, unshown at a terminal), never as an argument typed, and the log leaves it out;
+    /// so does a pairing's code, said only in the reply to `pair`.
     pub(crate) fn ctl_remote(&mut self, args: &[String]) -> Result<Reply, String> {
         let word = args.get(1).map(|w| w.to_lowercase()).unwrap_or_default();
+        // `listen` says where it listens in its own first line, and the address to open after it.
+        let mut told_where = false;
         let said = match word.as_str() {
             "" | "status" => None,
             "on" => {
@@ -656,6 +1113,13 @@ impl crate::App {
                 self.remote.set_port(port, move || bridge)?;
                 self.remote_preview_source();
                 Some(format!("Remote Control's port is {port}."))
+            }
+            "listen" => {
+                let bridge = self.remote_bridge();
+                let said = self.remote.listen(&args[2..], move || bridge)?;
+                self.remote_preview_source();
+                told_where = true;
+                Some(said)
             }
             "password" => {
                 let password = args.get(2).ok_or("Give the password on the standard input: sp remote password")?;
@@ -689,7 +1153,13 @@ impl crate::App {
                 self.remote.disconnect(id);
                 Some(format!("Disconnected page {id}."))
             }
-            _ => return Err("remote [status] | on | off | port N | password | forget ID|all | disconnect N".to_owned()),
+            // Its own reply: the code, and the fingerprint to pin.
+            "pair" => return self.remote.pair(&args[2..]),
+            _ => {
+                return Err("remote [status] | on | off | port N | listen this-computer|network | password | forget \
+                            ID|all | disconnect N | pair [--editing] | pair off"
+                    .to_owned());
+            }
         };
         let pages: Vec<serde_json::Value> = self
             .remote
@@ -700,24 +1170,35 @@ impl crate::App {
                 serde_json::json!({"id": page.id, "device": page.device, "name": page.name, "ip": page.ip.to_string(), "since": since})
             })
             .collect();
-        let devices: Vec<serde_json::Value> = self
-            .remote
-            .devices()
-            .iter()
-            .map(|d| serde_json::json!({"id": d.id, "name": d.name, "first_seen": d.first_seen, "last_seen": d.last_seen, "ip": d.ip}))
-            .collect();
+        let (device_lines, devices) = listed_devices(&self.remote.saved().unwrap_or_default());
+        let pairing = self.remote.pairing_left();
         let address = self.remote.address();
         let address_ip = self.remote.address_by_ip().filter(|ip| address.as_ref() != Some(ip));
+        // While on, where the server running listens; while off, where it is kept to.
+        let listens_here = self.remote.listens_here();
+        let open = |address: &str| format!("Remote Control is on: open {address}");
         let mut lines = vec![match (&address, said) {
             (_, Some(said)) => said,
-            (Some(address), None) => format!("Remote Control is on: open {address}"),
+            (Some(address), None) => open(address),
             (None, None) => "Remote Control is off.".to_owned(),
         }];
+        if told_where {
+            lines.push(match &address {
+                Some(address) => open(address),
+                None => t("remote.off", "Remote Control is off.").to_owned(),
+            });
+        }
         if let Some(ip) = &address_ip {
             lines.push(format!("By address: {ip} (the browser may warn again if the address changes)"));
         }
+        if !told_where {
+            lines.push(listening_line(listens_here).to_owned());
+        }
         if let Some(fingerprint) = self.remote.fingerprint().filter(|_| self.remote.is_on()) {
             lines.push(format!("Key fingerprint (SHA-256): {fingerprint}"));
+        }
+        if let Some((role, left)) = pairing {
+            lines.push(pairing_line(role, left));
         }
         if self.remote.password_short() {
             lines.push(format!(
@@ -729,11 +1210,13 @@ impl crate::App {
             lines.push("No password is set: echo \"$PASSWORD\" | sp remote password".to_owned());
         }
         lines.push(format!("Pages connected: {}   Devices remembered: {}", pages.len(), devices.len()));
+        lines.extend(device_lines);
         Ok(Reply::with(
             lines.join("\n"),
             serde_json::json!({
                 "on": self.remote.is_on(),
                 "port": self.remote.port(),
+                "listen": if listens_here { "this-computer" } else { "network" },
                 "address": address,
                 "address_by_ip": address_ip,
                 "fingerprint": self.remote.fingerprint().filter(|_| self.remote.is_on()),
@@ -741,19 +1224,16 @@ impl crate::App {
                 "password_short": self.remote.password_short(),
                 "pages": pages,
                 "devices": devices,
+                "pairing": pairing.map(|(role, left)| {
+                    serde_json::json!({"role": role.word(), "seconds_left": whole_seconds(left)})
+                }),
             }),
         ))
     }
 
     /// The server's way to this app: each request wakes the event loop with it.
     pub(crate) fn remote_bridge(&self) -> Bridge {
-        let proxy = self.waker.clone().map(Mutex::new);
-        Bridge::new(move |asked| {
-            proxy
-                .as_ref()
-                .and_then(|proxy| proxy.lock().ok())
-                .is_some_and(|proxy| proxy.send_event(crate::AppEvent::Remote(asked)).is_ok())
-        })
+        bridge_through(self.waker.clone())
     }
 
     /// Switches Remote Control on or off, and says so in the log; with it on, the live preview
@@ -902,13 +1382,7 @@ impl crate::App {
         if wrong >= WRONG_TO_SAY && !self.remote.wrong_said {
             self.remote.wrong_said = true;
             if let Some(running) = self.running.as_mut() {
-                running.home_state.notices.secure(
-                    crate::notices::Kind::Trouble,
-                    t(
-                        "remote.wrong.notice",
-                        "Wrong Remote Control passwords were tried several times in the last hour. See Settings › Phone remote.",
-                    ),
-                );
+                running.home_state.notices.secure(crate::notices::Kind::Trouble, wrong_notice());
                 running.home_window.request_redraw();
             }
         } else if wrong == 0 {
@@ -960,22 +1434,14 @@ impl crate::App {
             self.remote.devices_checked = Some(Instant::now());
             self.remote.forget_unused_devices();
         }
-        // The certificate made again while nobody is connected, when it must be (a page
-        // connected would have to accept the new one in the middle of a service).
-        if self.remote.is_on()
-            && pages == 0
-            && self.remote.cert_checked.is_none_or(|at| at.elapsed() >= CERT_CHECK_EVERY)
-        {
-            self.remote.cert_checked = Some(Instant::now());
-            let folder = self.remote.store.as_ref().and_then(|s| s.lock().ok().map(|s| s.folder().to_owned()));
-            if let Some(folder) = folder
-                && cert::needs_making(&folder, &cert::Names::now(cert::own_name()))
-            {
-                let bridge = self.remote_bridge();
-                let off = self.remote.switch(false, unreachable_bridge);
-                if let Err(problem) = off.and_then(|()| self.remote.switch(true, move || bridge)) {
-                    crate::applog::problem("remote", &format!("Could not make a new certificate: {problem}"));
-                }
+        // The certificate made again when it must be, while nobody is connected and no pairing
+        // is open.
+        let waker = &self.waker;
+        match self.remote.renew_certificate_when_due(pages, || bridge_through(waker.clone())) {
+            Ok(false) => {}
+            Ok(true) => self.remote_preview_source(),
+            Err(problem) => {
+                crate::applog::problem("remote", &format!("Could not make a new certificate: {problem}"));
                 self.remote_preview_source();
             }
         }
@@ -1098,5 +1564,847 @@ mod tests {
         assert!(clock.ms(later) >= clock.unix_ms + 1500);
         let earlier = clock.at - std::time::Duration::from_millis(250);
         assert_eq!(clock.ms(earlier), clock.unix_ms - 250);
+    }
+
+    use crate::i18n::{Language, english_of, with_language};
+
+    const PASSWORD: &str = "a password for this test";
+
+    /// Remote Control kept in a folder of the test's own, never the data folder, with a
+    /// password set, listening on this computer only and on a port the system gives: never the
+    /// usual 4316, which the owner's copy may use. Quiet, as a quiet copy is, whatever this test
+    /// program was started with, so it listens on this computer only whatever is chosen.
+    /// Switched off and taken away when it ends.
+    struct Trial {
+        remote: Remote,
+        folder: PathBuf,
+    }
+
+    impl Trial {
+        fn new(name: &str) -> Trial {
+            let folder = std::env::temp_dir().join(format!("sp-remote-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            let mut store = auth::Store::open(&folder);
+            store.set_password(auth::hash_password(PASSWORD).expect("hashed")).expect("kept");
+            store.saved.port = 0;
+            let mut remote = Remote::with_store(Some(Arc::new(Mutex::new(store))));
+            remote.quiet = true;
+            Trial { remote, folder }
+        }
+
+        /// The same, but not quiet, as a person's copy: it listens on this computer only when
+        /// that is chosen, and is never switched on otherwise ([`Trial::on_here`]), as it would
+        /// then listen on the network.
+        fn unpinned(name: &str) -> Trial {
+            let mut trial = Trial::new(name);
+            trial.remote.quiet = false;
+            trial
+        }
+
+        /// The same, announcing to a stand-in that counts what it is asked and sends nothing, as
+        /// a person's copy named church-mac would announce; what it was asked, so far.
+        fn announcing(name: &str) -> (Trial, Arc<Mutex<announce::Asked>>) {
+            let mut trial = Trial::new(name);
+            let asked = Arc::new(Mutex::new(announce::Asked::default()));
+            trial.remote.announcing_for_tests = Some(asked.clone());
+            // As a copy started with SOFTPRESENTER_REMOTE_ANNOUNCE=1.
+            trial.remote.announce_switched = true;
+            (trial, asked)
+        }
+
+        fn on(&mut self) {
+            self.remote.switch(true, unreachable_bridge).expect("switched on");
+        }
+
+        /// Switched on in a trial that isn't quiet: only with this computer only chosen.
+        fn on_here(&mut self) {
+            assert!(self.store().saved.this_computer_only, "a trial that isn't quiet would listen on the network");
+            self.on();
+        }
+
+        /// `sp remote listen` with these words after `listen`, in English.
+        fn listen(&mut self, words: &[&str]) -> Result<String, String> {
+            let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+            with_language(Language::English, || self.remote.listen(&words, unreachable_bridge))
+        }
+
+        /// The address the server running listens on.
+        fn local(&self) -> std::net::SocketAddr {
+            self.remote.running.as_ref().expect("on").local
+        }
+
+        /// The address to open on this computer itself, listening on this computer only, on the
+        /// port it listens on now: the figures it listens on, never `localhost`, which a client
+        /// may look up as `::1` first, where another account's program may listen on that port.
+        fn here(&self) -> Option<String> {
+            Some(format!("https://127.0.0.1:{}", self.local().port()))
+        }
+
+        fn off(&mut self) {
+            self.remote.switch(false, unreachable_bridge).expect("switched off");
+        }
+
+        /// `sp remote pair` with these words after `pair`, in English.
+        fn pair(&self, words: &[&str]) -> Result<Reply, String> {
+            let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+            with_language(Language::English, || self.remote.pair(&words))
+        }
+
+        fn store(&self) -> std::sync::MutexGuard<'_, auth::Store> {
+            self.remote.store.as_ref().expect("a store").lock().expect("the store")
+        }
+
+        /// A program paired as a pairing opened in `role` lets one in, as the server does it;
+        /// its id.
+        fn paired(&self, name: &str, role: Role) -> String {
+            let mut store = self.store();
+            let now = Instant::now();
+            let mut pairing = auth::Pairing::open(role, store.wiped(), now).expect("opened");
+            let code = pairing.code().to_owned();
+            let auth::PairTry::Right(pass) = pairing.try_code(&code, now) else { panic!("the right code") };
+            store.remember_paired(name, pass, IpAddr::from([192, 168, 1, 30])).expect("kept").1
+        }
+    }
+
+    impl Drop for Trial {
+        fn drop(&mut self) {
+            let _ = self.remote.switch(false, unreachable_bridge);
+            if let Some(stopping) = self.remote.stopping.take() {
+                let _ = stopping.join();
+            }
+            let _ = std::fs::remove_dir_all(&self.folder);
+        }
+    }
+
+    /// What `sp remote pair` says, as the brief has it, for a code and a fingerprint.
+    fn opened_words(code: &str, role: &str, fingerprint: &str) -> String {
+        format!(
+            "Pairing is open for 2 minutes: type {code} into the program being paired. {role} \
+             Key fingerprint (SHA-256): {fingerprint}"
+        )
+    }
+
+    #[test]
+    fn remote_pair_opens_a_code_and_says_the_role_and_fingerprint() {
+        // "2 minutes" is how long a code works.
+        assert_eq!(auth::PAIRING_LASTS, Duration::from_secs(120));
+        let mut trial = Trial::new("pair-opens");
+        trial.on();
+        let fingerprint = trial.remote.fingerprint().expect("a key fingerprint while on").to_owned();
+        assert_eq!(fingerprint.len(), 32 * 3 - 1, "{fingerprint}");
+
+        let opened = trial.pair(&[]).expect("a pairing opened");
+        let code = opened.data["code"].as_str().expect("the code").to_owned();
+        assert!(code.len() == 6 && code.chars().all(|c| c.is_ascii_digit()), "{code}");
+        assert_eq!(opened.text, opened_words(&code, "It runs the show only.", &fingerprint));
+        assert_eq!(
+            opened.data,
+            serde_json::json!({"code": code, "seconds_left": 120, "role": "buttons", "fingerprint": fingerprint})
+        );
+        assert_eq!(trial.remote.pairing_left().map(|(role, _)| role), Some(Role::Buttons));
+
+        // With editing allowed: Control, a code of its own, and the one before closed.
+        let editing = trial.pair(&["--editing"]).expect("a pairing opened");
+        let second = editing.data["code"].as_str().expect("the code").to_owned();
+        assert_eq!(editing.text, opened_words(&second, "It may also edit, as the phone remote does.", &fingerprint));
+        assert_eq!(editing.data["role"], "control");
+        assert_eq!(editing.data["seconds_left"], 120);
+        assert_eq!(trial.remote.pairing_left().map(|(role, _)| role), Some(Role::Control));
+        // The words are read as sp writes them: any case.
+        assert_eq!(trial.pair(&["--EDITING"]).expect("opened").data["role"], "control");
+
+        // Closed: its code lets nobody in.
+        let closed = trial.pair(&["off"]).expect("closed");
+        assert_eq!(closed.text, "Pairing is closed.");
+        assert_eq!(trial.remote.pairing_left(), None);
+        // Anything else is how to say it.
+        for words in [&["on"][..], &["--editing", "off"], &["off", "now"], &["--json"]] {
+            assert_eq!(trial.pair(words).expect_err("not a pair command"), "remote pair [--editing] | remote pair off");
+        }
+        assert_eq!(trial.remote.pairing_left(), None, "nothing opened by those");
+    }
+
+    #[test]
+    fn the_pairs_words_go_back_to_english_for_sp() {
+        let english =
+            with_language(Language::English, || pair_reply("012345", auth::PAIRING_LASTS, Role::Buttons, "3F:A2:9C"));
+        assert_eq!(english.text, opened_words("012345", "It runs the show only.", "3F:A2:9C"));
+        for language in [Language::Spanish, Language::Russian, Language::Ukrainian] {
+            for role in [Role::Buttons, Role::Control] {
+                let said = with_language(language, || pair_reply("012345", auth::PAIRING_LASTS, role, "3F:A2:9C"));
+                let english = with_language(Language::English, || {
+                    pair_reply("012345", auth::PAIRING_LASTS, role, "3F:A2:9C").text
+                });
+                assert_ne!(said.text, english, "{language:?} has its own words");
+                assert!(said.text.contains("012345") && said.text.contains("3F:A2:9C"), "{}", said.text);
+                // What `sp` writes is in English again, the code and the fingerprint whole.
+                assert_eq!(english_of(&said.text), english, "{language:?}");
+                assert_eq!(said.data["code"], "012345");
+            }
+            let refused =
+                with_language(language, || t("remote.pair.switch_on", "Switch Remote Control on first: sp remote on."));
+            assert!(refused.contains("sp remote on"), "{refused}");
+            assert_eq!(english_of(refused), "Switch Remote Control on first: sp remote on.");
+        }
+        // A minute and a bit left is said as two; a code's last seconds as one.
+        let later = with_language(Language::English, || {
+            pair_reply("012345", Duration::from_millis(60_500), Role::Buttons, "3F").data["seconds_left"].clone()
+        });
+        assert_eq!(later, 61);
+        let last =
+            with_language(Language::English, || pair_reply("012345", Duration::from_secs(5), Role::Buttons, "3F"));
+        assert!(last.text.starts_with("Pairing is open for 1 minute: type 012345 into"), "{}", last.text);
+    }
+
+    #[test]
+    fn remote_pair_is_refused_while_remote_control_is_off() {
+        let mut trial = Trial::new("pair-refused");
+        let words = "Switch Remote Control on first: sp remote on.";
+        assert_eq!(trial.pair(&[]).expect_err("off"), words);
+        assert_eq!(trial.pair(&["--editing"]).expect_err("off"), words);
+        // Switched on and off again, the same.
+        trial.on();
+        trial.off();
+        assert_eq!(trial.pair(&[]).expect_err("off"), words);
+        assert_eq!(trial.remote.pairing_left(), None);
+        // Closing while off says it is closed: none is open.
+        assert_eq!(trial.pair(&["off"]).expect("closed").text, "Pairing is closed.");
+    }
+
+    #[test]
+    fn switching_remote_control_off_closes_the_pairing() {
+        let mut trial = Trial::new("pair-off-on");
+        trial.on();
+        let shared = trial.remote.shared().cloned().expect("on");
+        shared.open_pairing(Role::Buttons).expect("opened");
+        assert!(trial.remote.pairing_left().is_some());
+        trial.off();
+        // Closed as it switches off, though the server's own thread may still hold it a moment.
+        assert_eq!(shared.pairing_left(), None, "the pairing outlived the switch");
+        assert_eq!(trial.remote.pairing_left(), None);
+        // And on again, none is open.
+        trial.on();
+        assert_eq!(trial.remote.pairing_left(), None);
+        // The same for a new port or a new certificate, which switch off and on.
+        trial.remote.shared().expect("on").open_pairing(Role::Control).expect("opened");
+        trial.remote.new_certificate(unreachable_bridge).expect("a new certificate");
+        assert!(trial.remote.is_on());
+        assert_eq!(trial.remote.pairing_left(), None, "a pairing whose fingerprint was said outlived a new key");
+    }
+
+    #[test]
+    fn a_certificate_due_to_be_made_again_waits_while_a_pairing_is_open() {
+        let mut trial = Trial::new("renew-waits");
+        trial.on();
+        let fingerprint = trial.remote.fingerprint().expect("on").to_owned();
+        let before = trial.remote.shared().cloned().expect("on");
+        // Due: the note of the names it was made for is gone, as when the computer's own name
+        // changes.
+        std::fs::remove_file(trial.folder.join("cert.json")).expect("the certificate's note");
+        let names = || cert::Names::now(cert::own_name());
+        assert!(cert::needs_making(&trial.folder, &names()));
+        let renew = |trial: &mut Trial| trial.remote.renew_certificate_when_due(0, unreachable_bridge);
+        let same_server = |trial: &Trial| trial.remote.shared().is_some_and(|now| Arc::ptr_eq(now, &before));
+
+        // A pairing open, its code perhaps being read out: no switching off and on.
+        trial.pair(&[]).expect("a pairing opened");
+        trial.remote.cert_checked = None;
+        assert_eq!(renew(&mut trial), Ok(false));
+        assert!(same_server(&trial), "it switched off and on with a pairing open");
+        assert_eq!(trial.remote.pairing_left().map(|(role, _)| role), Some(Role::Buttons), "the pairing closed");
+        // A page connected holds it back too.
+        trial.pair(&["off"]).expect("closed");
+        assert_eq!(trial.remote.renew_certificate_when_due(1, unreachable_bridge), Ok(false));
+        assert!(same_server(&trial));
+
+        // Once the pairing has ended, as soon as it is looked at again: made again, with the key
+        // kept.
+        assert_eq!(renew(&mut trial), Ok(true));
+        assert!(trial.remote.is_on() && !same_server(&trial), "listening again with the new one");
+        assert!(!cert::needs_making(&trial.folder, &names()));
+        assert_eq!(trial.remote.fingerprint(), Some(fingerprint.as_str()), "the same key");
+        // And looked at again only ten minutes later.
+        std::fs::remove_file(trial.folder.join("cert.json")).expect("the certificate's note");
+        assert_eq!(renew(&mut trial), Ok(false));
+    }
+
+    /// What `sp remote listen` says, as the brief has it.
+    const THIS_COMPUTER: &str =
+        "Remote Control listens on this computer only: a program here can connect; other devices can't.";
+    const NETWORK: &str = "Remote Control listens on every network this computer is on.";
+    const LISTEN_WORDS: &str = "remote listen this-computer | remote listen network";
+    const HERE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    const EVERY_NETWORK: IpAddr = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+    /// Set for the copy of this test program that `this_computer_only_binds_to_loopback` starts.
+    const UNQUIET_COPY: &str = "SP_TEST_REMOTE_UNQUIET_COPY";
+
+    /// `bind_address` with SOFTPRESENTER_QUIET unset is asked in a copy of this test program of
+    /// its own, started without it: unsetting it here would reach the tests running beside this
+    /// one (cargo test runs them as threads of one program), and one of them might then listen
+    /// on the network. The copy only works the addresses out; it binds nothing.
+    #[test]
+    fn this_computer_only_binds_to_loopback() {
+        if std::env::var_os(UNQUIET_COPY).is_some() {
+            assert!(!quiet(), "the copy was started without SOFTPRESENTER_QUIET");
+            println!("unquiet copy: this computer only {}, every network {}", bind_address(true), bind_address(false));
+            return;
+        }
+        assert_eq!(bind_address(true), HERE);
+        // This computer only is this computer only either way; quiet wins over every network.
+        assert_eq!(listen_on(true, false), HERE);
+        assert_eq!(listen_on(true, true), HERE);
+        assert_eq!(listen_on(false, true), HERE);
+        assert_eq!(listen_on(false, false), EVERY_NETWORK);
+        if quiet() {
+            assert_eq!(bind_address(false), HERE, "a quiet copy listens on this computer only whatever is chosen");
+        }
+        let ran = std::process::Command::new(std::env::current_exe().expect("this test program"))
+            .args(["remote::tests::this_computer_only_binds_to_loopback", "--exact", "--nocapture", "--test-threads=1"])
+            .env_remove("SOFTPRESENTER_QUIET")
+            .env(UNQUIET_COPY, "1")
+            .output()
+            .expect("the copy ran");
+        let said = String::from_utf8_lossy(&ran.stdout);
+        assert!(ran.status.success(), "the copy failed: {said}{}", String::from_utf8_lossy(&ran.stderr));
+        assert!(
+            said.contains("unquiet copy: this computer only 127.0.0.1, every network 0.0.0.0"),
+            "NOTHING LEARNT unless the copy ran this test and said so: {said}"
+        );
+    }
+
+    #[test]
+    fn remote_listen_this_computer_is_kept_and_restarts_the_server() {
+        // On, for every network (on this computer only all the same: the trial is quiet).
+        let mut trial = Trial::new("listen-here");
+        trial.on();
+        assert!(!trial.remote.this_computer_only());
+        assert!(trial.remote.address_by_ip().is_some(), "an address as figures for other devices too");
+        let before = trial.remote.shared().cloned().expect("on");
+
+        assert_eq!(trial.listen(&["this-computer"]), Ok(THIS_COMPUTER.to_owned()));
+        // Kept, in the store and in its file.
+        assert!(trial.remote.this_computer_only());
+        assert!(trial.store().saved.this_computer_only);
+        assert!(auth::Store::open(&trial.folder).saved.this_computer_only, "not kept in the file");
+        // Listening again at once, on this computer only, and opened by the figures it listens
+        // on, which the Host check lets in.
+        assert!(trial.remote.shared().is_some_and(|now| !Arc::ptr_eq(now, &before)), "the server didn't start again");
+        assert_eq!(trial.local().ip(), HERE);
+        assert_eq!(trial.remote.address(), trial.here());
+        let host = trial.remote.address().and_then(|address| address.strip_prefix("https://").map(str::to_owned));
+        assert!(host.is_some_and(|host| server::host_allowed(&host, trial.local())), "the Host check refuses it");
+        assert_eq!(trial.remote.address_by_ip(), None, "no address as figures: no other device can open it");
+
+        // Said again: nothing to change, and the server goes on as it is.
+        let now = trial.remote.shared().cloned().expect("on");
+        assert_eq!(trial.listen(&["This-Computer"]), Ok(THIS_COMPUTER.to_owned()));
+        assert!(trial.remote.shared().is_some_and(|still| Arc::ptr_eq(still, &now)), "started again for nothing");
+        // Anything else is how to say it, and changes nothing.
+        for words in [&[][..], &["everywhere"], &["this-computer", "now"], &["on"]] {
+            assert_eq!(trial.listen(words), Err(LISTEN_WORDS.to_owned()), "{words:?}");
+        }
+        assert!(trial.remote.this_computer_only());
+
+        // In a copy that isn't quiet, chosen while off: it listens on this computer only because
+        // that is chosen.
+        let mut trial = Trial::unpinned("listen-here-unquiet");
+        assert_eq!(trial.listen(&["this-computer"]), Ok(THIS_COMPUTER.to_owned()));
+        assert!(!trial.remote.is_on(), "chosen while off: nothing listens");
+        trial.on_here();
+        assert_eq!(trial.local().ip(), HERE);
+        assert_eq!(trial.remote.address(), trial.here());
+    }
+
+    #[test]
+    fn remote_listen_network_while_on_listens_on_every_network_again() {
+        let mut trial = Trial::new("listen-back");
+        trial.on();
+        assert_eq!(trial.listen(&["this-computer"]), Ok(THIS_COMPUTER.to_owned()));
+        assert!(trial.remote.here_only);
+        assert_eq!(trial.remote.address(), trial.here());
+        let here = trial.remote.shared().cloned().expect("on");
+
+        assert_eq!(trial.listen(&["network"]), Ok(NETWORK.to_owned()));
+        assert!(!trial.remote.this_computer_only());
+        assert!(trial.remote.shared().is_some_and(|now| !Arc::ptr_eq(now, &here)), "the server didn't start again");
+        // Started again for every network: 0.0.0.0 in a copy that isn't quiet. This trial is
+        // quiet, so it listens on 127.0.0.1 all the same and never asks the system's firewall to
+        // let the network in (`this_computer_only_binds_to_loopback` has the rest).
+        assert!(!trial.remote.here_only);
+        assert_eq!(listen_on(trial.remote.here_only, false), EVERY_NETWORK);
+        assert_eq!(trial.local().ip(), listen_on(trial.remote.here_only, true));
+        assert!(trial.remote.address_by_ip().is_some(), "opened by the computer's name or address again");
+        // Kept as a file from before has it: with the field left out.
+        let file = std::fs::read_to_string(trial.folder.join("settings.json")).expect("the settings");
+        assert!(!file.contains("this_computer_only"), "{file}");
+        assert!(!auth::Store::open(&trial.folder).saved.this_computer_only);
+        // And a file from before this choice reads as every network.
+        let older: auth::Saved = serde_json::from_str(r#"{"on": true, "port": 4316}"#).expect("an older file");
+        assert!(!older.this_computer_only);
+    }
+
+    #[test]
+    fn off_then_on_keeps_where_it_listens() {
+        // Not quiet: it listens on this computer only because that is chosen.
+        let mut trial = Trial::unpinned("listen-kept");
+        trial.listen(&["this-computer"]).expect("kept");
+        let here = |trial: &Trial, after: &str| {
+            assert_eq!(trial.local().ip(), HERE, "{after}");
+            assert_eq!(trial.remote.address(), trial.here(), "{after}");
+        };
+        trial.on_here();
+        here(&trial, "switched on");
+        trial.off();
+        trial.on_here();
+        here(&trial, "switched off and on");
+        // Each other way it starts again: a new port, a new certificate, one made again.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port").local_addr().expect("port").port();
+        trial.remote.set_port(port, unreachable_bridge).expect("a new port");
+        assert_eq!(trial.local().port(), port);
+        here(&trial, "a new port");
+        trial.remote.new_certificate(unreachable_bridge).expect("a new certificate");
+        here(&trial, "a new certificate");
+        std::fs::remove_file(trial.folder.join("cert.json")).expect("the certificate's note");
+        trial.remote.cert_checked = None;
+        assert_eq!(trial.remote.renew_certificate_when_due(0, unreachable_bridge), Ok(true));
+        here(&trial, "the certificate made again");
+        // And the app opened again: read from the file.
+        trial.off();
+        if let Some(stopping) = trial.remote.stopping.take() {
+            let _ = stopping.join();
+        }
+        trial.remote = Remote::with_store(Some(Arc::new(Mutex::new(auth::Store::open(&trial.folder)))));
+        trial.remote.quiet = false;
+        trial.on_here();
+        here(&trial, "the app opened again");
+    }
+
+    /// A folder where Remote Control's settings are written first, so that writing them fails.
+    fn block_saving(trial: &Trial) -> PathBuf {
+        let blocker = trial.folder.join(".settings.json.partial");
+        std::fs::create_dir(&blocker).expect("a folder in the way");
+        blocker
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0").expect("a free port").local_addr().expect("port").port()
+    }
+
+    #[test]
+    fn where_to_listen_that_cant_be_kept_changes_nothing() {
+        let mut trial = Trial::new("listen-unsaved");
+        trial.on();
+        let before = trial.remote.shared().cloned().expect("on");
+        let blocker = block_saving(&trial);
+        let refused = trial.listen(&["this-computer"]).expect_err("it can't be kept");
+        assert!(refused.starts_with("Could not write "), "{refused}");
+        // Nothing changed: not the choice, not the server, not what the operator is told.
+        assert!(!trial.store().saved.this_computer_only, "the choice changed though it wasn't kept");
+        assert!(trial.remote.shared().is_some_and(|now| Arc::ptr_eq(now, &before)), "the server started again");
+        assert!(!trial.remote.here_only);
+        assert!(!trial.remote.listens_here(), "said to listen here while it listens on every network");
+        assert_eq!(with_language(Language::English, || listening_line(trial.remote.listens_here())), NETWORK);
+        // Once it can be written, said again: kept in the file too, and listening here.
+        std::fs::remove_dir(&blocker).expect("the folder taken away");
+        assert_eq!(trial.listen(&["this-computer"]), Ok(THIS_COMPUTER.to_owned()));
+        assert!(auth::Store::open(&trial.folder).saved.this_computer_only, "not kept in the file");
+        assert!(trial.remote.here_only && trial.remote.listens_here());
+    }
+
+    #[test]
+    fn a_port_that_cant_be_kept_changes_nothing() {
+        let mut trial = Trial::new("port-unsaved");
+        trial.on();
+        let (kept, listening) = (trial.store().saved.port, trial.local().port());
+        let before = trial.remote.shared().cloned().expect("on");
+        let blocker = block_saving(&trial);
+        let port = free_port();
+        let refused = with_language(Language::English, || trial.remote.set_port(port, unreachable_bridge))
+            .expect_err("it can't be kept");
+        assert!(refused.starts_with("Could not write "), "{refused}");
+        assert_eq!(trial.store().saved.port, kept, "the port changed though it wasn't kept");
+        assert_eq!(trial.remote.port(), kept);
+        assert!(trial.remote.shared().is_some_and(|now| Arc::ptr_eq(now, &before)), "the server started again");
+        assert_eq!(trial.local().port(), listening);
+        // Once it can be written: kept in the file, and listened on.
+        std::fs::remove_dir(&blocker).expect("the folder taken away");
+        trial.remote.set_port(port, unreachable_bridge).expect("kept");
+        assert_eq!(auth::Store::open(&trial.folder).saved.port, port);
+        assert_eq!(trial.local().port(), port);
+    }
+
+    #[test]
+    fn where_it_listens_is_said_as_it_runs_while_on() {
+        let mut trial = Trial::new("listen-said");
+        trial.on();
+        // Kept without starting again: while on, what runs is what is said.
+        trial.store().saved.this_computer_only = true;
+        assert!(!trial.remote.listens_here(), "said to listen here while it listens on every network");
+        // Off, the choice kept is said; on again, it runs.
+        trial.off();
+        assert!(trial.remote.listens_here());
+        trial.on();
+        assert!(trial.remote.here_only && trial.remote.listens_here());
+    }
+
+    #[test]
+    fn a_restart_that_fails_says_remote_control_is_off() {
+        let mut trial = Trial::new("restart-fails");
+        trial.on();
+        // Another program holds the port it is to listen on next.
+        let held = std::net::TcpListener::bind("127.0.0.1:0").expect("a port held");
+        let port = held.local_addr().expect("port").port();
+        let refused = with_language(Language::English, || trial.remote.set_port(port, unreachable_bridge))
+            .expect_err("the port is held");
+        assert!(refused.starts_with(&format!("Port {port} is in use")), "{refused}");
+        assert!(refused.ends_with("\nRemote Control is off."), "{refused}");
+        assert!(!trial.remote.is_on());
+        assert_eq!(trial.remote.problem.as_deref(), refused.lines().next(), "Settings isn't told");
+        // On again on a port of its own, the problem is over.
+        trial.store().saved.port = 0;
+        trial.on();
+        assert_eq!(trial.remote.problem, None);
+        // The same when where it listens changes: the choice is kept, to listen there once it can.
+        trial.store().saved.port = port;
+        let refused = trial.listen(&["this-computer"]).expect_err("the port is held");
+        assert!(refused.ends_with("\nRemote Control is off."), "{refused}");
+        assert!(!trial.remote.is_on());
+        assert!(trial.store().saved.this_computer_only);
+        assert!(trial.remote.problem.is_some());
+        drop(held);
+    }
+
+    /// The guard counts wrong pairing codes with wrong passwords, so the notice and Settings'
+    /// count name both, in every language: "pairing code" is each language's own word for it, as
+    /// the replies to a program pairing say it.
+    #[test]
+    fn wrong_pairing_codes_are_said_with_wrong_passwords() {
+        let english = |words: fn() -> String| with_language(Language::English, words);
+        assert_eq!(
+            english(|| wrong_notice().to_owned()),
+            "Wrong Remote Control passwords or pairing codes were tried several times in the last hour. See Settings \
+             › Phone remote."
+        );
+        assert_eq!(english(|| pane::wrong_words(1)), "A wrong password or pairing code was tried in the last hour.");
+        assert_eq!(english(|| pane::wrong_words(5)), "5 wrong passwords or pairing codes were tried in the last hour.");
+        for (language, code) in [
+            (Language::Spanish, "código"),
+            (Language::Russian, "код"),
+            (Language::Ukrainian, "код"),
+            (Language::German, "code"),
+        ] {
+            for n in [1, 2, 5, 21] {
+                let said = with_language(language, || pane::wrong_words(n));
+                assert!(said.to_lowercase().contains(code), "{language:?} {n}: {said}");
+                assert!(said.contains(&crate::i18n::count(n as u64)) || n == 1, "{language:?} {n}: {said}");
+            }
+            let notice = with_language(language, wrong_notice);
+            assert!(notice.to_lowercase().contains(code), "{language:?}: {notice}");
+            assert_eq!(english_of(notice), english(|| wrong_notice().to_owned()), "{language:?}");
+        }
+    }
+
+    #[test]
+    fn the_listen_words_go_back_to_english_for_sp() {
+        let english = |only, pages| with_language(Language::English, || listen_said(only, pages));
+        assert_eq!(english(true, 0), THIS_COMPUTER);
+        assert_eq!(english(false, 0), NETWORK);
+        // Every connection closes as it starts again on the new address: a page's, and a paired
+        // program's too, so connections are counted, not pages.
+        assert_eq!(english(true, 1), format!("{THIS_COMPUTER} 1 connection was closed."));
+        assert_eq!(english(false, 2), format!("{NETWORK} 2 connections were closed."));
+        for language in [Language::Spanish, Language::Russian, Language::Ukrainian, Language::German] {
+            for (only, pages) in [(true, 0), (false, 0), (true, 1), (false, 3), (true, 21)] {
+                let said = with_language(language, || listen_said(only, pages));
+                assert_ne!(said, english(only, pages), "{language:?} has its own words");
+                assert_eq!(english_of(&said), english(only, pages), "{language:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn remote_lists_each_devices_role() {
+        let device = |id: &str, name: &str, role: Role| auth::Device {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            token: "ab".repeat(32),
+            first_seen: 1_795_000_000,
+            last_seen: 1_795_000_100,
+            ip: "192.168.1.20".to_owned(),
+            role,
+        };
+        let saved = auth::Saved {
+            devices: vec![device("page1", "Safari on an iPad", Role::Control)],
+            paired: vec![
+                device("deck1", "Companion on studio-pc", Role::Buttons),
+                device("deck2", "Stream Deck plugin on Windows", Role::Control),
+            ],
+            ..auth::Saved::default()
+        };
+        let (lines, json) = with_language(Language::English, || listed_devices(&saved));
+        // A page signed in with the password is Control too, but only a paired device says what
+        // it may do.
+        assert_eq!(
+            lines,
+            [
+                "Device page1: Safari on an iPad",
+                "Device deck1: Companion on studio-pc (runs the show)",
+                "Device deck2: Stream Deck plugin on Windows (may edit)",
+            ]
+        );
+        let said: Vec<(&str, &str, bool)> = json
+            .iter()
+            .map(|d| (d["id"].as_str().unwrap_or(""), d["role"].as_str().unwrap_or(""), d["paired"] == true))
+            .collect();
+        assert_eq!(said, [("page1", "control", false), ("deck1", "buttons", true), ("deck2", "control", true)]);
+        assert_eq!(json[1]["name"], "Companion on studio-pc");
+        assert_eq!(
+            (json[1]["first_seen"].as_u64(), json[1]["last_seen"].as_u64()),
+            (Some(1_795_000_000), Some(1_795_000_100))
+        );
+        assert_eq!(json[1]["ip"], "192.168.1.20");
+        // Never a token's hash.
+        assert!(!serde_json::Value::from(json.clone()).to_string().contains(&"ab".repeat(32)));
+        // In another language for the window, and in English again for sp.
+        let (spanish, _) = with_language(Language::Spanish, || listed_devices(&saved));
+        assert_ne!(spanish, lines);
+        let back: Vec<String> = spanish.iter().map(|line| english_of(line)).collect();
+        assert_eq!(back, lines);
+    }
+
+    #[test]
+    fn paired_devices_are_listed_and_forgotten_with_the_rest() {
+        let mut trial = Trial::new("pair-forget");
+        let page = {
+            let mut store = trial.store();
+            let hash = store.saved.password.clone().expect("a password");
+            store.remember("Safari on an iPad", IpAddr::from([192, 168, 1, 20]), &hash).expect("kept").1
+        };
+        let deck = trial.paired("Companion on studio-pc", Role::Buttons);
+        let listed: Vec<(String, Role)> = trial.remote.devices().into_iter().map(|d| (d.id, d.role)).collect();
+        assert_eq!(listed, [(page.clone(), Role::Control), (deck.clone(), Role::Buttons)]);
+        // Forget, by id, reaches a paired device, in the store and the file.
+        assert!(trial.remote.forget(&deck));
+        assert!(!trial.remote.forget(&deck), "forgotten already");
+        assert!(!trial.store().remembers(&deck));
+        assert_eq!(auth::Store::open(&trial.folder).saved.paired, []);
+        assert_eq!(trial.remote.devices().len(), 1);
+        // Forget All, the pages and the programs together, with Remote Control on too.
+        trial.paired("Stream Deck plugin on Windows", Role::Control);
+        trial.on();
+        assert_eq!(trial.remote.devices().len(), 2);
+        trial.remote.forget_all();
+        assert_eq!(trial.remote.devices(), []);
+        let again = auth::Store::open(&trial.folder).saved;
+        assert!(again.devices.is_empty() && again.paired.is_empty());
+    }
+
+    #[test]
+    fn the_announcement_follows_remote_control_as_it_runs() {
+        let mut trial = Trial::new("announce");
+        // What a person's copy would announce, as this computer named church-mac, asked of the
+        // state alone: nothing is ever announced from a test (`Daemon::start` refuses).
+        // (Started with SOFTPRESENTER_REMOTE_ANNOUNCE=1, as only such a copy announces.)
+        let wanted = |trial: &mut Trial| {
+            trial.remote.local_name = Some("church-mac.local".to_owned());
+            (trial.remote.quiet, trial.remote.announce_switched) = (false, true);
+            let wanted = trial.remote.announcement();
+            (trial.remote.quiet, trial.remote.announce_switched) = (true, false);
+            wanted
+        };
+        let hex = |trial: &Trial| announce::fingerprint_hex(trial.remote.fingerprint().expect("on")).expect("a key");
+        assert_eq!(wanted(&mut trial), Ok(None), "off");
+        trial.on();
+        // This copy is quiet: nothing is announced.
+        assert_eq!(trial.remote.announcement(), Ok(None));
+        assert!(trial.remote.announcer.is_none());
+        let announced = wanted(&mut trial).expect("announced").expect("on for the network");
+        assert_eq!(announced.instance, "church-mac");
+        assert_eq!(announced.port, trial.local().port(), "the port it listens on");
+        assert_eq!(announced.fingerprint_hex, hex(&trial));
+
+        // A new port: announced on it.
+        let port = free_port();
+        trial.remote.set_port(port, unreachable_bridge).expect("a new port");
+        assert_eq!(wanted(&mut trial).expect("announced").map(|a| a.port), Some(port));
+        // A new certificate: with its new key.
+        let before = announced.fingerprint_hex;
+        trial.remote.new_certificate(unreachable_bridge).expect("a new certificate");
+        let renewed = wanted(&mut trial).expect("announced").expect("on");
+        assert_ne!(renewed.fingerprint_hex, before);
+        assert_eq!(renewed.fingerprint_hex, hex(&trial));
+        // Made again when due: the same key, the same port.
+        std::fs::remove_file(trial.folder.join("cert.json")).expect("the certificate's note");
+        trial.remote.cert_checked = None;
+        assert_eq!(trial.remote.renew_certificate_when_due(0, unreachable_bridge), Ok(true));
+        assert_eq!(wanted(&mut trial), Ok(Some(renewed.clone())));
+        // On this computer only: nothing; on the network again: announced again.
+        trial.listen(&["this-computer"]).expect("here");
+        assert_eq!(wanted(&mut trial), Ok(None));
+        trial.listen(&["network"]).expect("the network");
+        assert_eq!(wanted(&mut trial), Ok(Some(renewed)));
+        // No name on the network to be announced by: said, never made up.
+        (trial.remote.quiet, trial.remote.announce_switched) = (false, true);
+        trial.remote.local_name = None;
+        assert!(trial.remote.announcement().is_err());
+        (trial.remote.quiet, trial.remote.announce_switched) = (true, false);
+        // Off: nothing.
+        trial.off();
+        assert_eq!(wanted(&mut trial), Ok(None));
+        assert!(trial.remote.announcer.is_none());
+    }
+
+    /// What a test's stand-in responders were asked, so far.
+    fn asked(asked: &Arc<Mutex<announce::Asked>>) -> announce::Asked {
+        asked.lock().expect("the counts").clone()
+    }
+
+    /// The key Remote Control presents now, as the record carries it.
+    fn key_announced(trial: &Trial) -> String {
+        announce::fingerprint_hex(trial.remote.fingerprint().expect("on")).expect("a key")
+    }
+
+    #[test]
+    fn without_its_switch_remote_control_on_for_the_network_announces_nothing() {
+        let (mut trial, asked) = Trial::announcing("announce-unswitched");
+        trial.remote.announce_switched = false;
+        trial.on();
+        let said = self::asked(&asked);
+        assert_eq!((said.started, said.announced.len()), (0, 0), "no responder, nothing announced");
+        assert!(trial.remote.announcer.is_none());
+        // On the network still, as it was asked, and nothing logged as a failure.
+        assert!(!trial.remote.announce_failure_said);
+    }
+
+    #[test]
+    fn switching_on_for_the_network_announces_remote_control() {
+        let (mut trial, asked) = Trial::announcing("announce-on");
+        trial.on();
+        let said = self::asked(&asked);
+        assert_eq!(said.started, 1, "one responder started");
+        let announced = announce::Announcement {
+            instance: "church-mac".to_owned(),
+            port: trial.local().port(),
+            fingerprint_hex: key_announced(&trial),
+        };
+        assert_eq!(said.announced, [(1, announced)], "the port it listens on and the key it presents");
+        assert!(trial.remote.announcer.is_some());
+        // Switched on again while on: nothing more.
+        trial.on();
+        assert_eq!(self::asked(&asked).announced.len(), 1);
+    }
+
+    #[test]
+    fn switching_off_takes_the_announcement_back_and_so_does_quitting() {
+        // A responder of the test's own, given to Remote Control on, so this checks switching off
+        // alone, whatever switching on did.
+        let mut trial = Trial::new("announce-off");
+        let own = Arc::new(Mutex::new(announce::Asked::default()));
+        let responder = |asked: &Arc<Mutex<announce::Asked>>| {
+            let mut responder = announce::Counted::start(asked);
+            let record = announce::Announcement {
+                instance: "church-mac".to_owned(),
+                port: 4316,
+                fingerprint_hex: "ab".repeat(32),
+            };
+            announce::Responder::announce(&mut responder, &record).expect("announced");
+            Box::new(responder) as Box<dyn announce::Responder>
+        };
+        trial.on();
+        trial.remote.announcer = Some(responder(&own));
+        trial.off();
+        let said = asked(&own);
+        assert_eq!((said.withdrawn, said.stopped_soon, said.stopped_now), (1, 1, 0), "taken back, never waited for");
+        assert!(trial.remote.announcer.is_none());
+        // As the app quits: taken back and stopped, waited for.
+        let quitting = Arc::new(Mutex::new(announce::Asked::default()));
+        trial.on();
+        trial.remote.announcer = Some(responder(&quitting));
+        trial.remote.stop_announcing();
+        let said = asked(&quitting);
+        assert_eq!((said.withdrawn, said.stopped_soon, said.stopped_now), (1, 0, 1), "taken back, waited for");
+        assert!(trial.remote.announcer.is_none());
+    }
+
+    #[test]
+    fn this_computer_only_takes_the_announcement_back_and_the_network_announces_again() {
+        let (mut trial, asked) = Trial::announcing("announce-listen");
+        trial.on();
+        trial.listen(&["this-computer"]).expect("here");
+        let said = self::asked(&asked);
+        assert_eq!((said.started, said.announced.len()), (1, 1));
+        assert_eq!((said.withdrawn, said.stopped_soon), (1, 1), "taken back, and the responder stopped");
+        assert!(trial.remote.announcer.is_none(), "nothing is announced on this computer only");
+        trial.listen(&["network"]).expect("the network");
+        let said = self::asked(&asked);
+        assert_eq!(said.started, 2, "a responder started again");
+        assert_eq!(said.announced.last().map(|(on, record)| (*on, record.port)), Some((2, trial.local().port())));
+    }
+
+    #[test]
+    fn a_restart_announces_again_on_the_same_responder() {
+        let (mut trial, asked) = Trial::announcing("announce-restart");
+        trial.on();
+        // A new port: registered over the old record, on the one responder, never taken back
+        // (lists keep the computer).
+        let port = free_port();
+        trial.remote.set_port(port, unreachable_bridge).expect("a new port");
+        let said = self::asked(&asked);
+        assert_eq!((said.started, said.withdrawn, said.stopped_soon, said.stopped_now), (1, 0, 0, 0));
+        assert_eq!(said.announced.len(), 2);
+        assert_eq!((said.announced[1].0, said.announced[1].1.port), (1, port));
+        // A new certificate: with the new key.
+        let before = said.announced[1].1.clone();
+        trial.remote.new_certificate(unreachable_bridge).expect("a new certificate");
+        let said = self::asked(&asked);
+        assert_eq!((said.started, said.withdrawn, said.announced.len()), (1, 0, 3));
+        let renewed = said.announced[2].clone();
+        assert_eq!(renewed.0, 1);
+        assert_ne!(renewed.1.fingerprint_hex, before.fingerprint_hex);
+        assert_eq!(renewed.1.fingerprint_hex, key_announced(&trial));
+        assert_eq!(renewed.1.port, port);
+        // Made again when due: the same key and port, announced again.
+        std::fs::remove_file(trial.folder.join("cert.json")).expect("the certificate's note");
+        trial.remote.cert_checked = None;
+        assert_eq!(trial.remote.renew_certificate_when_due(0, unreachable_bridge), Ok(true));
+        let said = self::asked(&asked);
+        assert_eq!((said.started, said.withdrawn, said.stopped_soon), (1, 0, 0));
+        assert_eq!(said.announced.last(), Some(&renewed));
+    }
+
+    #[test]
+    fn only_stopping_takes_the_record_back_and_a_restart_registers_over_it() {
+        let (mut trial, asked) = Trial::announcing("announce-in-place");
+        trial.on();
+        let counts = |asked: &Arc<Mutex<announce::Asked>>| {
+            let said = self::asked(asked);
+            (said.started, said.announced.len(), said.withdrawn)
+        };
+        assert_eq!(counts(&asked), (1, 1, 0));
+        // A restart that goes on announcing: one record registered over the old, no take-back.
+        trial.remote.set_port(free_port(), unreachable_bridge).expect("a new port");
+        assert_eq!(counts(&asked), (1, 2, 0), "a restart took the record back");
+        // On this computer only, announcing stops: one take-back.
+        trial.listen(&["this-computer"]).expect("here");
+        assert_eq!(counts(&asked), (1, 2, 1));
+        // On the network again, a responder of its own; then switched off: one take-back.
+        trial.listen(&["network"]).expect("the network");
+        assert_eq!(counts(&asked), (2, 3, 1));
+        trial.off();
+        assert_eq!(counts(&asked), (2, 3, 2));
+    }
+
+    #[test]
+    fn a_restart_that_fails_stops_the_announcement() {
+        let (mut trial, asked) = Trial::announcing("announce-fails");
+        trial.on();
+        let held = std::net::TcpListener::bind("127.0.0.1:0").expect("a port held");
+        let port = held.local_addr().expect("port").port();
+        trial.remote.set_port(port, unreachable_bridge).expect_err("the port is held");
+        assert!(!trial.remote.is_on());
+        let said = self::asked(&asked);
+        assert_eq!((said.withdrawn, said.stopped_soon), (1, 1), "nothing is announced while it is off");
+        assert!(trial.remote.announcer.is_none());
+        drop(held);
     }
 }

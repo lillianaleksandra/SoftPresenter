@@ -2,10 +2,13 @@
 //! rich-text and Word files.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::i18n::{t, tf};
 use sp_model::bounded_zip::{ZipLimits, ZipRefusal};
-use sp_model::{LARGEST_PRO_FILE, Presentation, decode_text, from_json, import_song_text, read_pro_file, rtf_to_text};
+use sp_model::{
+    LARGEST_PRO_FILE, Presentation, Reason, SongTextMode, decode_text, from_json, import_song_text, rtf_to_text,
+};
 
 mod reasons;
 pub use reasons::{Why, words as reason_words};
@@ -17,6 +20,96 @@ pub const SAMPLE_SONG: &str = include_str!("../../../samples/sample-song.txt");
 pub struct Loaded {
     pub song: Presentation,
     pub path: PathBuf,
+}
+
+/// A song file of the library that couldn't be read at start. It stays listed ("can't be
+/// read"), with why, and is never dropped or written over: its id is kept from its file's name
+/// (the library names each file by its song's id) or what of its text can be read, so an
+/// import of the same song never makes a second copy, and libraries and playlists that name it
+/// keep naming it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unreadable {
+    pub path: PathBuf,
+    /// Its title as far as its text says one, else its file's name.
+    pub title: String,
+    /// Its song's id, when its file's name or its text gives one.
+    pub id: Option<sp_model::Uuid>,
+    /// Why it couldn't be read, in the language set.
+    pub reason: String,
+}
+
+impl Unreadable {
+    /// What can be found of a song file that couldn't be read: its title and id from what of
+    /// its text is JSON (a song from a newer version, say), else from its file's name.
+    pub fn of(path: &Path, reason: String) -> Unreadable {
+        let text = std::fs::metadata(path)
+            .ok()
+            .filter(|meta| meta.len() <= LARGEST_SONG_FILE * 4)
+            .and_then(|_| std::fs::read_to_string(path).ok());
+        let json: Option<serde_json::Value> = text.and_then(|text| serde_json::from_str(&text).ok());
+        let said = |key: &str| json.as_ref().and_then(|json| json.get(key)?.as_str().map(str::trim).map(str::to_owned));
+        let stem = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+        let id = sp_model::Uuid::parse_str(&stem)
+            .ok()
+            .or_else(|| said("id").and_then(|id| sp_model::Uuid::parse_str(&id).ok()));
+        let title = said("title").filter(|title| !title.is_empty()).unwrap_or(stem);
+        Unreadable { path: path.to_owned(), title, id, reason }
+    }
+
+    /// The key libraries and playlists know it by (its id), when it has one.
+    pub fn key(&self) -> Option<String> {
+        self.id.map(|id| id.to_string())
+    }
+
+    /// What the window says of it: its title, and why it can't be read.
+    pub fn why(&self) -> String {
+        tf(
+            "notices.songs.unreadable_why",
+            "{title} can't be read: {reason}",
+            &[("title", &crate::i18n::quoted(&self.title)), ("reason", &self.reason)],
+        )
+    }
+}
+
+/// The notice that song files of the library can't be read: how many, and each with why (the
+/// first few). Nothing when all could be read.
+pub fn unreadable_told(unreadable: &[Unreadable]) -> Option<String> {
+    const NAMED: usize = 5;
+    if unreadable.is_empty() {
+        return None;
+    }
+    let mut list: Vec<String> = unreadable.iter().take(NAMED).map(Unreadable::why).collect();
+    if unreadable.len() > NAMED {
+        list.push("\u{2026}".to_owned());
+    }
+    Some(crate::i18n::tn(
+        "notices.songs.unreadable",
+        unreadable.len() as u64,
+        "{n} presentation can't be read and stays in the library, marked as can't be read: {list}",
+        "{n} presentations can't be read and stay in the library, marked as can't be read: {list}",
+        &[("list", &list.join("; "))],
+    ))
+}
+
+/// Reads the library's own song files: the songs, and each file that couldn't be read, with
+/// why (never left out unsaid).
+pub fn load_library(paths: &[PathBuf]) -> (Vec<Loaded>, Vec<Unreadable>) {
+    let mut songs = Vec::new();
+    let mut unreadable = Vec::new();
+    for path in paths {
+        let read = read_song_file(path).and_then(|song| {
+            if song.slide_count() == 0 {
+                Err(t("notices.import.no_slides_reason", "no slides found").to_owned())
+            } else {
+                Ok(song)
+            }
+        });
+        match read {
+            Ok(song) => songs.push(Loaded { song, path: path.clone() }),
+            Err(reason) => unreadable.push(Unreadable::of(path, reason)),
+        }
+    }
+    (songs, unreadable)
 }
 
 /// The extension of SoftPresenter's own song file.
@@ -434,9 +527,131 @@ pub fn filter_name(kind: &str, endings: &[&str]) -> String {
 
 /// Reads a song from a file to import: text in any common encoding, a lyric file, ChordPro,
 /// rich text, a song document or bundle saved by ProPresenter 7 (a bundle's words only: the
-/// import brings its pictures and videos, see `bundle.rs`), or (on macOS) a Word or
-/// OpenDocument file. The error is a plain sentence for the operator.
+/// import brings its pictures and videos, see `bundle.rs`; a song document with its boxes but
+/// not what its slides show behind them: see [`import_document_with`]), or (on macOS) a Word or
+/// OpenDocument file. Keeps the text as written for callers that only open or reload a file.
 pub fn import_file(path: &Path) -> Result<Presentation, String> {
+    import_document_with(path, SongTextMode::AsWritten).map(|read| read.song).map_err(|refused| refused.said)
+}
+
+/// A file read for an import: its song, and, for a song document, what its slides show that
+/// comes in with the song (see `pro_media.rs`).
+#[derive(Debug)]
+pub struct ImportedFile {
+    pub song: Presentation,
+    pub shown: Option<crate::pro_media::Shown>,
+    /// The original layout, from the same read, when the importer paired the lyrics.
+    pub as_written: Option<Box<Presentation>>,
+    /// The other readings of this file that may already be in the library.
+    pub other_keys: Vec<(String, String)>,
+}
+
+impl ImportedFile {
+    pub fn words(song: Presentation) -> Self {
+        Self { song, shown: None, as_written: None, other_keys: Vec::new() }
+    }
+}
+
+/// The layout offered by the import notice, tied to the version that was actually saved.
+#[derive(Clone, Debug)]
+pub struct WrittenVersion {
+    pub imported: Arc<Presentation>,
+    song: Arc<Presentation>,
+}
+
+#[derive(Debug)]
+pub enum WrittenBlocked {
+    Changed,
+    OnScreen(WrittenVersion),
+}
+
+impl WrittenVersion {
+    pub fn new(imported: Arc<Presentation>, mut song: Presentation) -> Self {
+        song.id = imported.id;
+        song.title.clone_from(&imported.title);
+        Self { imported, song: Arc::new(song) }
+    }
+
+    pub fn replace(self, show: &mut sp_engine::Show, removed: &[usize]) -> Result<usize, WrittenBlocked> {
+        let index = show
+            .presentations()
+            .iter()
+            .position(|song| Arc::ptr_eq(song, &self.imported))
+            .ok_or(WrittenBlocked::Changed)?;
+        if removed.contains(&index) {
+            return Err(WrittenBlocked::Changed);
+        }
+        if show.live().is_some_and(|at| at.presentation == index) {
+            return Err(WrittenBlocked::OnScreen(self));
+        }
+        show.replace_presentation_following(index, self.song);
+        Ok(index)
+    }
+}
+
+/// Why a file wasn't imported: the sentence for the operator, and whether the file is simply
+/// empty (nothing in it comes across), which the log counts apart.
+#[derive(Debug)]
+pub struct NotImported {
+    pub said: String,
+    pub empty: bool,
+}
+
+impl From<String> for NotImported {
+    fn from(said: String) -> NotImported {
+        NotImported { said, empty: false }
+    }
+}
+
+/// Reads a file to import as [`import_file`] does; a song document comes with the pictures,
+/// videos and web pages its slides show, as the program that made it shows them, each file
+/// looked for on this computer (`pro_media.rs`), and one with no words is a presentation of
+/// those. A document that is empty says so.
+pub fn import_document_with(path: &Path, mode: SongTextMode) -> Result<ImportedFile, NotImported> {
+    if has_extension(path, PRO_ENDING) && !crate::bundle::is_bundle(path) && !is_songbook(path) {
+        return import_pro(path);
+    }
+    import_other(path, mode).map_err(NotImported::from)
+}
+
+/// A song document (`.pro`): its song, its words as ever, with the pictures, videos and web
+/// pages its slides show (a document with no words is a presentation of those).
+fn import_pro(path: &Path) -> Result<ImportedFile, NotImported> {
+    let name = path
+        .file_name()
+        .map_or_else(|| t("notices.import.the_file", "The file").to_owned(), |n| n.to_string_lossy().into_owned());
+    let unreadable = |error: &str| {
+        tf("notices.import.unreadable", "{name} could not be read ({error}).", &[("name", &name), ("error", error)])
+    };
+    let size = std::fs::metadata(path).map_err(|e| unreadable(&e.to_string()))?.len();
+    if size > LARGEST_PRO_FILE as u64 {
+        return Err(tf("notices.import.too_large", "{name} is too large to be a song.", &[("name", &name)]).into());
+    }
+    let stem = path.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+    let bytes = std::fs::read(path).map_err(|e| unreadable(&e.to_string()))?;
+    let empty = |said: String| NotImported { said, empty: true };
+    let document = sp_model::read_pro_document(&bytes, &stem).map_err(|reason| match reason {
+        Reason::NoSlides => empty(tf("notices.import.empty_no_slides", "{name} is empty: it has no slides.", &[("name", &name)])),
+        Reason::NoWordsOrPictures => empty(tf(
+            "notices.import.empty_slides",
+            "{name} is empty: its slides have nothing on them.",
+            &[("name", &name)],
+        )),
+        Reason::OnlyLeftOut => empty(tf(
+            "notices.import.only_left_out",
+            "{name} has nothing to bring in: its slides show only a live camera, a timer or a web page, which don't come across.",
+            &[("name", &name)],
+        )),
+        other => unreadable(&reason_words(&other)).into(),
+    })?;
+    // Its words as ever, with what its slides show besides.
+    let (song, shown) = crate::pro_media::presentation(document, path);
+    let anything = !shown.behind.is_empty() || !shown.boxes.is_empty() || !shown.left_out.is_empty();
+    Ok(ImportedFile { shown: anything.then_some(shown), ..ImportedFile::words(song) })
+}
+
+/// Any other file to import (see [`import_file`]).
+fn import_other(path: &Path, mode: SongTextMode) -> Result<ImportedFile, String> {
     let name = path
         .file_name()
         .map_or_else(|| t("notices.import.the_file", "The file").to_owned(), |n| n.to_string_lossy().into_owned());
@@ -468,42 +683,57 @@ pub fn import_file(path: &Path) -> Result<Presentation, String> {
         ));
     }
     if crate::bundle::is_bundle(path) {
-        return crate::bundle::read_words(path);
+        return crate::bundle::read_words(path).map(ImportedFile::words);
     }
-    let pro = has_extension(path, PRO_ENDING);
-    let largest = if pro { LARGEST_PRO_FILE as u64 } else { LARGEST_SONG_FILE };
-    if size > largest {
+    if size > LARGEST_SONG_FILE {
         return Err(tf("notices.import.too_large", "{name} is too large to be a song.", &[("name", &name)]));
     }
-    // The file's name, which a song document is named by before the name it keeps inside.
+    // The file's name is the song's title.
     let stem = path.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
-    let title = if stem.trim().is_empty() { t("left.untitled", "Untitled").to_owned() } else { stem.clone() };
-    let read = || std::fs::read(path).map_err(|e| unreadable(&e.to_string()));
-    let song = if pro {
-        read_pro_file(&read()?, &stem).map_err(|reason| unreadable(&reason_words(&reason)))?
+    let title = if stem.trim().is_empty() {
+        t("left.untitled", "Untitled").to_owned()
+    } else if stem.contains('_') && !stem.contains(char::is_whitespace) {
+        stem.replace('_', " ")
     } else {
-        let text = if has_extension(path, RICH_TEXT_ENDING) {
-            rtf_to_text(&read()?)
-        } else if DOCUMENT_ENDINGS.iter().any(|ending| has_extension(path, ending)) {
-            document_text(path).map_err(|reason| unreadable(&reason))?
-        } else {
-            decode_text(&read()?)
-        };
-        if !looks_like_text(&text) {
-            return Err(tf(
-                "notices.import.not_text",
-                "{name} doesn't read as text (is it the right file?).",
-                &[("name", &name)],
-            ));
-        }
-        let mut song = import_song_text(&title, &text);
-        song.name_chorus_after(&crate::home::chorus_after_name());
-        song
+        stem.clone()
     };
+    let read = || std::fs::read(path).map_err(|e| unreadable(&e.to_string()));
+    let text = if has_extension(path, RICH_TEXT_ENDING) {
+        rtf_to_text(&read()?)
+    } else if DOCUMENT_ENDINGS.iter().any(|ending| has_extension(path, ending)) {
+        document_text(path).map_err(|reason| unreadable(&reason))?
+    } else {
+        decode_text(&read()?)
+    };
+    if !looks_like_text(&text) {
+        return Err(tf(
+            "notices.import.not_text",
+            "{name} doesn't read as text (is it the right file?).",
+            &[("name", &name)],
+        ));
+    }
+    let read = |mode| {
+        let (mut song, paired) = import_song_text(&title, &text, mode);
+        song.name_chorus_after(&crate::home::chorus_after_name());
+        (song, paired)
+    };
+    let (song, paired) = read(mode);
     if song.slide_count() == 0 {
         return Err(tf("notices.import.no_words", "{name} has no words in it.", &[("name", &name)]));
     }
-    Ok(song)
+    let as_written = paired.then(|| Box::new(read(SongTextMode::AsWritten).0));
+    let mut other_keys = Vec::new();
+    if let Some(written) = &as_written {
+        other_keys.push(import_key(&as_imported((**written).clone(), path)));
+    } else if mode == SongTextMode::AsWritten {
+        let (paired_song, paired) = read(SongTextMode::PairLanguages);
+        if paired {
+            other_keys.push(import_key(&as_imported(paired_song, path)));
+        }
+    }
+    let legacy = import_song_text(&stem, &text, SongTextMode::Legacy).0;
+    other_keys.push(import_key(&as_imported(legacy, path)));
+    Ok(ImportedFile { song, shown: None, as_written, other_keys })
 }
 
 /// Whether decoded words look like text and not a binary file read as letters: almost no
@@ -726,6 +956,60 @@ fn load_one(path: &Path, songs: &mut Vec<Loaded>, problems: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
 
+    /// A library song file that can't be read is never left out: it comes back with its title
+    /// and id (from its text when that is JSON, as a newer version's is, else from its file's
+    /// name) and why, and the readable ones are read as before.
+    #[test]
+    fn a_library_song_that_cant_be_read_is_kept_with_its_title_id_and_why() {
+        use super::*;
+        let folder = std::env::temp_dir().join(format!("softpresenter-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let good = sp_model::parse_song_text("Morning Light", "Morning light on the hill\n");
+        let good_path = folder.join(format!("{}.{SONG_EXTENSION}", good.id));
+        std::fs::write(&good_path, sp_model::to_json(&good)).unwrap();
+        // From a newer version: its title and id can still be read.
+        let newer_id = sp_model::Uuid::new_v4();
+        let newer = serde_json::json!({
+            "format": "softpresenter-presentation",
+            "version": 999,
+            "id": newer_id.to_string(),
+            "title": "Evening Hymn",
+        });
+        let newer_path = folder.join(format!("{newer_id}.{SONG_EXTENSION}"));
+        std::fs::write(&newer_path, newer.to_string()).unwrap();
+        // Cut short (a power cut while it was written): only its file's name says what it is.
+        let cut_id = sp_model::Uuid::new_v4();
+        let cut_path = folder.join(format!("{cut_id}.{SONG_EXTENSION}"));
+        std::fs::write(&cut_path, "{\"format\": \"softpresenter-pres").unwrap();
+        // Empty.
+        let empty_path = folder.join(format!("Empty.{SONG_EXTENSION}"));
+        std::fs::write(&empty_path, "").unwrap();
+        let paths = vec![good_path.clone(), newer_path.clone(), cut_path.clone(), empty_path.clone()];
+        let (songs, unreadable) = crate::i18n::with_language(crate::i18n::Language::English, || load_library(&paths));
+        assert_eq!(songs.iter().map(|loaded| loaded.song.title.as_str()).collect::<Vec<_>>(), ["Morning Light"]);
+        let kept: Vec<(&Path, &str, Option<sp_model::Uuid>)> =
+            unreadable.iter().map(|u| (u.path.as_path(), u.title.as_str(), u.id)).collect();
+        assert_eq!(
+            kept,
+            [
+                (newer_path.as_path(), "Evening Hymn", Some(newer_id)),
+                (cut_path.as_path(), cut_id.to_string().as_str(), Some(cut_id)),
+                (empty_path.as_path(), "Empty", None),
+            ]
+        );
+        assert!(unreadable.iter().all(|u| !u.reason.is_empty()), "each says why: {unreadable:?}");
+        assert_eq!(unreadable[0].key(), Some(newer_id.to_string()));
+        let told = crate::i18n::with_language(crate::i18n::Language::English, || unreadable_told(&unreadable[..1]));
+        let told = told.expect("a notice");
+        assert!(
+            told.starts_with("1 presentation can't be read and stays in the library, marked as can't be read: \u{201c}Evening Hymn\u{201d} can't be read: "),
+            "{told}"
+        );
+        assert_eq!(unreadable_told(&[]), None);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
     #[test]
     fn a_sound_or_a_binary_file_is_not_imported_as_a_song() {
         let folder = std::env::temp_dir().join(format!("softpresenter-binary-{}", std::process::id()));
@@ -747,6 +1031,10 @@ mod tests {
     use sp_model::{Role, parse_song_text, to_json};
 
     use super::*;
+
+    fn import_document(path: &Path) -> Result<ImportedFile, NotImported> {
+        import_document_with(path, SongTextMode::PairLanguages)
+    }
 
     /// A fresh folder under the system temporary folder, removed when dropped.
     struct TempDir(PathBuf);
@@ -770,6 +1058,199 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    const TWO_LANGUAGES: &str = "Verse 1\nRain in the valley\nДождь в долине\n\nThe wind has turned\nВетер переменился\n\nA star comes out\nПоявилась звезда";
+
+    #[test]
+    fn underscore_titles_come_from_text_file_names() {
+        let dir = TempDir::new("underscore-titles");
+        for (name, title) in [
+            ("Light_on_the_hills_modified.txt", "Light on the hills modified"),
+            ("Light_on the hills.txt", "Light_on the hills"),
+            ("Light.txt", "Light"),
+        ] {
+            let path = dir.write(name, b"Verse 1\nSome made-up words");
+            assert_eq!(import_document(&path).unwrap().song.title, title);
+        }
+    }
+
+    #[test]
+    fn rich_text_and_plain_text_pair_the_same_lyrics() {
+        use std::fmt::Write as _;
+
+        let dir = TempDir::new("paired-rtf");
+        let mut rtf = String::from(r"{\rtf1\ansi\uc1 ");
+        for ch in TWO_LANGUAGES.chars() {
+            match ch {
+                '\n' => rtf.push_str(r"\par "),
+                ch if ch.is_ascii() => rtf.push(ch),
+                ch => write!(rtf, r"\u{}?", u32::from(ch)).unwrap(),
+            }
+        }
+        rtf.push('}');
+        let txt = import_document(&dir.write("Rain.txt", TWO_LANGUAGES.as_bytes())).unwrap();
+        let rich = import_document(&dir.write("Rain.rtf", rtf.as_bytes())).unwrap();
+        assert!(txt.as_written.is_some() && rich.as_written.is_some());
+        assert_eq!(sp_model::to_song_text(&txt.song), sp_model::to_song_text(&rich.song));
+    }
+
+    #[test]
+    fn import_as_written_replaces_the_same_library_and_playlist_song() {
+        let dir = TempDir::new("as-written-action");
+        let path = dir.write("Rain.txt", TWO_LANGUAGES.as_bytes());
+        let read = import_document(&path).unwrap();
+        let paired = Arc::new(as_imported(read.song, &path));
+        let written = as_imported(*read.as_written.unwrap(), &path);
+        let expected_words = sp_model::to_song_text(&written);
+        let id = paired.id;
+        let key = id.to_string();
+        let mut show = sp_engine::Show::new(vec![paired.clone()]);
+        let mut state = crate::home::HomeState::default();
+        state.song_keys.push(key.clone());
+        let mut library = crate::libraries::Library::new("Songs".to_owned());
+        library.songs.push(key.clone());
+        state.libraries.push(library);
+        let playlists = &mut state.services;
+        let item = crate::service::Item::song(&key, &paired.title);
+        playlists.add(crate::service::Item::Header { name: "Songs".to_owned() });
+        assert!(playlists.put_in(0, Some(0), vec![item.clone()]).is_some());
+        let places = playlists.front().uids();
+        let notices = &mut state.notices;
+        let versions = [WrittenVersion::new(paired, written)];
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            notices.imported(crate::notices::Kind::Info, "Imported Rain.".to_owned(), &versions);
+        });
+        let notice = notices.entries().next().unwrap();
+        assert!(notice.text.contains("Imported in two languages: Rain"));
+        assert_eq!(notice.actions[0].label, "Import as written");
+        let notice_id = notice.id;
+        let (crate::outside::Waiting::AsWritten(batch), true) =
+            notices.answer(notice_id, crate::notices::AS_WRITTEN).unwrap()
+        else {
+            panic!("the notice offers the as-written layout");
+        };
+        std::fs::remove_file(&path).unwrap();
+        let versions = notices.take_written_versions(batch);
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions.into_iter().next().unwrap().replace(&mut show, &[]).unwrap(), 0);
+        assert!(notices.answer(notice_id, crate::notices::AS_WRITTEN).is_none());
+        let [song] = show.presentations() else { panic!("exactly one song") };
+        assert_eq!(song.id, id);
+        assert_eq!(song.title, "Rain");
+        assert_eq!(sp_model::to_song_text(song), expected_words);
+        let finder = crate::studio::SongFinder::new(&show, &state);
+        let library = &state.libraries[0];
+        let playlists = &state.services;
+        assert_eq!(library.songs, [song.id.to_string()]);
+        let library_at = finder.find(&library.songs[0]).expect("the library still resolves the song");
+        assert_eq!(sp_model::to_song_text(&show.presentations()[library_at]), expected_words);
+        assert_eq!(playlists.front().items[1], item);
+        let crate::service::Item::Song { key, .. } = &playlists.front().items[1] else { panic!("song in playlist") };
+        let playlist_at = finder.find(key).expect("the playlist still resolves the song");
+        assert_eq!(sp_model::to_song_text(&show.presentations()[playlist_at]), expected_words);
+        assert_eq!(playlists.front().uids(), places);
+    }
+
+    #[test]
+    fn song_import_as_written_flag_keeps_the_original_layout() {
+        let dir = TempDir::new("as-written-flag");
+        let path = dir.write("Rain.txt", TWO_LANGUAGES.as_bytes());
+        let (paths, mode) =
+            crate::control::song_import_paths(&["--as-written".to_owned(), path.to_string_lossy().into_owned()]);
+        assert_eq!(paths, [path]);
+        let read = import_document_with(&paths[0], mode).unwrap();
+        assert!(read.as_written.is_none());
+        assert_eq!(read.song.slide_count(), 3);
+        assert_eq!(
+            read.song.slide(0).unwrap().1.text_for(&Role::primary()),
+            Some("Rain in the valley\nДождь в долине")
+        );
+        assert_eq!(read.song.slide(0).unwrap().1.text_for(&Role::translation()), None);
+    }
+
+    #[test]
+    fn a_song_document_of_pictures_comes_in_and_an_empty_one_says_it_is_empty() {
+        use crate::i18n::{Language, with_language};
+        use sp_model::pro_example::*;
+        let dir = TempDir::new("pro-pictures");
+        let slide = |id: &str, elements: &[Vec<u8>]| slide_of(id, elements, [1920.0, 1080.0], &[]);
+        // A presentation of a picture filling each slide: it comes in, its picture found beside it.
+        dir.write("Hills 1.png", b"made up");
+        let fill = filled_element(&item("Hills 1.png", PICTURE, &[]), None);
+        let talk = dir.write(
+            "Talk.pro",
+            &presentation_of(
+                "Inside name",
+                &[("a", slide("a", std::slice::from_ref(&fill))), ("b", slide("b", &[fill]))],
+            ),
+        );
+        let read = import_document(&talk).unwrap();
+        assert_eq!(read.song.title, "Talk", "named by its file, as a song is");
+        assert_eq!(read.song.slide_count(), 2);
+        let shown = read.shown.expect("what it shows comes with it");
+        assert_eq!(shown.boxes.len(), 2);
+        assert!(shown.boxes.iter().all(|(_, found)| found.there && found.path.ends_with("Hills 1.png")));
+        assert_eq!(import_file(&talk).unwrap().slide_count(), 2, "read alone, the same presentation");
+        // A song with words and nothing else comes as ever.
+        let song = dir.write("Lantern Song.pro", &sp_model::pro_example::document());
+        assert!(import_document(&song).unwrap().shown.is_none());
+        // Words over a picture filling the slide, a smaller picture in front of it, and a video
+        // behind the next slide: the words as ever, the pictures under them, from the back.
+        dir.write("Sea.png", b"made up");
+        dir.write("Gull.png", b"made up");
+        dir.write("Tide.mp4", b"made up");
+        let words = field(1, &[field(2, b"Box"), field(13, &field(5, br"{\rtf1 Light upon the water}"))].concat());
+        let whole = filled_element(&item("Sea.png", PICTURE, &[]), Some([0.0, 0.0, 1920.0, 1080.0]));
+        let small = filled_element(&item("Gull.png", PICTURE, &[]), Some([1500.0, 60.0, 360.0, 240.0]));
+        let behind = typed_media_action(&item("Tide.mp4", VIDEO, &video_playing(true)));
+        let second = field(1, &[field(2, b"Box"), field(13, &field(5, br"{\rtf1 And the tide comes in}"))].concat());
+        let harbour = presentation_of(
+            "Harbour Song",
+            &[
+                ("a", slide_of("a", &[words, small, whole], [1920.0, 1080.0], &[])),
+                ("b", slide_of("b", &[second], [1920.0, 1080.0], &[behind])),
+            ],
+        );
+        let read = import_document(&dir.write("Harbour Song.pro", &harbour)).unwrap();
+        let slides: Vec<&sp_model::Slide> = read.song.slides().map(|(_, slide)| slide).collect();
+        assert_eq!(slides[0].text_for(&Role::primary()), Some("Light upon the water"));
+        assert_eq!(slides[1].text_for(&Role::primary()), Some("And the tide comes in"));
+        let kinds: Vec<String> = slides[0]
+            .objects
+            .iter()
+            .map(|object| match &object.kind {
+                sp_model::ObjectKind::Image { file_name, .. } => file_name.clone().unwrap_or_default(),
+                _ => object.as_text().unwrap_or_default().to_owned(),
+            })
+            .collect();
+        assert_eq!(kinds, ["Sea.png", "Gull.png", "Light upon the water"], "the pictures under the words");
+        assert_eq!(slides[0].objects[1].frame, Some(sp_model::SlideRect { x: 1500.0, y: 60.0, w: 360.0, h: 240.0 }));
+        let shown = read.shown.expect("what it shows comes with it");
+        assert_eq!(shown.boxes.len(), 2);
+        assert_eq!(shown.behind.len(), 1);
+        assert_eq!(shown.behind[0].0, slides[1].id);
+        assert!(shown.behind[0].1.there && shown.behind[0].1.video && shown.behind[0].1.looping);
+        assert_eq!(import_file(&dir.0.join("Harbour Song.pro")).unwrap().title, "Harbour Song");
+        // Empty ones say so, and are counted as empty.
+        let said = |name: &str, bytes: &[u8]| {
+            let refused = with_language(Language::English, || import_document(&dir.write(name, bytes)).unwrap_err());
+            assert!(refused.empty, "{name}");
+            refused.said
+        };
+        assert_eq!(said("Spare.pro", &field(3, b"Name only")), "Spare.pro is empty: it has no slides.");
+        let blank = presentation_of("Untitled", &[("a", slide("a", &[empty_element(), empty_element()]))]);
+        assert_eq!(said("Blank.pro", &blank), "Blank.pro is empty: its slides have nothing on them.");
+        let camera = presentation_of("Live", &[("a", slide("a", &[filled_element(&item("", CAMERA, &[]), None)]))]);
+        assert_eq!(
+            said("Camera.pro", &camera),
+            "Camera.pro has nothing to bring in: its slides show only a live camera, a timer or a web page, which don't come across."
+        );
+        let spanish = with_language(Language::Spanish, || import_file(&dir.0.join("Spare.pro")).unwrap_err());
+        assert_eq!(spanish, "Spare.pro está vacío: no tiene diapositivas.");
+        // A damaged one is still said to be damaged, not empty.
+        let damaged = import_document(&dir.write("Roto.pro", &[0x0B])).unwrap_err();
+        assert!(!damaged.empty);
     }
 
     #[test]

@@ -372,6 +372,43 @@ fn a_problem_line_goes_only_if_it_could_not_hold_a_name() {
     assert!(kept("[video] the new file couldn't take over: it is shorter").is_some());
 }
 
+/// A file's name with a space before its ending (`Smith funeral .mp4`) was taken for words: the
+/// ending was trimmed down to `mp4` before it was looked at, so the line went, with the name.
+/// The log writes names so in a video's minute of pictures and when a new file takes over.
+#[test]
+fn a_file_whose_name_has_a_space_before_its_ending_is_still_a_file() {
+    let scrubber = scrubber();
+    let kept = |line: &str| scrub::problem_line(line, &scrubber);
+    let minute = sp_video::PaceMinute {
+        fps: 29.97,
+        played: std::time::Duration::from_secs(60),
+        expected: 1798,
+        shown: 1795,
+        dropped: 3,
+        ..sp_video::PaceMinute::default()
+    };
+    for name in [
+        "Smith funeral .mp4",
+        "Smith funeral .MOV",
+        "Smith funeral (.m4v)",
+        "Smith funeral .webm",
+        "Smith funeral ..mp4",
+        "Smith funeral ...mov",
+    ] {
+        // As `say_video_pace` and the take-over lines write them.
+        for line in [
+            format!("[video] {}", minute.words(name)),
+            format!("[video] {name} takes over at the end of the pass"),
+            format!("[video] {name} took over at the end of the pass"),
+        ] {
+            assert_eq!(kept(&line), None, "{line}");
+        }
+    }
+    // A number with a dot, or dots in a sentence, is still no file.
+    assert!(kept("[video] at 29.97 fps, 0.5 s late").is_some());
+    assert!(kept("[video] it stopped... and started again").is_some());
+}
+
 #[test]
 fn a_crash_says_where_in_the_program_and_nothing_of_the_builder_or_the_person() {
     let _guard = counting();
@@ -901,4 +938,28 @@ fn the_queue_keeps_its_limit_and_drops_the_oldest() {
     clear_waiting(&root);
     assert_eq!(waiting(&root), 0);
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// Report a Problem asks the reporter for the graphics without waiting: a lock another thread
+/// holds says "ask again", and one left poisoned by a panic is read all the same, never "ask
+/// again" for ever.
+#[test]
+fn the_graphics_are_read_without_waiting_and_from_a_poisoned_lock_too() {
+    let state = std::sync::Arc::new(Mutex::new(super::State {
+        gpu: Some(super::GpuFacts { name: "Test GPU".to_owned(), ..super::GpuFacts::default() }),
+        ..super::State::default()
+    }));
+    assert_eq!(super::gpu_in(&state).flatten().map(|gpu| gpu.name), Some("Test GPU".to_owned()));
+    {
+        let _held = state.lock().unwrap();
+        assert_eq!(super::gpu_in(&state), None, "held elsewhere: ask again");
+    }
+    let poisoner = state.clone();
+    let _ = std::thread::spawn(move || {
+        let _held = poisoner.lock().unwrap();
+        panic!("a thread that panics holding the lock (expected in this test)");
+    })
+    .join();
+    assert!(state.is_poisoned());
+    assert_eq!(super::gpu_in(&state).flatten().map(|gpu| gpu.name), Some("Test GPU".to_owned()));
 }
