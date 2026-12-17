@@ -80,3 +80,9 @@ Changes to the same lines may need fixing by hand first.
 
 The GPL asks that people who get the program can also get its source. This fork on GitHub is
 that source.
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 5e610af..2949434 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -8,4 +8,5 @@

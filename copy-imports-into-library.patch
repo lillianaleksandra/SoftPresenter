@@ -1,0 +1,209 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -8,4 +8,5 @@
+ 
+ ### New
+ 
++- **A copy of what you add.** A picture or video added to the media bin, or a track added to an audio playlist, from outside SoftPresenter's library, such as a flash drive, is copied into the library's Media or Audio folder, and the copy is what plays from then on, so taking the drive out in the middle of a service leaves nothing without its file. The copy keeps the file's name, with a number when a different file has it; adding the same file again uses the copy it has. A file over 300 MB is not copied and stays where it is, and the notices say so. What is in the bin already, what comes from a folder a playlist follows, and what is in the library already stay where they are. The copy stays when the item is taken out of the bin, until the day's tidy of the library finds nothing using it.
+ - **Main and Translation under Shows.** On the Text tab, the Shows row can show a slide's main words or its translation. On a stage layout, Add › Linked Text › Main or Translation adds the words on screen now in that language only; on a slide, a box linked to one shows those words of its own slide, a box that has words of its own keeps them, and one that only says [Main] or [Translation] takes the words from the slide's other boxes.
+diff --git a/crates/sp-app/locales/de/notices.json b/crates/sp-app/locales/de/notices.json
+--- a/crates/sp-app/locales/de/notices.json
++++ b/crates/sp-app/locales/de/notices.json
+@@ -277,4 +277,5 @@
+   "notices.bible.unreadable": "SoftPresenter konnte {name} nicht lesen.",
+   "notices.dialog.bible_file": "Bibeldatei wahlen",
+   "notices.media.needs_ffmpeg": "Fur dieses Video wird FFmpeg gebraucht, das auf diesem Computer fehlt. {advice}",
++  "notices.media.too_big_to_copy": "{name} ist zu gro?, um in SoftPresenter kopiert zu werden, und bleibt auf seinem Laufwerk: Lassen Sie das Laufwerk stecken, bis der Gottesdienst vorbei ist.",
+   "notices.media.already_in_bin": "Diese Datei ist schon in der Mediathek.",
+diff --git a/crates/sp-app/locales/es/notices.json b/crates/sp-app/locales/es/notices.json
+--- a/crates/sp-app/locales/es/notices.json
++++ b/crates/sp-app/locales/es/notices.json
+@@ -277,4 +277,5 @@
+   "notices.bible.unreadable": "SoftPresenter no pudo leer {name}.",
+   "notices.dialog.bible_file": "Elige un archivo de Biblia",
+   "notices.media.needs_ffmpeg": "Este video necesita FFmpeg para reproducirse y FFmpeg no esta en este ordenador. {advice}",
++  "notices.media.too_big_to_copy": "{name} es demasiado grande para copiarlo en SoftPresenter, asi que sigue en su unidad: deje la unidad conectada hasta que termine el servicio.",
+   "notices.media.already_in_bin": "Ese archivo ya esta en la mediateca.",
+diff --git a/crates/sp-app/locales/ru/notices.json b/crates/sp-app/locales/ru/notices.json
+--- a/crates/sp-app/locales/ru/notices.json
++++ b/crates/sp-app/locales/ru/notices.json
+@@ -277,4 +277,5 @@
+   "notices.bible.unreadable": "SoftPresenter не смог прочитать {name}.",
+   "notices.dialog.bible_file": "Выберите файл Библии",
+   "notices.media.needs_ffmpeg": "Для этого видео нужен FFmpeg, а на этом компьютере его нет. {advice}",
++  "notices.media.too_big_to_copy": "{name} слишком велик, чтобы копировать его в SoftPresenter, и остаётся на своём диске: не вынимайте диск до конца служения.",
+   "notices.media.already_in_bin": "Этот файл уже есть в медиатеке.",
+diff --git a/crates/sp-app/locales/uk/notices.json b/crates/sp-app/locales/uk/notices.json
+--- a/crates/sp-app/locales/uk/notices.json
++++ b/crates/sp-app/locales/uk/notices.json
+@@ -277,4 +277,5 @@
+   "notices.bible.unreadable": "SoftPresenter не вдалося прочитати {name}.",
+   "notices.dialog.bible_file": "Виберіть файл Біблії",
+   "notices.media.needs_ffmpeg": "Для відтворення цього відео потрібен FFmpeg, а на цьому комп?ютері його немає. {advice}",
++  "notices.media.too_big_to_copy": "{name} завеликий, щоб копіювати його в SoftPresenter, і залишається на своєму диску: не виймайте диск до кінця служіння.",
+   "notices.media.already_in_bin": "Цей файл уже є в медіатеці.",
+diff --git a/crates/sp-app/src/dialogs.rs b/crates/sp-app/src/dialogs.rs
+--- a/crates/sp-app/src/dialogs.rs
++++ b/crates/sp-app/src/dialogs.rs
+@@ -855,8 +855,23 @@
+     /// Tracks chosen with Add Audio join the playlist they were chosen for, if it is still
+     /// there, each once.
+     fn add_audio_chosen(&mut self, playlist: Uuid, chosen: Vec<PathBuf>) {
++        // Each track is copied into the library's Audio folder first (see `media::keep_a_copy`),
++        // so that taking the drive it came from away never leaves the playlist with nothing to play.
++        let library = crate::bible_store::data_dir();
++        let mut said = Vec::new();
++        let chosen: Vec<PathBuf> = chosen
++            .into_iter()
++            .map(|path| {
++                let (kept, why) = crate::media::keep_a_copy(&path, library.as_deref(), "Audio");
++                said.extend(why);
++                kept
++            })
++            .collect();
+         let Some(running) = self.running.as_mut() else { return };
+         let state = &mut running.home_state;
++        for why in said {
++            state.notices.info(why);
++        }
+         let Some(tracks) =
+             state.audio.playlists.iter_mut().find(|list| list.id == playlist).map(|list| &mut list.tracks)
+         else {
+diff --git a/crates/sp-app/src/main.rs b/crates/sp-app/src/main.rs
+--- a/crates/sp-app/src/main.rs
++++ b/crates/sp-app/src/main.rs
+@@ -7256,6 +7256,20 @@
+     /// id), if it is still there. As [`App::add_media_file`] says.
+     fn add_media_file_to(&mut self, path: &std::path::Path, playlist: Option<Uuid>) -> Result<bool, String> {
+         let _stall = stall::inside(stall::Doing::Media);
++        // A file from outside the library (a flash drive, say) is copied into the library's Media
++        // folder first, and the copy is what is added, so that taking the drive away never leaves
++        // the bin with nothing to play. One already in the bin, or already in the library, stays.
++        let kept_copy;
++        let path: &std::path::Path = if self.show.media().iter().any(|item| item.path == path) {
++            path
++        } else {
++            let (copy, said) = media::keep_a_copy(path, crate::bible_store::data_dir().as_deref(), "Media");
++            if let (Some(said), Some(running)) = (said, self.running.as_mut()) {
++                running.home_state.notices.info(said);
++            }
++            kept_copy = copy;
++            &kept_copy
++        };
+         // A file already in the bin isn't added twice; it joins the playlist shown, if any. One a
+         // followed folder brought in counts from now on as added by hand, so it stays in the bin
+         // when it leaves the folder.
+diff --git a/crates/sp-app/src/media.rs b/crates/sp-app/src/media.rs
+--- a/crates/sp-app/src/media.rs
++++ b/crates/sp-app/src/media.rs
+@@ -892,11 +892,109 @@
+     Ok((picture, whole))
+ }
+ 
++/// The most a file may be for a copy of it to be kept in the library when it is added, as for the
++/// pictures and videos of a song document; a larger one is used from where it is.
++pub const LARGEST_COPY: u64 = 300 * 1024 * 1024;
++
++/// Keeps a copy of a file added from outside the library (a picture or video from a flash drive,
++/// a track from a disk) in the library's `folder` ("Media", "Audio"), so that taking the drive it
++/// came from away in the middle of a service never leaves what was added with nothing to play.
++/// Gives the file to use from now on, and, when it could not be copied, why, in words for the
++/// notices.
++///
++/// That is the file's own place when it is in the library already, when there is no library to
++/// keep it in, or when it could not be copied (too large, no room, the drive gone); otherwise the
++/// copy, under the file's own name ("Name 2.jpg" when a different file has that name already). A
++/// copy made before of the same file is used again, never written twice.
++pub fn keep_a_copy(path: &Path, library: Option<&Path>, folder: &str) -> (PathBuf, Option<String>) {
++    let Some(library) = library else { return (path.to_owned(), None) };
++    if path.starts_with(library) {
++        return (path.to_owned(), None);
++    }
++    let Some(name) = path.file_name().map(|name| name.to_string_lossy().into_owned()) else {
++        return (path.to_owned(), None);
++    };
++    let Ok(size) = std::fs::metadata(path).map(|meta| meta.len()) else { return (path.to_owned(), None) };
++    if size > LARGEST_COPY {
++        return (
++            path.to_owned(),
++            Some(tf(
++                "notices.media.too_big_to_copy",
++                "{name} is too large to copy into SoftPresenter, so it stays on its drive: keep the drive in until the service is over.",
++                &[("name", &name)],
++            )),
++        );
++    }
++    let dir = library.join(folder);
++    if let Err(problem) = std::fs::create_dir_all(&dir) {
++        return (
++            path.to_owned(),
++            Some(tf(
++                "notices.images.not_copied",
++                "Could not copy {name}: {error}",
++                &[("name", &name), ("error", &problem.to_string())],
++            )),
++        );
++    }
++    let (stem, ending) = match name.rsplit_once('.') {
++        Some((stem, ending)) if !stem.is_empty() => (stem.to_owned(), format!(".{ending}")),
++        _ => (name.clone(), String::new()),
++    };
++    for n in 1..1000 {
++        let file = if n == 1 { name.clone() } else { format!("{stem} {n}{ending}") };
++        let target = dir.join(&file);
++        if !target.exists() {
++            return match crate::images::copy_into(path, &dir, &file) {
++                Ok(()) => (target, None),
++                Err(problem) => (path.to_owned(), Some(problem)),
++            };
++        }
++        if crate::pack::same_contents(&target, path) {
++            return (target, None);
++        }
++    }
++    (
++        path.to_owned(),
++        Some(tf("media.samples.no_name", "Could not find a name for {name} in the Media folder.", &[("name", &name)])),
++    )
++}
++
+ #[cfg(test)]
+ mod tests {
+ 
+     use super::*;
+ 
++    #[test]
++    fn a_file_added_from_a_drive_is_copied_into_the_library_and_used_from_there() {
++        let root = std::env::temp_dir().join(format!("sp-keep-{}", sp_model::Uuid::new_v4()));
++        let (drive, library) = (root.join("drive"), root.join("library"));
++        std::fs::create_dir_all(drive.join("other")).unwrap();
++        std::fs::create_dir_all(&library).unwrap();
++        let file = drive.join("Welcome.jpg");
++        std::fs::write(&file, b"one").unwrap();
++        let (kept, said) = keep_a_copy(&file, Some(&library), "Media");
++        assert_eq!(said, None);
++        assert_eq!(kept, library.join("Media").join("Welcome.jpg"));
++        assert_eq!(std::fs::read(&kept).unwrap(), b"one", "a copy of what was on the drive");
++        // The drive taken away: the copy is still there to play.
++        std::fs::remove_file(&file).unwrap();
++        assert!(kept.is_file());
++        // The same file again uses the copy; a different file with that name gets a number.
++        std::fs::write(&file, b"one").unwrap();
++        assert_eq!(keep_a_copy(&file, Some(&library), "Media").0, kept);
++        let other = drive.join("other").join("Welcome.jpg");
++        std::fs::write(&other, b"two").unwrap();
++        let (second, _) = keep_a_copy(&other, Some(&library), "Media");
++        assert_eq!(second, library.join("Media").join("Welcome 2.jpg"));
++        assert_eq!(std::fs::read(&second).unwrap(), b"two");
++        // A file in the library already, no library, and a file that isn't there stay as they are.
++        assert_eq!(keep_a_copy(&kept, Some(&library), "Media").0, kept);
++        assert_eq!(keep_a_copy(&file, None, "Media").0, file);
++        let missing = drive.join("gone.jpg");
++        assert_eq!(keep_a_copy(&missing, Some(&library), "Media"), (missing.clone(), None));
++        std::fs::remove_dir_all(&root).ok();
++    }
++
+     /// A playlist goes on from a video that ended at once, and from one that won't play (never
+     /// gave a picture in time, or can't play) only once it has been up as long as a picture;
+     /// never from one still playing or still within its wait, and never from the only item,
