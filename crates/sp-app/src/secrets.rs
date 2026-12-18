@@ -1,7 +1,7 @@
 //! Where the app keeps keys and tokens: the one store for anything that must never sit in a
 //! plain file or the log (VoxLive's API key, Canva Sync's sign-in, a device token).
 //!
-//! - **A Mac:** the Keychain, one generic password for each service and account.
+//! - **A Mac:** the Keychain, with a separate account for sign-ins kept by signed builds.
 //! - **Windows:** the signed-in user's Credential Manager (through `sp_winapi`), which Windows
 //!   encrypts with the user's sign-in. One entry holds 2,560 bytes, so a longer secret is laid
 //!   over several entries (`split`).
@@ -26,10 +26,46 @@ use crate::i18n::{t, tf};
 /// every system's store.
 const LONGEST: usize = 32 * 1024;
 
-/// What is kept under `service` and `account`, or `None` when nothing is. The error is a
-/// sentence.
-pub fn get(service: &str, account: &str) -> Result<Option<String>, String> {
-    Store::for_app().get(service, account)
+/// What is kept under `service` and `account`, or `None` when nothing is, saying why it couldn't
+/// be read. The caller can distinguish a missing store, a Keychain read that needs the person's
+/// permission, and another read failure.
+pub fn read(service: &str, account: &str, access: Access) -> Result<Option<String>, Unread> {
+    Store::for_app().read_with_access(service, account, access)
+}
+
+/// Whether a person asked for this Keychain operation in the app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Silent,
+    UserRequested,
+}
+
+/// Why what is kept couldn't be read. Each holds a sentence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unread {
+    /// There is no store to ask in this session (Linux without `secret-tool` or a running
+    /// Secret Service).
+    #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+    NoStore(String),
+    /// The Mac needs permission or an unlock, or the person turned the question down.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Denied(String),
+    /// The store didn't give it: the keyring stayed locked, the store failed, or it is damaged.
+    Failed(String),
+}
+
+impl Unread {
+    /// Why, in words.
+    pub fn words(self) -> String {
+        match self {
+            Unread::NoStore(words) | Unread::Denied(words) | Unread::Failed(words) => words,
+        }
+    }
+
+    /// Whether a Keychain read needs the person's permission ([`Unread::Denied`]).
+    pub fn denied(&self) -> bool {
+        matches!(self, Unread::Denied(_))
+    }
 }
 
 /// Keeps `secret` under `service` and `account`, in place of what was there. The error is a
@@ -41,6 +77,12 @@ pub fn set(service: &str, account: &str, secret: &str) -> Result<(), String> {
 /// Forgets what is kept under `service` and `account`; nothing kept there is no error.
 pub fn delete(service: &str, account: &str) -> Result<(), String> {
     Store::for_app().delete(service, account)
+}
+
+/// Forgets a token on a worker that can wait for an open Keychain question.
+#[cfg(not(test))]
+pub fn delete_waiting(service: &str, account: &str) -> Result<(), String> {
+    Store::for_app().delete_with_wait(service, account, true)
 }
 
 /// A place secrets are kept.
@@ -64,15 +106,32 @@ impl Store {
 
     /// What is kept under `service` and `account`, or `None` when nothing is.
     pub fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
-        named(service, account)?;
+        self.read(service, account).map_err(Unread::words)
+    }
+
+    /// What is kept under `service` and `account`, as `get` says, with why it couldn't be read
+    /// told apart ([`Unread`]).
+    pub fn read(&self, service: &str, account: &str) -> Result<Option<String>, Unread> {
+        self.read_with_access(service, account, Access::Silent)
+    }
+
+    pub fn read_with_access(&self, service: &str, account: &str, _access: Access) -> Result<Option<String>, Unread> {
+        named(service, account).map_err(Unread::Failed)?;
         match self {
-            Store::System => system::get(service, account),
-            Store::TestCopy(folder) => test_copy::get(folder, service, account),
+            #[cfg(target_os = "macos")]
+            Store::System => system::read(service, account, _access),
+            #[cfg(not(target_os = "macos"))]
+            Store::System => system::read(service, account),
+            Store::TestCopy(folder) => test_copy::get(folder, service, account).map_err(Unread::Failed),
         }
     }
 
     /// Keeps `secret` under `service` and `account`, in place of what was there.
     pub fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
+        self.set_with_access(service, account, secret, Access::UserRequested)
+    }
+
+    pub fn set_with_access(&self, service: &str, account: &str, secret: &str, _access: Access) -> Result<(), String> {
         named(service, account)?;
         if secret.is_empty() || secret.contains('\0') || secret.len() > LONGEST {
             return Err(
@@ -80,6 +139,9 @@ impl Store {
             );
         }
         match self {
+            #[cfg(target_os = "macos")]
+            Store::System => system::set(service, account, secret, _access),
+            #[cfg(not(target_os = "macos"))]
             Store::System => system::set(service, account, secret),
             Store::TestCopy(folder) => test_copy::set(folder, service, account, secret),
         }
@@ -87,8 +149,15 @@ impl Store {
 
     /// Forgets what is kept under `service` and `account`; nothing kept there is no error.
     pub fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+        self.delete_with_wait(service, account, false)
+    }
+
+    fn delete_with_wait(&self, service: &str, account: &str, _wait: bool) -> Result<(), String> {
         named(service, account)?;
         match self {
+            #[cfg(target_os = "macos")]
+            Store::System => system::delete(service, account, _wait),
+            #[cfg(not(target_os = "macos"))]
             Store::System => system::delete(service, account),
             Store::TestCopy(folder) => test_copy::delete(folder, service, account),
         }
@@ -197,49 +266,13 @@ mod test_copy {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+mod keychain;
+
 /// The Mac's Keychain: a generic password for each service and account.
 #[cfg(target_os = "macos")]
-mod system {
-    use security_framework::passwords::{delete_generic_password, get_generic_password, set_generic_password};
-
-    use super::*;
-
-    /// The Keychain's answer when there is no such item (`errSecItemNotFound`).
-    const NOT_FOUND: i32 = -25300;
-
-    pub fn get(service: &str, account: &str) -> Result<Option<String>, String> {
-        match get_generic_password(service, account) {
-            Ok(bytes) => String::from_utf8(bytes).map(Some).map_err(|_| damaged()),
-            Err(e) if e.code() == NOT_FOUND => Ok(None),
-            Err(e) => Err(tf(
-                "integrations.kept.mac.unreadable",
-                "The Keychain could not be read: {error}",
-                &[("error", &e.to_string())],
-            )),
-        }
-    }
-
-    pub fn set(service: &str, account: &str, secret: &str) -> Result<(), String> {
-        set_generic_password(service, account, secret.as_bytes()).map_err(|e| {
-            tf(
-                "integrations.kept.mac.not_kept",
-                "It could not be kept in the Keychain: {error}",
-                &[("error", &e.to_string())],
-            )
-        })
-    }
-
-    pub fn delete(service: &str, account: &str) -> Result<(), String> {
-        match delete_generic_password(service, account) {
-            Err(e) if e.code() != NOT_FOUND => Err(tf(
-                "integrations.kept.mac.not_removed",
-                "It could not be removed from the Keychain: {error}",
-                &[("error", &e.to_string())],
-            )),
-            _ => Ok(()),
-        }
-    }
-}
+#[path = "secrets/mac.rs"]
+mod system;
 
 /// Windows' Credential Manager, for the signed-in user.
 #[cfg(windows)]
@@ -270,16 +303,16 @@ mod system {
         }
     }
 
-    pub fn get(service: &str, account: &str) -> Result<Option<String>, String> {
+    pub fn read(service: &str, account: &str) -> Result<Option<String>, Unread> {
         match split::get(&Manager { account }, &entry_name(service, account)) {
-            Ok(Some(bytes)) => String::from_utf8(bytes).map(Some).map_err(|_| damaged()),
+            Ok(Some(bytes)) => String::from_utf8(bytes).map(Some).map_err(|_| Unread::Failed(damaged())),
             Ok(None) => Ok(None),
-            Err(Failure::Damaged) => Err(damaged()),
-            Err(Failure::Store(error)) => Err(tf(
+            Err(Failure::Damaged) => Err(Unread::Failed(damaged())),
+            Err(Failure::Store(error)) => Err(Unread::Failed(tf(
                 "integrations.kept.windows.unreadable",
                 "Windows' Credential Manager could not be read: {error}",
                 &[("error", &error)],
-            )),
+            ))),
         }
     }
 
@@ -336,15 +369,34 @@ mod system {
         }
     }
 
-    pub fn get(service: &str, account: &str) -> Result<Option<String>, String> {
-        secret_tool::get(PROGRAM.as_ref(), service, account, secret_tool::PATIENCE).map_err(|failure| {
-            words(failure, |error| {
+    pub fn read(service: &str, account: &str) -> Result<Option<String>, Unread> {
+        read_with(PROGRAM.as_ref(), service, account)
+    }
+
+    pub(super) fn read_with(program: &std::ffi::OsStr, service: &str, account: &str) -> Result<Option<String>, Unread> {
+        secret_tool::get(program, service, account, secret_tool::PATIENCE).map_err(|failure| {
+            let no_store = match &failure {
+                Failure::NoTool => true,
+                Failure::Refused(error) => {
+                    let error = error.strip_prefix("secret-tool: ").unwrap_or(error);
+                    error.contains("Cannot autolaunch D-Bus")
+                        || error.starts_with("Could not connect: No such file or directory")
+                        || error.starts_with("Could not connect: Connection refused")
+                        || error == "The name is not activatable"
+                        || error.ends_with(": The name is not activatable")
+                        || (error.contains("org.freedesktop.secrets")
+                            && error.contains("was not provided by any .service files"))
+                }
+                _ => false,
+            };
+            let said = words(failure, |error| {
                 tf(
                     "integrations.kept.linux.unreadable",
                     "The system keyring could not be read: {error}",
                     &[("error", error)],
                 )
-            })
+            });
+            if no_store { Unread::NoStore(said) } else { Unread::Failed(said) }
         })
     }
 
@@ -547,6 +599,8 @@ mod secret_tool {
     fn run(program: &OsStr, arguments: &[&str], secret: Option<&str>, patience: Duration) -> Result<Ran, Failure> {
         let mut child = Command::new(program)
             .args(arguments)
+            // GLib's lookup diagnostics distinguish a missing service from a refusal.
+            .env("LC_ALL", "C")
             .stdin(if secret.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -846,6 +900,12 @@ if [ "$action" = store ]; then shift; fi
 file="$here/kept-$(printf '%s' "$*" | tr -c 'A-Za-z0-9' '_')"
 case "$4" in
   *broken*) echo "secret-tool: The name org.freedesktop.secrets was not provided by any .service files" >&2; exit 1;;
+  *no-bus*) echo 'secret-tool: Cannot autolaunch D-Bus without X11 $DISPLAY' >&2; exit 1;;
+  *stale-bus*) echo 'secret-tool: Could not connect: No such file or directory' >&2; exit 1;;
+  *no-service*) echo 'secret-tool: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable' >&2; exit 1;;
+  *locked*) if [ "$action" = lookup ] && [ -f "$file" ]; then
+    echo 'secret-tool: Cannot get secret of a locked object' >&2; exit 1
+  fi;;
   *slow*) sleep 30;;
 esac
 case "$action" in
@@ -921,6 +981,22 @@ esac
             let text = std::fs::read(file.path()).unwrap();
             assert!(!String::from_utf8_lossy(&text).contains("SENTINEL"), "{}", file.path().display());
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_missing_secret_service_is_distinct_from_a_refused_lookup() {
+        let dir = folder("keyring-read");
+        let program = stand_in(&dir);
+        let program = program.as_os_str();
+        let read = |account| system::read_with(program, "SoftPresenter Test", account);
+        for account in ["broken", "no-bus", "stale-bus", "no-service"] {
+            assert!(matches!(read(account), Err(Unread::NoStore(_))), "{account}");
+        }
+        assert_eq!(read("locked"), Ok(None));
+        secret_tool::set(program, "SoftPresenter Test", "locked", "SENTINEL-7", secret_tool::PATIENCE).unwrap();
+        assert!(matches!(read("locked"), Err(Unread::Failed(_))));
         let _ = std::fs::remove_dir_all(dir);
     }
 

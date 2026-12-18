@@ -5,7 +5,7 @@
 //! The window and `sp` share one search and one list, so `sp songs find --import 2` brings in
 //! the second row the window lists. An import reads its sources again on a thread of its own,
 //! through the import's own readers, and its songs come into the library on the main thread
-//! through `App::take_song`, as File › Import Songs takes them, a few milliseconds' worth at a
+//! through `App::take_song`, as File › Import takes them, a few milliseconds' worth at a
 //! time, so neither the window nor the screens ever wait: each source into a library of its
 //! name, with only its new songs (`only_new`: a song the library has stays where it is).
 
@@ -62,8 +62,9 @@ impl Finding {
 enum Taken {
     /// What the library has, by the import's key, to look each song up in.
     Have(HashMap<(String, String), usize>),
-    /// Songs of a source (its place in the import), each with the file it came from.
-    Songs(usize, Vec<(Presentation, PathBuf)>),
+    /// Songs of a source (its place in the import), each with the file it came from (and what a
+    /// song document of pictures shows).
+    Songs(usize, Vec<find_songs::ReadSong>),
     /// What the operator should be told of a source (a file that couldn't be read).
     Problems(Vec<String>),
     Done,
@@ -81,7 +82,7 @@ struct Importing {
     ids: HashSet<Uuid>,
     /// The library's songs looked at for `have`; songs added since are looked at as they come.
     known_upto: usize,
-    queue: VecDeque<(usize, Presentation, PathBuf)>,
+    queue: VecDeque<(usize, find_songs::ReadSong)>,
     done: crate::Imported,
     /// Songs that came in, by source, and those the library had already.
     came: Vec<usize>,
@@ -178,16 +179,12 @@ impl crate::App {
         }
     }
 
-    /// The Settings window drawn again, where it is open.
+    /// Redraw the song search while Settings or setup can show its progress.
     fn redraw_settings(&self) {
-        if let Some(running) = self.running.as_ref() {
-            for panel in running.panels.iter().filter(|panel| panel.kind == crate::Panel::Settings) {
-                panel.window.request_redraw();
-            }
-            // The setup's Songs step shows the same search, over the home window.
-            if running.home_state.setup.is_some() {
-                running.home_window.request_redraw();
-            }
+        if let Some(running) = &self.running
+            && (running.home_state.preferences_open || running.home_state.setup.is_some())
+        {
+            running.home_window.request_redraw();
         }
     }
 
@@ -230,6 +227,7 @@ impl crate::App {
             card.sources.clear();
             card.ticked.clear();
             card.brought = None;
+            card.problem = None;
         }
         self.redraw_settings();
         Ok(())
@@ -258,7 +256,8 @@ impl crate::App {
         // card bringing songs in, and done.
         if ended == Ended::Everywhere
             && !std::mem::replace(&mut self.finding.capture_imported, true)
-            && std::env::var("SOFTPRESENTER_CAPTURE_PREFERENCES").as_deref() == Ok("find-songs-import")
+            && crate::testing_aids::capture_var("SOFTPRESENTER_CAPTURE_PREFERENCES").as_deref()
+                == Some("find-songs-import")
             && let Err(problem) = self.start_import(chosen, None)
         {
             eprintln!("find-songs-import: {problem}");
@@ -278,6 +277,7 @@ impl crate::App {
             return Err(t("settings.find.none_ticked", "Nothing ticked has songs new to your library.").to_owned());
         }
         let bringing = find_songs::new_in(sources.iter());
+        self.start_copying();
         let compare = self.import_compares_with();
         let (tx, rx) = channel();
         let waker = self.waker.clone();
@@ -350,6 +350,7 @@ impl crate::App {
             card.phase = Phase::Importing;
             card.bringing = bringing;
             card.progress = 0.0;
+            card.problem = None;
         }
         self.redraw_settings();
         Ok(bringing)
@@ -364,7 +365,8 @@ impl crate::App {
             let mut ended = None;
             // Testing aid: SOFTPRESENTER_CAPTURE_PREFERENCES=find-songs-stop presses Stop once the
             // search has listed two sources, so a picture can show a search that was stopped.
-            let stop_now = std::env::var("SOFTPRESENTER_CAPTURE_PREFERENCES").as_deref() == Ok("find-songs-stop");
+            let stop_now = crate::testing_aids::capture_var("SOFTPRESENTER_CAPTURE_PREFERENCES").as_deref()
+                == Some("find-songs-stop");
             if let Some(running) = self.running.as_mut()
                 && !said.is_empty()
             {
@@ -391,7 +393,7 @@ impl crate::App {
             match importing.rx.try_recv() {
                 Ok(Taken::Have(have)) => importing.have = Some(have),
                 Ok(Taken::Songs(at, songs)) => {
-                    importing.queue.extend(songs.into_iter().map(|(song, path)| (at, song, path)));
+                    importing.queue.extend(songs.into_iter().map(|read| (at, read)));
                 }
                 Ok(Taken::Problems(problems)) => importing.problems.extend(problems),
                 Ok(Taken::Done) => importing.read_all = true,
@@ -420,16 +422,17 @@ impl crate::App {
                 }
             }
             while Instant::now() < slice
-                && let Some((at, song, path)) = importing.queue.pop_front()
+                && let Some((at, (read, path))) = importing.queue.pop_front()
             {
                 let library = importing.names.get(at).cloned();
                 let before = importing.done.titles.len();
                 let landed = importing.done.landed.len();
                 self.take_song(
-                    song,
+                    read.song,
                     &path,
                     &library,
-                    None,
+                    crate::read_import_layout(read.shown.as_ref(), read.as_written),
+                    &read.other_keys,
                     None,
                     (&mut have, &mut importing.ids),
                     true,
@@ -491,27 +494,27 @@ impl crate::App {
         for problem in &importing.problems {
             crate::applog::event("find", &format!("not imported: {problem}"));
         }
-        let said = find_songs::brought_words(&brought).concat();
+        // What the song documents of pictures brought in came without (a picture not on this
+        // computer, a live camera), said after what came in.
+        let mut said = find_songs::brought_words(&brought).concat();
+        for note in &importing.done.notes {
+            said.push(' ');
+            said.push_str(note);
+        }
         let english =
             crate::i18n::with_language(crate::i18n::Language::English, || find_songs::brought_words(&brought).concat());
         let job = self.finding.import_job.take();
         self.finish_find_job(job, Ok(english));
         if let Some(running) = self.running.as_mut() {
             let state = &mut running.home_state;
-            state.notices.info(said);
-            if !importing.problems.is_empty() {
-                const NAMED: usize = 3;
-                let more = importing.problems.len().saturating_sub(NAMED);
-                let mut named: Vec<String> = importing.problems.iter().take(NAMED).cloned().collect();
-                if more > 0 {
-                    named.push(tf(
-                        "notices.bundle.more_in_log",
-                        " and {n} more (see the log)",
-                        &[("n", &crate::i18n::count(more as u64))],
-                    ));
-                }
-                state.notices.trouble(named.join(" "));
+            state.notices.imported(crate::notices::Kind::Info, said, &importing.done.as_written);
+            let trouble = find_songs::problems_words(&importing.problems);
+            if let Some(trouble) = &trouble {
+                state.notices.trouble(trouble.clone());
             }
+            // The same words for the setup's Ready, which a first start's backdrop keeps the
+            // notices from showing.
+            state.find_songs.import_ended(brought.failed, trouble.as_deref());
             let card = &mut state.find_songs;
             card.phase = Phase::Done;
             card.progress = 1.0;
@@ -522,12 +525,12 @@ impl crate::App {
     }
 
     /// Carries out what the card asked: Find, Stop, Choose a Folder… (or Search Another Folder…)
-    /// and Import. Called after each drawing of the Settings window, and of the home window (the
-    /// setup's Songs step asks the same).
+    /// and Import. Called after drawing the operator’s window, where Settings and setup can both ask.
     pub(crate) fn handle_find_songs(&mut self) {
         let Some(running) = self.running.as_mut() else { return };
         let asks = std::mem::take(&mut running.home_state.find_songs.asks);
         for ask in asks {
+            let importing = ask == Ask::Import;
             let result = match ask {
                 Ask::Find => self.start_find(None),
                 Ask::Stop => {
@@ -552,6 +555,10 @@ impl crate::App {
             if let Err(problem) = result
                 && let Some(running) = self.running.as_mut()
             {
+                // Songs that couldn't start coming in are said on the setup's Ready too.
+                if importing {
+                    running.home_state.find_songs.import_refused(&problem);
+                }
                 running.home_state.notices.trouble(problem);
             }
         }

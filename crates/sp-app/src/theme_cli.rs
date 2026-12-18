@@ -59,7 +59,7 @@ impl crate::App {
     }
 
     /// `bible view [page|slides]`, `bible books [keypad|lists]`, `bible language
-    /// [auto|en|ru|uk|de]`: how the Bible page shows a passage, how it offers the books, and the
+    /// [auto|en|ru|uk|de|es]`: how the Bible page shows a passage, how it offers the books, and the
     /// language the operator reads it in, as its switches set them (kept with the preferences).
     /// Without a value, says which. None of them changes the slides on screen.
     fn bible_look(&mut self, what: &str, value: Option<&str>) -> Result<Reply, String> {
@@ -79,7 +79,8 @@ impl crate::App {
                     "ru" | "russian" | "русский" => Some("ru"),
                     "uk" | "ukrainian" | "українська" => Some("uk"),
                     "de" | "german" | "deutsch" => Some("de"),
-                    other => return Err(format!("The language is auto, en, ru, uk or de, not {other}.")),
+                    "es" | "spanish" | "español" | "espanol" => Some("es"),
+                    other => return Err(format!("The language is auto, en, ru, uk, de or es, not {other}.")),
                 };
                 if let Some(language) = chosen
                     && !page.languages_in_use().iter().any(|have| have == language)
@@ -345,6 +346,7 @@ impl crate::App {
             return Ok(Reply::with(said, serde_json::json!({"wait": true})));
         }
         let ctx = self.running.as_ref().ok_or("The app isn't ready.")?.egui_ctx.clone();
+        let waker = self.waker.clone();
         let state = &mut self.running.as_mut().ok_or("The app isn't ready.")?.home_state;
         let offered: Vec<&crate::bible::Offered> = crate::bible::OFFERED.iter().collect();
         let names: Vec<String> = offered.iter().map(|b| format!("{} ({})", b.name, b.short)).collect();
@@ -359,7 +361,15 @@ impl crate::App {
         if state.bible.downloads.is_busy(bible.id) {
             return Ok(Reply::done(format!("The {} is downloading already.", bible.name)));
         }
-        state.bible.downloads.start(bible.id, bible.checksum, move || ctx.request_repaint());
+        // Its end wakes the app's loop, as a songbook's does: the window's next drawing takes the
+        // download in and the job ends then (`--wait`, `job N`). The toolkit alone wakes nothing
+        // here, and a look at the job (which changes nothing shown) has the window drawn no more.
+        state.bible.downloads.start(bible.id, bible.checksum, move || {
+            ctx.request_repaint();
+            if let Some(waker) = waker {
+                let _ = waker.send_event(crate::AppEvent::BibleDownloaded);
+            }
+        });
         // A job number, so `--wait` and `job N` cover it as they cover song packs.
         let job = self.start_job();
         self.bible_jobs.push((job, bible.id.to_owned(), bible.name.to_owned()));

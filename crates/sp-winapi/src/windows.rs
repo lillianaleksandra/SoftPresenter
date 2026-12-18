@@ -1,8 +1,14 @@
 pub mod credentials;
+pub mod network;
+mod recycle;
 pub mod security;
 
+pub use recycle::to_recycle_bin;
+
 mod stats;
-pub use stats::process_stats;
+pub use stats::{process_start, process_stats};
+
+pub mod trust;
 
 use std::ptr::{null, null_mut};
 
@@ -28,8 +34,9 @@ use windows_sys::Win32::System::Console::{
 };
 use windows_sys::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows_sys::Win32::System::Registry::{
-    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_EXPAND_SZ, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
-    RegGetValueW, RegSetKeyValueW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_SZ, RRF_NOEXPAND,
+    RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ, RegCloseKey, RegGetValueW, RegOpenKeyExW,
+    RegSetKeyValueW, RegSetValueExW,
 };
 use windows_sys::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId, GetCurrentThreadId};
@@ -138,9 +145,10 @@ fn user_path() -> Result<String, String> {
     Err("the PATH kept changing while it was read".to_owned())
 }
 
-/// A text value under the computer's own part of the registry (`HKEY_LOCAL_MACHINE`), which
-/// only an administrator can write; none where there is no such value, or it isn't plain text.
-pub fn machine_text(key: &str, name: &str) -> Option<String> {
+/// A value under `root`, read whole as wide characters (with the NULs Windows ends text with), if
+/// it is of a kind `kinds` allows (`RRF_RT_…`); none where there is no such value, or it is of
+/// another kind.
+fn registry_value(root: HKEY, key: &str, name: &str, kinds: u32) -> Option<Vec<u16>> {
     let (key, name) = (wide(key), wide(name));
     let mut room = 0u32;
     // The value may grow between asking its size and reading it: then ask again.
@@ -150,29 +158,77 @@ pub fn machine_text(key: &str, name: &str) -> Option<String> {
         // SAFETY: the key and value names are NUL-terminated and live through the call; `data`
         // has room for `bytes` bytes, which the call is told and writes no more than.
         let status = unsafe {
-            RegGetValueW(
-                HKEY_LOCAL_MACHINE,
-                key.as_ptr(),
-                name.as_ptr(),
-                RRF_RT_REG_SZ,
-                null_mut(),
-                data.as_mut_ptr().cast(),
-                &mut bytes,
-            )
+            RegGetValueW(root, key.as_ptr(), name.as_ptr(), kinds, null_mut(), data.as_mut_ptr().cast(), &mut bytes)
         };
         match status {
             ERROR_SUCCESS => {
                 data.truncate(bytes as usize / 2);
-                while data.last() == Some(&0) {
-                    data.pop();
-                }
-                return Some(String::from_utf16_lossy(&data));
+                return Some(data);
             }
             ERROR_MORE_DATA => room = bytes,
             _ => return None,
         }
     }
     None
+}
+
+/// A text value's wide characters as text, without the NULs Windows ends it with.
+fn text_of(mut data: Vec<u16>) -> String {
+    while data.last() == Some(&0) {
+        data.pop();
+    }
+    String::from_utf16_lossy(&data)
+}
+
+/// A text value under the computer's own part of the registry (`HKEY_LOCAL_MACHINE`), which
+/// only an administrator can write; none where there is no such value, or it isn't plain text.
+pub fn machine_text(key: &str, name: &str) -> Option<String> {
+    registry_value(HKEY_LOCAL_MACHINE, key, name, RRF_RT_REG_SZ).map(text_of)
+}
+
+/// A text value under the signed-in user's own part of the registry (`HKEY_CURRENT_USER`); none
+/// where there is no such value, or it isn't plain text.
+pub fn user_text(key: &str, name: &str) -> Option<String> {
+    registry_value(HKEY_CURRENT_USER, key, name, RRF_RT_REG_SZ).map(text_of)
+}
+
+/// The texts of a list value (`REG_MULTI_SZ`) under the signed-in user's own part of the
+/// registry, in order; empty where there is no such value, or it is of another kind.
+pub fn user_texts(key: &str, name: &str) -> Vec<String> {
+    registry_value(HKEY_CURRENT_USER, key, name, RRF_RT_REG_MULTI_SZ)
+        .map(|data| crate::texts_of(&data))
+        .unwrap_or_default()
+}
+
+/// Sets a value in a key that is already there under the signed-in user's own part of the
+/// registry; a key that isn't there is not made.
+fn set_user_value(key: &str, name: &str, kind: u32, data: &[u8]) -> Result<(), String> {
+    let (key_name, value_name) = (wide(key), wide(name));
+    let mut opened: HKEY = null_mut();
+    // SAFETY: the key's name is NUL-terminated and lives through the call; `opened` is written by
+    // it, and only on success.
+    let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, key_name.as_ptr(), 0, KEY_SET_VALUE, &mut opened) };
+    if status != ERROR_SUCCESS {
+        return Err(format!("{key} could not be opened (error {status})"));
+    }
+    // SAFETY: `opened` is the key just opened; the value's name is NUL-terminated; `data` and its
+    // length in bytes are what the call is told.
+    let status = unsafe { RegSetValueExW(opened, value_name.as_ptr(), 0, kind, data.as_ptr(), data.len() as u32) };
+    // SAFETY: the key opened above, closed once.
+    unsafe { RegCloseKey(opened) };
+    if status != ERROR_SUCCESS {
+        return Err(format!("{name} could not be written (error {status})"));
+    }
+    Ok(())
+}
+
+pub fn set_user_text(key: &str, name: &str, value: &str) -> Result<(), String> {
+    let data: Vec<u8> = wide(value).iter().flat_map(|unit| unit.to_le_bytes()).collect();
+    set_user_value(key, name, REG_SZ, &data)
+}
+
+pub fn set_user_number(key: &str, name: &str, value: u32) -> Result<(), String> {
+    set_user_value(key, name, REG_DWORD, &value.to_le_bytes())
 }
 
 pub fn add_to_user_path(folder: &str) -> Result<bool, String> {
@@ -282,6 +338,17 @@ fn active_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
         }
     }
     None
+}
+
+/// Whether Windows is set to show no animations inside windows (the "Animation effects" switch).
+pub fn reduce_motion() -> Option<bool> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
+    let mut animates: windows_sys::core::BOOL = 1;
+    // SAFETY: for SPI_GETCLIENTAREAANIMATION the call writes one BOOL through the pointer, which
+    // points at `animates`, valid for the whole call; nothing is kept after it returns.
+    let asked =
+        unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, std::ptr::from_mut(&mut animates).cast(), 0) };
+    (asked != 0).then_some(animates == 0)
 }
 
 /// The text of a fixed-size wide string, up to its first NUL.
@@ -501,7 +568,7 @@ pub fn ui_languages() -> Vec<String> {
         return Vec::new();
     }
     names.truncate(room as usize);
-    names.split(|&c| c == 0).filter(|name| !name.is_empty()).map(String::from_utf16_lossy).collect()
+    crate::texts_of(&names)
 }
 
 // Windows ending the session: a log-off, a restart or a shut-down. Windows asks every top-level
@@ -680,6 +747,63 @@ impl Drop for DisplayKeptOn {
     }
 }
 
+/// Asks Windows not to hold back, in this program, what `about` names (see
+/// `crate::never_throttled`): the request names them and switches none of them on. Windows'
+/// error when it refuses.
+pub fn set_power_throttling(about: u32) -> Result<(), u32> {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_STATE,
+        ProcessPowerThrottling, SetProcessInformation,
+    };
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: about,
+        StateMask: 0,
+    };
+    // SAFETY: GetCurrentProcess gives the pseudo-handle of this process, which needs no closing;
+    // `state` is a whole PROCESS_POWER_THROTTLING_STATE that outlives the call, and the size
+    // given is its own. Windows reads it and keeps nothing of it.
+    let set = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    };
+    if set != 0 {
+        return Ok(());
+    }
+    // SAFETY: GetLastError takes nothing and reads the calling thread's last error.
+    Err(unsafe { GetLastError() })
+}
+
+/// Windows' timer as it stands, the finest and the coarsest it can be.
+pub fn timer_resolution() -> Option<crate::TimerResolution> {
+    use windows_sys::Wdk::System::SystemInformation::NtQueryTimerResolution;
+    let (mut coarsest, mut finest, mut now) = (0u32, 0u32, 0u32);
+    // SAFETY: the three are this function's own numbers, written by the call and read after it.
+    let status = unsafe { NtQueryTimerResolution(&mut coarsest, &mut finest, &mut now) };
+    (status >= 0 && now > 0).then(|| crate::TimerResolution::from_100ns(now, finest, coarsest))
+}
+
+/// Asks for a tick every millisecond for this program, until `timer_period_end`. Whether
+/// Windows agreed.
+pub fn timer_period_begin() -> bool {
+    // TIMERR_NOERROR, which windows-sys keeps with the multimedia part this crate doesn't
+    // otherwise need.
+    const TIMERR_NOERROR: u32 = 0;
+    // SAFETY: timeBeginPeriod takes a number of milliseconds and no memory of ours.
+    unsafe { windows_sys::Win32::Media::timeBeginPeriod(1) == TIMERR_NOERROR }
+}
+
+/// Takes back one `timer_period_begin` that Windows agreed to.
+pub fn timer_period_end() {
+    // SAFETY: timeEndPeriod takes the number of milliseconds a timeBeginPeriod asked for, and
+    // no memory of ours; `crate::FineTimer` calls it once for each that was agreed to.
+    unsafe { windows_sys::Win32::Media::timeEndPeriod(1) };
+}
+
 pub fn keep_display_on(reason: &str) -> Result<DisplayKeptOn, String> {
     use windows_sys::Win32::System::Power::{
         PowerCreateRequest, PowerRequestDisplayRequired, PowerRequestSystemRequired, PowerSetRequest,
@@ -716,6 +840,31 @@ pub fn keep_display_on(reason: &str) -> Result<DisplayKeptOn, String> {
     // SAFETY: as above; a computer kept awake as well is asked for on the same request.
     let system = unsafe { PowerSetRequest(request, PowerRequestSystemRequired) } != 0;
     Ok(DisplayKeptOn { request, system })
+}
+
+/// Waits up to `timeout_ms` for the process with this number to end: true once it has (or if
+/// it is already gone), false if it is still running when the time is up.
+pub fn wait_for_process(pid: u32, timeout_ms: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    // SAFETY: OpenProcess takes plain values and answers null when the process is gone or may
+    // not be opened.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return true;
+    }
+    // SAFETY: the handle was just opened and stays valid until it is closed below.
+    let waited = unsafe { WaitForSingleObject(handle, timeout_ms) };
+    // SAFETY: the handle is ours, and closed once.
+    unsafe { CloseHandle(handle) };
+    waited != WAIT_TIMEOUT
+}
+
+/// Libraries loaded by name alone come only from System32 from now on.
+pub fn load_libraries_from_system_only() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
+    // SAFETY: a plain flag; it changes only where this process looks for libraries later.
+    unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) != 0 }
 }
 
 #[cfg(test)]

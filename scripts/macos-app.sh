@@ -65,29 +65,36 @@ place() {
     fi
 }
 
-# What the app is signed with. A local build is signed with a code-signing identity of its
-# own, when this Mac's keychain has one by this name (or the name in
-# SOFTPRESENTER_SIGN_IDENTITY): macOS then sees each new build as the same app, so the
-# Keychain's "Always Allow" for the VoxLive key lasts from build to build. Without one, it is
-# signed "ad hoc", and macOS asks again after every build. No key or certificate is ever kept
-# in this repository; CONTRIBUTING.md says how to make one for your own Mac. GitHub's Macs,
-# which build the releases (.github/workflows/release.yml), have no such identity, so a release
-# is signed ad hoc too.
+# What the app is signed with (scripts/macos-sign.sh, at the end). A local build is signed with
+# a code-signing identity of its own, when this Mac's keychain has one by this name (or the name
+# or SHA-1 in SOFTPRESENTER_SIGN_IDENTITY): macOS then sees each new build as the same app, so
+# the Keychain's "Always Allow" for the VoxLive key lasts from build to build. Without one, it is
+# signed "ad hoc", and macOS asks again after every build. No key or certificate is ever kept in
+# this repository; CONTRIBUTING.md says how to make one for your own Mac. GitHub's Macs, which
+# build the releases (.github/workflows/release.yml), have no such identity, so a release is
+# signed ad hoc there.
 #
-# DEVELOPER ID, LATER: a release signed with the owner's Developer ID, so that macOS opens it
-# without a warning, will set SOFTPRESENTER_SIGN_IDENTITY to that identity, from a certificate
-# the release workflow imports from its secrets into a keychain of its own. That signing also
-# needs --options runtime and --timestamp on each codesign below, and the zip notarized after.
-# Not done yet; release.yml marks the place.
+# A build to share is signed with the owner's Developer ID afterwards, on the Mac that holds it:
+# scripts/macos-sign-notarize.sh signs it again (hardened runtime, timestamp, entitlements),
+# has Apple notarize it and staples the ticket. If SOFTPRESENTER_SIGN_IDENTITY names a
+# Developer ID here, this build is signed that way already, and only notarizing is left.
 identity="${SOFTPRESENTER_SIGN_IDENTITY:-SoftPresenter Local Signing}"
-if security find-identity -p codesigning 2>/dev/null | grep -qF "\"$identity\""; then
+identities=$(security find-identity -p codesigning 2>/dev/null || true)
+if printf '%s\n' "$identities" | grep -qF "\"$identity\"" || printf '%s\n' "$identities" | grep -qF ") $identity "; then
     sign="$identity"
 else
     sign="-"
     echo "note: this Mac has no code-signing identity named \"$identity\", so the app is signed ad hoc (codesign -s -)"
 fi
 
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+# The version the app is, as it shows it (updates::VERSION in crates/sp-app/src/updates.rs): a
+# development build's, else a pre-release's, else the one in Cargo.toml. Info.plist says it, and
+# the app's updater reads it from a new version and refuses one that isn't the version its
+# release names.
+version=${SOFTPRESENTER_DEV_VERSION:-${SOFTPRESENTER_RELEASE_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}}
+case "$version" in
+'' | *[!A-Za-z0-9.+-]*) echo "error: \"$version\" is not a version" >&2; exit 1 ;;
+esac
 app=target/release/SoftPresenter.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -97,6 +104,10 @@ cp assets/icons/SoftPresenter.icns "$app/Contents/Resources/SoftPresenter.icns"
 # SoftPresenter Sans, the slides' typeface, is built into the program; its licence goes with it.
 mkdir -p "$app/Contents/Resources/SoftPresenterSans"
 cp crates/sp-render/fonts/OFL.txt crates/sp-render/fonts/AUTHORS.txt "$app/Contents/Resources/SoftPresenterSans/"
+# Inter and JetBrains Mono, the window's own typefaces, are built into the program too.
+mkdir -p "$app/Contents/Resources/InterfaceFonts"
+cp crates/sp-app/fonts/Inter-LICENSE.txt crates/sp-app/fonts/JetBrainsMono-OFL.txt \
+  crates/sp-app/fonts/JetBrainsMono-AUTHORS.txt "$app/Contents/Resources/InterfaceFonts/"
 # The sample backgrounds (pictures and a looping video, CC0), for the screen that will offer them.
 mkdir -p "$app/Contents/Resources/Backgrounds"
 cp assets/backgrounds/*.jpg assets/backgrounds/*.mp4 assets/backgrounds/README.md "$app/Contents/Resources/Backgrounds/"
@@ -108,9 +119,6 @@ if scripts/build-ffmpeg.sh >/dev/null; then
     cp target/ffmpeg/bin/ffmpeg target/ffmpeg/bin/ffprobe "$app/Contents/MacOS/"
     mkdir -p "$app/Contents/Resources/FFmpeg"
     cp target/ffmpeg/COPYING.LGPLv2.1 target/ffmpeg/LICENSE.md target/ffmpeg/SOURCE.txt "$app/Contents/Resources/FFmpeg/"
-    for program in ffmpeg ffprobe; do
-        codesign --force --sign "$sign" "$app/Contents/MacOS/$program" >/dev/null 2>&1 || true
-    done
 else
     echo "note: FFmpeg isn't in this build (scripts/build-ffmpeg.sh failed); MP4 and MOV still play"
 fi
@@ -118,7 +126,6 @@ fi
 # its notices: it is GPL-3.0-or-later with a GPL-3.0 part, and the additional permission for NDI
 # and DeckLink does not extend to it (docs/licences/screen-mirroring.md).
 place softpresenter-mirror
-codesign --force --sign "$sign" "$app/Contents/MacOS/softpresenter-mirror" >/dev/null 2>&1 || true
 mkdir -p "$app/Contents/Resources/ScreenMirroring"
 cp LICENSE "$app/Contents/Resources/ScreenMirroring/GPL-3.0.txt"
 for notice in docs/licences/screen-mirroring.md docs/licences/LGPL-2.1.txt; do
@@ -135,8 +142,12 @@ done
 # NSLocalNetworkUsageDescription and NSBonjourServices: why macOS asks to let SoftPresenter find
 # and be found by devices on the local network, and every Bonjour service it announces or looks
 # for. Once the list is there macOS blocks any service not in it, so it must name them all: NDI's
-# (screens sent over NDI, and NDI Source boxes finding sources) and the two a phone looks for when
-# it shows its screen. Leaving NDI's out stopped every NDI screen being found.
+# (screens sent over NDI, and NDI Source boxes finding sources), the two a phone looks for when
+# it shows its screen, and Remote Control's own, which it announces while it listens on the
+# network so a program can list the computer. Leaving NDI's out stopped every NDI screen being
+# found.
+# NSCameraUsageDescription: why macOS asks to let SoftPresenter use a camera or a capture device,
+# the first time one is chosen as a video input. Without it macOS ends the app at the question.
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -168,6 +179,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <true/>
     <key>NSAppleEventsUsageDescription</key>
     <string>SoftPresenter asks Keynote or PowerPoint to turn a presentation into slides when you import one.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>SoftPresenter shows the picture of a camera or a capture device you add as a video input.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>SoftPresenter uses the local network so an iPhone, iPad or Mac can show its screen, and for NDI and Remote Control.</string>
     <key>NSBonjourServices</key>
@@ -175,12 +188,13 @@ cat > "$app/Contents/Info.plist" <<PLIST
         <string>_ndi._tcp</string>
         <string>_airplay._tcp</string>
         <string>_raop._tcp</string>
+        <string>_softpresenter._tcp</string>
     </array>
 </dict>
 </plist>
 PLIST
-# A local signature, so macOS runs the app as built on this computer.
-codesign --force --deep --sign "$sign" "$app" >/dev/null 2>&1 || echo "note: could not sign the app; it may still run"
+# The signature, from the inside out: the helper programs, then the app.
+scripts/macos-sign.sh "$app" "$sign"
 # A universal build is checked before it is shared: every program in it has a part for each
 # processor, made for the oldest macOS the app says it runs on, and none has this computer's home
 # folder written into it.
@@ -200,6 +214,9 @@ if [ -n "$universal" ]; then
         fi
     done
 fi
+# The app's identifier and version as the app's updater checks them in a new version (its
+# signature is checked once it is signed and notarized: scripts/macos-update-check.sh on the zip).
+scripts/macos-update-check.sh --unsigned "$app" "$version"
 if [ "$sign" = "-" ]; then
     echo "built $app, $kind, for macOS $macos and later (signed ad hoc)"
 else

@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use sp_model::{MediaItem, Presentation, Slide};
+use sp_model::{MediaItem, Presentation, Slide, Uuid};
 
 #[cfg(test)]
 mod tests;
@@ -68,6 +68,8 @@ pub enum Command {
 pub struct Changes {
     /// The slide layer shows something different.
     pub slides: bool,
+    /// A show command selected the live slide again, even if its contents stayed the same.
+    pub reselected: bool,
     /// The media layer shows something different.
     pub media: bool,
     pub selection: bool,
@@ -80,6 +82,8 @@ pub struct Show {
     presentations: Vec<Arc<Presentation>>,
     selected: usize,
     live: Option<SlideRef>,
+    /// The presentation and slide that were on screen before a deferred edit.
+    held_live: Option<(Arc<Presentation>, usize)>,
     cursor: Option<SlideRef>,
     /// Where the cursor is in its presentation's play order. A slide whose group an
     /// arrangement plays twice is at two places; this says which.
@@ -114,6 +118,7 @@ impl Show {
             presentations,
             selected: 0,
             live: None,
+            held_live: None,
             cursor: None,
             step: None,
             build_step: 0,
@@ -232,10 +237,33 @@ impl Show {
     }
 
     pub fn live_slide(&self) -> Option<(&Arc<Presentation>, &Slide)> {
-        let at = self.live?;
-        let presentation = self.presentations.get(at.presentation)?;
-        let (_, slide) = presentation.slide(at.slide)?;
+        let (presentation, slide) = self.live_presentation()?;
+        let (_, slide) = presentation.slide(slide)?;
         Some((presentation, slide))
+    }
+
+    /// The presentation on screen and the live slide's index in that version of it.
+    pub fn live_presentation(&self) -> Option<(&Arc<Presentation>, usize)> {
+        let at = self.live?;
+        match &self.held_live {
+            Some((song, slide)) => Some((song, *slide)),
+            None => Some((self.presentations.get(at.presentation)?, at.slide)),
+        }
+    }
+
+    /// The next slide as shown on stage, with any deferred edits still held back.
+    pub fn upcoming_slide(&self) -> Option<&Slide> {
+        self.upcoming_in(self.held_live.as_ref().map(|(song, _)| song.as_ref()))
+    }
+
+    fn upcoming_in<'a>(&'a self, held: Option<&'a Presentation>) -> Option<&'a Slide> {
+        let live = self.live?;
+        let next = self.upcoming()?;
+        let (_, slide) = self.presentations.get(next.presentation)?.slide(next.slide)?;
+        if let Some(held) = held.filter(|_| live.presentation == next.presentation) {
+            return held.slides().find(|(_, shown)| shown.id == slide.id).map(|(_, shown)| shown);
+        }
+        Some(slide)
     }
 
     pub fn output_enabled(&self) -> bool {
@@ -272,8 +300,58 @@ impl Show {
             return Changes::default();
         }
         item.fit = fit;
-        item.looping = looping;
+        if item.looping != looping {
+            item.video.end_action = Some(sp_model::VideoEnd::from_looping(looping));
+            item.looping = looping;
+        }
         Changes { media: self.live_media == Some(index), ..Changes::default() }
+    }
+
+    /// Chooses a live item's source, leaving its playlist reference and settings intact.
+    pub fn set_media_ndi_source(&mut self, index: usize, source: String, name: String) -> Changes {
+        let Some(item) = self.media.get_mut(index) else { return Changes::default() };
+        let Some(ndi) = item.ndi.as_mut() else { return Changes::default() };
+        if ndi.source.as_ref() == Some(&source) {
+            return Changes::default();
+        }
+        ndi.source = Some(source);
+        item.name = name;
+        Changes { media: self.live_media == Some(index), ..Changes::default() }
+    }
+
+    /// Gives a media item another name. Returns whether it changed.
+    pub fn set_media_name(&mut self, id: Uuid, name: String) -> bool {
+        let Some(item) = self.media.iter_mut().find(|item| item.id == id) else { return false };
+        if item.name == name {
+            return false;
+        }
+        item.name = name;
+        true
+    }
+
+    /// Saves the sound setting of one NDI media item. Returns whether it changed.
+    pub fn set_media_ndi_muted(&mut self, id: Uuid, muted: bool) -> bool {
+        let Some(ndi) = self.media.iter_mut().find(|item| item.id == id).and_then(|item| item.ndi.as_mut()) else {
+            return false;
+        };
+        if ndi.muted == muted {
+            return false;
+        }
+        ndi.muted = muted;
+        true
+    }
+
+    /// Updates the settings of a video without changing the media item on screen.
+    pub fn set_media_video(&mut self, id: sp_model::Uuid, video: sp_model::VideoSettings) -> bool {
+        let Some(item) = self.media.iter_mut().find(|item| item.id == id) else { return false };
+        if item.video == video {
+            return false;
+        }
+        item.video = video;
+        if let Some(end) = video.end_action {
+            item.looping = end == sp_model::VideoEnd::Loop;
+        }
+        true
     }
 
     /// Gives a media item a new file (a new version of it, put in its place), keeping its id and
@@ -356,6 +434,23 @@ impl Show {
         self.live.is_some() || self.live_media.is_some()
     }
 
+    /// Puts an edit into the presentation, keeping the live slide as it was until it is shown
+    /// again, unless the operator has switched on Live Edit.
+    pub fn edit_presentation(&mut self, index: usize, presentation: Arc<Presentation>, live_edit: bool) -> Changes {
+        if let Some(at) = self.live.filter(|at| at.presentation == index) {
+            if live_edit {
+                self.held_live = None;
+            } else if self.held_live.is_none() {
+                self.held_live = self.presentations.get(index).map(|song| (song.clone(), at.slide));
+            }
+        }
+        let mut changes = self.replace_presentation(index, presentation);
+        if !live_edit && self.live.is_some() {
+            changes.slides = false;
+        }
+        changes
+    }
+
     /// Puts an edited presentation in place of the one at `index`. A live slide stays live if
     /// the new presentation still has a slide at that position; otherwise the slide layer is
     /// cleared. Reports a slide change when the presentation was the live one.
@@ -375,6 +470,7 @@ impl Show {
             Some(live) if live.presentation == index => {
                 if live.slide >= count {
                     self.live = None;
+                    self.held_live = None;
                     self.words_hidden = false;
                 }
                 Changes { slides: true, ..Changes::default() }
@@ -402,16 +498,19 @@ impl Show {
         let (live_at, cursor_at) = (live_id.map(place_of), cursor_id.map(place_of));
         let was = self.cursor_occurrence(index);
         let words_hidden = self.words_hidden;
+        let held_live = self.held_live.clone();
         let changes = self.replace_presentation(index, presentation);
         // Each found again by its id, wherever it now is. (`replace_presentation` goes by place
         // alone, and takes off one past the new end: the last slide when one before it went.)
         match live_at {
             Some(Some(slide)) => {
                 self.live = Some(SlideRef { presentation: index, slide });
+                self.held_live = held_live;
                 self.words_hidden = words_hidden;
             }
             Some(None) => {
                 self.live = None;
+                self.held_live = None;
                 self.words_hidden = false;
             }
             None => {}
@@ -481,6 +580,9 @@ impl Show {
         };
         let was = self.live;
         shift(&mut self.live);
+        if self.live.is_none() {
+            self.held_live = None;
+        }
         self.words_hidden &= self.live.is_some();
         shift(&mut self.cursor);
         if self.cursor.is_some_and(|c| c.presentation == presentation) {
@@ -555,9 +657,8 @@ impl Show {
     }
 
     /// Makes `target` live if it names a real slide that is not disabled, at the place in the
-    /// play order given (or the one found for it). A slide already live only moves its place:
-    /// what is on screen doesn't change, unless its words were hidden, which come back. A slide
-    /// going up forgets the one a clear took off.
+    /// play order given (or the one found for it). Showing the live slide again takes any
+    /// pending edit and brings back hidden words. A slide going up forgets the one a clear took off.
     fn go_to(&mut self, target: Option<(SlideRef, Option<usize>)>) -> Changes {
         let Some((target, step)) = target else {
             return Changes::default();
@@ -568,9 +669,20 @@ impl Show {
         let step = step.or_else(|| self.step_of(target));
         self.step = step;
         let unhidden = std::mem::take(&mut self.words_hidden);
+        let next_edited =
+            self.live == Some(target) && self.held_live.is_some() && self.upcoming_slide() != self.upcoming_in(None);
+        let held = self.held_live.take();
         if self.live == Some(target) {
             self.cursor = Some(target);
-            return Changes { slides: unhidden, ..Changes::default() };
+            let edited = held.is_some_and(|(song, at)| {
+                let current = &self.presentations[target.presentation];
+                song.theme != current.theme
+                    || song.slide(at).map(|(_, slide)| slide) != current.slide(target.slide).map(|(_, slide)| slide)
+            });
+            if edited {
+                self.build_step = self.build_step.min(self.build_steps());
+            }
+            return Changes { slides: unhidden || edited || next_edited, reselected: true, ..Changes::default() };
         }
         self.live = Some(target);
         self.cursor = Some(target);
@@ -584,6 +696,7 @@ impl Show {
     fn take_slide_off(&mut self) -> bool {
         self.words_hidden = false;
         let Some(off) = self.live.take() else { return false };
+        self.held_live = None;
         self.taken_off = self.slide_id(off);
         true
     }
@@ -592,16 +705,17 @@ impl Show {
     /// the slide on screen at the same place in the play order, as `upcoming` and `preceding`
     /// say) hidden words stay hidden and nothing changes on screen: a stray Next, or a timer's,
     /// never brings back the last verse. The same slide at another place (a chorus sung again)
-    /// is somewhere to go, and shows its words.
+    /// is somewhere to go, and shows its words as they were. Pending edits wait for an explicit
+    /// reselection or for the slide to go on screen anew.
     fn step_to(&mut self, target: Option<(SlideRef, Option<usize>)>) -> Changes {
-        let stays_hidden =
-            self.words_hidden && target.is_some_and(|(at, step)| self.live == Some(at) && step == self.step);
-        let changes = self.go_to(target);
-        if stays_hidden {
-            self.words_hidden = true;
-            return Changes::default();
+        if let Some((at, step)) = target.filter(|(at, _)| self.live == Some(*at)) {
+            if step == self.step || !self.enabled(at) {
+                return Changes::default();
+            }
+            self.step = step.or_else(|| self.step_of(at));
+            return Changes { slides: std::mem::take(&mut self.words_hidden), ..Changes::default() };
         }
-        changes
+        self.go_to(target)
     }
 
     /// Puts back the slide the last clear took off, at the cursor's place, if that place still

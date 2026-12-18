@@ -62,11 +62,8 @@ const DEEPEST: usize = 12;
 pub fn start(quiet: bool, outside_songs: Vec<PathBuf>, told: impl FnOnce(String) + Send + 'static) {
     // Testing aid: SOFTPRESENTER_SWEEP=<days> tidies a quiet copy too, as if that many more days
     // had passed since each file changed. Only for a copy with its own data folder.
-    let own_folder = std::env::var_os("SOFTPRESENTER_DATA").is_some_and(|folder| !folder.is_empty());
-    let ahead = std::env::var("SOFTPRESENTER_SWEEP")
-        .ok()
+    let ahead = crate::testing_aids::var("SOFTPRESENTER_SWEEP")
         .and_then(|days| days.trim().parse::<u64>().ok())
-        .filter(|_| own_folder)
         .map(|days| DAY * u32::try_from(days.min(3650)).unwrap_or(0));
     if quiet && ahead.is_none() {
         return;
@@ -79,7 +76,9 @@ pub fn start(quiet: bool, outside_songs: Vec<PathBuf>, told: impl FnOnce(String)
             return;
         }
         // Noted before it starts, so a tidy that fails is tried again tomorrow, not at every start.
-        if let Err(e) = std::fs::write(library.join(LAST_RUN_FILE), seconds(now).to_string()) {
+        if let Err(e) =
+            crate::whole_file::replace_note(&library.join(LAST_RUN_FILE), seconds(now).to_string().as_bytes())
+        {
             crate::applog::problem(
                 "tidy",
                 &format!("didn't tidy the library: could not note when it was tidied ({e})"),
@@ -107,21 +106,8 @@ pub fn start(quiet: bool, outside_songs: Vec<PathBuf>, told: impl FnOnce(String)
     }
 }
 
-/// Moves a file or folder to the Trash. The `trash` crate's usual way on a Mac asks the Finder,
-/// which can ask the operator's permission, plays the Trash sound, and holds the caller up for
-/// as long as the Finder takes to answer (minutes, when it doesn't). The system's own call is
-/// used instead, which does none of that; everything the app puts in the Trash goes this way.
-/// What it costs: the Finder offers no "Put Back" for a file moved so.
-pub fn to_trash(path: &Path) -> Result<(), String> {
-    #[allow(unused_mut)]
-    let mut context = trash::TrashContext::default();
-    #[cfg(target_os = "macos")]
-    {
-        use trash::macos::{DeleteMethod, TrashContextExtMacos};
-        context.set_delete_method(DeleteMethod::NsFileManager);
-    }
-    context.delete(path).map_err(|e| e.to_string())
-}
+/// Everything the app puts in the Trash goes through this (trash.rs).
+pub use crate::trash::to_trash;
 
 /// True when the library hasn't been tidied in the last day (or the note of when can't be read,
 /// or says a time to come, as after the clock was put back).

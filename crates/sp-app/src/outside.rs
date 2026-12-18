@@ -24,7 +24,16 @@ pub type Stamp = (SystemTime, u64);
 
 /// The stamp of a file as it is now, or `None` when there is no such file.
 pub fn stamp(path: &Path) -> Option<Stamp> {
-    let meta = std::fs::metadata(path).ok().filter(|meta| meta.is_file())?;
+    stamp_of(&std::fs::metadata(path).ok()?)
+}
+
+/// The stamp of a file from what the system said of it (`std::fs::metadata`), the way [`stamp`]
+/// takes it: `None` for anything that isn't a file. For a file read already, so the system
+/// isn't asked twice (the library's songs at start, `load::Loaded::stamp`).
+pub fn stamp_of(meta: &std::fs::Metadata) -> Option<Stamp> {
+    if !meta.is_file() {
+        return None;
+    }
     Some((meta.modified().ok()?, meta.len()))
 }
 
@@ -41,6 +50,7 @@ pub enum Now {
 
 /// The stamps of the files the app read or wrote, and the files it is writing.
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub struct Stamps {
     seen: HashMap<PathBuf, Stamp>,
     /// Files with a save of the app's on its way, by the number the writer gave the last one.
@@ -51,6 +61,12 @@ impl Stamps {
     /// Notes how the file is now, as the app has just read it.
     pub fn note(&mut self, path: &Path) {
         self.set(path, stamp(path));
+    }
+
+    /// Notes how the file was as the app read it, from the stamp taken with the read
+    /// ([`stamp_of`]; `None`: no such file), without asking the system again.
+    pub fn note_as(&mut self, path: &Path, stamp: Option<Stamp>) {
+        self.set(path, stamp);
     }
 
     fn set(&mut self, path: &Path, now: Option<Stamp>) {
@@ -91,13 +107,17 @@ impl Stamps {
     }
 
     /// A save of the file ended: written, leaving the file as `now` says (`Some`), or not
-    /// (`None`: the file is as it was). Only the last save handed over counts; until it ends,
-    /// the file is still being written.
+    /// (`None`: the file is as it was). Keep successful stamps even when a newer save is
+    /// pending, so that if the newer save fails, its retry uses what the earlier one wrote.
+    /// The file still counts as being written until the last save handed over ends.
     pub fn written(&mut self, path: &Path, seq: u64, now: Option<Option<Stamp>>) {
-        if self.writing.get(path) != Some(&seq) {
+        let Some(&last) = self.writing.get(path) else { return };
+        if seq > last {
             return;
         }
-        self.writing.remove(path);
+        if seq == last {
+            self.writing.remove(path);
+        }
         if let Some(now) = now {
             self.set(path, now);
         }
@@ -105,14 +125,18 @@ impl Stamps {
 }
 
 /// Something the app is waiting on a choice for: a song or theme changed outside it, a
-/// device that wants to show its screen (by the number the receiving program gave it), or the
-/// one-time notice that anonymous reports are on.
+/// device that wants to show its screen (by the number the receiving program gave it), the
+/// one-time notice that anonymous reports are on, or the songs of a drop held back from the
+/// playlist they were dropped on (by the drop's number, `file_drop::DroppedSongs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Waiting {
     Song(usize),
     Theme(usize),
     Mirror(u64),
     Reports,
+    Drop(u64),
+    /// The notice offering the original layout of a two-language import.
+    AsWritten(u64),
 }
 
 #[cfg(test)]
@@ -136,6 +160,30 @@ mod tests {
         stamps.note(&song);
         std::fs::remove_file(&song).unwrap();
         assert_eq!(stamps.check(&song), Now::Gone);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stamp from what the system said as a file was read is the one [`stamp`] takes of it, and
+    /// noting it is noting the file: a folder has none, as with `stamp`.
+    #[test]
+    fn a_stamp_taken_with_a_read_is_the_one_a_look_takes() {
+        let dir = std::env::temp_dir().join(format!("sp-outside-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let song = dir.join("song.sppres");
+        std::fs::write(&song, "read at the start").unwrap();
+        let read = stamp_of(&std::fs::metadata(&song).unwrap());
+        assert!(read.is_some());
+        assert_eq!(read, stamp(&song));
+        let (mut taken, mut looked) = (Stamps::default(), Stamps::default());
+        taken.note_as(&song, read);
+        looked.note(&song);
+        assert_eq!(taken, looked);
+        assert_eq!(taken.check(&song), Now::Same);
+        std::fs::write(&song, "changed since it was read").unwrap();
+        assert_eq!(taken.check(&song), Now::Changed);
+        assert_eq!(stamp_of(&std::fs::metadata(&dir).unwrap()), None);
+        assert_eq!(stamp(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -165,13 +213,19 @@ mod tests {
         });
         assert!(first.is_some_and(|first| first != read), "the file on disk is new");
         assert_eq!(stamps.check(&song), Now::Same, "the app's own save, not a change made outside");
-        // The first ending changes nothing while the second is on its way.
+        // The first ending still leaves the second on its way.
         stamps.written(&song, 1, first);
         assert!(stamps.is_writing(&song));
         assert_eq!(stamps.check(&song), Now::Same);
-        // The second, written, is how the app last saw the file.
+        // The second fails. Its retry can still write over the first one's file.
+        stamps.written(&song, 2, None);
+        assert!(!stamps.is_writing(&song));
+        assert_eq!(stamps.check(&song), Now::Same, "a failed second save still leaves the first save on disk");
+        assert_eq!(stamps.guard(&song), Guard::Unchanged(stamp(&song)), "the retry may write over the first save");
+        stamps.writing(&song, 3);
+        // The retry, written, is how the app last saw the file.
         std::fs::write(&song, "the app's second save, longer").unwrap();
-        stamps.written(&song, 2, Some(stamp(&song)));
+        stamps.written(&song, 3, Some(stamp(&song)));
         assert!(!stamps.is_writing(&song));
         assert_eq!(stamps.check(&song), Now::Same);
         assert_eq!(stamps.guard(&song), Guard::Unchanged(stamp(&song)));
@@ -179,8 +233,8 @@ mod tests {
         std::fs::write(&song, "changed by someone else").unwrap();
         assert_eq!(stamps.check(&song), Now::Changed);
         // A save that ended unwritten (kept from that change, or failed) leaves the last stamp.
-        stamps.writing(&song, 3);
-        stamps.written(&song, 3, None);
+        stamps.writing(&song, 4);
+        stamps.written(&song, 4, None);
         assert_eq!(stamps.check(&song), Now::Changed);
         let _ = std::fs::remove_dir_all(&dir);
     }

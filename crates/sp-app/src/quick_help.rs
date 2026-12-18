@@ -1,5 +1,5 @@
-//! Quick Help: what each control does, in one plain sentence under it while the pointer rests on
-//! it, once it is asked for. The **?** key at the top right of the top bar switches it on and off;
+//! Quick Help: what each control does, in one plain sentence under it from the moment the pointer
+//! is on it, once it is asked for. The **?** key at the top right of the top bar switches it on and off;
 //! it is off on a new install and remembered after that (`Prefs::quick_help`). The list of every
 //! key stays the keyboard's ? and, on a Mac, the Help menu.
 //!
@@ -16,7 +16,8 @@
 //!
 //! Whether it is on lives in each window's context (the operator's window, Screens and Settings
 //! each have their own), written at the top of each window's drawing from
-//! `HomeState::quick_help` ([`set_on`]).
+//! `HomeState::quick_help` ([`set_on`]), which also takes away the toolkit's wait before a tip
+//! while it is on (`timing.rs` drives the window as the app's loop does, to see it).
 //!
 //! A hint is also the control's description for a screen reader, on or off, and its name where it
 //! has none (an icon key), as egui's own hover text made them; a reason is said that way only
@@ -28,9 +29,52 @@ fn on_id() -> egui::Id {
     egui::Id::unique("quick help on")
 }
 
+/// How the toolkit times this window's tips while Quick Help is off (its wait before a first tip,
+/// and whether it waits for the pointer to stop), kept while Quick Help is on.
+fn timing_off_id() -> egui::Id {
+    egui::Id::unique("quick help: tips timed as before")
+}
+
 /// Says whether Quick Help is on in this window, for its drawing from now on.
+///
+/// While it is on, what a control does shows the moment the pointer is on it. The toolkit
+/// otherwise waits for the pointer to stop, then half a second more, before a first tip; that
+/// wait is taken away while Quick Help is on, and given back as it was when it goes off (the
+/// hovers that show with it off keep it).
+///
+/// And while the pointer moves, each drawing asks for the next, until the toolkit sees it has
+/// stopped (its speed over the last tenth of a second is nil). The toolkit holds every tip back
+/// for a tenth of a second after a click, counted from the pointer's last movement as the toolkit
+/// last saw it. A window drawn only as events came showed it a pointer that stopped with its last
+/// event, so a control reached within that time after a click kept its tip back until the
+/// pointer moved again; drawn on until the pointer has stopped, the tip shows at most a tenth of
+/// a second after the click.
 pub fn set_on(ctx: &egui::Context, on: bool) {
     ctx.data_mut(|data| data.insert_temp(on_id(), on));
+    let set = |(delay, still): (f32, bool)| {
+        ctx.all_styles_mut(|style| {
+            style.interaction.tooltip_delay = delay;
+            style.interaction.show_tooltips_only_when_still = still;
+        });
+    };
+    const AT_ONCE: (f32, bool) = (0.0, false);
+    let now = tip_timing(ctx);
+    if on && now != AT_ONCE {
+        ctx.data_mut(|data| data.insert_temp(timing_off_id(), now));
+        set(AT_ONCE);
+    } else if !on && let Some(before) = ctx.data_mut(|data| data.remove_temp::<(f32, bool)>(timing_off_id())) {
+        set(before);
+    }
+    if on && ctx.input(|input| input.pointer.is_moving() || input.pointer.delta() != egui::Vec2::ZERO) {
+        ctx.request_repaint();
+    }
+}
+
+/// How the toolkit times tips in this window: its wait before a first tip (seconds), and whether
+/// it waits for the pointer to stop.
+fn tip_timing(ctx: &egui::Context) -> (f32, bool) {
+    let style = ctx.global_style();
+    (style.interaction.tooltip_delay, style.interaction.show_tooltips_only_when_still)
 }
 
 /// True while Quick Help is on in this window.
@@ -77,6 +121,7 @@ impl Hint for Response {
             return self;
         }
         said(&self, what.text());
+        helps(&self);
         if is_on(&self.ctx) { self.on_hover_text(what) } else { self }
     }
 
@@ -87,6 +132,7 @@ impl Hint for Response {
             noted(&self);
             if !self.enabled() {
                 describe(&self, why.text());
+                helps(&self);
             }
         }
         self.on_disabled_hover_text(why)
@@ -98,6 +144,7 @@ impl Hint for Response {
             return self;
         }
         said(&self, why.text());
+        helps(&self);
         self.on_hover_text(why)
     }
 
@@ -122,6 +169,10 @@ impl Hint for Response {
         if !what.is_empty() {
             describe(&self, what);
         }
+        // Its name is what it is, on or off: a line for Quick Help too.
+        if !what.is_empty() || !name.is_empty() {
+            helps(&self);
+        }
         if what.is_empty() || !is_on(&self.ctx) { self.full_name(name.to_owned()) } else { self.hint(what.to_owned()) }
     }
 
@@ -132,6 +183,7 @@ impl Hint for Response {
             return self.full_name(whole.to_owned());
         }
         said(&self, what.text());
+        helps(&self);
         if is_on(&self.ctx) {
             let both = format!("{whole}\n{}", what.text());
             self.on_hover_text(both)
@@ -150,12 +202,13 @@ impl Hint for Response {
             return self;
         }
         said(&self, what.text());
+        helps(&self);
         self.on_hover_text(what)
     }
 
     fn no_hint(self) -> Self {
-        #[cfg(test)]
-        tests::saw(self.id);
+        noted(&self);
+        helps(&self);
         self
     }
 }
@@ -176,6 +229,13 @@ fn said(response: &Response, words: &str) {
 fn noted(_response: &Response) {
     #[cfg(test)]
     tests::saw(_response.id);
+}
+
+/// Notes, in the tests, that the control has a line to show while Quick Help is on (what it does,
+/// why it is greyed while it is, or a picture key's name), or is no control.
+fn helps(_response: &Response) {
+    #[cfg(test)]
+    tests::helped(_response.id);
 }
 
 /// The control's description and (when it has none) name for a screen reader.
@@ -199,6 +259,8 @@ fn describe(response: &Response, words: &str) {
 
 #[cfg(test)]
 mod coverage;
+#[cfg(test)]
+mod timing;
 
 #[cfg(test)]
 pub mod tests {
@@ -214,15 +276,31 @@ pub mod tests {
         /// The controls that said what they do (or that they are no control) in this thread's
         /// drawing since [`forget`].
         static SEEN: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+        /// Those of them that have a line to show while Quick Help is on: what they do, why they
+        /// are greyed while they are, a picture key's name (the label it doesn't have), or that
+        /// they are no control. A whole name drawn cut short, or a reason while not greyed, shows
+        /// nothing of what a control does.
+        static HELPED: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
     }
 
     pub(super) fn saw(id: egui::Id) {
         SEEN.with(|seen| seen.borrow_mut().insert(id.value()));
     }
 
+    pub(super) fn helped(id: egui::Id) {
+        HELPED.with(|helped| helped.borrow_mut().insert(id.value()));
+    }
+
+    /// Whether the control `id` has said anything (a hint, a reason, its whole name) since the
+    /// last [`forget`].
+    pub fn has_said(id: egui::Id) -> bool {
+        SEEN.with(|seen| seen.borrow().contains(&id.value()))
+    }
+
     /// Forgets which controls said what they do, before a drawing.
     pub fn forget() {
         SEEN.with(|seen| seen.borrow_mut().clear());
+        HELPED.with(|helped| helped.borrow_mut().clear());
     }
 
     /// A control the toolkit knows of that said nothing: its name or words for a screen reader,
@@ -235,8 +313,10 @@ pub mod tests {
     }
 
     /// Every control in `output` (each thing the toolkit made focusable: a click or drag
-    /// sensed, as every key, field, switch, tab, row and card is) that said nothing since
-    /// [`forget`]. `output` is a drawing of a context with `enable_accesskit` on.
+    /// sensed, as every key, field, switch, tab, row and card is) that has had nothing to show
+    /// with Quick Help on since [`forget`]: neither what it does, nor (greyed) why it is greyed,
+    /// nor a picture key's name, nor that it is no control. The whole of a name drawn cut short
+    /// isn't enough. `output` is a drawing of a context with `enable_accesskit` on.
     pub fn silent(output: &egui::FullOutput) -> Vec<Silent> {
         fn walk(shape: &egui::Shape, into: &mut Vec<(String, Rect)>) {
             match shape {
@@ -248,13 +328,11 @@ pub mod tests {
         let mut texts = Vec::new();
         output.shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut texts));
         let update = output.platform_output.accesskit_update.as_ref().expect("the drawing has accesskit on");
-        let seen = SEEN.with(|seen| seen.borrow().clone());
-        let control =
-            |node: &Node| node.supports_action(Action::Focus) && !matches!(node.role(), Role::Window | Role::ScrollBar);
+        let seen = HELPED.with(|helped| helped.borrow().clone());
         update
             .nodes
             .iter()
-            .filter(|(id, node)| control(node) && !seen.contains(&id.0))
+            .filter(|(id, node)| is_control(node) && !seen.contains(&id.0))
             .map(|(_, node)| {
                 let rect = node.bounds().map_or(Rect::NOTHING, |b| {
                     Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))
@@ -268,6 +346,17 @@ pub mod tests {
                 Silent { name, rect, words }
             })
             .collect()
+    }
+
+    /// How many controls `output` has (as [`silent`] counts them, said or not).
+    pub fn controls(output: &egui::FullOutput) -> usize {
+        let update = output.platform_output.accesskit_update.as_ref().expect("the drawing has accesskit on");
+        update.nodes.iter().filter(|(_, node)| is_control(node)).count()
+    }
+
+    /// Whether the toolkit made `node` focusable as a control (not a window or a scroll bar).
+    fn is_control(node: &Node) -> bool {
+        node.supports_action(Action::Focus) && !matches!(node.role(), Role::Window | Role::ScrollBar)
     }
 
     /// Says each silent control, one to a line, for a test's failure.
@@ -347,11 +436,24 @@ pub mod tests {
             ui.interact(at(70.0), egui::Id::unique("only hover"), Sense::hover());
             ui.interact(at(100.0), egui::Id::unique("background"), Sense::click()).no_hint();
             let _ = ui.button("Unhinted button");
+            // A whole name alone, a reason while it isn't greyed, or a picture key with neither a
+            // name nor a sentence, says nothing of what it does.
+            ui.interact(at(130.0), egui::Id::unique("named"), Sense::click()).full_name("A Long Name");
+            ui.interact(at(160.0), egui::Id::unique("reasoned"), Sense::click()).reason("Why it would be greyed");
+            ui.interact(at(190.0), egui::Id::unique("picture"), Sense::click()).name_or_hint("", "");
+            // Greyed with its reason, or a picture key with its name or a sentence, has a line.
+            ui.add_enabled_ui(false, |ui| {
+                ui.interact(at(220.0), egui::Id::unique("greyed"), Sense::click()).reason("Why it is greyed");
+            });
+            ui.interact(at(250.0), egui::Id::unique("picture key"), Sense::click()).name_or_hint("Name", "Does it.");
+            ui.interact(at(280.0), egui::Id::unique("named key"), Sense::click()).name_or_hint("Bold", "");
         });
         let silent = silent(&output);
         output.drop_without_applying_deltas();
-        assert_eq!(silent.len(), 2, "{}", list(&silent));
-        assert!(silent.iter().any(|one| one.rect.min.y == 40.0), "{}", list(&silent));
+        assert_eq!(silent.len(), 5, "{}", list(&silent));
+        for y in [40.0, 130.0, 160.0, 190.0] {
+            assert!(silent.iter().any(|one| one.rect.min.y == y), "{y}: {}", list(&silent));
+        }
         assert!(silent.iter().any(|one| one.name == "Unhinted button"), "{}", list(&silent));
     }
 
@@ -372,7 +474,7 @@ pub mod tests {
     }
 
     /// The texts of a drawing.
-    fn texts(output: &egui::FullOutput) -> Vec<(String, Rect)> {
+    pub(super) fn texts(output: &egui::FullOutput) -> Vec<(String, Rect)> {
         fn walk(shape: &egui::Shape, into: &mut Vec<(String, Rect)>) {
             match shape {
                 egui::Shape::Text(text) => into.push((text.galley.text().to_owned(), text.visual_bounding_rect())),

@@ -15,14 +15,18 @@
 //! 2. `Host` must be the address the connection came in on, with the port (or `localhost` on
 //!    this computer): a page from another site that got its name pointed here (DNS rebinding)
 //!    is refused.
-//! 3. A device token (the cookie given at sign-in) for everything but the sign-in page, its
-//!    script and the style sheet.
+//! 3. A device token (the cookie given at sign-in, or the token a program was given when it
+//!    paired, which it sends as that cookie) for everything but the sign-in page, its script,
+//!    the style sheet and the pairing itself. A page's WebSocket runs in its device's role:
+//!    Control for one signed in with the password, the role chosen at the computer for a program.
 //! 4. `Origin` must be this server's on the WebSocket and on every POST: a page elsewhere can't
 //!    use a signed-in browser's cookie (cross-site requests; the cookie is SameSite=Strict too).
+//!    The pairing alone also takes a POST with no `Origin`, as a program sends it: it carries no
+//!    cookie to misuse, only a code, and the guard counts wrong codes as it counts wrong passwords.
 //! 5. No file is served by a path from a request: the pages are compiled into the app, and
 //!    pictures are found by slide id.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -40,7 +44,7 @@ use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 use tokio_rustls::rustls;
 
 use super::auth;
-use super::hub::{self, Hub};
+use super::hub::{self, Expect, Expectation, Hub};
 use super::policy::{self, Role};
 use crate::control::Reply;
 use crate::i18n::{Language, t, tf};
@@ -83,6 +87,10 @@ pub const CONNECTS_A_MINUTE: f64 = 12.0;
 pub const ANSWER_WITHIN: Duration = Duration::from_secs(15);
 /// The live preview is sent at most this often.
 pub const PREVIEW_EVERY: Duration = Duration::from_millis(100);
+/// How long after a read of the live preview that gave nothing it is tried again, and the
+/// longest that wait grows to, doubling with each read after it that gives nothing either.
+const PREVIEW_AGAIN_AFTER: Duration = Duration::from_millis(250);
+const PREVIEW_AGAIN_MOST: Duration = Duration::from_secs(2);
 /// Slide pictures being drawn for pages at once, and the bytes of them kept.
 pub const MOST_DRAWING: usize = 2;
 pub const THUMB_CACHE_BYTES: usize = 24 * 1024 * 1024;
@@ -155,6 +163,22 @@ fn page_file(path: &str) -> Option<(&'static str, &'static [u8], Who)> {
             signed_in("x.woff2", include_bytes!("page/fonts/SoftPresenterSans-BoldItalic.woff2"))
         }
         "/fonts/OFL.txt" => signed_in("OFL.txt", include_bytes!("page/fonts/OFL.txt")),
+        // The interface's two faces, as the window has them (docs/licences/interface-fonts.md):
+        // the web files of the same releases, with their licences from beside the window's own.
+        // Open to anyone, like the style sheet, so the sign-in page is set in them too.
+        "/fonts/InterVariable.woff2" => anyone("x.woff2", include_bytes!("page/fonts/InterVariable.woff2")),
+        "/fonts/JetBrainsMono-Regular.woff2" => {
+            anyone("x.woff2", include_bytes!("page/fonts/JetBrainsMono-Regular.woff2"))
+        }
+        "/fonts/JetBrainsMono-Medium.woff2" => {
+            anyone("x.woff2", include_bytes!("page/fonts/JetBrainsMono-Medium.woff2"))
+        }
+        "/fonts/JetBrainsMono-Bold.woff2" => anyone("x.woff2", include_bytes!("page/fonts/JetBrainsMono-Bold.woff2")),
+        "/fonts/JetBrainsMono-ExtraBold.woff2" => {
+            anyone("x.woff2", include_bytes!("page/fonts/JetBrainsMono-ExtraBold.woff2"))
+        }
+        "/fonts/Inter-LICENSE.txt" => anyone("x.txt", include_bytes!("../../fonts/Inter-LICENSE.txt")),
+        "/fonts/JetBrainsMono-OFL.txt" => anyone("x.txt", include_bytes!("../../fonts/JetBrainsMono-OFL.txt")),
         _ => None,
     }
 }
@@ -251,7 +275,13 @@ pub struct Caller {
 /// What the server asks of the app. Each answer comes back on its channel; none blocks.
 pub trait Backend: Send + Sync + 'static {
     /// Carries a command out as `sp`'s are, and replies.
-    fn command(&self, caller: Caller, args: Vec<String>) -> oneshot::Receiver<Reply>;
+    fn command(
+        &self,
+        caller: Caller,
+        args: Vec<String>,
+        expect: Option<Expect>,
+        ask: Option<String>,
+    ) -> oneshot::Receiver<Reply>;
     /// Draws a slide (by id, in a theme version or the usual look) as the window's thumbnails
     /// are drawn, but only when `look` is the look it has now: the app compares first, so an
     /// address with a made-up look draws nothing.
@@ -291,6 +321,12 @@ impl Kick {
 struct Connected {
     page: Page,
     kick: Arc<Kick>,
+}
+
+impl Connected {
+    fn active(&self) -> bool {
+        self.kick.code.load(Ordering::Acquire) == 0
+    }
 }
 
 /// A slide picture kept, by slide and version: its look and its JPEG.
@@ -367,6 +403,9 @@ pub struct Shared {
     /// app: what the server says to pages (sign-in answers, refusals, errors) is said in it,
     /// and the page files say it.
     language: AtomicU8,
+    /// The pairing opened at the computer, if one is: a program that sends its code is
+    /// remembered in the role chosen then.
+    pairing: Mutex<Option<auth::Pairing>>,
 }
 
 impl Shared {
@@ -397,6 +436,7 @@ impl Shared {
             versions: Mutex::new(std::collections::HashSet::new()),
             local_name: Mutex::new(None),
             language: AtomicU8::new(0),
+            pairing: Mutex::new(None),
         }))
     }
 
@@ -430,14 +470,29 @@ impl Shared {
         self.hub_tx.send_replace(version);
     }
 
+    /// Checks against the state published by the app's main thread.
+    pub fn check_expect(&self, expect: &Expect) -> Expectation {
+        match self.hub.lock() {
+            Ok(hub) => hub.check(expect),
+            Err(_) => Expectation::Moved(expect.parts.clone()),
+        }
+    }
+
     /// How many pages are connected now.
     pub fn page_count(&self) -> usize {
         self.page_count.load(Ordering::Acquire)
     }
 
+    fn update_page_count(&self, pages: &[Connected]) {
+        self.page_count.store(pages.iter().filter(|c| c.active()).count(), Ordering::Release);
+    }
+
     /// The pages connected now.
     pub fn pages(&self) -> Vec<Page> {
-        self.pages.lock().map(|pages| pages.iter().map(|c| c.page.clone()).collect()).unwrap_or_default()
+        self.pages
+            .lock()
+            .map(|pages| pages.iter().filter(|c| c.active()).map(|c| c.page.clone()).collect())
+            .unwrap_or_default()
     }
 
     /// Closes one page's connection (its device stays remembered).
@@ -450,8 +505,13 @@ impl Shared {
         self.kick_where(|page| page.device == device, close::SIGNED_OUT);
     }
 
-    /// Closes every connection, every device having been forgotten.
+    /// Closes every connection, every device having been forgotten, and the pairing open. A
+    /// program whose code was right a moment before, still waiting to be kept, is refused then
+    /// (the store counts every time all devices are forgotten, and its pairing noted the count
+    /// when it opened): a code read out before a new password or Forget All lets no program in
+    /// after it.
     pub fn sign_out_all(&self) {
+        self.close_pairing();
         self.kick_where(|_| true, close::SIGNED_OUT);
     }
 
@@ -460,6 +520,8 @@ impl Shared {
             for connected in pages.iter().filter(|c| which(&c.page)) {
                 connected.kick.kick(code);
             }
+            // Keep the sockets' places in the connection limits until they finish closing.
+            self.update_page_count(&pages);
         }
     }
 
@@ -491,14 +553,101 @@ impl Shared {
         }
     }
 
-    /// Wrong passwords in the last hour, for Settings and the status line.
+    /// Wrong passwords and pairing codes in the last hour (the guard counts them together), for
+    /// Settings and the status line.
     pub fn wrong_passwords_lately(&self) -> usize {
         self.guard.lock().map_or(0, |guard| guard.wrong_lately(Instant::now()))
     }
 
-    /// Whether a device is still remembered.
+    /// Whether a device is still remembered (a page signed in with the password, or a program
+    /// paired).
     fn remembered(&self, device: &str) -> bool {
-        self.store.lock().is_ok_and(|store| store.saved.devices.iter().any(|d| d.id == device))
+        self.store.lock().is_ok_and(|store| store.remembers(device))
+    }
+
+    /// Opens a pairing for a program (a button panel's module or plugin) to be remembered in
+    /// `role`, closing any open before: its code, for the operator to read out, and how long it
+    /// works.
+    pub fn open_pairing(&self, role: Role) -> Result<(String, Duration), String> {
+        let now = Instant::now();
+        // The times every device has been forgotten, so far: the store is looked at and let go,
+        // then the pairing set, never both held at once.
+        let wiped = self.store.lock().map_err(|_| t("remote.busy", "Busy.").to_owned())?.wiped();
+        let pairing = auth::Pairing::open(role, wiped, now)?;
+        let opened = (pairing.code().to_owned(), pairing.left(now).unwrap_or(auth::PAIRING_LASTS));
+        *self.pairing.lock().map_err(|_| t("remote.busy", "Busy.").to_owned())? = Some(pairing);
+        Ok(opened)
+    }
+
+    /// Closes the pairing open, if one is: its code lets nobody in any more.
+    pub fn close_pairing(&self) {
+        if let Ok(mut pairing) = self.pairing.lock() {
+            *pairing = None;
+        }
+    }
+
+    /// The role of the pairing open and how long its code still works; `None` when none is
+    /// open, or its code has run out or been used.
+    pub fn pairing_left(&self) -> Option<(Role, Duration)> {
+        let now = Instant::now();
+        let pairing = self.pairing.lock().ok()?;
+        let open = pairing.as_ref()?;
+        Some((open.role(), open.left(now)?))
+    }
+
+    /// Whether a pairing was opened and hasn't been closed since (its code may have run out or
+    /// been used).
+    fn pairing_opened(&self) -> bool {
+        self.pairing.lock().is_ok_and(|pairing| pairing.is_some())
+    }
+
+    /// A code typed for the pairing open, from `ip`. It is tried with the pairing held, and the
+    /// right one spends it, so two at the same moment can't both be right: the second is told
+    /// the code has run out. A wrong one is counted against the address by the guard, as a
+    /// wrong password is; the one that closes the pairing lets it go, so the next is told none is
+    /// open. With none open, `RunOut`.
+    fn try_pairing(&self, typed: &str, ip: IpAddr, now: Instant) -> auth::PairTry {
+        let tried = {
+            let Ok(mut pairing) = self.pairing.lock() else { return auth::PairTry::RunOut };
+            let Some(open) = pairing.as_mut() else { return auth::PairTry::RunOut };
+            let tried = open.try_code(typed, now);
+            if tried == (auth::PairTry::Wrong { closed: true }) {
+                *pairing = None;
+            }
+            tried
+        };
+        if let auth::PairTry::Wrong { closed } = tried {
+            if let Ok(mut guard) = self.guard.lock() {
+                guard.wrong(ip, now);
+            }
+            self.backend.log(&format!("A wrong pairing code from {ip}."));
+            if closed {
+                self.backend.log(&format!("The pairing closed after {} wrong codes.", auth::PAIRING_WRONG_CLOSES));
+            }
+            // Settings and the status line say when wrong codes keep coming, as wrong passwords.
+            self.backend.pages_changed();
+        }
+        tried
+    }
+
+    /// The program that typed `code` couldn't be remembered: the code works again, for the time
+    /// its pairing has left, if that pairing is still the one open (none was opened since).
+    fn unspend_pairing(&self, code: &str) {
+        if let Ok(mut pairing) = self.pairing.lock()
+            && let Some(open) = pairing.as_mut().filter(|open| open.code() == code)
+        {
+            open.unspend();
+        }
+    }
+
+    /// Every device was forgotten while the program that typed `code` waited to be kept: its
+    /// pairing closes, if it is still the one open, so the next is told none is open.
+    fn close_pairing_of(&self, code: &str) {
+        if let Ok(mut pairing) = self.pairing.lock()
+            && pairing.as_ref().is_some_and(|open| open.code() == code)
+        {
+            *pairing = None;
+        }
     }
 
     /// The pictures of slides kept are let go (the themes changed, say): they are drawn again
@@ -584,12 +733,13 @@ pub fn start(config: Config, shared: Arc<Shared>) -> Result<Running, String> {
 
 /// TLS 1.2 and 1.3 as rustls has them (ring), HTTP/1.1 only.
 fn tls_config(cert: &super::cert::Cert) -> Result<Arc<rustls::ServerConfig>, String> {
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())?
-        .with_no_client_auth()
-        .with_single_cert(cert.chain.clone(), cert.key.clone_key())
-        .map_err(|e| format!("The certificate can't be used: {e}"))?;
+    let mut config =
+        rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .with_no_client_auth()
+            .with_single_cert(cert.chain.clone(), cert.key.clone_key())
+            .map_err(|e| format!("The certificate can't be used: {e}"))?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(config))
 }
@@ -708,6 +858,7 @@ fn router(shared: Arc<Shared>) -> Router {
         .route("/next/fonts/{file}", any(moved))
         .route("/api/login", any(login))
         .route("/api/logout", any(logout))
+        .route("/api/pair", any(pair))
         .route("/api/ws", any(socket))
         .route("/thumb/{slide}/{version}/{file}", any(thumb))
         .fallback(not_found)
@@ -718,8 +869,9 @@ fn router(shared: Arc<Shared>) -> Router {
 struct Gate {
     host: String,
     ip: IpAddr,
-    /// The device signed in, by id and name, when the request carried a token that is one.
-    device: Option<(String, String)>,
+    /// The device signed in or paired, by id, name and role, when the request carried a token
+    /// that is one.
+    device: Option<(String, String, Role)>,
 }
 
 /// Checks a request's `Host` against the address its connection came in on, and reads its
@@ -752,7 +904,7 @@ fn gate(shared: &Shared, parts: &Parts) -> Result<Gate, Box<Response<Body>>> {
     let mut save = false;
     let device = cookie(parts).and_then(|token| {
         let mut store = shared.store.lock().ok()?;
-        let device = store.device_of(&token).map(|d| (d.id.clone(), d.name.clone()))?;
+        let device = store.device_of(&token).map(|d| (d.id.clone(), d.name.clone(), d.role))?;
         store.seen(&device.0, ip);
         save = store.seen_due();
         Some(device)
@@ -793,7 +945,7 @@ pub fn local_network(ip: IpAddr) -> bool {
 
 /// Whether a `Host` is the address a connection came in on, with the server's port: the
 /// address as figures (IPv6 in brackets), or `localhost` on this computer.
-fn host_allowed(host: &str, local: SocketAddr) -> bool {
+pub(super) fn host_allowed(host: &str, local: SocketAddr) -> bool {
     let port = local.port();
     let ip = match local.ip() {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
@@ -941,6 +1093,13 @@ async fn moved(State(shared): State<Arc<Shared>>, request: Request) -> Response<
         "/next/fonts/SoftPresenterSans-Italic.woff2" => "/fonts/SoftPresenterSans-Italic.woff2",
         "/next/fonts/SoftPresenterSans-BoldItalic.woff2" => "/fonts/SoftPresenterSans-BoldItalic.woff2",
         "/next/fonts/OFL.txt" => "/fonts/OFL.txt",
+        "/next/fonts/InterVariable.woff2" => "/fonts/InterVariable.woff2",
+        "/next/fonts/JetBrainsMono-Regular.woff2" => "/fonts/JetBrainsMono-Regular.woff2",
+        "/next/fonts/JetBrainsMono-Medium.woff2" => "/fonts/JetBrainsMono-Medium.woff2",
+        "/next/fonts/JetBrainsMono-Bold.woff2" => "/fonts/JetBrainsMono-Bold.woff2",
+        "/next/fonts/JetBrainsMono-ExtraBold.woff2" => "/fonts/JetBrainsMono-ExtraBold.woff2",
+        "/next/fonts/Inter-LICENSE.txt" => "/fonts/Inter-LICENSE.txt",
+        "/next/fonts/JetBrainsMono-OFL.txt" => "/fonts/JetBrainsMono-OFL.txt",
         _ => return plain(StatusCode::NOT_FOUND, &gate.host, "Not here."),
     };
     only_get(&parts, &gate.host).unwrap_or_else(|| {
@@ -992,12 +1151,7 @@ async fn login(State(shared): State<Arc<Shared>>, request: Request) -> Response<
     if !origin_allowed(&parts, host) {
         return plain(StatusCode::FORBIDDEN, host, "Not from this page.");
     }
-    let is_json = parts
-        .headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|kind| kind.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json"));
-    if !is_json {
+    if !is_json(&parts) {
         return plain(StatusCode::UNSUPPORTED_MEDIA_TYPE, host, "Send JSON.");
     }
     let Some(hash) = shared.store.lock().ok().and_then(|store| store.saved.password.clone()) else {
@@ -1008,20 +1162,15 @@ async fn login(State(shared): State<Arc<Shared>>, request: Request) -> Response<
         );
     };
     let refuse_wait = |wait: Duration| {
-        let seconds = wait.as_secs().max(1);
-        let text = shared.said(|| {
-            tf(
-                "remote.signin.wait",
-                "Too many wrong passwords. Try again in {n} s.",
-                &[("n", &crate::i18n::count(seconds))],
-            )
-        });
-        let mut answer =
-            json(StatusCode::TOO_MANY_REQUESTS, host, serde_json::json!({"ok": false, "text": text, "wait": seconds}));
-        if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
-            answer.headers_mut().insert(header::RETRY_AFTER, value);
-        }
-        answer
+        wait_answer(host, wait, |seconds| {
+            shared.said(|| {
+                tf(
+                    "remote.signin.wait",
+                    "Too many wrong passwords. Try again in {n} s.",
+                    &[("n", &crate::i18n::count(seconds))],
+                )
+            })
+        })
     };
     // An address that must wait isn't even looked at: no hashing for it.
     if let Some(wait) = shared.guard.lock().ok().and_then(|guard| guard.wait(gate.ip, Instant::now())) {
@@ -1096,6 +1245,168 @@ async fn login(State(shared): State<Arc<Shared>>, request: Request) -> Response<
     }
 }
 
+/// Whether a request says its body is JSON. A page elsewhere can send a form or text unasked,
+/// but not JSON.
+fn is_json(parts: &Parts) -> bool {
+    parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|kind| kind.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json"))
+}
+
+/// The answer to an address that must wait, after too many wrong passwords or codes: how long,
+/// in the words `said` makes of the seconds, and in `Retry-After`.
+fn wait_answer(host: &str, wait: Duration, said: impl FnOnce(u64) -> String) -> Response<Body> {
+    let seconds = wait.as_secs().max(1);
+    let text = said(seconds);
+    let mut answer =
+        json(StatusCode::TOO_MANY_REQUESTS, host, serde_json::json!({"ok": false, "text": text, "wait": seconds}));
+    if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
+        answer.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    answer
+}
+
+#[derive(serde::Deserialize)]
+struct PairBody {
+    code: String,
+    /// What the program calls itself ("Companion on studio-pc"), cleaned before it is kept.
+    #[serde(default)]
+    name: String,
+}
+
+/// POST /api/pair `{"code": "123456", "name": "…"}`: a program (a button panel's module or
+/// plugin) sends the code of the pairing opened at the computer, and is remembered in the role
+/// chosen there. Its token comes back in the answer only, never as a cookie; the program sends
+/// it back as the cookie a page carries, with this server's `Origin` on the WebSocket. A program
+/// sends no `Origin`, so none is taken here; another page's is refused. Wrong codes are counted
+/// by the guard that counts wrong passwords.
+async fn pair(State(shared): State<Arc<Shared>>, request: Request) -> Response<Body> {
+    let (parts, body) = request.into_parts();
+    let gate = match gate(&shared, &parts) {
+        Ok(gate) => gate,
+        Err(answer) => return *answer,
+    };
+    let host = gate.host.as_str();
+    // The guard counts wrong passwords and codes together, so its wait is said of neither.
+    let refuse_wait = |wait: Duration| {
+        wait_answer(host, wait, |seconds| {
+            shared.said(|| {
+                tf(
+                    "remote.pair.wait",
+                    "Too many wrong tries. Try again in {n} s.",
+                    &[("n", &crate::i18n::count(seconds))],
+                )
+            })
+        })
+    };
+    if parts.method != Method::POST {
+        return plain(StatusCode::METHOD_NOT_ALLOWED, host, "Pair with POST.");
+    }
+    // A browser always says which page sends a POST; only this server's own is let by. Whatever
+    // is there and isn't that (an `Origin` that can't be read, or `null`) is refused too.
+    if parts.headers.contains_key(header::ORIGIN) && !origin_allowed(&parts, host) {
+        return plain(StatusCode::FORBIDDEN, host, "Not from this page.");
+    }
+    if !is_json(&parts) {
+        return plain(StatusCode::UNSUPPORTED_MEDIA_TYPE, host, "Send JSON.");
+    }
+    // An address that must wait isn't even read.
+    if let Some(wait) = shared.guard.lock().ok().and_then(|guard| guard.wait(gate.ip, Instant::now())) {
+        return refuse_wait(wait);
+    }
+    let Ok(body) = axum::body::to_bytes(body, MOST_LOGIN_BYTES).await else {
+        return plain(StatusCode::PAYLOAD_TOO_LARGE, host, "Too long.");
+    };
+    let Ok(PairBody { code, name }) = serde_json::from_slice(&body) else {
+        return plain(StatusCode::BAD_REQUEST, host, "Send {\"code\": \"…\", \"name\": \"…\"}.");
+    };
+    // Looked at again now the body is in: several sent at once from one address all passed the
+    // first look before any was counted. Nothing waits between here and the code being tried.
+    let now = Instant::now();
+    if let Some(wait) = shared.guard.lock().ok().and_then(|guard| guard.wait(gate.ip, now)) {
+        return refuse_wait(wait);
+    }
+    let refuse = |status: StatusCode, text: &str| json(status, host, serde_json::json!({"ok": false, "text": text}));
+    if !shared.pairing_opened() {
+        let text =
+            shared.said(|| t("remote.pair.none", "No pairing is open: choose Pair a Device in SoftPresenter first."));
+        return refuse(StatusCode::CONFLICT, text);
+    }
+    let pass = match shared.try_pairing(&code, gate.ip, now) {
+        auth::PairTry::Right(pass) => pass,
+        auth::PairTry::Wrong { closed: true } => {
+            let text = shared.said(|| {
+                t("remote.pair.closed", "Too many wrong codes: the pairing has closed. Open it again in SoftPresenter.")
+            });
+            return refuse(StatusCode::UNAUTHORIZED, text);
+        }
+        auth::PairTry::Wrong { closed: false } => {
+            // Counted already: past the first few, the address now waits, as for a password.
+            if let Some(wait) = shared.guard.lock().ok().and_then(|guard| guard.wait(gate.ip, now)) {
+                return refuse_wait(wait);
+            }
+            return refuse(StatusCode::UNAUTHORIZED, shared.said(|| t("remote.pair.wrong", "That code isn't right.")));
+        }
+        auth::PairTry::RunOut => {
+            let text = shared.said(|| t("remote.pair.run_out", "That code has run out: open Pair a Device again."));
+            return refuse(StatusCode::GONE, text);
+        }
+    };
+    let role = pass.role();
+    // The name the program chose, made fit to keep, show and log before anything is done with it.
+    let name = shared.said(|| auth::program_name(&name));
+    let busy = shared.said(|| t("remote.busy", "Busy.")).to_owned();
+    let (keeping, ip, named) = (shared.clone(), gate.ip, name.clone());
+    // Kept off the runtime's own thread, as a sign-in is, and what it comes to is seen to there
+    // too: a program that lets its connection go meanwhile can't leave the log unwritten, the
+    // pairing open or its code spent.
+    let remembered = tokio::task::spawn_blocking(move || {
+        let kept = match keeping.store.lock() {
+            Ok(mut store) => store.remember_paired(&named, pass, ip),
+            Err(_) => Err(auth::NotPaired::Failed(busy)),
+        };
+        match &kept {
+            Ok((_, id)) => {
+                keeping.backend.log(&format!("{named} ({id}) paired from {ip}: {}.", role.word()));
+                keeping.backend.pages_changed();
+            }
+            // Every device was forgotten since the pairing opened: it lets nobody in now.
+            Err(auth::NotPaired::Wiped) => {
+                keeping.close_pairing_of(&code);
+                keeping.backend.log(&format!(
+                    "{named} wasn't kept: every device was forgotten as it paired from {ip}; the pairing closed."
+                ));
+            }
+            // Too many devices, or the file couldn't be written: the code works again for the time
+            // it has left, wrong codes still counted.
+            Err(auth::NotPaired::Failed(_)) => keeping.unspend_pairing(&code),
+        }
+        kept
+    })
+    .await;
+    match remembered {
+        Ok(Ok((token, id))) => json(
+            StatusCode::OK,
+            host,
+            serde_json::json!({"ok": true, "token": token, "device": {"id": id, "name": name, "role": role.word()}}),
+        ),
+        Ok(Err(auth::NotPaired::Wiped)) => {
+            let text = shared.said(|| {
+                t(
+                    "remote.pair.wiped",
+                    "Devices were forgotten or the password changed while pairing: open Pair a Device again.",
+                )
+            });
+            refuse(StatusCode::SERVICE_UNAVAILABLE, text)
+        }
+        Ok(Err(auth::NotPaired::Failed(problem))) => refuse(StatusCode::SERVICE_UNAVAILABLE, &problem),
+        // Whether it was kept can't be told, so the code stays spent: the operator opens another.
+        Err(_) => refuse(StatusCode::SERVICE_UNAVAILABLE, shared.said(|| t("remote.busy", "Busy."))),
+    }
+}
+
 /// POST /api/logout: this device is forgotten, and its pages close.
 async fn logout(State(shared): State<Arc<Shared>>, request: Request) -> Response<Body> {
     let (parts, _) = request.into_parts();
@@ -1110,7 +1421,7 @@ async fn logout(State(shared): State<Arc<Shared>>, request: Request) -> Response
     if !origin_allowed(&parts, host) {
         return plain(StatusCode::FORBIDDEN, host, "Not from this page.");
     }
-    let Some((id, name)) = gate.device else {
+    let Some((id, name, _)) = gate.device else {
         return plain(StatusCode::UNAUTHORIZED, host, "Not signed in.");
     };
     let store = shared.store.clone();
@@ -1236,15 +1547,25 @@ pub fn jpeg(rgba: &Rgba, quality: u8) -> Option<Vec<u8>> {
 
 /// Reads the live preview back and turns it into a JPEG, at most every [`PREVIEW_EVERY`] and
 /// only while a page watches it; pages are sent only the newest.
+///
+/// A read that gives nothing (the GPU didn't hand the picture back in the time allowed, as
+/// on a computer that draws with its processor, busy with the screens' own pictures) is tried
+/// again while a page watches, after [`PREVIEW_AGAIN_AFTER`] and then after longer and longer,
+/// up to [`PREVIEW_AGAIN_MOST`]. It was not: the picture was never sent, and with nothing
+/// else drawn (a slide stands for minutes) the page went on showing the one before it, or none.
 async fn preview_feed(shared: Arc<Shared>) {
     let mut drawn = shared.preview_drawn.subscribe();
     let mut last = Instant::now() - PREVIEW_EVERY;
+    // How long until a read that gave nothing is tried again; `None` when nothing is owed.
+    let mut again: Option<Duration> = None;
     loop {
         tokio::select! {
             changed = drawn.changed() => if changed.is_err() { return },
             _ = shared.preview_wanted.notified() => {}
+            _ = tokio::time::sleep(again.unwrap_or_default()), if again.is_some() => {}
         }
         if shared.preview_watchers.load(Ordering::Acquire) == 0 {
+            again = None;
             continue;
         }
         let wait = PREVIEW_EVERY.saturating_sub(last.elapsed());
@@ -1252,14 +1573,21 @@ async fn preview_feed(shared: Arc<Shared>) {
             tokio::time::sleep(wait).await;
         }
         last = Instant::now();
-        let Some(read) = shared.preview_read.lock().ok().and_then(|read| read.clone()) else { continue };
+        let Some(read) = shared.preview_read.lock().ok().and_then(|read| read.clone()) else {
+            again = None;
+            continue;
+        };
         let frame = tokio::task::spawn_blocking(move || read().and_then(|rgba| jpeg(&rgba, 72))).await.ok().flatten();
-        if let Some(frame) = frame {
-            let mut tagged = Vec::with_capacity(frame.len() + 1);
-            tagged.push(1);
-            tagged.extend_from_slice(&frame);
-            shared.preview_frame.send_replace(Some(Bytes::from(tagged)));
-        }
+        again = match frame {
+            Some(frame) => {
+                let mut tagged = Vec::with_capacity(frame.len() + 1);
+                tagged.push(1);
+                tagged.extend_from_slice(&frame);
+                shared.preview_frame.send_replace(Some(Bytes::from(tagged)));
+                None
+            }
+            None => Some(again.map_or(PREVIEW_AGAIN_AFTER, |waited| (waited * 2).min(PREVIEW_AGAIN_MOST))),
+        };
     }
 }
 
@@ -1271,7 +1599,7 @@ async fn socket(State(shared): State<Arc<Shared>>, request: Request) -> Response
         Err(answer) => return *answer,
     };
     let host = gate.host.clone();
-    let Some((device, name)) = gate.device else {
+    let Some((device, name, role)) = gate.device else {
         return plain(StatusCode::UNAUTHORIZED, &host, "Sign in first.");
     };
     if !origin_allowed(&parts, &host) {
@@ -1298,7 +1626,9 @@ async fn socket(State(shared): State<Arc<Shared>>, request: Request) -> Response
         device,
         name,
         ip: gate.ip,
-        role: Role::Control,
+        // What its device may do: Control for a page signed in with the password, the role
+        // chosen at the computer for a program that paired.
+        role,
     };
     let response = upgrade
         .max_message_size(MOST_MESSAGE_BYTES)
@@ -1349,7 +1679,7 @@ impl Drop for Registered {
         self.watch(false);
         if let Ok(mut pages) = self.shared.pages.lock() {
             pages.retain(|c| c.page.id != self.id);
-            self.shared.page_count.store(pages.len(), Ordering::Release);
+            self.shared.update_page_count(&pages);
         }
         self.shared.backend.pages_changed();
     }
@@ -1370,7 +1700,7 @@ fn register(shared: &Arc<Shared>, caller: &Caller, kick: Arc<Kick>) -> Option<Re
         },
         kick,
     });
-    shared.page_count.store(pages.len(), Ordering::Release);
+    shared.update_page_count(&pages);
     drop(pages);
     let registered = Registered { shared: shared.clone(), id: caller.client, watching: false };
     // Listed first, then looked at: a device forgotten from here on is closed by the forget's
@@ -1451,11 +1781,29 @@ async fn close_with(socket: &mut WebSocket, code: u16, reason: &str) {
     let _ = tokio::time::timeout(Duration::from_secs(2), socket.send(Message::Close(Some(frame)))).await;
 }
 
+/// A rolling second of commands requiring a full state publish for one page.
+#[derive(Default)]
+struct ExpectLimit(VecDeque<Instant>);
+
+impl ExpectLimit {
+    fn take(&mut self, now: Instant) -> bool {
+        while self.0.front().is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(1)) {
+            self.0.pop_front();
+        }
+        if self.0.len() >= 10 {
+            return false;
+        }
+        self.0.push_back(now);
+        true
+    }
+}
+
 /// What a page has said it wants, between its messages.
 struct PageState {
     epoch: String,
     version: Option<u64>,
     bucket: Bucket,
+    expects: ExpectLimit,
     waiting: Arc<Semaphore>,
 }
 
@@ -1480,6 +1828,7 @@ async fn page(shared: Arc<Shared>, mut socket: WebSocket, caller: Caller) {
         epoch: String::new(),
         version: None,
         bucket: Bucket::new(COMMANDS_A_SECOND, COMMANDS_A_SECOND * 2.0),
+        expects: ExpectLimit::default(),
         waiting: Arc::new(Semaphore::new(MOST_WAITING_COMMANDS)),
     };
     let started = Instant::now();
@@ -1596,6 +1945,21 @@ async fn page(shared: Arc<Shared>, mut socket: WebSocket, caller: Caller) {
     let _ = started;
 }
 
+fn parse_expect(value: &serde_json::Value) -> Option<Expect> {
+    let object = value.as_object()?;
+    let version = object.get("version")?.as_u64()?;
+    let parts = object.get("parts")?.as_array()?;
+    if parts.len() > 16 {
+        return None;
+    }
+    let parts = parts
+        .iter()
+        .map(|name| name.as_str().filter(|name| name.len() <= 32).map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
+    let epoch = object.get("epoch").and_then(serde_json::Value::as_str).map(str::to_owned);
+    Some(Expect { version, epoch, parts })
+}
+
 /// Acts on one message from a page; what to send it back at once, if anything.
 async fn take_message(
     shared: &Arc<Shared>,
@@ -1686,6 +2050,31 @@ async fn take_message(
             if let Some(refusal) = shared.said(|| policy::refusal(caller.role, &args)) {
                 return Some(reply_message(&id, &Reply::failed(refusal)));
             }
+            let expect = match message.get("expect") {
+                None => None,
+                Some(_) if caller.role == Role::Buttons => {
+                    return Some(refused(shared.said(|| {
+                        t("remote.refused.buttons_expect", "A device paired to run the show can't use expect.")
+                    })));
+                }
+                Some(value) => {
+                    let Some(expect) = parse_expect(value) else {
+                        return Some(refused(shared.said(|| {
+                            t(
+                                "remote.refused.expect",
+                                "A command's expect needs a version and a list of up to 16 part names, each at most 32 bytes.",
+                            )
+                        })));
+                    };
+                    Some(expect)
+                }
+            };
+            if expect.is_some() && !state.expects.take(Instant::now()) {
+                return Some(refused(
+                    shared.said(|| t("remote.refused.too_many", "Too many commands at once; slow down.")),
+                ));
+            }
+            let ask = message.get("ask").and_then(serde_json::Value::as_str).map(str::to_owned);
             // Every page's commands together are counted too: the app carries each out.
             if !shared.commands.lock().is_ok_and(|mut all| all.take()) {
                 return Some(refused(shared.said(|| {
@@ -1700,7 +2089,7 @@ async fn take_message(
                     shared.said(|| t("remote.refused.waiting", "Still busy with the commands before; try again.")),
                 ));
             };
-            let answer = shared.backend.command(caller.clone(), args);
+            let answer = shared.backend.command(caller.clone(), args, expect, ask);
             let replies = replies.clone();
             let late = shared.said(|| t("remote.refused.late", "SoftPresenter did not answer in time."));
             tokio::spawn(async move {

@@ -85,30 +85,65 @@ To have an install's reports deleted sooner, open an
 
 ### When
 
-One report every fifteen minutes while the app runs, one as it quits, and one after a crash.
+One report every fifteen minutes while the app runs, one as it quits or fails to start, and one
+after a crash.
 With no network they wait on disk (a quarter of a megabyte at the most) and go later. Sending
 never holds up the screens or the window.
 
-## Requesting an integration
+## Reporting a problem or asking for something
 
-Settings › Integrations › Request an Integration sends something only when you press Send:
-what you typed in its fields (the app, service or device, what it should do, and how your
-church uses it if you said), SoftPresenter's version and the system's name (macOS, Windows or
-Linux). No name, no email, no install id, no logs. It goes over HTTPS to the same server as
-the reports (`reports.softpresenter.com`), which keeps what was sent (the words, the version
-and the system) with the time it arrived, until the project's owner deletes them. It does not
-keep your IP address or your country, and only the project's owner can read the requests.
-Nobody writes back.
+Report a Problem or Ask for Something (Report or Request… in Settings and in Settings › About,
+and the last card of Settings › Integrations) sends something only when you press Send:
+
+- What you typed in its three fields, and which kind it is: something isn't working, an idea,
+  or an app or device to connect.
+- SoftPresenter's version and the system's name (macOS, Windows or Linux).
+- While **Include this computer's details and its recent log** is ticked (it is unless you
+  untick it), also:
+  - the computer, as the anonymous reports describe it: SoftPresenter's version and the commit
+    and channel it was built from, the system, its version and the processor's architecture, the
+    processor's name and number of cores, the memory in gigabytes, the graphics card, its driver,
+    the graphics library it draws with and its kind, each display's size, scale and refresh rate and which is the main one, how many
+    screens are set up and on and whether they go to a display, a window, NDI or a DeckLink card,
+    whether NDI, DeckLink and FFmpeg are there, the app's language, and how long it has been
+    running;
+  - up to the last 200 lines of the app's log that pass the anonymous reports' cleaning: only
+    lines about the graphics, the screens' drawing, the window and video playing, and none that
+    holds a quotation, a file name, a folder, an address, a link, a time of day or anything not
+    in plain English letters (such a line is left out whole, never shortened). Each line has the
+    seconds since SoftPresenter started instead of the clock time.
+
+**See What's Sent**, beside the tick, shows all of it in words before you send, and what it
+shows is what goes. Unticked, only what you typed goes, with the version and the system.
+
+Nothing else is added: no name, no email, no install id, no session id. The app adds none of
+the words or titles of your songs, no Bible text, and no names of your files, folders,
+displays, screens, NDI sources, devices, your computer or your user name; what you type
+yourself is sent as you typed it.
+
+It goes over HTTPS to the same server as the reports (`reports.softpresenter.com`), which keeps
+what was sent with the time it arrived. The computer's details and the log are deleted after
+90 days; what you typed, its kind, the version and the system are kept until the project's
+owner deletes them. The server does not keep your IP address or your country, and its request
+logs are switched off. Only the project's owner can read them. Nobody writes back.
 
 ## What else uses the network
 
 Other features use the network when you switch them on or ask for them, such as downloading a
 Bible or a free songbook, NDI, Remote Control and AirPlay on your own network, VoxLive
 captions and Canva Sync. Each talks to the service it names, and none of them sends the reports
-above. One thing happens without asking: on Windows, when the app's own copy of FFmpeg (which
-plays videos) isn't in your user folder and can't be copied there from beside the program, the
-app downloads the same FFmpeg from SoftPresenter's own release on GitHub (23 MB, checked before
-it is used); it sends nothing but the request for that file. [docs/features.md](docs/features.md)
+above. Two things happen without asking. Once a day SoftPresenter asks GitHub whether a newer
+version is out (never while anything is on the screens; Settings › About turns it off), and a
+copy that can update itself downloads a newer version from SoftPresenter's release on GitHub,
+checked before it is kept, and puts it in only when you say so. A check and a download send
+nothing but the request and "SoftPresenter/<version>" as who asks. Checking the download's
+signature, Windows may ask Microsoft whether the signing certificate was revoked, and macOS may
+ask Apple whether the app was notarized: the system's own requests, which carry nothing of
+SoftPresenter's. And on Windows, when the
+app's own copy of FFmpeg (which plays videos) isn't in your user folder and can't be copied
+there from beside the program, the app downloads the same FFmpeg from SoftPresenter's own
+release on GitHub (23 MB, checked before it is used); it sends nothing but the request for that
+file. [docs/features.md](docs/features.md)
 says what each one does.
 
 ## Changes to this page

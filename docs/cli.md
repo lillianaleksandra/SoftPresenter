@@ -154,7 +154,8 @@ output sent to a file), or pipe it: `softpresenter.exe COMMAND | more`.
   `playlist [NAME]`,
   `libraries`, `themes`, `screens`, `timers`, `messages`, `props`, `macros`, `groups`,
   `displays`, `bibles`, `bible text`, `bible search`, `search`, `job`, `help`, and `media`, `media-playlist`, `audio`,
-  `audio playlists`, `settings`, `menu`, `voxlive` and `voxlive screens` with nothing after them.
+  `audio playlists`, `settings`, `menu`, `voxlive` and `voxlive screens`, and `timelychurch`,
+  `timelychurch services` and `timelychurch newer`, with nothing after them.
 
 ## Trying it safely
 
@@ -189,13 +190,13 @@ mistake impossible:
 
 | Command | Gives |
 |---|---|
-| `sp` or `status` | What is on screen (song, slide, words), what Next will put on screen (the words of the line under the window's preview: "Next: Chorus", "Next: Amazing Grace, slide 1", "Next: nothing — end of the playlist"; no line when Next would put nothing new on), the media, any message and props, the announcements layer, a media playlist playing, running timers, the audio, the playlist in front, the theme version on (once any theme has one), whether the screens, Continuous and Identify are on, whether the display is kept awake while a screen is on and how ("Display kept awake: yes (caffeinate -d -i)", or "no (no screen is on)"; see [what keeps it awake](features.md#screens)), and the main theme |
+| `sp` or `status` | What is on screen (song, slide, words), what Next will put on screen (the words of the line under the window's preview: "Next: Chorus", "Next: Amazing Grace, slide 1", "Next: nothing — end of the playlist"; no line when Next would put nothing new on), the media, the backdrop if one is set ("Backdrop: Candle"; it is not a layer, so with only the backdrop up the first line still says nothing is on screen; JSON: `backdrop` with `name` and `missing`, or `null`), any message and props, the announcements layer, a media playlist playing, running timers, the audio, the playlist in front, the theme version on (once any theme has one), whether the screens, Continuous and Identify are on, whether the display is kept awake while a screen is on and how ("Display kept awake: yes (caffeinate -d -i)", or "no (no screen is on)"; see [what keeps it awake](features.md#screens)), and the main theme |
 | `status --wait SECONDS [--since TOKEN]` | The same, once something has changed since TOKEN (or, with no TOKEN, from now), or when SECONDS (0 to 30) are up; see [waiting for a change](#waiting-for-a-change) |
-| `songs` | Every song in the library, numbered; saved Bible passages and slides made from presentations too. A song whose file changed outside the app is marked. `--json` gives each song's `number`, `title`, stable `id` and `changed_outside`; `go`, `slides`, `slide` and the other commands that name a song take the id in place of its title or number |
+| `songs` (or `presentations`) | Every presentation in the library, numbered: the songs, slides made from pictures or files, and saved Bible passages. A song whose file changed outside the app is marked. `--json` gives each song's `number`, `title`, stable `id` and `changed_outside`; `go`, `slides`, `slide` and the other commands that name a song take the id in place of its title or number |
 | `slides [SONG]` | A song's slides: number, group, words (lines joined with " / ", main language first), which is on screen, and marks for a slide that is off, labelled or has a hot key |
 | `slides item N [in PLAYLIST]` | The slides of a playlist's item N (of the playlist in front if none is named): a song's, or a saved Bible passage's, made as opening it would make them but without opening it, so the Bible page stays as it is |
 | `slides SONG --full`, `slides item N [in PLAYLIST] --full` | Every slide as `slide SONG N` gives it (its own settings, its objects, their words, places and looks), in one reply |
-| `search WORDS` | Songs with those words in their title or slides, and on which slides |
+| `search WORDS` | Songs with those words in their title or slides, and on which slides. A number (`search 105`) lists the songs whose title starts with it first, then those whose number begins with it in number order, then the other matches; of the same number, the library shown's first |
 | `libraries`, `library NAME` | The libraries with how many songs each has (and how many are missing); one library's songs (with `--json`, each song's number, title, `id` and whether it is `missing`) |
 | `playlists`, `playlist [NAME]` | The playlists; one playlist's items (the one in front if none is named) |
 | `media` | The media bin's pictures and videos |
@@ -210,6 +211,7 @@ mistake impossible:
     Words: Heir of salvation, purchase of God / Born of His Spirit, washed in His blood
     Next: Chorus
     Media: Bars.mp4
+    Stage message: Two minutes / Then the sermon
     Audience screens: on   Stage screens: on
     Display kept awake: yes (caffeinate -d -i)
     Song shown in the window: Blessed Assurance
@@ -281,6 +283,10 @@ number is named by its number, its id, or its title in quotes (`sp slides "Item 
 
 An empty list says `(none)`.
 
+While a stage message is up, `status` shows its words on a `Stage message` line, with lines
+joined by ` / `. `status --json` gives the full text with its line breaks in `data.stage_message`.
+The field is omitted when the message is off.
+
 ### Waiting for a change
 
 A page or script that shows what is going on needn't ask `status` every second.
@@ -290,8 +296,10 @@ items, and the library: songs and their slides, libraries, the media bin and med
 and otherwise as soon as something does, or when SECONDS are up, with the status and a new
 token. Its JSON says which parts changed, in `changed` (`status`, `playlists`, `library`; none
 when the time was up), so the page knows whether to read the playlist or the songs again too.
-The time a timer shows and how far the audio has played change every second and don't count
-(a timer starting or stopping does).
+`status` shows the time until a playing media playlist advances beside the media name, and
+as `media_seconds_left` in JSON while there is a countdown. The media countdown, the time a
+timer shows and how far the audio has played change every second and don't count as changes
+for `status --wait` (a timer starting or stopping does).
 
     $ sp status --json | jq -r .data.token
     d86eed1f29b6730e-bfa496941899fa4c-b4a26a3cf80db679
@@ -328,10 +336,10 @@ each time with the token the last reply gave.
 | `hotkey KEY` | The slide with that hot key, in the song on screen (or shown) |
 | `select SONG` | Shows a song's slides in the window without putting anything on screen |
 | `continuous on\|off` | Continuous: after a song's last slide, Next goes on to the playlist's next item |
-| `clear [LAYER]` | Clears `slide`, `media`, `props`, `messages`, `audio`, `announcements`, or `all` (the default) |
+| `clear [LAYER]` | Clears `slide`, `media`, `props`, `messages`, `audio`, `announcements`, or `all` (the default), which takes the message on the stage screens off too |
 | `audience on\|off`, `stage on\|off` | The audience or stage screens (off hides their windows at once; NDI sends black, or all clear for a see-through screen) |
 | `identify on\|off` | Identify Screens |
-| `stage message TEXT`, `stage message clear` | Words for the stage screens only (`\n` starts a new line) |
+| `stage message TEXT`, `stage message clear` | Words for the stage screens only, also shown from Messages › Stage (`\n` starts a new line) |
 | `stage layout SCREEN LAYOUT` | Which stage layout a stage screen shows |
 | `stage objects LAYOUT` | A stage layout's objects, back first as they are drawn: each one's number, name, what it shows (an item such as the clock, words of its own, a shape, a picture, or a screen's picture) and where it is |
 | `stage picture LAYOUT main\|SCREEN\|off` | A picture of what an audience screen shows, live, on a stage layout: the layout's screen picture shows `main` (the first audience screen, whichever that is) or the audience screen named, kept by its id so renaming it changes nothing; a layout with none gets one at the top right. `off` takes the layout's screen pictures away. A stage screen is never shown |
@@ -377,17 +385,41 @@ starts); open it with `playlist go` to run through the playlist.
 
 ## Media and video
 
+An NDI item in the media bin can be shown and cleared like other media. While it is on the
+Media layer, `sp status --json` includes its full network name in `media_ndi_source`. A camera
+or a capture card of this computer added as a video input is shown and cleared the same way,
+and `media_ndi_source` has its device's name. For a camera or capture card, `sp media show`
+waits up to five seconds for a picture or an opening error when an output or Program preview
+shows the Media layer. If the wait runs out, the reply confirms the selection and says that
+no picture has arrived yet. If opening fails during the wait, the reply gives the reason and
+says where the device stays selected, on the screens or only in the
+Program preview. SoftPresenter keeps trying while the device is needed. A device already known
+to be unplugged is refused before selection. With nowhere showing the Media layer, the command selects an available input
+and replies immediately.
+`sp` neither lists the devices nor adds an input;
+that is done in the Add Video Input window. Media
+playlists use the picture time for NDI items, including any time set for the individual item.
+
 | Command | Does |
 |---|---|
 | `media add FILE…` | Adds pictures or videos to the media bin, as dropping them on the window does |
 | `media samples` | Adds the sample backgrounds the bin hasn't got (six pictures and a looping video that come with the app), copied into the library's Media folder and gathered in a media playlist called Sample Backgrounds, which opens in the bin; run again, it puts back only the missing ones, into the same playlist. `sp undo` takes the whole add away. Not from the remote page |
 | `media show ITEM`, `media next`, `media previous` | A picture or video behind the words; the next or previous one in the bin (it wraps around). `ITEM`, here, in the other media commands and in a macro's `media` and `announce media` steps, is its number in `sp media`, its name, or its id (what the remote page sends, since numbers change when the bin is put in another order) |
 | `media set ITEM scaling=fit\|fill\|stretch loop=on\|off` | How an item fills the screen, and whether a video loops |
-| `media move ITEM left\|right`, `media move ITEM to N` | Moves an item one place in the bin's order, which All Media shows and `sp media` lists, or to a place by its number, as dragging its tile does. What is on screen stays on screen. The order is kept |
+| `media move ITEM earlier\|later` (or `left\|right`), `media move ITEM to N` | Moves an item one place in the bin's order, which All Media shows and `sp media` lists, or to a place by its number, as dragging its tile does. What is on screen stays on screen. The order is kept |
 | `media delete ITEM --yes` | Takes an item out of the bin (the file stays where it is) |
-| `video play\|pause\|restart`, `video seek SECONDS`, `video loop on\|off`, `video mute on\|off` | The video behind the words |
+| `backdrop` | The backdrop: the one picture the audience screens show where they would be black, its size (fill the screen, or fit inside it) and whether it always stays up. JSON: `backdrop` with `name`, `size`, `keep` and `missing`, or `null` with none |
+| `backdrop set PICTURE [--fit\|--fill] [--keep\|--no-keep]` | Makes a picture the backdrop. `PICTURE` is a picture file on this computer (it does not go into the media bin) or a picture in the media bin by its name; never a video or a video input. SoftPresenter keeps its own copy, so the file can be moved or the bin's item deleted afterwards. `--fit` shows all of it with black at the sides, `--fill` (the start) fills the screen and may cut the edges; `--no-keep` lets it go when SoftPresenter quits, `--keep` (the start) has it there at every start. The size and whether it stays are kept when the picture changes, and `backdrop set --fit` (options alone) changes them for the backdrop there is. `sp undo` takes a change of picture back. Not from the remote page, and not for AI assistants |
+| `backdrop clear` | Takes the backdrop away: the screens are black again when nothing is showing |
+| `video play\|pause\|restart`, `video seek SECONDS`, `video loop on\|off`, `video mute on\|off` | The video behind the words. Mute also controls the live NDI media item and saves its mute setting. A program paired to run the show only (the Buttons role, [remote-api.md](remote-api.md#what-buttons-may-send)) is refused `video loop` and muting an NDI item, which are both saved |
+| `video status` | The playing video's end action and points and the level every video plays at (`volume`), plus its current place in JSON |
+| `video end stop\|clear\|loop\|next` | Keep the end action with the media item. The reply, and `video loop on\|off`'s, says what will happen at the end: "At the end: clear. The video is taken off." In a media playlist the playlist decides (the video plays to its end and the playlist goes on; as its only item it loops only set to LOOP), so it says the choice is kept for when the video plays by itself, and what the playlist will do. |
+| `video starts-at\|ends-at here\|SECONDS\|reset` | Keep or reset a playback point on the media item |
 | `media-playlist play NAME`, `media-playlist stop` | Plays a media playlist item after item |
 | `media-playlist new NAME`, `media-playlist add ITEM… to NAME`, `media-playlist remove ITEM… from NAME`, `media-playlist delete NAME --yes` | Makes and fills media playlists |
+| `media-playlist items NAME` | What is in a media playlist, in the order it plays: each item with whether it is off and how long it is shown: a picture for its time, a video to its end or, with a time of its own, for that time if its end doesn't come first (JSON: `playlist`, `seconds`, and `items` with `name`, `id`, `kind`, `off`, `seconds`, `own_seconds`; a video's `seconds` is its own time, and null when it plays to its end) |
+| `media-playlist off ITEM… in NAME`, `media-playlist on ITEM… in NAME` | Switches items of a media playlist off (they stay in it, and it passes over them when it plays, on the media layer or the Announcements layer) or on again; while it plays, from its next step |
+| `media-playlist seconds NAME N\|usual`, `media-playlist item-seconds ITEM… in NAME N\|usual` | How long the playlist shows each picture (8 seconds as usual), and a picture's or a video's own time in it; 1 to 3600. A video plays to its end unless it has a time of its own: then the playlist goes on after that time, or at the video's end if that comes first. `usual` gives a picture the playlist's time again and has a video play to its end |
 | `media-playlist follow NAME FOLDER\|off` | A media playlist that follows a folder: its pictures and videos come and go with the folder's (each joins the bin a moment later, once it has been read; one the folder brought in leaves the bin with its file unless something else uses it) |
 
     $ sp media add pics/Blue.png pics/Bars.mp4
@@ -402,7 +434,7 @@ starts); open it with `playlist go` to run through the playlist.
     The video is at 1.5 seconds.
     $ sp video seek 99
     The video is 3 seconds long.
-    $ sp media move bars left
+    $ sp media move bars earlier
     Bars.mp4 is now number 1 in the media bin.
     $ sp media set blue loop=on
     Blue.png is a picture: loop is for videos.
@@ -414,12 +446,12 @@ starts); open it with `playlist go` to run through the playlist.
 | Command | Does |
 |---|---|
 | `message show NAME`, `message hide` | Shows a message over the slides, or takes it off |
-| `message show --text WORDS` | Shows words at once, kept as one message for words shown once ("Quick message" when it is made with the window in English; found by a mark, so it keeps a new name) |
+| `message show --text WORDS` | Shows words at once, using the same message as the typing field at the top of the Messages tab ("Quick message" when first made with the window in English). It keeps its name if renamed and is kept outside the tab’s Saved list. |
 | `message new NAME [WORDS]`, `message set NAME text=… leaves=SECONDS\|never name=…`, `message delete NAME` | Makes and changes messages (a message deleted goes at once; `sp undo` puts it back) |
 | `prop show NAME`, `prop hide NAME` | A prop (a logo, a lower third) over the show |
 | `prop new NAME [PICTURE]`, `prop delete NAME` | A prop showing a picture, or its name in words (deleted at once; `sp undo` puts it back) |
 | `timer start\|stop\|reset NAME` | A timer |
-| `timer new NAME countdown M:SS \| to HH:MM \| up [to M:SS]` | A timer counting down from a length (`30` alone is 30 minutes), down to a time of day (`10:30am`), or up |
+| `timer new NAME countdown M:SS \| to HH:MM \| up [to M:SS]` | A timer counting down from a length (`30` alone is 30 minutes), down to a time of day (`23:00` or `11:00 pm`), or up. Replies show the target in the app computer's clock format |
 | `timer set NAME countdown …\|to …\|up …\|overrun on\|off\|name NEW`, `timer rename OLD to NEW`, `timer delete NAME` | Changes a timer, or deletes it (at once; `sp undo` puts it back). A new name goes into every message that shows the timer, in the same change; a name another timer has is refused |
 | `macro run NAME` | Runs a macro's steps in turn |
 | `macro new NAME`, `macro add NAME STEP [then STEP…]`, `macro remove NAME N`, `macro delete NAME` | Makes a macro and gives it steps (deleted at once; `sp undo` puts it back) |
@@ -427,6 +459,9 @@ starts); open it with `playlist go` to run through the playlist.
 | `macro move NAME N to M` | Step N becomes step M; the steps between close up |
 | `macro startup NAME on\|off` | Runs the macro when SoftPresenter opens, or not (start-up is a macro: Settings has no start-up choice of its own) |
 | `announce SONG`, `announce media ITEM`, `announce media-playlist NAME`, `announce stop` | Plays something on the Announcements layer, going round until it is cleared: a song's slides in turn, a picture, a video (looping), or a media playlist's pictures and videos in turn; `stop` clears the layer |
+
+Each entry in `messages --json` has `quick: true` for the message used by the typing field and
+`message show --text`, or `quick: false` for a saved message.
 
 Macro steps: `clear all|slide|media|props|messages|audio|announcements`, `show|hide message NAME`,
 `show|hide prop NAME`, `start|stop|reset timer NAME`, `audience on|off`, `song SONG`,
@@ -478,7 +513,7 @@ deleted)".
 | Command | Does |
 |---|---|
 | `audio` | What plays, where it is in the track and how long the track is; Play through, Shuffle, Loop, the crossfade and the volume; then every track, numbered (`--json`: the tracks' names, as before; `status --json` has the player) |
-| `audio play TRACK`, `audio pause`, `audio stop`, `audio next`, `audio previous` | The audio player (next and previous stay in the playing track's playlist; next goes round to the first after the last, and with Shuffle to the next of this time round's order). A track that can't be played is refused with why (`ok: false`), and what played goes on |
+| `audio play TRACK`, `audio pause`, `audio stop`, `audio next`, `audio previous` | The audio player (next and previous stay in the playing track's playlist; next goes round to the first after the last, and with Shuffle to the next of this time round's order). A track that can't be played is refused with why (`ok: false`), and what played goes on. `play`, `next` and `previous` wait up to five seconds for the track to open. If another track or Stop puts it aside while it opens, the reply says so (`ok: false`). If eight socket replies are already waiting for tracks, the next reply confirms that opening started and comes before the outcome. Other commands and the window go on meanwhile |
 | `audio volume 0-100`, `audio mute on\|off` (off brings back the level it had, as the Audio tab's Mute does), `audio shuffle on\|off`, `audio through on\|off`, `audio crossfade SECONDS` | Volume; a random order (each track once before any plays again) or the next track after one ends; a crossfade of 0 to 12 seconds |
 | `audio loop on\|off` | After the last track, the first again (with Shuffle, a fresh order); with Play through off, the same track again. Off, Play through stops after the last track |
 | `audio seek TIME` | Goes to a place in the track playing or paused: `1:23`, `83` (seconds), `+15` or `-15` from where it is (back past the start: the start). Past the end is refused, with the track's length |
@@ -515,7 +550,7 @@ deleted)".
 |---|---|
 | `bible REFERENCE` | Looks a passage up on the Bible page, with the translations and options chosen there |
 | `bible REFERENCE --show` | The same, and puts its first verse on screen; `next` and `previous` then go verse by verse (with a slide a verse, on through the passage's chapter) |
-| `bible REFERENCE --add [to PLAYLIST]` | Looks it up and keeps it in a playlist, as the page's + Add does; the same passage in the same translations goes in once ("John 3:16 is already in Sunday.") |
+| `bible REFERENCE --add [to PLAYLIST]` | Looks it up and keeps it in a playlist, as the page's + Add does; the same passage in the same translations, there already, goes in again and the reply says where both are ("Added John 3:16 to Sunday again: it is items 2 and 5 now.") |
 | `bible text REFERENCE` | The passage's verses, slide by slide, made with the Bible page's translations and options as looking it up would make them, but leaving the page as it is (what it shows, what is typed in it, and the view the window is in): for a script or an assistant reading a passage while the operator uses the page |
 | `bible search WORDS` | Verses with those words, in the Bibles in use written in their alphabet (in the first translation when none is), each named in its Bible's language with its numbers; each line names its Bible when more than one has them. The page's own Search and what it found stay as they are |
 | `bible rows [BIBLE…]` | The translations shown, first to last; with names (short or whole), sets them |
@@ -523,7 +558,7 @@ deleted)".
 | `bible history` | The passages looked up |
 | `bible view [page\|slides]` | How the Bible page shows a passage: its chapter as a page to read, or its slides (with a slide a verse, the chapter's, the passage's ringed); without a word, says which |
 | `bible books [keypad\|lists]` | How the page's left column offers the books: a key for every book, or the book, chapter and verse lists |
-| `bible language [auto\|en\|ru\|uk\|de]` | The language the operator reads the page in (book names, the reference, the page, the find box's Bible rows): Auto, or one with a Bible in use; the slides on screen never change with it |
+| `bible language [auto\|en\|ru\|uk\|de\|es]` | The language the operator reads the page in (book names, the reference, the page, the find box's Bible rows): Auto, or one with a Bible in use; the slides on screen never change with it |
 | `bibles` | The Bibles installed, and those that can be downloaded: those in the languages the person uses first, under `Your languages:`, then the rest under `Other languages:`, as the Bibles window lists them (no headings when none are in the person's languages) |
 | `bible install NAME\|FILE [--name NAME] [--short SHORT] [--language CODE]`, `bible remove NAME --yes` | Downloads an offered Bible as a job, or installs a Bible file: the app's own `.spbible`, or Zefania, OSIS, Beblia or `<b>`/`<c>`/`<v>` XML, USFM or USX (a file, a zip, or a folder of books), or SoftProjector's `.spb` (which doesn't say its language: give `--language`), told by what it holds and made into the app's own; the reply says what came in (books, verses, empty verses, books left out, how it is numbered). The file is read in the background (as a job; the command waits for it, and says what came in). The flags give what the file doesn't say, or say otherwise; one that doesn't say its name, short name or language is refused with the flags to add. The same Bible installed again replaces the earlier copy, which goes to the Trash ("Replaced your earlier …"). `remove` removes one (the four that come with the app stay) |
 
@@ -591,13 +626,21 @@ names the passage as it was typed, while the screens and the playlist follow the
     $ sp bible language auto
     The Bible page reads in the language typed (Auto: English now).
 
-## Songs
+## Songs and other presentations
+
+A song is one kind of presentation: one with words to sing. Slides made from pictures, a PDF or a
+presentation file are presentations too, and every command here that names a SONG takes any of
+them. `sp presentation …` is `sp song …` and `sp presentations` is `sp songs`, whichever reads
+better; the replies and the JSON are the same, and the JSON's fields keep their names (`song`,
+`songs`). The phone page and assistants send the `song` words.
 
 | Command | Does |
 |---|---|
+| `song new TITLE --blank` | A new presentation of one blank slide, as the New Presentation window's Blank slides makes |
 | `song new TITLE [FILE.txt] [--library NAME\|none]` | A new song, with its words from a [song text](#song-text) file, or one empty slide |
 | `song new TITLE --words TEXT` | A new song with its words given as song text in one word (quoted, line breaks and all): for a script or an assistant that has the words but no file. Every other word is the title, and the disk is never looked at |
-| `song import FILE… \| FOLDER… [--library NAME\|none]` | Imports songs, as File › Import Songs does (any of its kinds of file; formats below). A folder becomes a library of its name (and each folder in it another), unless `--library` says where its songs go. A song already in the library is skipped |
+| `song import FILE… \| FOLDER… [--library NAME\|none] [--as-written]` | Imports songs from any kind of song file the Import files button takes (formats below). A folder becomes a library of its name (and each folder in it another), unless `--library` says where its songs go. `--as-written` keeps the written layout without pairing languages. A song already in the library is skipped |
+| `songs report [--from DATE] [--to DATE] [--csv]` | Lists each song and its use count for the inclusive range. Use `YYYY-MM-DD` in the computer's local calendar. An omitted bound includes all retained dates on that side. `--csv` gives the church's CCLI licence number in a first comment line, followed by title, CCLI Song #, authors and count. Songs without a number come last. Remote Control (Admin/Control) and AI assistants with Prepare may read it. Buttons devices are refused. |
 | `songs find [--in FOLDER]…` | Looks for songbooks, libraries and song files on this computer, as Settings › Song files › Find songs on this computer does (it is the same search, and the window shows it): Documents, Downloads, Desktop, SoftProjector's folder and each FOLDER (added to where the window looks too). A job: `sp` waits for it and lists each source found, numbered, as the window shows it, with its songs new and already here, or why it couldn't be read. Nothing comes in. A search that ended before it had looked everywhere says why first. `--json` gives the `places` looked in, whether it was `stopped` before it had looked everywhere and how it `ended` (`everywhere`, `stopped`, `files` for its 200,000 files and folders, `time` for its 90 seconds, or `failed`), the `new` songs in all, and each source's `number`, `name`, `kind` (`library`, `song files`, or `folder` for a place it couldn't look in), `softprojector`, `where`, `path`, `songs`, `new`, `here`, `twice` (songs in it over again, each counted, and brought in, once), `why`, `caution` (copied while SoftProjector had it open, given once, on the first of the database's songbooks, as the window says it; ends part way through a song; or more of its song files are only in the cloud; it can still be brought in, and the list says it under the row), and `cloud` (only in the cloud, not on this computer, so never read: it can't be brought in). At the computer only |
 | `songs find --import N…\|NAME` | Brings in the new songs of the sources numbered (or the one named) in the last `songs find`'s list, as the window's Import does: each into a library of its name, with only its new songs; a song already in the library stays where it is. A job, waited for: says how many came in, from which, how many were left out as already in the library, and how many were found in more than one place (two of the sources, or twice in one) and came in once. One that couldn't be read, or has nothing new, is refused. At the computer only |
 | `song text SONG` | Prints the song as song text |
@@ -629,7 +672,11 @@ Windows encodings for Russian, Ukrainian and Western languages), with section na
 "Verse 1" or "Chorus" on their own lines; song text; lyric files from song services (the
 footer's song number, writers and copyright become the song's details), and text with the
 names SoftProjector gives a song's parts ("Куплет 1", "Припев 1.2", "&Куплет", "Вставка"…);
-ChordPro (chords taken out); rich text; Word and OpenDocument files; SoftPresenter song files; ProPresenter 7 `.pro`
+ChordPro (chords taken out); rich text; Word and OpenDocument files; SoftPresenter song files; OpenLyrics
+song files (`.xml` whose root is `song` in the OpenLyrics namespace: title, authors, copyright and CCLI
+number, verses as groups named as the app names their `name` (`v1`, `c`, `b`…), `verseOrder` as the
+song's arrangement, and verses in two languages paired on the same slides unless `--as-written`;
+any other XML is refused as not a song file); ProPresenter 7 `.pro`
 documents and `.proBundle` bundles (every song in the bundle, in its order, and the pictures
 and videos their slides show, which go into the media bin, each once; the reply says how many
 pictures and videos came, names any a song shows that the bundle doesn't hold and everything
@@ -733,10 +780,10 @@ the catalog, and the old one is marked gone.
 ## Free songbooks
 
 Songbooks shared free by churches (Russian, Ukrainian, Czech, Slovak, German and English), the
-same ones the window offers under Import Songs › Free Songbooks…. A songbook is downloaded from
+same ones the window offers under Free Songbooks… (the library chooser, or the File menu). A songbook is downloaded from
 the page that shares it only when it is installed, over HTTPS, and installed only when it is byte
 for byte the file this version expects (its size and SHA-256); its songs then come into the
-library as File › Import Songs brings a songbook's: a library named after the songbook, each song
+library as `song import` brings a songbook's: a library named after the songbook, each song
 with its number before its title. They come in once nothing is on screen, and the window is left
 as it is.
 
@@ -769,7 +816,7 @@ new songbook's library too, and Remove leaves it while another library uses it.
 
 | Command | Does |
 |---|---|
-| `slide SONG N` | A slide's settings (off, label, hot key, transition, template, actions, notes) and objects: number, name, role, words, place and look, with `*` beside settings that are the slide's own rather than the theme's |
+| `slide SONG N` | A slide's settings (off, label, hot key, transition, template, actions, notes) and objects: number, name, role, words, place and look, with `*` beside settings that are the slide's own rather than the theme's. Whatever the song is called: a song named Timer, Macro or Text is read too, as every change below takes more words |
 | `slide item N SLIDE [in PLAYLIST]` | The same for a slide of a playlist's item N, a saved Bible passage included (read only: a passage's slides are made from the Bible, so `slide text` and the rest don't change them) |
 | `slide text SONG N [OBJECT] WORDS` | Sets an object's words (`\n` starts a new line). OBJECT is its number, name or role (`main`, `translation`…), the main text if left out |
 | `slide style SONG N\|all [OBJECT] key=value… [--chars FROM-TO]` | An object's look on one slide or every slide; `key=reset`, or `reset` alone, goes back to the theme's. `slide style keys` lists the settings. With `--chars FROM-TO` only those words are styled (characters counted from 0, TO not included, as in the saved file): `font`, `size`, `weight`, `italic`, `underline`, `strike` and `colour` make a styled word, `key=reset` takes one off, `reset` takes them all off; settings of the whole box are refused. `slide SONG N --json` lists a text object's `spans` (`start`, `end`, and the settings that differ there), and `slides` marks slides that have them (`styled_words`) |
@@ -779,9 +826,11 @@ new songbook's library too, and Remove leaves it while another library uses it.
 | `slide group SONG N NAME` | Slide N starts a group of that name (or renames the group it starts) |
 | `slide label SONG N LABEL\|none`, `slide notes SONG N TEXT\|none`, `slide hotkey SONG N KEY\|none` | A slide's label, operator notes and hot key (one letter or digit) |
 | `slide checked SONG N` | Takes the "to check" mark off a slide that came in from a presentation (the menu's Mark as Checked) |
-| `slide enable\|disable SONG N` | A switched-off slide is passed over by Next |
+| `slide enable\|disable SONG N` | A switched-off slide is passed over by Next, and by the song going round on the Announcements layer |
+| `slide go-next SONG N SECONDS\|none` | The slide goes on to the next by itself after that long (the menu's Go to Next); on the Announcements layer, how long the slide is shown (8 seconds with `none`) |
 | `slide transition SONG N KIND [SECONDS]\|none`, `slide template SONG N TEMPLATE\|auto`, `slide media SONG N ITEM\|none` | A slide's own transition, template, and the media it puts behind the words |
-| `slide web SONG N URL\|off` | A live web page on the slide: the address of its web page box, or a new box filling the slide, behind the words, if it has none (`off` takes it away). Only `https://` addresses (a bare name gets `https://` in front); `sp slide SONG N` lists the box as `Web page: URL`, and its JSON has `"kind": "web"` and `"url"` |
+| `slide macro SONG N MACRO\|none`, `slide timer SONG N TIMER\|none` | A macro the slide runs, or a timer it starts, when it goes on screen (what dropping the macro's or the timer's card on the slide does); one it has already stays as it is. `none` takes them all off, `MACRO off` or `TIMER off` only that one. `slide SONG N` lists them with its actions ("Run Macro: NAME", "Start Timer: NAME") |
+| `slide web SONG N URL\|off` | A live web page on the slide: the address of its web page box, or a new box filling the slide, behind the words, if it has none (`off` takes it away). Only `https://` addresses (a bare name gets `https://` in front); `sp slide SONG N` lists the box as `Web page: URL`, and its JSON has `"kind": "web"` and `"url"`. Replies label VoxLive live displays and omit their addresses. In the object description's JSON, the label goes in `"page"` |
 | (an NDI source box) | `sp slide SONG N` lists an NDI source box as `NDI source: COMPUTER (Source)` (or `no source chosen`), and its JSON has `"kind": "ndi"`, `"source"`, `"scaling"` (`fit`, `fill`, `stretch`), `"quality"` (`full`, `light`) and `"sound"`. There is no command to add one: it is added in the editor (NDI Source), so it is also not available from the remote page |
 
 Every change is saved at once, can be undone step by step, redraws the slide's picture, reloads
@@ -860,26 +909,42 @@ it and `slide frame` moves it, while `slide text` and `slide style` say "The sli
 
 | Command | Does |
 |---|---|
-| `playlist open NAME` | Puts a playlist in front |
-| `playlist add SONG [to PLAYLIST]` | Adds a song at the end (of the playlist in front if none is named); `VoxLive` adds the VoxLive item, once VoxLive is connected |
+| `playlists`, `playlist list` | Lists the playlists in chooser order |
+| `playlist open NAME`, `playlist open NUMBER --rev REV` | Puts a playlist in front |
+| `playlist add SONG [to PLAYLIST]` | Adds a song at the end (of the playlist in front if none is named); `VoxLive` adds the VoxLive item, once VoxLive is connected. A song the playlist has already goes in again, as another item (a song sung again later), and the reply says where each is: "Added River Song to Sunday again: it is items 2 and 5 now." (so a script run twice adds it twice; `playlist` lists them, each with its own `uid`) |
 | `playlist new NAME`, `playlist rename OLD to NEW`, `playlist delete NAME` | Makes, renames or deletes a playlist (the last one stays; deleted at once, `sp undo` puts it back). The playlist in front stays in front with its open item; deleting the one in front brings the one before it (or the next) to the front |
+| `playlist move NAME\|NUMBER PLACE\|up\|down` | Moves a playlist in the chooser, counting from 1. The playlist in front and its open item stay open |
 | `playlist remove ITEM [from PLAYLIST]`, `playlist move ITEM to N [in PLAYLIST]` | Takes out or moves an item, by number, title or `uid` (from `playlist --json`, which names it exactly wherever it has moved to); the open item of the playlist in front stays open (unless it is the one taken out) |
 | `playlist header TEXT [at N] [in PLAYLIST]` | A header that groups the items after it |
 | `playlist media ITEM [at N] [in PLAYLIST]` | A picture or video from the media bin (the countdown video) |
 | `playlist media-playlist NAME [at N] [in PLAYLIST]` | A media playlist (the announcement loop), to play from the playlist |
 | `playlist placeholder NAME [at N] [in PLAYLIST]` | A place kept for something to come (the sermon slides) |
-| `playlist passage REFERENCE [at N] [in PLAYLIST]` | A Bible passage, kept as `bible REFERENCE --add` keeps one (the Bible page's translations and options, named in the language typed; the same passage in the same translations goes in once), but leaving the Bible page as it is |
-| `playlist fill PLACEHOLDER with SONG`, `… with media ITEM` `[in PLAYLIST]` | Puts a song, or a picture or video, in a placeholder's place (a song the playlist has elsewhere already is refused, and stays where it is: "River Song is already in Sunday Evening (item 4); a playlist has a song once."); in the playlist in front it becomes the open item, in another the open item stays |
+| `playlist passage REFERENCE [at N] [in PLAYLIST]` | A Bible passage, kept as `bible REFERENCE --add` keeps one (the Bible page's translations and options, named in the language typed; the same passage in the same translations there already goes in again, and the reply says where the other is), but leaving the Bible page as it is; the open item stays open |
+| `playlist fill PLACEHOLDER with SONG`, `… with media ITEM` `[in PLAYLIST]` | Puts a song, or a picture or video, in a placeholder's place (a song the playlist has elsewhere already goes in too, and stays where it is: "Filled the placeholder Closing in Sunday Evening with River Song; it is at place 4 too."); in the playlist in front it becomes the open item, in another the open item stays |
 | `playlist item N show-with NAME\|usual [--keep] [in PLAYLIST]` | The theme version a song or passage goes on screen in (see [theme versions](#theme-versions)) |
 
 `playlist go` takes the item's `uid` too. In `playlist header|media|media-playlist|placeholder|passage`, a last `in` names a playlist only when
 there is one called that, and a last `at` a place only when a number follows, so either word
 can be part of the name: `playlist media Live at Church.mp4`, `playlist placeholder Sermon in
 Romans`.
+
+| Command | Does |
+|---|---|
+| `libraries`, `library list` | Lists the libraries in chooser order, with their song counts |
 | `library open NAME\|all` | Shows a library's songs, or every song, in the song list |
 | `library new NAME`, `library rename OLD to NEW`, `library delete NAME` | Makes, renames or deletes a library (its songs stay; deleted at once, `sp undo` puts it back) |
+| `library move NAME\|NUMBER PLACE\|up\|down` | Moves a library among the named libraries, counting from 1. All Presentations stays above them |
 | `library add SONG… to LIBRARY`, `library remove SONG… from LIBRARY` | Puts songs in a library or takes them out (quote each name with spaces) |
 | `library tidy [--apply] [--keep-numbers] [--titles-from FOLDER]` | Puts the library's songs right as an import does ([below](#tidying-the-library)): lists every change, and makes them with `--apply`. At the computer only |
+
+Quote a name containing the word `to` when moving a whole playlist. With `--json`, `playlists --rev`
+gives the names and their order's `rev`. Send that value as `--rev REV` at the end of a playlist
+command that uses a number to have it refused if the order has changed.
+
+With `--rev`, `playlist open` reads a number as a one-based place in the playlist chooser.
+The same rule applies to `--aim` in `go`, `next` and `previous`, using the items' revision and
+their places in the playlist in front. Without `--rev`, these commands look for an exact
+name or title first, then a valid place, then a partial name or title.
 
     $ sp playlist new Sunday Evening
     Made the playlist Sunday Evening.
@@ -1289,9 +1354,9 @@ VoxLive screens.
 | Command | Does |
 |---|---|
 | `voxlive` | Whether VoxLive is connected (the key's first characters, VoxLive's handle for it) and how many screens it has, or in plain words why not; and how the last look save went, until that look is closed or the key changes (a save VoxLive couldn't be reached for, until VoxLive answers again) |
-| `voxlive screens` | The church's VoxLive screens: name, language, captions or Scripture (JSON: `id`, `name`, `language`, `mode`) |
+| `voxlive screens` | The church's VoxLive screens: name, language, captions or Scripture (JSON: `id`, `name`, `language`, `mode`, `can_show`; a remote page isn't given the `id`) |
 | `voxlive connect` | Connects with a key read from the standard input, never from an argument (an argument would stay in the shell's history): pipe it in or paste it. The key is checked in the background; `voxlive` then says how it went |
-| `voxlive show N\|NAME` | Puts that VoxLive screen's captions on the screens, in place of what is there, as a click in the VoxLive tab does (`go` and `next` then move on as usual) |
+| `voxlive show N\|NAME` | Puts that VoxLive screen's captions on the screens, in place of what is there, like clicking Show in the Translation tab. The card's key then reads On screen and clicking it takes the captions off. `go` and `next` move on as usual |
 | `voxlive look N\|NAME` | That screen's look: every setting VoxLive describes, with its value and its choices or range (JSON: the look's settings) |
 | `voxlive look N\|NAME setting=value …` | Saves those settings of the screen's look to VoxLive (the screen changes at once, wherever it shows). Each is checked against VoxLive's description first: one of its values, a colour such as `#FFE14D`, `on` or `off`, or a number in its range. If the screen changed in VoxLive since it was last found, nothing is written and the screen is taken as VoxLive has it now (so `voxlive look N` shows it, and the same command again saves over it); `voxlive` says how it went |
 | `voxlive refresh` | Finds the screens again now (they are also found every 30 seconds) |
@@ -1371,6 +1436,40 @@ stand-in for Canva on this computer (plain http to 127.0.0.1 and a port, nothing
 it `SOFTPRESENTER_CANVA_BROWSER=fetch` has the app follow the stand-in's sign-in page itself
 instead of opening the browser.
 
+## TimelyChurch
+
+[TimelyChurch](https://timelychurch.com) is a church-management app. Connected to it, SoftPresenter
+turns the church's upcoming setlists and service plans into playlists, brings their songs into the
+library (in a library named TimelyChurch) with their translations, keeps them up to date during
+the week, and tells TimelyChurch which songs were shown in each service. TimelyChurch's address is
+built in: a church needs only a pairing code, which an administrator makes in TimelyChurch under
+Worship › Setlists › Devices (the Presentation apps card). A code works once, within 15 minutes.
+
+| Command | Does |
+|---|---|
+| `timelychurch` | Whether TimelyChurch is connected, to which church, when it last checked, how many services are followed and how many songs shown are waiting to be sent, and the last problem (JSON: `status`, `connected`, `church`, `address`, `last_checked`, `checking`, `services`, `uses_waiting`, `uses_counted`, `trouble`) |
+| `timelychurch connect` | Connects with a pairing code read from the standard input, never from an argument: pipe it in, or type it at the prompt, with or without its dash, in small letters or capitals (it is sent as `XXXX-XXXX`). The code is exchanged in the background; `timelychurch` then says how it went |
+| `timelychurch check` | Asks TimelyChurch for changes now (it is asked every few minutes anyway); while paused, tries again |
+| `timelychurch services` | The playlists made from TimelyChurch's services: date, name, songs, and whether each is as TimelyChurch has it, changed here, changed here with a newer version in TimelyChurch, or removed there |
+| `timelychurch newer` | The songs and playlists you changed that have a newer version in TimelyChurch, and the songs TimelyChurch no longer has |
+| `timelychurch use-newer SONG\|PLAYLIST` | Takes TimelyChurch's newer version of that song or playlist (Undo brings yours back) |
+| `timelychurch keep-mine SONG` | Keeps your version; the same newer version isn't offered again |
+| `timelychurch disconnect --yes` | Forgets the connection on this computer. The songs and playlists it made stay |
+
+    $ echo "K7QM-2WXD" | sp timelychurch connect
+    Connecting to TimelyChurch; sp timelychurch says how it went.
+    $ sp timelychurch
+    TimelyChurch: connected to Grace Fellowship, last checked 2026-12-06 09:41:12; 2 services followed; 0 song uses waiting to be sent.
+
+The connection's token is kept in the computer's store for secrets (the Keychain on a Mac,
+Credential Manager on Windows, the keyring on Linux), never in a file, the log or a reply, and is
+sent only to TimelyChurch. Nothing is asked of TimelyChurch, or of the store, until a code is
+given. A remote page can't use these commands. A test copy keeps its token in its own folder, and
+`SOFTPRESENTER_TIMELYCHURCH_URL` points it (only a test copy: the owner's app ignores it) at a
+stand-in in place of TimelyChurch's address, such as the one the tests run
+(`http://127.0.0.1:4320/api/v1/worship`, pairing code `DEMO-2026`); a copy paired at one address
+asks for a new code at another.
+
 ## Notices
 
 The list under the status button (≡) after the find box: information, trouble and questions.
@@ -1378,8 +1477,8 @@ The list under the status button (≡) after the find box: information, trouble 
 | Command | Does |
 |---|---|
 | `notices` | The entries, questions first, then newest first: each with its number, kind (`info`, `trouble`, `ask`), words, whether it is new, and a question's answers (`--json`: id, kind, text, time in seconds since 1970, seen, actions with id and label) |
-| `notices answer N ANSWER` | Answers question N with one of its own answers (`outside:reload` reads the file again, `outside:keep` keeps SoftPresenter's version; `reports:off` turns anonymous reports off and `reports:keep` leaves them on, at the computer only), as its button does; the reply is what the list then says |
-| `notices seen` | Marks every entry seen, as closing the list does (a question stays new until answered). From a remote page, entries about security (a new certificate key, wrong passwords coming again and again) stay unseen until the operator sees them in the app |
+| `notices answer N ANSWER` | Answers question N with one of its own answers (`outside:reload` reads the file again, `outside:keep` keeps SoftPresenter's version; `reports:off` turns anonymous reports off and `reports:keep` leaves them on, at the computer only; `drop:add` puts the songs of a drop held back into the playlist they were dropped on, `drop:library` leaves them in the library only), as its button does; the reply is what the list then says |
+| `notices seen` | Marks every entry seen, as closing the list does (a question stays new until answered). From a remote page, entries about security (a new certificate key, wrong passwords or pairing codes coming again and again) stay unseen until the operator sees them in the app |
 | `notices clear` | Clear All: the list empties but for questions. From a remote page, entries about security stay until the operator has seen them in the app |
 
 ## Anonymous reports
@@ -1417,6 +1516,9 @@ an AI assistant can't use these: whether a computer sends reports is decided at 
 
 Any command that starts a job takes `--wait`, and then prints the job's result and exits with
 its code. Menu items that open a window or a file chooser open it on the Mac, as a click does.
+
+`sp menu Settings` opens Settings in the operator’s window. `sp menu ConfigureScreens` opens the
+selected screen’s editor in Settings › Screens. The live preview and show controls stay available.
 `sp menu WhatsNew` opens the What's new window over Settings › About, on every system.
 
 ## Updates
@@ -1453,20 +1555,50 @@ in [remote-api.md](remote-api.md).
 
 | Command | Does |
 |---|---|
-| `remote`, `remote status` | On or off; the address to open on another device (by the computer's name, and as figures) and the key's SHA-256 fingerprint (the one the certificate keeps when it is made again); whether a password is set; the pages connected (`--json`: id, device, name, address, since) and the devices remembered (id, name, first and last seen, address) |
+| `remote`, `remote status` | On or off; the address to open on another device (by the computer's name, and as figures; listening on this computer only, `https://127.0.0.1:PORT`, the figures it listens on, and no other: `--json` `address_by_ip` is `null`); where it listens, a line of its own (`--json` `listen`: `network` or `this-computer`); the key's SHA-256 fingerprint (the one the certificate keeps when it is made again); a pairing open, with the seconds its code has left and what a program that types it may do (never the code: `--json` `pairing`, `role` and `seconds_left`, or `null`); whether a password is set; each connected page on its own line under Pages connected, as `page N: NAME (ADDRESS), since HH:MM` in local time (`--json`: `id`, `device`, `name`, `ip`, `since`); and the devices remembered, a line each, `Device ID: NAME`, a paired program's name followed by `(runs the show)` or `(may edit)` (`--json`: id, name, first and last seen, address, `role` (`control` or `buttons`) and `paired`: a page signed in with the password is `control` too) |
 | `remote password` | Sets the password, read from the standard input (unshown when typed at a terminal; never an argument, which would stay in the shell's history); at least 10 long. Every device remembered is forgotten and its pages close: each signs in again |
-| `remote on`, `remote off` | Listens (on every network the computer is on; a quiet test copy on this computer only), or stops: every page's connection closes and the port is let go. Needs a password first. It stays on or off the next time the app opens |
+| `remote on`, `remote off` | Listens (on every network the computer is on, announced there so a program can list the computer in a copy started with `SOFTPRESENTER_REMOTE_ANNOUNCE=1`, the only one that announces for now ([remote-api.md](remote-api.md#finding-the-computer)), or on this computer only once `remote listen this-computer` has chosen that; a quiet test copy on this computer only whichever is chosen, announcing nothing), or stops: every page's connection closes, the announcement is taken back and the port is let go. Needs a password first. It stays on or off the next time the app opens |
 | `remote port N` | The port, 1024 up (4316 unless changed); with Remote Control on, it listens on the new one at once |
-| `remote forget ID\|all` | Forgets a device (its id from `remote --json`), or all: it must sign in again, and its open pages close now |
-| `remote disconnect N` | Closes page N's connection; its device stays remembered (the page built in doesn't reconnect by itself after this) |
+| `remote listen this-computer` | Listens on this computer only (127.0.0.1), for a remote that runs on it, such as a button panel's plugin: no other device can connect. A program or a browser here opens `https://127.0.0.1:PORT`, never `localhost` ([remote-api.md](remote-api.md#this-computer-only)). Kept: off and on, and the next time the app opens, it listens here still. With Remote Control on, it listens on the new address at once: every connection closes, a page's or a paired program's, and the reply says how many ("1 connection was closed.") |
+| `remote listen network` | Listens on every network the computer is on again, as it comes; with Remote Control on, at once, as above |
+| `remote forget ID\|all` | Forgets a device (its id from `remote`), or all, a program paired too: it must sign in, or pair, again, and its open pages close now |
+| `remote disconnect N` | Use the page number listed under Pages connected in `sp remote`. Closes that page's connection and removes it from the connected count before replying. Its device stays remembered (the page built in doesn't reconnect by itself after this) |
+| `remote pair` | Opens a pairing: a one-time code of six figures, for two minutes, that a program (a button panel's module or plugin) types in to run the show without the password, and the key fingerprint it is to pin. Running the show only: no command the program may send makes, deletes, renames, moves, edits or sets anything kept, though a macro it runs does the steps the operator gave it ([remote-api.md](remote-api.md#programs-pairing-and-the-buttons-role)). The code works once, five wrong codes close the pairing, and a pairing opened before closes the one open. The code is in this reply only, never in the log (`--json`: `code`, `seconds_left`, `role`, `fingerprint`). Refused while Remote Control is off: "Switch Remote Control on first: sp remote on." |
+| `remote pair --editing` | The same, for a program that may also edit, as a page signed in with the password may (`role` `control`) |
+| `remote pair off` | Closes the pairing open: its code lets nobody in. Switching Remote Control off, a new port, a change of where it listens, a new certificate, a new password and Forget All close it too |
+
+While Remote Control is on, `remote status` reports where it actually listens. A quiet test copy
+reports `this-computer` and offers only `https://127.0.0.1:PORT`. While off it reports the saved
+listening option.
 
     $ echo "$PASSWORD" | sp remote password
     The password is set; every device signs in again with it.
     $ sp remote on
     Remote Control is on: open https://church-mac.local:4316
     By address: https://192.168.1.20:4316 (the browser may warn again if the address changes)
+    Remote Control listens on every network this computer is on.
     Key fingerprint (SHA-256): 3F:A2:…:9C
     Pages connected: 0   Devices remembered: 0
+    $ sp remote pair
+    Pairing is open for 2 minutes: type 482913 into the program being paired. It runs the show only. Key fingerprint (SHA-256): 3F:A2:…:9C
+    $ sp remote
+    Remote Control is on: open https://church-mac.local:4316
+    By address: https://192.168.1.20:4316 (the browser may warn again if the address changes)
+    Remote Control listens on every network this computer is on.
+    Key fingerprint (SHA-256): 3F:A2:…:9C
+    Pages connected: 1   Devices remembered: 2
+      page 7: Safari on an iPad (192.168.1.23), since 10:41
+    Device x7Kq2Hb9aLmP: Safari on an iPad
+    Device Hk3aB9xQzT4w: Companion on studio-pc (runs the show)
+    $ sp remote pair off
+    Pairing is closed.
+    $ sp remote listen this-computer
+    Remote Control listens on this computer only: a program here can connect; other devices can't. 1 connection was closed.
+    Remote Control is on: open https://127.0.0.1:4316
+    Key fingerprint (SHA-256): 3F:A2:…:9C
+    Pages connected: 0   Devices remembered: 2
+    Device x7Kq2Hb9aLmP: Safari on an iPad
+    Device Hk3aB9xQzT4w: Companion on studio-pc (runs the show)
 
 ## AirPlay
 
@@ -1497,6 +1629,21 @@ calls to the running app as `sp` commands. It never starts SoftPresenter. Nothin
 **Settings › AI assistants** lets assistants in (Prepare); changing the screens needs Prepare and
 run the screens there and the person's yes each time. [mcp.md](mcp.md) says how to connect each
 assistant, what each tool does and what is refused.
+
+With **Prepare**, the assistant's `get_status` can read the figures from `sp status`. Its
+words and JSON (`ndi_outputs` and `ndi_inputs`) give each NDI output and each source being
+received, with its size and frame rate. An output gives its current receivers and the last
+report's pictures sent, repeated, late, skipped, not drawn or lost from the GPU. A source
+coming in gives pictures received and dropped since connecting. Only the sender can count
+the source's receivers. Counts still unknown are given as `null` in JSON.
+
+With **Prepare and run the screens**, the assistant's `set_screen` asks about the changes to
+one screen and goes ahead only on Yes. It can send `screen set SCREEN` with `name=TEXT`,
+`output=ndi:NAME` or `rate=29.97|30|59.94|60|25|50` on an existing NDI output,
+`mode=FORMAT` on an existing DeckLink output, or `output=off`. Use SoftPresenter's Screens
+settings to switch it back on. Adding and deleting screens, changing the display or output
+kind, and changing any other screen setting stay at the computer, as do Settings, Remote
+Control, keys, sign-ins and files.
 
 These are answered by `sp` itself, in English, with the app open or not, as the card's buttons
 are (only when typed; never by an assistant or a remote page):
@@ -1700,8 +1847,9 @@ the command's facts where it has any:
 | `menu` | `[{"id": "ClearAll", "label": "Clear All"}]` |
 | `slides [SONG]`, `slides item N` | `[{"slide": 1, "group": "Verse 1", "words": "…", "on_screen": false, "enabled": true, "label": null, "hot_key": null, "id": "…", "thumb": "/thumb/…/usual/….jpg"}]` (`thumb`: where a remote page gets the slide's picture, drawn in the item's theme version if it has one; null for a passage made only to be listed) |
 | `slides … --full` | The same array, each slide also with what `slide SONG N` gives (`notes`, `transition`, `template`, `actions`, `advance`, `objects`), all but `song` |
-| `slide SONG N`, `slide item N SLIDE` | `song`, `slide`, `group`, `enabled`, `label`, `notes`, `hot_key`, `transition`, `template`, `actions`, `advance`, and `objects`: each with `object` (its number), `name`, `role`, `kind`, `text`, `frame` (`x`, `y`, `w`, `h`, and `own`), `style` (the settings the slide sets itself) and `look` (every setting, the theme's filled in) |
+| `slide SONG N`, `slide item N SLIDE` | `song`, `slide`, `group`, `enabled`, `label`, `notes`, `hot_key`, `transition`, `template`, `actions` (what it does when it goes on screen, in words, the macros it runs last), `macros` (their names), `advance`, and `objects`: each with `object` (its number), `name`, `role`, `kind`, `text`, `frame` (`x`, `y`, `w`, `h`, and `own`), `style` (the settings the slide sets itself) and `look` (every setting, the theme's filled in) |
 | `song text SONG` | `{"song": "River Song", "text": "[Verse 1]\n…"}` |
+| `songs report` | `ccli_licence` and `songs`, with `title`, `ccli`, `authors` and `count` for each song |
 | `song info SONG` | `id`, `title`, `artist`, `author`, `publisher`, `year`, `ccli`, `slides`, `theme`, `transition`, `loops` |
 | `search WORDS` | `[{"song": "Blessed Assurance", "number": 1, "id": "e698…", "title": false, "slides": [1]}]` |
 | `bible text REFERENCE` | `passage` (as a playlist keeps it), `bibles` (the translations' ids), and `slides`: `[{"slide": 1, "group": "John 3:16", "words": "…"}]` |
@@ -1723,8 +1871,9 @@ These need the window for now; some can be reached with `sp menu`.
 - Key mappings; a stage layout's objects other than its screen picture (adding, deleting and
   restyling them; `stage frame` moves any of them), and making, renaming or deleting stage
   layouts.
-- A slide's other actions (clearing a layer, a message, a prop, a timer, another song,
-  the audience screens; `slide media` sets only the media), and its "goes on after" time.
+- A slide's other actions (clearing a layer, a message, a prop, stopping or resetting a
+  timer, another song, the audience screens; `slide media` sets only the media, `slide timer`
+  only a timer's Start, `slide macro` the macros it runs), and its "goes on after" time.
 - Whether a song loops back to its first slide (`song info` shows it).
 - Which boxes each Bible row's verse and reference go in (`bible rows` chooses the Bibles; the
   boxes follow the theme).

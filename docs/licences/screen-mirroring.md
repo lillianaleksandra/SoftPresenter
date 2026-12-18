@@ -103,7 +103,9 @@ that can be removed.
 
 ## Crates
 
-All pure Rust, used only by `softpresenter-mirror` (approved by the owner on 2026-11-24).
+All pure Rust, used only by `softpresenter-mirror` (approved by the owner on 2026-11-24), except
+mdns-sd and the crates it brings, which the app itself also links, at the same version, for
+Remote Control to announce itself ([remote-control.md](remote-control.md)).
 
 | Crate | What for | Licence |
 |---|---|---|
@@ -116,11 +118,11 @@ All pure Rust, used only by `softpresenter-mirror` (approved by the owner on 202
 | aes 0.8.4, ctr 0.9.2 | the video's cipher (AES-128 in CTR mode) and pairing's | MIT OR Apache-2.0 |
 | cipher 0.4.4, inout 0.1.4 | aes's and ctr's | MIT OR Apache-2.0 |
 
-Already part of SoftPresenter and used as they are: `ring` (Ed25519, X25519, random bytes),
-`sha2` (SHA-512), `httparse` (header lines), `socket2` (listening on IPv4 and IPv6 at one port),
-`serde_json`, and plist's `base64`, `indexmap` and `time`. No cipher, curve or hash is written
-here; the FairPlay port is table lookups and XORs of a fixed, public algorithm that protects
-nothing of ours.
+Already part of SoftPresenter and used as they are: `aws-lc-rs` (Ed25519, X25519, random bytes;
+`ring` until 16 Dec 2026), `sha2` (SHA-512), `httparse` (header lines), `socket2` (listening on
+IPv4 and IPv6 at one port), `serde_json`, and plist's `base64`, `indexmap` and `time`. No
+cipher, curve or hash is written here; the FairPlay port is table lookups and XORs of a fixed,
+public algorithm that protects nothing of ours.
 
 Decoding is done by FFmpeg, run as a separate program as it is for videos
 ([ffmpeg.md](ffmpeg.md)); nothing was changed in it.

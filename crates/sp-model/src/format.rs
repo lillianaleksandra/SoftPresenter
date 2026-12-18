@@ -24,12 +24,24 @@ pub const FORMAT_VERSION: u32 = 5;
 struct File {
     format: String,
     version: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    lyrics_references_checked: bool,
     #[serde(flatten)]
     presentation: Presentation,
 }
 
 /// Writes a presentation as a JSON document, laid out to be read by people too.
 pub fn to_json(presentation: &Presentation) -> String {
+    write_json(presentation, false)
+}
+
+/// Writes a library song, marking any references that should survive the startup repair.
+/// For instance, decoding `&amp;#39;` once deliberately leaves `&#39;` in the words.
+pub fn to_library_json(presentation: &Presentation) -> String {
+    write_json(presentation, presentation.lyrics_have_references())
+}
+
+fn write_json(presentation: &Presentation, lyrics_references_checked: bool) -> String {
     let goes_to_songs = presentation
         .slides()
         .any(|(_, slide)| slide.actions.iter().any(|action| matches!(action, crate::ShowAction::Song { .. })));
@@ -53,7 +65,8 @@ pub fn to_json(presentation: &Presentation) -> String {
     } else {
         1
     };
-    let file = File { format: FORMAT_NAME.to_owned(), version, presentation: presentation.clone() };
+    let file =
+        File { format: FORMAT_NAME.to_owned(), version, lyrics_references_checked, presentation: presentation.clone() };
     // A presentation has no value that JSON cannot hold, so this cannot fail.
     let mut text = serde_json::to_string_pretty(&file).unwrap_or_default();
     text.push('\n');
@@ -62,6 +75,17 @@ pub fn to_json(presentation: &Presentation) -> String {
 
 /// Reads a presentation from a JSON document. The error says why not, for the operator.
 pub fn from_json(text: &str) -> Result<Presentation, Reason> {
+    read_json(text).map(|file| file.presentation)
+}
+
+/// Reads a song at startup and reports whether its title or slide text was repaired.
+pub fn from_library_json(text: &str) -> Result<(Presentation, bool), Reason> {
+    let mut file = read_json(text)?;
+    let repaired = !file.lyrics_references_checked && file.presentation.decode_lyric_references();
+    Ok((file.presentation, repaired))
+}
+
+fn read_json(text: &str) -> Result<File, Reason> {
     let value: serde_json::Value = serde_json::from_str(text).map_err(|e| Reason::NotJson(e.to_string()))?;
     if !matches!(value.get("format").and_then(|f| f.as_str()), Some(FORMAT_NAME | OLD_FORMAT_NAME)) {
         return Err(Reason::NotSongFile);
@@ -73,9 +97,7 @@ pub fn from_json(text: &str) -> Result<Presentation, Reason> {
     if version > u64::from(FORMAT_VERSION) {
         return Err(Reason::NewerSongFile { version, reads: FORMAT_VERSION });
     }
-    serde_json::from_value::<File>(value)
-        .map(|file| file.presentation)
-        .map_err(|e| Reason::SongFileDamaged(e.to_string()))
+    serde_json::from_value(value).map_err(|e| Reason::SongFileDamaged(e.to_string()))
 }
 
 #[cfg(test)]
@@ -267,6 +289,146 @@ mod tests {
         assert!(text.contains(r#""version": 2"#), "{text}");
         assert_eq!(from_json(&text).unwrap(), going);
         assert!(to_json(&song()).contains(r#""version": 1"#), "any other song stays readable by older builds");
+    }
+
+    /// The song file as the builds before slides ran macros read it (0.9.0-dev.32, and the test
+    /// builds of dev.33 before this): their kinds of action, and their slide's fields with the
+    /// same serde attributes. What didn't matter to the question (objects, the transition, the
+    /// song's other fields) is taken as any JSON.
+    mod older_build {
+        use serde::Deserialize;
+        use uuid::Uuid;
+
+        #[derive(Debug, Deserialize)]
+        #[serde(tag = "do", rename_all = "snake_case")]
+        #[allow(dead_code)]
+        pub enum ShowAction {
+            Clear {
+                what: crate::ClearWhat,
+            },
+            Message {
+                id: Uuid,
+                show: bool,
+            },
+            Prop {
+                id: Uuid,
+                show: bool,
+            },
+            Timer {
+                id: Uuid,
+                act: crate::TimerDo,
+            },
+            Audience {
+                on: bool,
+            },
+            Song {
+                key: String,
+            },
+            Media {
+                id: Uuid,
+            },
+            Announce {
+                what: crate::Announced,
+            },
+            CanvaSync,
+            Version {
+                #[serde(default)]
+                id: Option<Uuid>,
+                #[serde(default)]
+                keep: bool,
+            },
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        pub struct Slide {
+            pub id: Uuid,
+            pub objects: Vec<serde_json::Value>,
+            #[serde(default)]
+            pub label: Option<String>,
+            #[serde(default)]
+            pub notes: Option<String>,
+            #[serde(default)]
+            pub enabled: Option<bool>,
+            #[serde(default)]
+            pub template: Option<Uuid>,
+            #[serde(default)]
+            pub transition: Option<serde_json::Value>,
+            #[serde(default)]
+            pub actions: Vec<ShowAction>,
+            #[serde(default)]
+            pub hot_key: Option<char>,
+            #[serde(default)]
+            pub advance: Option<f32>,
+            #[serde(default)]
+            pub check: Option<String>,
+        }
+
+        #[derive(Debug, Deserialize)]
+        pub struct Group {
+            pub slides: Vec<Slide>,
+        }
+
+        #[derive(Debug, Deserialize)]
+        pub struct Presentation {
+            pub title: String,
+            pub groups: Vec<Group>,
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        pub struct File {
+            pub format: String,
+            pub version: u32,
+            #[serde(flatten)]
+            pub presentation: Presentation,
+        }
+
+        /// The newest version of the format those builds read; a newer file they refuse whole.
+        pub const FORMAT_VERSION: u32 = 5;
+    }
+
+    #[test]
+    fn an_older_build_opens_a_song_whose_slide_runs_a_macro_and_loses_only_that() {
+        let (ran, timer) = (uuid::Uuid::from_u128(11), uuid::Uuid::from_u128(12));
+        let mut tagged = song();
+        let slide = &mut tagged.groups[0].slides[0];
+        assert!(slide.add_macro(ran));
+        assert!(slide.set_starts_timer(timer, true));
+        let text = to_json(&tagged);
+        // This build keeps both.
+        let read = from_json(&text).unwrap();
+        assert_eq!(read, tagged);
+        assert_eq!(read.groups[0].slides[0].macros, [ran]);
+        // An older build reads the file: its version is one it takes, the song opens with every
+        // slide, and the timer's Start (a kind of action it knows) is still there. Only the
+        // macro is gone, a field it never looks at.
+        assert!(text.contains(r#""version": 1"#), "no newer version than a song without it: {text}");
+        let old: older_build::File = serde_json::from_str(&text).expect("an older build opens the song");
+        assert!(old.version <= older_build::FORMAT_VERSION);
+        assert_eq!(old.presentation.title, tagged.title);
+        let slides: Vec<&older_build::Slide> = old.presentation.groups.iter().flat_map(|g| &g.slides).collect();
+        assert_eq!(slides.len(), tagged.slides().count());
+        assert!(
+            matches!(slides[0].actions[..], [older_build::ShowAction::Timer { id, act: crate::TimerDo::Start }] if id == timer),
+            "{:?}",
+            slides[0].actions
+        );
+    }
+
+    #[test]
+    fn an_older_build_refuses_a_whole_song_for_a_kind_of_action_it_does_not_know() {
+        // Why a slide's macros are a field of their own: had "run this macro" been a kind of
+        // action, this is what a build from before it would have made of the song.
+        let mut tagged = song();
+        tagged.groups[0].slides[0].actions.push(crate::ShowAction::CanvaSync);
+        let text = to_json(&tagged)
+            .replace(r#""do": "canva_sync""#, r#""do": "macro", "id": "00000000-0000-0000-0000-00000000000b""#);
+        assert!(text.contains(r#""do": "macro""#), "{text}");
+        let old = serde_json::from_str::<older_build::File>(&text);
+        assert!(old.is_err_and(|problem| problem.to_string().contains("unknown variant")));
+        // And so does this build, of a kind from a build after it.
+        assert!(matches!(from_json(&text), Err(Reason::SongFileDamaged(_))));
     }
 
     #[test]

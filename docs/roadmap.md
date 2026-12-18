@@ -16,8 +16,8 @@ Size: S = under a day, M = days, L = a week or more. Sunday: how much it matters
    the Service view. · S–M
 3. **Corner pin (keystone).** Square up a projector that is off-axis. · M
 4. **More slide and macro actions.** Audio tracks and playlists, clearing audio and
-   announcements, changing a stage layout or a saved screen setup, running another macro,
-   media playlists. · S each
+   announcements, changing a stage layout or a saved screen setup, running another macro from a macro
+   (a slide can run one), media playlists. · S each
 5. **A whole song that moves on by itself.** Announcement loops with one setting. · S
 6. **Clear buttons of your own.** Each clears a chosen set of layers. · M
 7. **Slides shown on the stage screens only**, and an action that changes a stage layout. · M
@@ -28,10 +28,10 @@ Size: S = under a day, M = days, L = a week or more. Sunday: how much it matters
     music.** · M
 11. **More on stage.** A video countdown, and the current or next slide as a picture. · M
 
-Next in line: the network API, with the whole app in a browser and a phone remote, spell check, CCLI usage
-reporting, editable key mappings, adding time to a running timer, and Russian and Ukrainian
-menus. Tested Windows and Linux builds are left out of the ranking because they are a port
-rather than a feature, but no church on Windows can use the app without them.
+Next in line: the network API, with the whole app in a browser and a phone remote, spell check,
+editable key mappings, adding time to a running timer, and Russian and Ukrainian menus. Tested
+Windows and Linux builds are left out of the ranking because they are a port rather than a
+feature, but no church on Windows can use the app without them.
 
 ## Running a service
 
@@ -79,12 +79,12 @@ rather than a feature, but no church on Windows can use the app without them.
 
 ## Media and video
 
-- **A smoother web page engine.** Web pages on slides are drawn by macOS's web view, copied about 30 times a second, which shows moving content (a scrolling ticker, an animation) unevenly. Chromium drawn off-screen, frame by frame with the screens (as broadcast software does it), makes them smooth at 60 frames a second and brings web pages to Windows and Linux; it adds about 200 MB to the app. (started: web pages on slides through macOS's web view) · L · Medium
+- **A smoother web page engine.** Web pages can show moving content (a scrolling ticker, an animation) unevenly when copied about 30 times a second. Drawing them off-screen, frame by frame with the screens (as broadcast software does it), would make them smooth at 60 frames a second. (started: web pages on macOS, Windows and Linux) · L · Medium
 - **Video on Windows and Linux, and AV1 on older Macs.** Every video format plays without installing anything there too; the other systems are L, and AV1 on Macs before M3 needs the dav1d decoder in the FFmpeg build (S). (started: macOS's own player and an LGPL FFmpeg inside the Mac app) · L · High
-- **What follows a video, and timing per item.** What comes after a video (the next, a random, the first or a chosen item), how it ends (stop, hold the last frame, black, clear, fade), looping for a count or a time, how long a picture stays, and whether clicking it again starts it over. (started: Loop on or off per item, and Play This Playlist, which goes round a media playlist with pictures for 8 seconds) · S–M · Medium
+- **What follows a video, and timing per item.** What comes after a video (the next, a random, the first or a chosen item), how it ends (stop, hold the last frame, black, clear, fade), looping for a count or a time, and whether clicking it again starts it over. (started: Loop on or off per item, and a media playlist's Play, which goes round it, each picture for the playlist's time or its own, each video to its end or for a time of its own, past the items switched off in it) · S–M · Medium
 - **In and out points, duration and start delay.** · M · Medium
 - **Media kept with the library.** Every imported file copied into the app's folder, found again when moved, and unused copies cleaned up. (started: pictures put on slides are copied to the Images folder, and copies nothing uses go to the Trash once a day; media bin items and videos stay where they are) · M · Medium
-- **Live video inputs.** Cameras, capture cards, NDI sources and AirPlay as a layer, from the media bin, a slide action or a box on a slide. (started: an NDI source in a box on a slide, picture only) · L · Medium
+- **Live video inputs.** Cameras, capture cards, NDI sources and AirPlay as a layer, from the media bin, a slide action or a box on a slide. (started: NDI pictures in media items and slide boxes) · L · Medium
 - **AirPlay: what is left.** An iPhone, iPad or Mac shows its screen in a box on a slide
   today (picture only, one device at a time, on a Mac; unofficial). Still to come: the device's
   sound through the app's mixer; Windows and Linux; a code on the screen instead of a question,
@@ -172,7 +172,7 @@ rather than a feature, but no church on Windows can use the app without them.
 - **More action kinds for slides and macros.** Clearing announcements or a video input; your own clear buttons; media playlists; slides shown on the stage screens only; switching a saved screen setup; running another macro; live video and audio inputs; recording; MIDI and other devices. Audio and stage layout actions are under Audio and Stage. (started: Clear (all, slide, media, props, messages), Message, Prop, Timer, Audience on and off, Go to Song, and Media) · S each · Medium
 - **Fill-in fields in messages.** The operator types a value at show time ("Parents of child {Number}…", a name, a room); churches that page parents this way use it every week. (started: the time or a timer in a message) · S–M · Medium
 - **Adding or taking time off a running timer.** "Five more minutes" for the preacher. (started: start, stop and reset) · S · Medium
-- **Timer and clock formats.** Which units a timer shows, 12- or 24-hour and date formats for the clock, and colour changes as time runs out (red at zero on stage). (started: one fixed format each for the clock and for timers) · S–M · Medium
+- **Clock formats and timer colours.** 12- or 24-hour and date formats for the clock, and colour changes as time runs out (red at zero on stage). · S–M · Medium
 - **Message requests from a web page.** Someone on the network asks for a message, and the operator approves it. · M · Low
 - **Messages styled by a theme, with their own transition, and taken off when a timer ends.** (started: five built-in styles; taken off by hand or after a number of seconds) · S–M · Low
 - **Timers from a playlist header.** Reaching a header starts, stops or resets a timer. (started: headers have a name only) · S · Low
@@ -184,17 +184,16 @@ rather than a feature, but no church on Windows can use the app without them.
 
 ## Library, playlists and import/export
 
-- **Choices when importing songs.** How slides are split (paragraph, line or marker, and how many lines), and the theme, library and playlist imported songs go to. (started: File › Import Songs, drops and `sp song import` read text, lyric, ChordPro, rich-text and Word files, find sections, and share long stretches into slides of up to four lines) · S · Medium
+- **Choices when importing songs.** How slides are split (paragraph, line or marker, and how many lines), and the theme, library and playlist imported songs go to. (started: the Import files button, File › Import…, drops and `sp song import` read text, lyric, ChordPro, rich-text and Word files, find sections, and share long stretches into slides of up to four lines) · S · Medium
 - **Presentation import, the rest.** `.pptx` files come in as editable slides or as pictures. Still to come: `.odp` and `.key` as editable slides, tables, text that mixes looks inside one box (a text box has one look), and arrow heads and other line ends. · M · Medium
 - **Lighter screens for picture-heavy decks.** The drawing library keeps up to about thirty full-size pictures per screen (roughly half a gigabyte each) until its texture fills; let them go sooner. · S–M · Medium
 - **Importing from a church's existing presentation software**, so a library can move over in one go: songs, playlists and their media. (started: ProPresenter 7 songs, library folders and song bundles, with groups, arrangements, labels, notes and copyright details, and a bundle's pictures and videos; not yet playlists, or the pictures and videos a plain song document names) · M · High
 - **SongSelect inside the app.** Search, preview and import from the search panel (⌘F). May need CCLI's agreement. · L · Medium
 - **Cue, stream and hidden items in a playlist.** A cue (an action on its own), a video or audio stream, and items hidden from the running order. (started: playlists hold songs, saved passages, headers, pictures and videos, media playlists and placeholders) · M · Low
-- **CCLI usage reporting.** Each song shown is logged, then exported or reported automatically. (started: CCLI song numbers and the licence number) · M · Medium
 - **Playlist templates.** Save a service's shape and start next week from it. · S–M · Medium
 - **Arrangement and key chosen per playlist item.** The same song sung differently in two services. (started: one chosen arrangement per song) · S–M · Medium
 - **Planning Center Services.** A plan becomes a playlist, its items match songs in the library, and its sequences become arrangements. · L · Medium
-- **OpenLyrics and EasyWorship import.** OpenLyrics covers OpenLP, Quelea and FreeShow, and could be SoftPresenter's open export format too. · M each · Medium
+- **OpenLyrics export.** OpenLyrics is an open song format that several church programs write, and it could be SoftPresenter's open export format too. (started: OpenLyrics song files import, with their sections, order, details and a second language) · M · Medium
 - **OpenSong import.** (ChordPro is done) · S–M · Low
 - **Exporting a song as text or slide pictures.** (done: song packs carry songs, or a playlist, with their themes, pictures and videos) · S · Low
 - **Printing.** Lyrics, slides and playlists, with notes (lyric sheets for the band). · M · Low
@@ -241,10 +240,8 @@ rather than a feature, but no church on Windows can use the app without them.
 
 Ideas of our own, beyond the lists above:
 
-- TimelyChurch songs and schedules: a church's upcoming setlists and plans as playlists, and
-  their songs with translations, kept in step ([design](timelychurch.md); built against the
-  Worship API TimelyChurch described, hidden until it ships; waits for its OpenAPI file to
-  check the field names, then a test with TimelyChurch's demo church).
+- TimelyChurch, beyond the playlists and songs it brings in now: a plan's readings as Bible
+  passages, and stands following the screens ([design](timelychurch.md)).
 - VoxLive live translation shown on a screen.
 - An API over the network with a stream of changes. The command line `sp` already controls
   the running app ([cli.md](cli.md)), and `sp mcp` lets AI assistants use it

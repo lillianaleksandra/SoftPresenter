@@ -19,11 +19,11 @@
   "topbar.screens.stage.hint": "Екрани для сцени: увімкнути або вимкнути",
   "topbar.screens.on": "Увімк",
   "topbar.screens.off": "Вимк",
-  "topbar.timer.hint": "{timer} (вкладка «Таймери»: {key})",
+  "topbar.timer.hint": "{timers}\nВкладка «Таймери» ({key})",
+  "topbar.timer.hint.several": "{timers}\nКлацання показує наступний запущений таймер\nВкладка «Таймери» ({key})",
   "topbar.canva.hint": "{detail} (Налаштування › Інтеграції › Canva Sync)",
   "topbar.remote.on": "Пульт увімкнено",
   "topbar.remote.connected": ["Пульт увімкнено · підключено {n}", "Пульт увімкнено · підключено {n}", "Пульт увімкнено · підключено {n}"],
-  "topbar.remote.wrong": ["{n} неправильний пароль", "{n} неправильні паролі", "{n} неправильних паролів"],
   "topbar.remote.settings": "Налаштування › Пульт на телефоні",
   "topbar.remote.open": "Відкрийте {address} на іншому пристрої (Налаштування › Пульт на телефоні)"
 }

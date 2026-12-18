@@ -1,10 +1,15 @@
 //! The tool tabs under Clear All in the right column: Timers, Messages, Props, Macros, Stage,
 //! Audio and VoxLive.
 //!
-//! Each tab is a heading in small capitals and a list of cards. A card whose thing is on screen
-//! is tinted orange, one whose thing runs (a timer) green; its buttons keep their grey, and keep
+//! The tabs use small-capital headings and lists of cards. A card whose thing is on screen
+//! is marked in orange and a running timer lights a green lamp. The keys keep their grey and
 //! their width whatever they say, so nothing moves. What a card can do beyond its buttons is in
-//! its ⋯ menu, which a right-click on the card opens too.
+//! its ⋯ menu, which a right-click on the card opens too. A timer, message or prop card takes
+//! a click to open its settings (a second click folds them away). The card's keys
+//! lie over it, so a click on one of them is that key's alone. A key that changes what the
+//! screens show (a message's or a prop's Show, a macro's Run, a stage layout) is pressed by the
+//! pointer alone, or by its number: never by Return or Space while it has the keyboard, since
+//! during a service those go on to the next slide ([`crate::studio::clicked_by_pointer`]).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,172 +19,253 @@ use egui::{Align2, Color32, FontId, Rect, Sense, pos2, vec2};
 use crate::home::HomeState;
 use crate::i18n::{t, tf, tk, tn, ts};
 use crate::icons::Icon;
-use crate::messages::Message;
+use crate::kit;
+use crate::messages::{Look, Message};
 use crate::quick_help::Hint;
 use crate::screens::Kind;
 use crate::studio::{
-    CARD, CARD_RUNNING, CARD_SHOWN, Flat, PANEL, RADIUS_CARD, READY, TALLY, TEXT, TEXT_DIM, TEXT_FAINT, Tabs, Thumb,
-    fixed, fixed_semibold, flat_button, flat_button_width, icon_key, own_picture, paint_spaced, quiet_icon, semibold,
-    signature, spaced, tab_switch, tab_switch_height,
+    TEXT, TEXT_DIM, TEXT_FAINT, Thumb, clicked_by_pointer, fixed, fixed_semibold, own_picture, paint_spaced,
+    quiet_icon, semibold, signature, spaced,
 };
 use crate::timers::{self, Timer};
 
-/// Draws the tabs and the one that is open. `thumb` draws the small pictures of props and stage
-/// layouts.
-pub fn live_tabs(ui: &mut egui::Ui, show: &sp_engine::Show, state: &mut HomeState, thumb: &mut Thumb) {
-    let width = ui.available_width();
-    // VoxLive's tab, once it is connected and has screens.
-    let voxlive =
-        state.voxlive_slot.and_then(|slot| show.presentations().get(slot)).is_some_and(|item| item.slide_count() > 0);
-    let names: [&str; 7] = [
+/// A tab key: how tall it is, how far apart two stand in a row, how far apart the rows are,
+/// and the size of its name.
+const TAB_KEY: f32 = 30.0;
+const TAB_KEYS_APART: f32 = 5.0;
+const TAB_ROWS_APART: f32 = 8.0;
+const TAB_NAME: f32 = 10.0;
+
+/// The tab keys' names: Timers, Messages, Props, Macros, Stage, Audio and Translation (VoxLive's
+/// tab, named for what it does; Settings › Integrations still says VoxLive).
+fn tab_names() -> [&'static str; 7] {
+    [
         t("right.tab.timers", "Timers"),
         t("right.tab.messages", "Messages"),
         t("right.tab.props", "Props"),
         t("right.tab.macros", "Macros"),
         t("right.tab.stage", "Stage"),
         t("right.tab.audio", "Audio"),
-        t("right.tab.voxlive", "VoxLive"),
-    ];
-    let names = &names;
-    // Each tab's key opens it and numbers what is in it (see `keys`).
-    let hints: Vec<String> = names
-        .iter()
-        .enumerate()
-        .map(|(at, name)| crate::keys::tab_hint(&tf("right.tab.numbered", "{tab}, numbered", &[("tab", name)]), at))
-        .collect();
-    let hints: Vec<&str> = hints.iter().map(String::as_str).collect();
-    let tags: Vec<String> =
-        if crate::keys::tags_shown(state) { (0..names.len()).map(crate::keys::tab_key).collect() } else { Vec::new() };
+        t("dash.tab.translation", "Translation"),
+    ]
+}
+
+/// A tab key's name as it is set: capitals in the fixed-width face.
+fn tab_name(ui: &egui::Ui, name: &str, ink: Color32) -> Arc<egui::Galley> {
+    spaced(ui, &name.to_uppercase(), fixed_semibold(TAB_NAME), ink, 0.3)
+}
+
+/// Where each tab key stands in a block `width` wide whose top left corner is `min`: four in
+/// the first row and three in the second, each row filling the width, while every name fits
+/// its key; when one doesn't, each key as wide as its name needs, wrapping as they fall
+/// (`kit::wrap_keys`). The lower edge of the last row's keys is the block's foot.
+fn tab_key_places(ui: &egui::Ui, min: egui::Pos2, width: f32, names: &[&str]) -> Vec<Rect> {
+    // A name keeps clear of the key's rim at its left and of the lamp in its corner.
+    let needs: Vec<f32> = names.iter().map(|name| tab_name(ui, name, TEXT).size().x + 6.0 + 14.0).collect();
+    let mut places = Vec::with_capacity(names.len());
+    for (row, widths) in kit::wrap_keys(&needs, &[4, 3], width, TAB_KEYS_APART).into_iter().enumerate() {
+        let mut x = min.x;
+        for wide in widths {
+            let top = min.y + (TAB_KEY + TAB_ROWS_APART) * row as f32;
+            places.push(Rect::from_min_size(pos2(x, top), vec2(wide, TAB_KEY)));
+            x += wide + TAB_KEYS_APART;
+        }
+    }
+    places
+}
+
+/// Draws the tab keys and the page of the one that is chosen. `thumb` draws the small pictures
+/// of props and stage layouts.
+///
+/// The keys are named in words, in two rows. The chosen one is a latching key: it stays down,
+/// lighter. A lamp in each key's top right corner is orange while something from that tab is
+/// on: a timer running, a message up (on the screens or the stage), a prop shown, audio
+/// playing, captions on screen. What a key chooses changes with a cut.
+pub fn live_tabs(ui: &mut egui::Ui, show: &sp_engine::Show, state: &mut HomeState, thumb: &mut Thumb) {
+    let width = ui.available_width();
+    // Translation's tab, once VoxLive is connected and has screens.
+    let voxlive =
+        state.voxlive_slot.and_then(|slot| show.presentations().get(slot)).is_some_and(|item| item.slide_count() > 0);
+    let names = tab_names();
     let count = if voxlive { 7 } else { 6 };
+    let names = &names[..count];
     if state.live_tab >= count {
         state.live_tab = 0;
     }
-    // A small dot on a tab whose thing is active: orange for what is on screen (a message, a
-    // prop, the audio layer playing), grey for a timer that is running, which is not on screen.
-    let dots = [
-        state.timers.iter().any(Timer::running).then_some(TEXT_DIM),
-        state.message_live.is_some().then_some(TALLY),
-        (!state.props_live.is_empty()).then_some(TALLY),
-        None,
-        None,
-        state.audio_playing.track.is_some().then_some(TALLY),
-        None,
+    let captions = state.voxlive_slot.is_some_and(|slot| show.live().is_some_and(|at| at.presentation == slot));
+    let lit = [
+        state.timers.iter().any(Timer::running),
+        state.message_live.is_some() || state.stage_message_live,
+        !state.props_live.is_empty(),
+        false,
+        false,
+        state.audio_playing.track.is_some(),
+        captions,
     ];
-    let tabs = Tabs {
-        hints: &hints[..count],
-        dots: &dots[..count],
-        tags: &tags[..tags.len().min(count)],
-        ..Tabs::plain(&names[..count])
-    };
-    let (place, _) = ui.allocate_exact_size(vec2(width, tab_switch_height(&tabs)), Sense::hover());
-    let (block, chosen) = tab_switch(ui, "live tabs", place.min, width, &tabs, Some(state.live_tab));
-    if let Some(tab) = chosen {
-        state.live_tab = tab;
+    let places = tab_key_places(ui, ui.cursor().min, width, names);
+    let foot = places.last().map_or(ui.cursor().min.y, |last| last.max.y) + 3.0;
+    let (block, _) = ui.allocate_exact_size(vec2(width, foot - ui.cursor().min.y), Sense::hover());
+    for (index, (name, place)) in names.iter().zip(&places).enumerate() {
+        let chosen = state.live_tab == index;
+        let id = egui::Id::unique(("live tab key", index));
+        let (response, face) = kit::key(ui, *place, id, &kit::Key::tab(chosen));
+        let ink = if chosen || response.hovered() { TEXT } else { TEXT_DIM };
+        // The name stands in the middle of the room left of the lamp. A tab key carries no tag
+        // of its shortcut, even with Show Keys on Buttons on: there is no room for one beside
+        // the name and the lamp, and the keys stay four and three. Its hint says the shortcut.
+        let words = tab_name(ui, name, ink);
+        let middle = face.center().x - 4.0;
+        let at = pos2(middle - words.size().x / 2.0, face.center().y - words.size().y / 2.0);
+        ui.painter().galley(at, words, ink);
+        let lamp = pos2(face.max.x - 6.0 - 3.0, face.min.y + 5.0 + 3.0);
+        kit::lamp(ui, lamp, 6.0, id.with("lamp"), lit[index].then_some(kit::HOT), kit::Pace::Lamp);
+        // Each tab's key opens it and numbers what is in it (see `keys`).
+        let hint = crate::keys::tab_hint(&tf("right.tab.numbered", "{tab}, numbered", &[("tab", name)]), index);
+        let response = response.hint(hint);
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, chosen, *name));
+        if response.clicked() {
+            state.live_tab = index;
+        }
     }
-    // While the tab's things are numbered, the tabs are outlined in amber.
+    let page = page_to_draw(ui, state.live_tab, count);
+    // While the tab's things are numbered, the keys are outlined in amber.
     if crate::keys::Numbers::showing(&state.numbers, crate::keys::NumbersOf::Tab) {
-        let round = if count > 4 { 14.0 } else { block.height() / 2.0 };
         let edge = egui::Stroke::new(1.5, crate::studio::CARE);
-        ui.painter().rect_stroke(block.expand(1.0), round + 1.0, edge, egui::StrokeKind::Outside);
+        ui.painter().rect_stroke(block.expand(3.0), 12.0, edge, egui::StrokeKind::Outside);
     }
-    ui.add_space(4.0);
-    let mut area = egui::ScrollArea::vertical().id_salt("live tab").auto_shrink([false, false]);
     // Testing aid: scroll the open tab this far down, to take a picture of its foot in a window
     // too short to show all of it.
     static SCROLLED: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
-    if let Some(down) = *SCROLLED.get_or_init(|| std::env::var("SOFTPRESENTER_TAB_SCROLL").ok()?.parse().ok()) {
-        area = area.vertical_scroll_offset(down);
-    }
-    let scrolled = area.show(ui, |ui| {
-        // The same width whether the tab scrolls or not (its bar floats over the edge), so
-        // nothing moves when a list grows long enough to scroll.
+    let scrolled = *SCROLLED.get_or_init(|| crate::testing_aids::var("SOFTPRESENTER_TAB_SCROLL")?.parse().ok());
+    ui.spacing_mut().item_spacing.y = 0.0;
+    kit::page(ui, "live tab", scrolled, |ui| {
+        // The same width whether the tab scrolls or not, so nothing moves when a list grows long
+        // enough to scroll.
         ui.set_width(width);
         ui.spacing_mut().item_spacing.y = GAP;
-        match state.live_tab {
+        // Testing aid: SOFTPRESENTER_LIVE_TAB=kit draws one of each part of the kit in place of
+        // the open tab, for a picture.
+        if kit_sample_asked() {
+            kit::sample_page(ui);
+            return;
+        }
+        match page {
             0 => timers_tab(ui, state),
             1 => messages_tab(ui, state),
-            2 => props_tab(ui, state, thumb),
+            2 => props_tab(ui, show, state, thumb),
             3 => macros_tab(ui, show, state),
             4 => stage_tab(ui, show, state, thumb),
             5 => audio_tab(ui, state),
             _ => voxlive_tab(ui, show, state),
         }
         ui.add_space(4.0);
+        note_field_with_keyboard(ui);
     });
-    // When the tab goes on below what shows, its foot fades out, so it reads as going on (scroll
-    // to see the rest) rather than cut off.
-    let view = scrolled.inner_rect;
-    let below = scrolled.content_size.y - scrolled.state.clamped_offset().y - view.height();
-    if below > 1.0 {
-        let foot = egui::Rect::from_min_max(egui::pos2(view.min.x, view.max.y - 28.0), view.max);
-        let mut mesh = egui::Mesh::default();
-        mesh.colored_vertex(foot.left_top(), Color32::TRANSPARENT);
-        mesh.colored_vertex(foot.right_top(), Color32::TRANSPARENT);
-        mesh.colored_vertex(foot.left_bottom(), PANEL);
-        mesh.colored_vertex(foot.right_bottom(), PANEL);
-        mesh.add_triangle(0, 1, 2);
-        mesh.add_triangle(1, 3, 2);
-        ui.painter().add(egui::Shape::mesh(mesh));
+    ui.data_mut(|data| data.insert_temp(egui::Id::unique(PAGE_DRAWN), page));
+}
+
+/// Where the tabs keep the tab whose page was drawn last, and the field of that page that had
+/// the keyboard as it was drawn, if one had (see [`page_to_draw`]).
+const PAGE_DRAWN: &str = "live tab page drawn";
+const PAGE_FIELD: &str = "live tab field with the keyboard";
+
+/// The tab whose page to draw: the one chosen (`chosen`, of `count`), unless the choice changed
+/// (by a tab key, the View menu, a key or `sp`) while a field of the page drawn last has the
+/// keyboard. Then that page is drawn once more, the field giving up the keyboard as it is drawn,
+/// so the field keeps what was typed in it as leaving it does (`kit::EditField`); the page chosen
+/// follows on the next pass. A click elsewhere takes the keyboard by itself, the View menu
+/// doesn't: either way it is taken here, and only from a field of the page.
+fn page_to_draw(ui: &egui::Ui, chosen: usize, count: usize) -> usize {
+    let before: Option<usize> = ui.data(|data| data.get_temp(egui::Id::unique(PAGE_DRAWN)));
+    let field = ui
+        .data(|data| data.get_temp::<egui::Id>(egui::Id::unique(PAGE_FIELD)))
+        .filter(|field| ui.memory(|memory| memory.has_focus(*field)));
+    match (before, field) {
+        (Some(before), Some(field)) if before != chosen && before < count => {
+            ui.memory_mut(|memory| memory.surrender_focus(field));
+            ui.ctx().request_repaint();
+            before
+        }
+        _ => chosen,
     }
+}
+
+/// Notes, at the foot of the page, the text field of the page that has the keyboard, if one has,
+/// for [`page_to_draw`]: found by where it was drawn, across the page's width (nothing else in
+/// the right column takes typing; a field in a fold still growing, or scrolled away, is the
+/// page's too).
+fn note_field_with_keyboard(ui: &egui::Ui) {
+    let across = ui.min_rect().x_range();
+    let field = ui.memory(|memory| memory.focused()).filter(|id| {
+        egui::TextEdit::load_state(ui.ctx(), *id).is_some()
+            && ui.ctx().read_response(*id).is_some_and(|field| across.contains(field.rect.center().x))
+    });
+    let key = egui::Id::unique(PAGE_FIELD);
+    ui.data_mut(|data| match field {
+        Some(field) => {
+            data.insert_temp(key, field);
+        }
+        None => {
+            data.remove::<egui::Id>(key);
+        }
+    });
+}
+
+/// Testing aid: whether `SOFTPRESENTER_LIVE_TAB=kit` asked for the kit's sample page.
+fn kit_sample_asked() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| crate::testing_aids::capture_var("SOFTPRESENTER_LIVE_TAB").as_deref() == Some("kit"))
 }
 
 /// The room between a tab's heading and its cards, and between one card and the next.
 const GAP: f32 = 7.0;
-/// The room inside a card, round what it holds.
-const CARD_MARGIN: egui::Margin = egui::Margin { left: 13, right: 10, top: 9, bottom: 9 };
-/// A card's square keys (start, reset, ⋯), and the room between the parts of a card.
-const CARD_KEY: f32 = 34.0;
+/// The room between the parts of a card.
 const CARD_GAP: f32 = 10.0;
 /// The face of a card's name.
 fn name_font() -> FontId {
     semibold(13.0)
 }
 
-/// A tab's heading: its name in small capitals and, when it adds things, a + at its right with
-/// `add` as its tooltip. Returns the row (for anything else to go in it, left of the +) and
-/// true when the + was clicked.
+/// How tall a card grows for a second line of words (a message's, a Translation screen's), and
+/// no taller.
+const TWO_LINE_CARD: f32 = 57.0;
+/// The room a card's words leave clear above and below them, at least.
+const CARD_CLEAR: f32 = 4.0;
+
+/// A card's words, laid out by `words` in at most the rows asked for, over a line `under` points
+/// tall, and how tall the card is for them: [`kit::CARD_TALL`] while they fit it, else
+/// [`TWO_LINE_CARD`]. Past that the words are cut to one row, so the card never grows more and
+/// nothing leaves it.
+fn two_line_card(under: f32, words: impl Fn(usize) -> Arc<egui::Galley>) -> (Arc<egui::Galley>, f32) {
+    let fits = |laid: &egui::Galley, tall: f32| laid.size().y + under + 2.0 * CARD_CLEAR <= tall;
+    let two = words(2);
+    for tall in [kit::CARD_TALL, TWO_LINE_CARD] {
+        if fits(&two, tall) {
+            return (two, tall);
+        }
+    }
+    let one = words(1);
+    let tall = if fits(&one, kit::CARD_TALL) { kit::CARD_TALL } else { TWO_LINE_CARD };
+    (one, tall)
+}
+
+/// A tab's heading: its name in small capitals and, when it adds things, a small + key at its
+/// right with `add` as its hint (`kit::heading`). A page's first heading stays put while the
+/// page scrolls: once whatever else goes in its row is drawn, the tab calls
+/// `kit::under_heading`, and its cards pass under it. Returns the row (for anything else to go
+/// in it, left of the +) and true when the + was clicked.
 fn heading(ui: &mut egui::Ui, title: &str, add: Option<&str>) -> (Rect, bool) {
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
-    let font = fixed_semibold(11.5);
-    paint_spaced(ui, row.left_center(), Align2::LEFT_CENTER, &title.to_uppercase(), font, TEXT_DIM, 0.6);
-    let clicked = add.is_some_and(|hint| {
-        let plus = Rect::from_min_size(pos2(row.max.x - 28.0, row.min.y), vec2(28.0, 28.0));
-        let id = egui::Id::unique(("tab heading +", title));
-        quiet_icon(ui, plus, id, Icon::Plus, 13.0, 0.78, Some(CARD)).hint(hint).clicked()
-    });
-    (row, clicked)
-}
-
-/// Words said when a tab has nothing in it yet.
-fn empty_note(ui: &mut egui::Ui, words: &str) {
-    ui.label(egui::RichText::new(words).size(12.0).color(TEXT_FAINT));
-}
-
-/// A card: the card grey (or a tint of it), round corners, and room round what it holds.
-fn card<R>(ui: &mut egui::Ui, fill: Color32, contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    egui::Frame::new()
-        .fill(fill)
-        .corner_radius(RADIUS_CARD as u8)
-        .inner_margin(CARD_MARGIN)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            contents(ui)
-        })
-        .inner
+    let shown = kit::heading(ui, title, add.is_some());
+    let clicked = match (shown.add, add) {
+        (Some(plus), Some(hint)) => plus.hint(hint).clicked(),
+        _ => false,
+    };
+    (shown.row, clicked)
 }
 
 /// While the numbers show on the open tab (after modifier-1 to 7), the card's number at its
 /// top left corner; and whether it was just picked by its number, which does what the card's
-/// main key does. `row` is the card's first line; `place` counts from 0.
-fn numbered(ui: &egui::Ui, state: &HomeState, row: Rect, place: usize) -> bool {
-    let card = Rect::from_min_max(
-        row.min - vec2(f32::from(CARD_MARGIN.left), f32::from(CARD_MARGIN.top)),
-        row.max + vec2(f32::from(CARD_MARGIN.right), f32::from(CARD_MARGIN.bottom)),
-    );
-    numbered_at(ui, &state.numbers, card, place)
-}
-
-/// The same for a thing whose whole rectangle is known (a stage layout's tile, a track's row).
+/// main key does. `place` counts from 0.
 fn numbered_at(ui: &egui::Ui, numbers: &Option<crate::keys::Numbers>, rect: Rect, place: usize) -> bool {
     use crate::keys::{Numbers, NumbersOf};
     if place < 9 && Numbers::showing(numbers, NumbersOf::Tab) {
@@ -188,15 +274,20 @@ fn numbered_at(ui: &egui::Ui, numbers: &Option<crate::keys::Numbers>, rect: Rect
     Numbers::picked(numbers, NumbersOf::Tab, place)
 }
 
-/// The part of a card behind its keys, which takes a right-click (for the card's menu), a
-/// double-click and the pointer for a tooltip. `row` is the card's first line; this reaches
-/// out over the card's margins.
-fn card_back(ui: &egui::Ui, row: Rect, id: egui::Id) -> egui::Response {
-    let reach = Rect::from_min_max(
-        row.min - vec2(f32::from(CARD_MARGIN.left), f32::from(CARD_MARGIN.top)),
-        row.max + vec2(f32::from(CARD_MARGIN.right), f32::from(CARD_MARGIN.bottom)),
-    );
-    ui.interact(reach, id, Sense::click())
+/// A macro's or a timer's card is carried by `grip`, the part of it clear of its keys (its
+/// name), as the media bin's tiles are carried (egui's own drag and drop), to be dropped on a
+/// slide (`home::slides`' `card_on_slide`); its name follows the pointer meanwhile. The grip
+/// takes drags only and is made before the card's back, so it lies under it: the back goes on
+/// taking the clicks there (egui gives a click to the widget on top and a drag to the one under
+/// it that wants drags; the other way up, the grip would keep the clicks from the back). The
+/// keys, which it doesn't reach, are as they were. Only once the pointer has really moved: a
+/// click carries nothing.
+fn carry_card(ui: &egui::Ui, grip: Rect, id: egui::Id, card: crate::home::CardDrag, name: &str) {
+    let grip = ui.interact(grip, id, Sense::drag()).no_hint();
+    if grip.dragged() && ui.input(|input| input.pointer.is_decidedly_dragging()) {
+        egui::DragAndDrop::set_payload(ui.ctx(), card);
+        crate::studio::paint_carried(ui.ctx(), name);
+    }
 }
 
 /// Words set to fit `width`, in at most `rows` lines, cut short with … beyond them.
@@ -238,25 +329,6 @@ fn more_key(ui: &egui::Ui, rect: Rect, id: egui::Id) -> egui::Response {
     quiet_icon(ui, rect, id, Icon::More, 16.0, 0.6, None).hint(t("tools.more", "More"))
 }
 
-/// A field for a length of time or a time of day as `HH:MM:SS`. What is typed is kept while the
-/// field has the keyboard and read when it is left. Returns `Some` once it is left with
-/// something that reads (`Some(None)` when it was emptied).
-fn clock_field(ui: &mut egui::Ui, id: egui::Id, current: Option<u32>, empty: &str) -> Option<Option<u32>> {
-    let shown = current.map(|seconds| timers::clock_text(i64::from(seconds))).unwrap_or_default();
-    let mut text = ui.data_mut(|data| data.get_temp::<String>(id)).unwrap_or(shown);
-    let response = ui
-        .add(egui::TextEdit::singleline(&mut text).id(id).background_color(PANEL).desired_width(96.0).hint_text(empty))
-        .hint(t("quickhelp.tools.timer.time", "The time, as minutes and seconds, or a time of day."));
-    if response.has_focus() {
-        ui.data_mut(|data| data.insert_temp(id, text.clone()));
-    }
-    if response.lost_focus() {
-        ui.data_mut(|data| data.remove::<String>(id));
-        return if text.trim().is_empty() { Some(None) } else { timers::parse_clock(&text).map(Some) };
-    }
-    None
-}
-
 /// How long until the clock's next whole second, when a running timer's readout is drawn again.
 /// Every timer, and the clock in the top bar, are drawn at the same moment, so the window is
 /// drawn once a second however many run; a timer started part way through a second shows its
@@ -271,676 +343,875 @@ fn until_next_second() -> Duration {
 enum TimerAsk {
     Toggle,
     Reset,
-    Edit,
+    Fold,
+    Duplicate,
     Delete,
 }
 
-/// A timer's menu, behind its ⋯ and a right-click on its card.
-fn timer_menu(ui: &mut egui::Ui, open: bool) -> Option<TimerAsk> {
-    let mut asked = None;
-    if ui.add(egui::Button::selectable(open, t("tools.menu.edit", "Edit…"))).clicked() {
-        asked = Some(TimerAsk::Edit);
-    }
-    ui.separator();
-    if ui.button(t("tools.menu.delete", "Delete")).clicked() {
-        asked = Some(TimerAsk::Delete);
-    }
-    asked
+fn timer_menu(ui: &mut egui::Ui) -> Option<TimerAsk> {
+    let duplicate = t("tools.menu.duplicate", "Duplicate");
+    let copy = kit::menu_row(ui, None, None, duplicate).hint(duplicate).clicked();
+    kit::menu_line(ui);
+    let delete = t("tools.menu.delete", "Delete");
+    let remove = kit::menu_row(ui, None, None, delete).hint(delete).clicked();
+    if copy { Some(TimerAsk::Duplicate) } else { remove.then_some(TimerAsk::Delete) }
 }
 
 fn timers_tab(ui: &mut egui::Ui, state: &mut HomeState) {
     let (_, add) = heading(ui, t("right.tab.timers", "Timers"), Some(t("tools.timer.new", "New timer")));
+    kit::under_heading(ui);
+    let select_name = egui::Id::unique("select new timer name");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let pending = ui.data_mut(|data| {
+        let (id, made_in) = data.get_temp::<(sp_model::Uuid, u64)>(select_name)?;
+        if frame == made_in {
+            return None;
+        }
+        data.remove::<(sp_model::Uuid, u64)>(select_name);
+        Some(id)
+    });
     if add {
-        let taken = |name: &str| state.timers.iter().any(|timer| timer.name == name);
         let base = t("tools.timer.default_name", "Timer");
-        let name = std::iter::once(base.to_owned())
-            .chain((2..).map(|n| format!("{base} {n}")))
-            .find(|name| !taken(name))
-            .unwrap_or_default();
+        let name = kit::fresh_name(state.timers.iter().map(|timer| timer.name.as_str()), base);
         let timer = Timer::new(name);
         state.timer_open = Some(timer.id);
+        ui.data_mut(|data| data.insert_temp(select_name, (timer.id, frame)));
+        ui.ctx().request_repaint();
         state.timers.push(timer);
         state.timers_changed = true;
     }
     if state.timers.is_empty() {
-        empty_note(ui, t("tools.timer.none", "No timers. Press + to add one."));
+        kit::note(ui, t("tools.timer.none", "No timers. Press + to add one."));
         return;
     }
+    ui.spacing_mut().item_spacing.y = kit::CARD_APART;
     let now = Instant::now();
     let day = timers::seconds_into_day();
-    let mut asked: Option<(usize, TimerAsk)> = None;
-    let next_tick = state.timers.iter().any(Timer::running).then(until_next_second);
+    let form = state.clock.known().clone();
+    let mut asked = None;
     for index in 0..state.timers.len() {
-        let id = state.timers[index].id;
-        let open = state.timer_open == Some(id);
-        let running = state.timers[index].running();
-        card(ui, if running { CARD_RUNNING } else { CARD }, |ui| {
-            let timer = &state.timers[index];
-            let width = ui.available_width();
-            // The time, in the fixed-width face: room is kept for its longest (with a minus sign
-            // when the timer may run over), so the name beside it never moves.
-            let time_font = fixed(17.0);
-            let longest = if timer.allow_overrun { "-00:00:00" } else { "00:00:00" };
-            // A countdown to a time of day says when it ends until it is started, rather than
-            // counting while it is stopped; room is kept for that too.
-            let ends = match timer.kind {
-                timers::Kind::CountdownTo { hour, minute, .. } => {
-                    Some(tf("tools.timer.to", "to {time}", &[("time", &format!("{hour:02}:{minute:02}"))]))
+        let timer = &state.timers[index];
+        let id = timer.id;
+        let card_id = egui::Id::unique(("timer card", id));
+        let shown = kit::Card::new(card_id)
+            .open(state.timer_open == Some(id))
+            .lamp(timer.running().then_some(kit::OK))
+            .show_with_underlay(
+                ui,
+                &mut (),
+                |ui, row, ()| {
+                    let [reset, _, _] = timer_keys(row);
+                    carry_card(
+                        ui,
+                        row.with_max_x(reset.min.x - TIMER_GAP),
+                        egui::Id::unique(("timer carried", id)),
+                        crate::home::CardDrag::Timer(id),
+                        &timer.name,
+                    );
+                },
+                |ui, row, ()| timer_head(ui, row, card_id, timer, now, day),
+                |ui, ()| timer_settings(ui, timer, &form, pending == Some(id)),
+            );
+        // A click on the card alone folds its settings out or away (the later clicks of a
+        // double-click change nothing: the kit sees to that).
+        let toggled = shown.toggled();
+        let head = shown.head.on_hover_cursor(egui::CursorIcon::PointingHand).hint(t(
+            "quickhelp.tools.timer.card",
+            "Open this timer's settings under the card, or fold them away. Dragged onto a slide, the timer starts when that slide goes on screen.",
+        )).status(timer.describe(&form));
+        if numbered_at(ui, &state.numbers, head.rect, index) {
+            asked = Some((index, TimerAsk::Toggle));
+        }
+        if let Some(action) = shown.inner {
+            asked = Some((index, action));
+        }
+        if toggled {
+            asked = Some((index, TimerAsk::Fold));
+        }
+        if let Some(Some(action)) = kit::context_menu(&head, timer_menu) {
+            asked = Some((index, action));
+        }
+        if let Some((kind, overrun, renamed)) = shown.fold {
+            let timer = &mut state.timers[index];
+            let kind_changed = kind != timer.kind;
+            if kind_changed || overrun != timer.allow_overrun {
+                let reset = std::mem::discriminant(&kind) != std::mem::discriminant(&timer.kind)
+                    || (kind_changed && matches!(kind, timers::Kind::CountdownTo { .. }) && !timer.running());
+                timer.kind = kind;
+                timer.allow_overrun = overrun;
+                if reset {
+                    timer.reset(day);
                 }
-                _ => None,
-            };
-            let time_wide = [Some(longest), ends.as_deref()]
-                .into_iter()
-                .flatten()
-                .map(|words| spaced(ui, words, time_font.clone(), TEXT_DIM, -0.5).size().x)
-                .fold(0.0, f32::max);
-            let (time, ink) = match (running, ends) {
-                (true, _) => (timer.text(now, day), READY),
-                (false, Some(ends)) => (ends, TEXT_DIM),
-                (false, None) => (timer.text(now, day), TEXT_DIM),
-            };
-            let name_wide = width - 3.0 * CARD_KEY - 4.0 * CARD_GAP - time_wide;
-            let name = fitted(ui, &timer.name, name_font(), TEXT, name_wide, 2);
-            let (row, _) = ui.allocate_exact_size(vec2(width, name.size().y.max(CARD_KEY)), Sense::hover());
-            let back = card_back(ui, row, egui::Id::unique(("timer card", id)));
-            if numbered(ui, state, row, index) {
-                asked = Some((index, TimerAsk::Toggle));
+                state.timers_changed = true;
+                ui.ctx().request_repaint();
             }
-            let y = row.center().y;
-            ui.painter().galley(pos2(row.min.x, y - name.size().y / 2.0), name, TEXT);
-            let key = |place: f32| {
-                Rect::from_min_size(
-                    pos2(row.max.x - place * (CARD_KEY + CARD_GAP) - CARD_KEY, y - CARD_KEY / 2.0),
-                    vec2(CARD_KEY, CARD_KEY),
-                )
-            };
-            let time_right = key(2.0).min.x - CARD_GAP;
-            paint_spaced(ui, pos2(time_right, y), Align2::RIGHT_CENTER, &time, time_font, ink, -0.5);
-            if icon_key(ui, key(2.0), egui::Id::unique(("timer reset", id)), Icon::Back, 15.0, true)
-                .hint(t("tools.timer.reset", "Reset"))
-                .clicked()
+            if let Some(name) = renamed
+                && let Err(problem) = state.rename_timer(index, &name)
             {
-                asked = Some((index, TimerAsk::Reset));
+                state.notices.refuse(problem);
             }
-            let (icon, hint) = if running {
-                (Icon::Pause, t("tools.timer.stop", "Stop"))
-            } else {
-                (Icon::Play, t("tools.timer.start", "Start"))
-            };
-            if icon_key(ui, key(1.0), egui::Id::unique(("timer start", id)), icon, 12.0, true).hint(hint).clicked() {
-                asked = Some((index, TimerAsk::Toggle));
-            }
-            let more = more_key(ui, key(0.0), egui::Id::unique(("timer more", id)));
-            egui::Popup::menu(&more).show(|ui| {
-                if let Some(ask) = timer_menu(ui, open) {
-                    asked = Some((index, ask));
-                }
-            });
-            if back.double_clicked() {
-                asked = Some((index, TimerAsk::Edit));
-            }
-            back.status(timer.describe()).context_menu(|ui| {
-                if let Some(ask) = timer_menu(ui, open) {
-                    asked = Some((index, ask));
-                }
-            });
-            if open {
-                let (changed, renamed) = timer_settings(ui, &mut state.timers[index]);
-                state.timers_changed |= changed;
-                if let Some(name) = renamed
-                    && let Err(problem) = state.rename_timer(index, &name)
-                {
-                    state.notices.refuse(problem);
-                }
-                ui.add_space(6.0);
-                let done = Rect::from_min_size(ui.cursor().min, vec2(64.0, 24.0));
-                ui.allocate_rect(done, Sense::hover());
-                if flat_button(
-                    ui,
-                    done,
-                    egui::Id::unique(("timer done", id)),
-                    t("tools.done", "Done"),
-                    FontId::proportional(11.5),
-                    Flat::Plain,
-                    true,
-                )
-                .hint(t("quickhelp.tools.done", "Fold this card\u{2019}s settings away."))
-                .clicked()
-                {
-                    state.timer_open = None;
-                }
-            }
-        });
+        }
     }
-    // The readout of a running timer moves on once a second, and only while one runs.
-    if let Some(wait) = next_tick {
-        ui.ctx().request_repaint_after(wait + Duration::from_millis(5));
+    if asked.is_some() {
+        ui.ctx().request_repaint();
     }
     match asked {
         Some((index, TimerAsk::Toggle)) => {
             let timer = &mut state.timers[index];
             if timer.running() {
-                timer.stop(now);
+                timer.stop(now, day);
             } else {
                 timer.start(now);
             }
         }
-        Some((index, TimerAsk::Reset)) => state.timers[index].reset(),
-        Some((index, TimerAsk::Edit)) => {
+        Some((index, TimerAsk::Reset)) => state.timers[index].reset(day),
+        Some((index, TimerAsk::Fold)) => {
             let id = state.timers[index].id;
             state.timer_open = if state.timer_open == Some(id) { None } else { Some(id) };
         }
-        // At once: Undo puts it back.
+        Some((index, TimerAsk::Duplicate)) => {
+            let source = &state.timers[index];
+            let name = kit::fresh_name(state.timers.iter().map(|timer| timer.name.as_str()), &source.name);
+            let mut copy = Timer::new(name);
+            copy.kind = source.kind;
+            copy.allow_overrun = source.allow_overrun;
+            copy.reset(day);
+            state.timers.insert(index + 1, copy);
+            state.timers_changed = true;
+        }
         Some((index, TimerAsk::Delete)) => {
             state.delete_timer(index);
         }
         None => {}
     }
+    if state.timers.iter().any(Timer::running) {
+        ui.ctx().request_repaint_after(until_next_second() + Duration::from_millis(5));
+    }
 }
 
-/// A timer's settings, under its card while they are open: its name, what it counts, and
-/// whether it runs over. Returns true when one changed, and a new name once one is typed: it is
-/// kept on Return or leaving the field (Escape puts the old one back), and then given to the
-/// timer and the messages that show it together (see `HomeState::rename_timer`).
-fn timer_settings(ui: &mut egui::Ui, timer: &mut Timer) -> (bool, Option<String>) {
-    ui.add_space(8.0);
-    let mut changed = false;
-    let mut renamed = None;
-    egui::Grid::new(("timer settings", timer.id)).num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-        ui.label(egui::RichText::new(t("tools.timer.name", "Name")).color(TEXT_DIM));
-        // The name as typed so far, while the field has the keyboard.
-        let field_id = egui::Id::unique(("timer name", timer.id));
-        let draft_id = field_id.with("typed");
-        let mut typed = ui.data(|data| data.get_temp::<String>(draft_id)).unwrap_or_else(|| timer.name.clone());
-        let field = ui
-            .add(egui::TextEdit::singleline(&mut typed).id(field_id).background_color(PANEL).desired_width(160.0))
-            .hint(t("quickhelp.tools.timer.name", "This timer\u{2019}s name, as messages and the stage use it."));
-        if field.lost_focus() {
-            let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
-            if !escape && typed.trim() != timer.name {
-                renamed = Some(typed.trim().to_owned());
-            }
-            ui.data_mut(|data| data.remove::<String>(draft_id));
-        } else if field.has_focus() {
-            ui.data_mut(|data| data.insert_temp(draft_id, typed));
-        } else {
-            ui.data_mut(|data| data.remove::<String>(draft_id));
+const TIMER_GAP: f32 = 8.0;
+
+fn timer_keys(row: Rect) -> [Rect; 3] {
+    let slot = |right, size| Rect::from_center_size(pos2(right - size / 2.0, row.center().y), vec2(size, size));
+    let more = slot(row.max.x, 26.0);
+    let start = slot(more.min.x - TIMER_GAP, 34.0);
+    let reset = slot(start.min.x - TIMER_GAP, 34.0);
+    [reset, start, more]
+}
+
+fn timer_head(ui: &egui::Ui, row: Rect, card_id: egui::Id, timer: &Timer, now: Instant, day: u32) -> Option<TimerAsk> {
+    let [reset, start, more] = timer_keys(row);
+    let y = row.center().y;
+    let time_font = fixed(17.0);
+    // Always room for the minus sign of a timer running over, so turning Runs over on or off
+    // never changes the window's size.
+    let wide = spaced(ui, "-00:00:00", time_font.clone(), TEXT_DIM, 0.0).size().x + 20.0;
+    let right = reset.min.x - TIMER_GAP;
+    let readout = Rect::from_min_size(pos2(right - wide, y - 15.0), vec2(wide, 30.0));
+    let name = fitted(ui, &timer.name, name_font(), TEXT, readout.min.x - TIMER_GAP - row.min.x, 2);
+    ui.painter().galley(pos2(row.min.x, y - name.size().y / 2.0), name, TEXT);
+    kit::window(ui.painter(), readout, 6.0);
+    let running = timer.running();
+    let lit = kit::lit_amount(ui.ctx(), card_id.with("readout"), running, kit::Pace::Lamp);
+    let ink = kit::mixed(kit::OK, TEXT_FAINT, lit);
+    paint_spaced(ui, readout.center(), Align2::CENTER_CENTER, &timer.text(now, day), time_font, ink, 0.0);
+    let id = timer.id;
+    let reset = kit::mark_key(ui, reset, egui::Id::unique(("timer reset", id)), Icon::Back, 15.0, true)
+        .hint(t("tools.timer.reset", "Reset"));
+    let (icon, hint) = if running {
+        (Icon::Pause, t("tools.timer.stop", "Stop"))
+    } else {
+        (Icon::Play, t("tools.timer.start", "Start"))
+    };
+    let start = kit::mark_key(ui, start, egui::Id::unique(("timer start", id)), icon, 12.0, false).hint(hint);
+    let more = more_key(ui, more, egui::Id::unique(("timer more", id)));
+    let menu = kit::menu(&more, timer_menu).flatten();
+    if clicked_by_pointer(&start) {
+        Some(TimerAsk::Toggle)
+    } else if clicked_by_pointer(&reset) {
+        Some(TimerAsk::Reset)
+    } else {
+        menu
+    }
+}
+
+/// A field of a timer's settings: the kit keeps its draft, and gives back what was typed once
+/// it is left (Return, or leaving it; Escape drops it). `figures` sets it in the fixed-width
+/// face and lets it be emptied (a time that means "never").
+fn timer_field(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: egui::Id,
+    shown: &str,
+    faint: &str,
+    hint: &str,
+    figures: bool,
+) -> Option<String> {
+    let field = kit::EditField::new(id, shown).faint(faint);
+    let field = if figures { field.fixed_width().takes_empty() } else { field };
+    let edited = field.show(ui, rect);
+    // Left, it is drawn again at once, saying what was kept as the app writes it.
+    if edited.response.lost_focus() {
+        ui.ctx().request_repaint();
+    }
+    edited.response.hint(hint);
+    edited.kept
+}
+
+fn timer_settings(
+    ui: &mut egui::Ui,
+    timer: &Timer,
+    form: &crate::clock::TimeForm,
+    select_name: bool,
+) -> (timers::Kind, bool, Option<String>) {
+    use timers::Kind;
+    let id = egui::Id::unique(("timer settings", timer.id));
+    let name_id = egui::Id::unique(("timer name", timer.id));
+    let renamed = kit::fold_row(ui, t("tools.timer.name", "Name"), |ui, rect| {
+        if select_name {
+            kit::select_all(ui, name_id, &timer.name);
         }
-        ui.end_row();
-        ui.label(egui::RichText::new(t("tools.timer.counts", "Counts")).color(TEXT_DIM));
-        let (down_from, down_to, up) = (
-            t("tools.timer.kind.down_from", "Down from a length"),
-            t("tools.timer.kind.down_to", "Down to a time of day"),
-            t("tools.timer.kind.up", "Up"),
-        );
-        let kind_name = match timer.kind {
-            timers::Kind::Countdown { .. } => down_from,
-            timers::Kind::CountdownTo { .. } => down_to,
-            timers::Kind::Elapsed { .. } => up,
-        };
-        // Wide enough for the longest choice in the language set, beside the arrow.
-        let font = egui::TextStyle::Button.resolve(ui.style());
-        let wide = (crate::studio::widest(ui, &[down_from, down_to, up], &font) + 40.0).max(160.0);
-        egui::ComboBox::from_id_salt(("timer type", timer.id))
-            .selected_text(kind_name)
-            .width(wide)
-            .show_ui(ui, |ui| {
-                let choices = [
-                    (down_from, timers::Kind::Countdown { seconds: 300 }),
-                    (down_to, timers::Kind::CountdownTo { hour: 11, minute: 0, second: 0 }),
-                    (up, timers::Kind::Elapsed { start: 0, end: None }),
-                ];
-                for (name, kind) in choices {
-                    let same = std::mem::discriminant(&kind) == std::mem::discriminant(&timer.kind);
-                    if ui.add(egui::Button::selectable(same, name)).clicked() && !same {
-                        timer.kind = kind;
-                        timer.reset();
-                        changed = true;
-                    }
-                }
-            })
-            .response
-            .hint(t(
-                "quickhelp.tools.timer.kind",
-                "How this timer counts: down from a time, down to a time of day, or up.",
-            ));
-        ui.end_row();
-        match timer.kind {
-            timers::Kind::Countdown { seconds } => {
-                ui.label(egui::RichText::new(t("tools.timer.length", "Length")).color(TEXT_DIM));
-                if let Some(Some(seconds)) =
-                    clock_field(ui, ui.scope_id().with(("duration", timer.id)), Some(seconds), "00:05:00")
-                {
-                    timer.kind = timers::Kind::Countdown { seconds };
-                    changed = true;
-                }
-                ui.end_row();
-            }
-            timers::Kind::CountdownTo { hour, minute, second } => {
-                ui.label(egui::RichText::new(t("tools.timer.time", "Time")).color(TEXT_DIM));
-                let current = u32::from(hour) * 3600 + u32::from(minute) * 60 + u32::from(second);
-                ui.horizontal(|ui| {
-                    if let Some(Some(at)) =
-                        clock_field(ui, ui.scope_id().with(("time", timer.id)), Some(current), "11:00:00")
-                    {
-                        let at = at % (24 * 3600);
-                        timer.kind = timers::Kind::CountdownTo {
-                            hour: u8::try_from(at / 3600).unwrap_or(0),
-                            minute: u8::try_from(at / 60 % 60).unwrap_or(0),
-                            second: u8::try_from(at % 60).unwrap_or(0),
-                        };
-                        changed = true;
-                    }
-                    ui.label(egui::RichText::new(t("tools.timer.24_hour", "24-hour")).size(11.0).color(TEXT_FAINT));
-                });
-                ui.end_row();
-            }
-            timers::Kind::Elapsed { start, end } => {
-                ui.label(egui::RichText::new(t("tools.timer.from", "From")).color(TEXT_DIM));
-                if let Some(Some(start)) =
-                    clock_field(ui, ui.scope_id().with(("start", timer.id)), Some(start), "00:00:00")
-                {
-                    timer.kind = timers::Kind::Elapsed { start, end };
-                    changed = true;
-                }
-                ui.end_row();
-                ui.label(egui::RichText::new(t("tools.timer.stops_at", "Stops at")).color(TEXT_DIM));
-                let never = t("tools.timer.never", "Never");
-                if let Some(end) = clock_field(ui, ui.scope_id().with(("end", timer.id)), end, never) {
-                    timer.kind = timers::Kind::Elapsed { start, end };
-                    changed = true;
-                }
-                ui.end_row();
-            }
-        }
+        timer_field(
+            ui,
+            rect,
+            name_id,
+            &timer.name,
+            "",
+            t("quickhelp.tools.timer.name", "This timer’s name, as messages and the stage use it."),
+            false,
+        )
     });
-    changed |= ui
-        .checkbox(&mut timer.allow_overrun, t("tools.timer.runs_over", "Runs over (counts on past the end)"))
-        .hint(t("quickhelp.tools.timer.overrun", "Go on counting past the end, so a running-over shows."))
-        .changed();
-    (changed, renamed)
+    let choices = [
+        (t("tools.timer.kind.down_from", "Down from a length"), Kind::Countdown { seconds: 300 }),
+        (t("tools.timer.kind.down_to", "Down to a time of day"), Kind::CountdownTo { hour: 11, minute: 0, second: 0 }),
+        (t("tools.timer.kind.up", "Up"), Kind::Elapsed { start: 0, end: None }),
+    ];
+    let selected = match timer.kind {
+        Kind::Countdown { .. } => 0,
+        Kind::CountdownTo { .. } => 1,
+        Kind::Elapsed { .. } => 2,
+    };
+    let picked = kit::fold_row(ui, t("tools.timer.counts", "Counts"), |ui, rect| {
+        let field = kit::choice(ui, rect, id.with("counts"), choices[selected].0, kit::ChoiceLook::Window).hint(t(
+            "quickhelp.tools.timer.kind",
+            "How this timer counts: down from a time, down to a time of day, or up.",
+        ));
+        kit::menu(&field, |ui| {
+            let mut picked = None;
+            for (index, (words, kind)) in choices.into_iter().enumerate() {
+                if kit::menu_row(ui, Some(index == selected), None, words).hint(words).clicked() && index != selected {
+                    picked = Some(kind);
+                }
+            }
+            picked
+        })
+        .flatten()
+    });
+    let kind = match picked.unwrap_or(timer.kind) {
+        Kind::Countdown { seconds } => {
+            let length = timer_duration(ui, t("tools.timer.length", "Length"), id.with("duration"), Some(seconds), "");
+            Kind::Countdown { seconds: length.flatten().unwrap_or(seconds) }
+        }
+        Kind::CountdownTo { hour, minute, second } => {
+            let (hour, minute, second) = kit::fold_row(ui, t("tools.timer.time", "Time"), |ui, rect| {
+                timer_time_field(ui, rect, id.with("time"), form, (hour, minute, second))
+            });
+            Kind::CountdownTo { hour, minute, second }
+        }
+        Kind::Elapsed { start, end } => {
+            let from = timer_duration(ui, t("tools.timer.from", "From"), id.with("start"), Some(start), "");
+            let stops = timer_duration(
+                ui,
+                t("tools.timer.stops_at", "Stops at"),
+                id.with("end"),
+                end,
+                t("tools.timer.never", "Never"),
+            );
+            Kind::Elapsed { start: from.flatten().unwrap_or(start), end: stops.unwrap_or(end) }
+        }
+    };
+    let (keys, overrun) = kit::fold_switch(
+        ui,
+        id.with("overrun"),
+        t("dash.timer.runs_over", "Runs over"),
+        t("dash.timer.runs_over.about", "Counts on past the end"),
+        timer.allow_overrun,
+    );
+    for key in keys {
+        key.hint(t("quickhelp.tools.timer.overrun", "Go on counting past the end, so a running-over shows."));
+    }
+    (kind, overrun.unwrap_or(timer.allow_overrun), renamed)
 }
 
-/// Something asked of a message from its card.
+/// A duration, or an empty field when the timer may count with no end.
+fn timer_duration(
+    ui: &mut egui::Ui,
+    caption: &str,
+    id: egui::Id,
+    current: Option<u32>,
+    faint: &str,
+) -> Option<Option<u32>> {
+    let shown = current.map(|seconds| timers::clock_text(i64::from(seconds))).unwrap_or_default();
+    let typed =
+        kit::fold_row(ui, caption, |ui, rect| timer_field(ui, rect, id, &shown, faint, timer_time_hint(), true))?;
+    if typed.trim().is_empty() { Some(None) } else { timers::parse_clock(&typed).map(Some) }
+}
+
+fn timer_time_hint() -> &'static str {
+    t("quickhelp.tools.timer.time", "The time, as minutes and seconds, or a time of day.")
+}
+
+fn timer_time_field(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: egui::Id,
+    form: &crate::clock::TimeForm,
+    current: (u8, u8, u8),
+) -> (u8, u8, u8) {
+    let key = Rect::from_min_size(pos2(rect.max.x - 30.0, rect.min.y), vec2(30.0, rect.height()));
+    let field = rect.with_max_x(key.min.x - 6.0);
+    let (hour, minute, second) = current;
+    let typed = timer_field(ui, field, id, &form.time_of_day(hour, minute, second), "", timer_time_hint(), true);
+    let time = typed.and_then(|text| form.parse_timer_time(&text, hour)).unwrap_or(current);
+    let clock = kit::mark_key(ui, key, id.with("pad"), Icon::Clock, 15.0, false)
+        .hint(t("dash.timer.pad", "Step the time with keys"));
+    let step = egui::Popup::from_toggle_button_response(&clock)
+        .anchor(rect)
+        .align(egui::RectAlign::BOTTOM_END)
+        .align_alternatives(&[egui::RectAlign::TOP_END])
+        .gap(6.0)
+        .frame(
+            kit::menu_frame()
+                .inner_margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 9 })
+                .corner_radius(12.0),
+        )
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| timer_pad(ui, id, form, time))
+        .and_then(|popup| popup.inner);
+    step.map_or(time, |step| step_time(time, step))
+}
+
+#[derive(Clone, Copy)]
+enum TimeStep {
+    HourUp,
+    HourDown,
+    MinuteUp,
+    MinuteDown,
+    Period(bool),
+}
+
+fn step_time((hour, minute, _): (u8, u8, u8), step: TimeStep) -> (u8, u8, u8) {
+    let (hour, minute) = match step {
+        TimeStep::HourUp => ((hour + 1) % 24, minute),
+        TimeStep::HourDown => ((hour + 23) % 24, minute),
+        TimeStep::MinuteUp if minute >= 55 => ((hour + 1) % 24, 0),
+        TimeStep::MinuteUp => (hour, (minute / 5 + 1) * 5),
+        TimeStep::MinuteDown if minute == 0 => ((hour + 23) % 24, 55),
+        TimeStep::MinuteDown => (hour, (minute - 1) / 5 * 5),
+        TimeStep::Period(pm) => (hour % 12 + if pm { 12 } else { 0 }, minute),
+    };
+    (hour, minute, 0)
+}
+
+fn timer_pad(ui: &mut egui::Ui, id: egui::Id, form: &crate::clock::TimeForm, time: (u8, u8, u8)) -> Option<TimeStep> {
+    const WIDE: f32 = 58.0;
+    const GAP: f32 = 5.0;
+    const ACROSS: f32 = 8.0;
+    const STEP: f32 = 24.0;
+    const WINDOW: f32 = 35.0;
+    const CAPTION: f32 = 11.0;
+    const PERIOD_WIDE: f32 = 40.0;
+    const PERIOD_TALL: f32 = 26.0;
+    let colon = spaced(ui, ":", fixed(22.0), TEXT_FAINT, 0.0);
+    let between = 2.0 * ACROSS + colon.size().x;
+    let period = if form.twelve { ACROSS + PERIOD_WIDE } else { 0.0 };
+    let height = 2.0 * (STEP + GAP) + WINDOW;
+    let (rect, _) = ui.allocate_exact_size(vec2(2.0 * WIDE + between + period, height + GAP + CAPTION), Sense::hover());
+    let (hour, minute, _) = time;
+    let display_hour = if form.twelve { ((hour + 11) % 12 + 1).to_string() } else { format!("{hour:02}") };
+    let columns = [
+        (display_hour, TimeStep::HourUp, TimeStep::HourDown, t("dash.timer.pad.hour", "Hour")),
+        (format!("{minute:02}"), TimeStep::MinuteUp, TimeStep::MinuteDown, t("dash.timer.pad.minute", "Minute")),
+    ];
+    let mut picked = None;
+    for (column, (value, up, down, caption)) in columns.into_iter().enumerate() {
+        let x = rect.min.x + column as f32 * (WIDE + between);
+        let key = |y| Rect::from_min_size(pos2(x, rect.min.y + y), vec2(WIDE, STEP));
+        let up_key = kit::mark_key(ui, key(0.0), id.with(("pad up", column)), Icon::ChevronUp, 13.0, false)
+            .hint(t("dash.timer.pad.up", "Step up"));
+        let down_key =
+            kit::mark_key(ui, key(height - STEP), id.with(("pad down", column)), Icon::ChevronDown, 13.0, false)
+                .hint(t("dash.timer.pad.down", "Step down"));
+        let window = Rect::from_min_size(pos2(x, rect.min.y + STEP + GAP), vec2(WIDE, WINDOW));
+        kit::window(ui.painter(), window, 7.0);
+        ui.painter().text(window.center(), Align2::CENTER_CENTER, value, fixed(22.0), TEXT);
+        ui.painter().text(
+            pos2(window.center().x, rect.max.y - CAPTION / 2.0),
+            Align2::CENTER_CENTER,
+            caption.to_uppercase(),
+            fixed_semibold(9.0),
+            TEXT_FAINT,
+        );
+        if up_key.clicked() {
+            picked = Some(up);
+        }
+        if down_key.clicked() {
+            picked = Some(down);
+        }
+    }
+    ui.painter().galley(
+        pos2(rect.min.x + WIDE + ACROSS, rect.min.y + STEP + GAP + (WINDOW - colon.size().y) / 2.0),
+        colon,
+        TEXT_FAINT,
+    );
+    if form.twelve {
+        let x = rect.max.x - PERIOD_WIDE;
+        let top = rect.min.y + height / 2.0 - PERIOD_TALL - GAP / 2.0;
+        let hint = t("quickhelp.tools.timer.period", "Choose whether the target time is AM or PM.");
+        for (pm, words, y) in [(false, &form.am, top), (true, &form.pm, top + PERIOD_TALL + GAP)] {
+            let rect = Rect::from_min_size(pos2(x, y), vec2(PERIOD_WIDE, PERIOD_TALL));
+            let in_use = pm == (hour >= 12);
+            let (key, face) = kit::key(ui, rect, id.with(("pad period", pm)), &kit::Key::small().latched(in_use));
+            let ink = if in_use { TEXT } else { TEXT_DIM };
+            ui.painter().text(face.center(), Align2::CENTER_CENTER, words.to_uppercase(), fixed_semibold(10.0), ink);
+            if key.hint(hint).clicked() {
+                picked = Some(TimeStep::Period(pm));
+            }
+        }
+    }
+    picked
+}
+
+/// Something asked of a saved message from its card.
 enum MessageAsk {
-    Toggle,
-    Edit,
-    Rename,
+    Show(bool),
+    Fold { show_edits: bool },
     Duplicate,
-    Cut,
-    Copy,
-    Paste,
     Delete,
 }
 
 /// A message's menu, behind its ⋯ and a right-click on its card.
-fn message_menu(ui: &mut egui::Ui, open: bool, has_clip: bool) -> Option<MessageAsk> {
-    let mut asked = None;
-    if ui.add(egui::Button::selectable(open, t("tools.menu.edit", "Edit…"))).clicked() {
-        asked = Some(MessageAsk::Edit);
-    }
-    if ui.button(t("tools.menu.rename", "Rename")).clicked() {
-        asked = Some(MessageAsk::Rename);
-    }
-    if ui.button(t("tools.menu.duplicate", "Duplicate")).clicked() {
-        asked = Some(MessageAsk::Duplicate);
-    }
-    ui.separator();
-    if ui.button(t("tools.menu.cut", "Cut")).clicked() {
-        asked = Some(MessageAsk::Cut);
-    }
-    if ui.button(t("tools.menu.copy", "Copy")).clicked() {
-        asked = Some(MessageAsk::Copy);
-    }
-    let paste = ui.add_enabled(has_clip, egui::Button::new(t("tools.menu.paste", "Paste")));
-    if paste.reason(t("tools.message.paste_first", "Copy or cut a message first")).clicked() {
-        asked = Some(MessageAsk::Paste);
-    }
-    ui.separator();
-    if ui.button(t("tools.menu.delete", "Delete")).clicked() {
-        asked = Some(MessageAsk::Delete);
-    }
-    asked
+fn message_menu(ui: &mut egui::Ui) -> Option<MessageAsk> {
+    let duplicate = kit::menu_row(ui, None, None, t("tools.menu.duplicate", "Duplicate"))
+        .hint(t("dash.message.duplicate.hint", "Make a copy of this saved message."))
+        .clicked();
+    kit::menu_line(ui);
+    let delete = kit::menu_row(ui, None, None, t("tools.menu.delete", "Delete"))
+        .hint(t("dash.message.delete.hint", "Delete this saved message. Undo puts it back."))
+        .clicked();
+    if delete { Some(MessageAsk::Delete) } else { duplicate.then_some(MessageAsk::Duplicate) }
 }
 
-/// What a message's card says under its name: its words on one line, when it leaves by itself,
-/// and its look.
-fn message_summary(message: &Message) -> String {
+/// What a message's card says under its name.
+fn message_summary(message: &Message, words: &str) -> String {
+    let look = message.look.name();
+    match message.dismiss_after {
+        Some(seconds) => {
+            let leaves =
+                tf("dash.message.leaves_after", "leaves after {seconds}s", &[("seconds", &seconds.to_string())]);
+            format!("{words} · {leaves} · {look}")
+        }
+        None => format!("{words} · {look}"),
+    }
+}
+
+/// Wrap the summary once. If it needs more room, give the end of the second row to the settings.
+fn message_summary_line(ui: &egui::Ui, message: &Message, room: f32) -> Arc<egui::Galley> {
     let words = message.text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut parts = vec![if words.is_empty() { t("tools.message.no_words", "No words yet").to_owned() } else { words }];
-    if let Some(seconds) = message.dismiss_after {
-        parts.push(tf(
-            "tools.message.summary.leaves",
-            "leaves after {seconds} s",
-            &[("seconds", &seconds.to_string())],
-        ));
+    let words = if words.is_empty() { t("tools.message.no_words", "No words yet") } else { &words };
+    let summary = message_summary(message, words);
+    let line = |text: &str, width, rows| fitted(ui, text, FontId::proportional(12.0), TEXT_FAINT, width, rows);
+    let wrapped = line(&summary, room, 2);
+    if !wrapped.elided {
+        return wrapped;
     }
-    parts.push(message.look.name().to_owned());
-    parts.join(" \u{b7} ")
+
+    let tail = &summary[words.len()..];
+    let tail_wide = line(tail, f32::INFINITY, 1).size().x;
+    if tail_wide > room {
+        return line(tail.trim_start_matches(" · "), room, 2);
+    }
+
+    let first = line(words, room, 2).rows[0].text();
+    let rest = words.strip_prefix(&first).unwrap_or("").trim_start();
+    let remaining = room - tail_wide;
+    if remaining < line("…", f32::INFINITY, 1).size().x {
+        let first = line(&format!("{}…", first.trim_end()), room, 1).rows[0].text();
+        return line(&format!("{first}\n{}", tail.trim_start()), f32::INFINITY, 2);
+    }
+    let second = line(rest, remaining, 1);
+    let shown = second.rows.first().map_or_else(String::new, |row| row.text());
+    line(&format!("{}\n{shown}{tail}", first.trim_end()), f32::INFINITY, 2)
 }
 
-/// "Words once…" in the Messages heading, left of its +: a small box to type words in and show
-/// them over the slides at once. They are kept as a message ("Quick message", as `sp message
-/// show --text` keeps them), to show again.
-fn words_once(ui: &mut egui::Ui, row: Rect, state: &mut HomeState) {
-    let font = FontId::proportional(11.5);
-    let words_once = t("tools.message.words_once", "Words once…");
-    let wide = flat_button_width(ui, &[words_once], &font, 9.0);
-    let rect = Rect::from_min_size(pos2(row.max.x - 28.0 - 8.0 - wide, row.center().y - 12.0), vec2(wide, 24.0));
-    let button = flat_button(ui, rect, egui::Id::unique("words once"), words_once, font, Flat::Plain, true)
-        .hint(t("tools.message.words_once.hint", "Type some words and show them over the slides at once"));
-    let draft = egui::Id::unique("words once draft");
-    egui::Popup::from_toggle_button_response(&button)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| {
-            ui.set_width(250.0);
-            let mut words = ui.data_mut(|data| data.get_temp::<String>(draft)).unwrap_or_default();
-            let field = ui
-                .add(
-                    egui::TextEdit::multiline(&mut words)
-                        .background_color(CARD)
-                        .desired_rows(2)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(t("tools.message.words_once.field", "Words to show over the slides")),
-                )
-                .hint(t("quickhelp.tools.message.once", "Type words to show once, without keeping them as a message."));
-            if !field.has_focus() && words.is_empty() {
-                field.request_focus();
-            }
-            ui.data_mut(|data| data.insert_temp(draft, words.clone()));
-            ui.label(
-                egui::RichText::new(tf(
-                    "tools.message.quick.kept",
-                    "Kept as the message {name}, to show again or change.",
-                    &[("name", &crate::messages::quick_name(&state.messages))],
-                ))
-                .size(11.0)
-                .color(TEXT_FAINT),
+/// The plate for a message typed during the service. The two destinations keep separate drafts.
+fn typed_message(ui: &mut egui::Ui, state: &mut HomeState) {
+    let has_stage = state.screens.iter().any(|screen| screen.kind == Kind::Stage);
+    state.message_to_stage &= has_stage;
+    let tall = 24.0 + 14.0 + 2.0 * (kit::FIELD + 8.0) + if has_stage { kit::ROCKER + 8.0 } else { 0.0 };
+    let (plate, _) = ui.allocate_exact_size(vec2(ui.available_width(), tall), Sense::hover());
+    ui.painter().add(kit::plate_shape(plate, kit::CARD_CORNER, false));
+    let inside = plate.shrink(12.0);
+    let id = egui::Id::unique("typed message");
+    let quick_live = state.message_live.as_ref().is_some_and(|(message, _)| message.quick);
+    let stage = state.message_to_stage;
+    let up = if stage { state.stage_message_live } else { quick_live };
+    // Take off takes off whatever message is up where the typed one goes, as that destination's
+    // lamp says: on the screens a saved message too, which the typed one would have replaced.
+    let on_screens = state.message_live.is_some();
+    let can_take_off = if stage { state.stage_message_live } else { on_screens };
+
+    let caption = inside.min.y + 7.0;
+    kit::lamp(ui, pos2(inside.min.x + 3.0, caption), 6.0, id.with("lamp"), up.then_some(kit::HOT), kit::Pace::Lamp);
+    paint_spaced(
+        ui,
+        pos2(inside.min.x + 14.0, caption),
+        Align2::LEFT_CENTER,
+        &t("dash.message.plate", "Message").to_uppercase(),
+        fixed_semibold(10.5),
+        TEXT_DIM,
+        0.6,
+    );
+    if up {
+        let words =
+            if stage { t("dash.message.on_stage", "On stage") } else { t("dash.message.on_screen", "On screen") };
+        paint_spaced(
+            ui,
+            pos2(inside.max.x, caption),
+            Align2::RIGHT_CENTER,
+            &words.to_uppercase(),
+            fixed_semibold(10.5),
+            kit::HOT,
+            0.6,
+        );
+    }
+
+    let mut top = inside.min.y + 14.0 + 8.0;
+    if has_stage {
+        let wide = (inside.width() - 3.0) / 2.0;
+        for (to_stage, words, hint, lit) in [
+            (
+                false,
+                t("dash.message.to.screens", "Screens"),
+                t("dash.message.to.screens.hint", "Type a message for the audience screens."),
+                on_screens,
+            ),
+            (
+                true,
+                t("dash.message.to.stage", "Stage"),
+                t("dash.message.to.stage.hint", "Type a message for the stage screens."),
+                state.stage_message_live,
+            ),
+        ] {
+            let left = if to_stage { inside.max.x - wide } else { inside.min.x };
+            let target = id.with(("destination", to_stage));
+            let rect = Rect::from_min_size(pos2(left, top), vec2(wide, kit::ROCKER));
+            let chosen = stage == to_stage;
+            let (key, face) = kit::key(ui, rect, target, &kit::Key::small().corner(6.0).latched(chosen));
+            let ink = if chosen || key.hovered() { TEXT } else { TEXT_DIM };
+            let word = spaced(ui, &words.to_uppercase(), fixed_semibold(10.5), ink, 0.5);
+            let all = 6.0 + 5.0 + word.size().x;
+            let left = face.center().x - all / 2.0;
+            kit::lamp(
+                ui,
+                pos2(left + 3.0, face.center().y),
+                6.0,
+                target.with("lamp"),
+                lit.then_some(kit::HOT),
+                kit::Pace::Lamp,
             );
-            let (place, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
-            let show = Rect::from_min_size(pos2(place.max.x - 64.0, place.min.y), vec2(64.0, 28.0));
-            let can = !words.trim().is_empty();
-            let id = egui::Id::unique("words once show");
-            if flat_button(ui, show, id, t("tools.show", "Show"), FontId::proportional(12.5), Flat::Main, can)
-                .hint(t("quickhelp.tools.message.once.show", "Show these words over the slides now."))
-                .clicked()
-            {
-                let at = crate::messages::quick_message(&mut state.messages);
-                state.messages[at].text = words.trim().to_owned();
-                state.messages_changed = true;
-                state.message_live = Some((state.messages[at].id, Instant::now()));
-                ui.data_mut(|data| data.remove::<String>(draft));
-                ui.close();
+            let at = pos2(left + 11.0, face.center().y - word.size().y / 2.0);
+            ui.painter().galley(at, word, ink);
+            let key = key.hint(hint);
+            key.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, chosen, words));
+            if key.clicked() {
+                state.message_to_stage = to_stage;
+                ui.ctx().request_repaint();
             }
-        });
+        }
+        top += kit::ROCKER + 8.0;
+    }
+
+    let (draft, current, faint, hint) = if stage {
+        (
+            &mut state.stage_message_draft,
+            state.stage_message.as_str(),
+            t("tools.stage.message.field", "A note for the people on stage"),
+            t("quickhelp.tools.stage.message", "Words for the stage screens only, such as a note to the band."),
+        )
+    } else {
+        (
+            &mut state.message_draft,
+            state.messages.iter().find(|message| message.quick).map_or("", |message| message.text.as_str()),
+            t("dash.message.type", "Type a message for the screens"),
+            t("dash.message.type.hint", "Words to show in a band over the slides."),
+        )
+    };
+    let mut words = draft.as_deref().unwrap_or(current).to_owned();
+    let rect = Rect::from_min_size(pos2(inside.min.x, top), vec2(inside.width(), kit::FIELD));
+    let mut field_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    let field = kit::text_field(&mut field_ui, rect, id.with(("field", stage)), &mut words, faint).hint(hint);
+    let entered = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+    if field.changed() {
+        *draft = Some(words.clone());
+    }
+
+    let (show, change, take_off) =
+        (t("tools.show", "Show"), t("dash.message.change", "Change it"), t("dash.message.take_off", "Take off"));
+    let wide = (inside.width() - 6.0) / 2.0;
+    let y = rect.max.y + 8.0;
+    let show_rect = Rect::from_min_size(pos2(inside.min.x, y), vec2(wide, kit::FIELD));
+    let off_rect = Rect::from_min_size(pos2(inside.max.x - wide, y), vec2(wide, kit::FIELD));
+    let can_show = !words.trim().is_empty();
+    let send = kit::word_key(ui, show_rect, id.with("show"), if up { change } else { show }, false, can_show)
+        .hint(t("dash.message.show.hint", "Show the typed words at the chosen destination."));
+    let off = kit::word_key(ui, off_rect, id.with("take off"), take_off, false, can_take_off)
+        .hint(t("dash.message.take_off.hint", "Take the message that is up off the chosen destination."));
+    if can_show && (clicked_by_pointer(&send) || entered) {
+        *draft = None;
+        let words = words.trim().to_owned();
+        if stage {
+            state.stage_message = words;
+            state.stage_message_live = true;
+        } else {
+            let at = crate::messages::quick_message(&mut state.messages);
+            let message = &mut state.messages[at];
+            message.text = words;
+            message.look = crate::messages::Look::BottomBand;
+            message.dismiss_after = None;
+            state.message_live = Some((message.clone(), Instant::now()));
+            state.messages_changed = true;
+        }
+        ui.ctx().request_repaint();
+    }
+    if can_take_off && clicked_by_pointer(&off) {
+        if stage {
+            state.stage_message_live = false;
+        } else {
+            state.message_live = None;
+        }
+        ui.ctx().request_repaint();
+    }
 }
 
 fn messages_tab(ui: &mut egui::Ui, state: &mut HomeState) {
-    let (row, add) = heading(ui, t("right.tab.messages", "Messages"), Some(t("tools.message.new", "New message")));
-    words_once(ui, row, state);
-    if add {
-        let taken = |name: &str| state.messages.iter().any(|message| message.name == name);
-        let base = t("tools.message.default_name", "New Message");
-        let name = (1..).map(|n| format!("{base} {n}")).find(|name| !taken(name)).unwrap_or_default();
-        let message = Message::new(name);
-        state.message_selected = Some(message.id);
-        state.messages.push(message);
-        state.messages_changed = true;
-    }
-    if state.messages.is_empty() {
-        empty_note(
+    kit::no_heading(ui);
+    typed_message(ui, state);
+    let (_, add) = heading(ui, t("dash.message.saved", "Saved"), Some(t("tools.message.new", "New message")));
+    if state.messages.iter().all(|message| message.quick) && !add {
+        kit::note(
             ui,
             t("tools.message.none", "No messages. A message shows over the slides, such as a notice for parents."),
         );
-        return;
     }
-    let live = state.message_live.map(|(id, _)| id);
-    let has_clip = state.message_clip.is_some();
-    let mut asked: Option<(usize, MessageAsk)> = None;
-    let mut renamed: Option<Option<(sp_model::Uuid, String)>> = None;
-    let mut rename_started = std::mem::take(&mut state.rename_started);
-    let timer_names: Vec<String> = state.timers.iter().map(|timer| timer.name.clone()).collect();
-    let button_font = FontId::proportional(12.5);
-    let button_wide = flat_button_width(ui, &[t("tools.show", "Show"), t("tools.hide", "Hide")], &button_font, 13.0);
-    for index in 0..state.messages.len() {
-        let id = state.messages[index].id;
+
+    let live = state.message_live.as_ref().map(|(message, _)| message.id);
+    let mut asked = None;
+    let focus_name = std::mem::take(&mut state.message_name_focus);
+    // A card's number is the message's place among them all, the quick message's too, as `sp
+    // message show N` counts them: the quick message's own number shows on no card.
+    for (index, message) in state.messages.iter_mut().enumerate().filter(|(_, message)| !message.quick) {
+        let id = message.id;
         let showing = live == Some(id);
         let open = state.message_selected == Some(id);
-        card(ui, if showing { CARD_SHOWN } else { CARD }, |ui| {
-            let message = &state.messages[index];
-            let width = ui.available_width();
-            let text_wide = width - CARD_KEY - button_wide - 2.0 * CARD_GAP;
-            let name = fitted(ui, &message.name, name_font(), TEXT, text_wide, 2);
-            let sub = fitted(ui, &message_summary(message), FontId::proportional(12.0), TEXT_FAINT, text_wide, 1);
-            let block = name.size().y + sub.size().y;
-            let (row, _) = ui.allocate_exact_size(vec2(width, block.max(CARD_KEY)), Sense::hover());
-            let back = card_back(ui, row, egui::Id::unique(("message card", id)));
-            if numbered(ui, state, row, index) {
-                asked = Some((index, MessageAsk::Toggle));
-            }
-            let top = row.center().y - block / 2.0;
-            let (name_tall, first_line) = (name.size().y, name.rows.first().map_or(15.0, |row| row.height()));
-            match state.message_rename.as_mut().filter(|(renaming, _)| *renaming == id) {
-                Some((_, typed)) => {
-                    let start = pos2(row.min.x, top + first_line / 2.0);
-                    let right = row.min.x + text_wide;
-                    let look = crate::studio::Lettering::plain(name_font(), TEXT);
-                    let field = crate::studio::rename_field_at(ui, typed, &look, start, right);
-                    if std::mem::take(&mut rename_started) {
-                        field.request_focus();
-                    }
-                    let (enter, escape) =
-                        ui.input(|input| (input.key_pressed(egui::Key::Enter), input.key_pressed(egui::Key::Escape)));
-                    if escape {
-                        renamed = Some(None);
-                    } else if enter || field.lost_focus() {
-                        renamed = Some(Some((id, typed.clone())));
-                    }
-                }
-                None => {
-                    ui.painter().galley(pos2(row.min.x, top), name, TEXT);
-                }
-            }
-            ui.painter().galley(pos2(row.min.x, top + name_tall), sub, TEXT_FAINT);
-            let y = row.center().y;
-            let more = Rect::from_min_size(pos2(row.max.x - CARD_KEY, y - CARD_KEY / 2.0), vec2(CARD_KEY, CARD_KEY));
-            let button =
-                Rect::from_min_size(pos2(more.min.x - CARD_GAP - button_wide, y - 15.0), vec2(button_wide, 30.0));
-            let (words, look, hint) = if showing {
-                (
-                    t("tools.hide", "Hide"),
-                    Flat::On,
-                    crate::keys::action_hint(
-                        &state.keys,
-                        t("tools.message.hide.hint", "Take this message off the screens"),
-                        crate::key_table::KeyAction::ClearMessages,
-                    ),
-                )
-            } else {
-                (
-                    t("tools.show", "Show"),
-                    Flat::Plain,
-                    t("tools.message.show.hint", "Show this message over the slides on the audience screens")
-                        .to_owned(),
-                )
-            };
-            let toggle = egui::Id::unique(("message show", id));
-            if flat_button(ui, button, toggle, words, button_font.clone(), look, true).hint(hint).clicked() {
-                asked = Some((index, MessageAsk::Toggle));
-            }
-            let more = more_key(ui, more, egui::Id::unique(("message more", id)));
-            egui::Popup::menu(&more).show(|ui| {
-                if let Some(ask) = message_menu(ui, open, has_clip) {
-                    asked = Some((index, ask));
-                }
-            });
-            if back.double_clicked() {
-                asked = Some((index, MessageAsk::Edit));
-            }
-            back.context_menu(|ui| {
-                if let Some(ask) = message_menu(ui, open, has_clip) {
-                    asked = Some((index, ask));
-                }
-            });
-            if open {
-                state.messages_changed |= message_settings(ui, &mut state.messages[index], &timer_names);
-                ui.add_space(6.0);
-                let done = Rect::from_min_size(ui.cursor().min, vec2(64.0, 24.0));
-                ui.allocate_rect(done, Sense::hover());
-                let font = FontId::proportional(11.5);
-                if flat_button(
-                    ui,
-                    done,
-                    egui::Id::unique(("message done", id)),
-                    t("tools.done", "Done"),
-                    font,
-                    Flat::Plain,
-                    true,
-                )
-                .hint(t("quickhelp.tools.done", "Fold this card\u{2019}s settings away."))
-                .clicked()
-                {
-                    state.message_selected = None;
-                }
-            }
-        });
+        let card = kit::Card::new(egui::Id::unique(("message card", id))).open(open).lamp(showing.then_some(kit::HOT));
+        let (show, hide) = (t("tools.show", "Show"), t("tools.hide", "Hide"));
+        let button_width = kit::word_key_width(ui, &[show, hide]);
+        let text_wide = card.head_width(ui.available_width()) - button_width - 26.0 - 2.0 * 8.0;
+        let sub = message_summary_line(ui, message, text_wide);
+        let card = if sub.rows.len() > 1 { card.tall(TWO_LINE_CARD) } else { card };
+        let shown = card.show(
+            ui,
+            message,
+            |ui, row, message| message_head(ui, row, message, showing, &state.keys, sub, button_width),
+            |ui, message| message_settings(ui, message, focus_name),
+        );
+        let toggled = shown.toggled();
+        let head = shown.head.hint(t("dash.message.card.hint", "Open or close this saved message's settings."));
+        if numbered_at(ui, &state.numbers, head.rect, index) {
+            asked = Some((index, MessageAsk::Show(!showing)));
+        }
+        if let Some(action) = shown.inner {
+            asked = Some((index, action));
+        }
+        if toggled {
+            asked = Some((index, MessageAsk::Fold { show_edits: showing && clicked_by_pointer(&head) }));
+        }
+        if let Some(action) = kit::context_menu(&head, message_menu).flatten() {
+            asked = Some((index, action));
+        }
+        state.messages_changed |= shown.fold.unwrap_or(false);
     }
-    state.rename_started = rename_started;
-    match renamed {
-        Some(Some((id, name))) => {
-            if let Some(message) = state.messages.iter_mut().find(|message| message.id == id)
-                && !name.trim().is_empty()
-            {
-                message.name = name.trim().to_owned();
+
+    if let Some((index, action)) = asked {
+        let id = state.messages[index].id;
+        match action {
+            MessageAsk::Show(show) => {
+                crate::do_state_action(state, &sp_model::ShowAction::Message { id, show }, Instant::now());
+            }
+            MessageAsk::Fold { show_edits } => {
+                state.message_selected = (state.message_selected != Some(id)).then_some(id);
+                if show_edits {
+                    crate::do_state_action(state, &sp_model::ShowAction::Message { id, show: true }, Instant::now());
+                }
+            }
+            MessageAsk::Duplicate => {
+                let copy = state.messages[index].duplicate();
+                state.messages.insert(index + 1, copy);
                 state.messages_changed = true;
             }
-            state.message_rename = None;
-        }
-        Some(None) => state.message_rename = None,
-        None => {}
-    }
-    let Some((index, ask)) = asked else { return };
-    match ask {
-        MessageAsk::Toggle => {
-            let id = state.messages[index].id;
-            state.message_live = if live == Some(id) { None } else { Some((id, Instant::now())) };
-        }
-        MessageAsk::Edit => {
-            let id = state.messages[index].id;
-            state.message_selected = if state.message_selected == Some(id) { None } else { Some(id) };
-        }
-        MessageAsk::Rename => {
-            state.message_rename = Some((state.messages[index].id, state.messages[index].name.clone()));
-            state.rename_started = true;
-        }
-        MessageAsk::Duplicate => {
-            let copy = state.messages[index].duplicate();
-            state.messages.insert(index + 1, copy);
-            state.messages_changed = true;
-        }
-        MessageAsk::Copy => state.message_clip = Some(state.messages[index].clone()),
-        // Cut and Delete take it out at once: Undo puts it back.
-        MessageAsk::Cut => state.message_clip = state.delete_message(index),
-        MessageAsk::Paste => {
-            if let Some(clip) = &state.message_clip {
-                // A pasted message is a new one: it gets an id of its own, so it can be pasted again,
-                // and is never the one words shown once are kept as.
-                let pasted = Message { id: sp_model::Uuid::new_v4(), quick: false, ..clip.clone() };
-                state.messages.insert(index + 1, pasted);
-                state.messages_changed = true;
+            MessageAsk::Delete => {
+                state.delete_message(index);
             }
         }
-        MessageAsk::Delete => {
-            state.delete_message(index);
-        }
+        ui.ctx().request_repaint();
+    }
+
+    if add {
+        let name = kit::fresh_name(
+            state.messages.iter().map(|message| message.name.as_str()),
+            t("tools.message.default_name", "New Message"),
+        );
+        let message = Message::new(name);
+        state.message_selected = Some(message.id);
+        state.message_name_focus = true;
+        state.messages.push(message);
+        state.messages_changed = true;
+        ui.ctx().request_repaint();
     }
 }
 
-/// A message's settings, under its card while they are open: its name, its words, the fill-in
-/// tokens, its look and when it leaves. Returns true when one changed.
-fn message_settings(ui: &mut egui::Ui, message: &mut Message, timer_names: &[String]) -> bool {
-    ui.add_space(8.0);
-    let mut changed = false;
-    changed |= ui
-        .add(egui::TextEdit::singleline(&mut message.name).background_color(PANEL).desired_width(f32::INFINITY))
-        .hint(t("quickhelp.tools.message.name", "This message\u{2019}s name in the list."))
-        .changed();
-    changed |= ui
-        .add(
-            egui::TextEdit::multiline(&mut message.text)
-                .background_color(PANEL)
-                .desired_rows(3)
-                .desired_width(f32::INFINITY)
-                .hint_text(t("tools.message.words_hint", "Words to show")),
+fn message_head(
+    ui: &mut egui::Ui,
+    row: Rect,
+    message: &Message,
+    showing: bool,
+    keys: &crate::key_table::KeyTable,
+    sub: Arc<egui::Galley>,
+    wide: f32,
+) -> Option<MessageAsk> {
+    let id = message.id;
+    let (show, hide) = (t("tools.show", "Show"), t("tools.hide", "Hide"));
+    let y = row.center().y;
+    let more = Rect::from_center_size(pos2(row.max.x - 13.0, y), vec2(26.0, 26.0));
+    let button = Rect::from_center_size(pos2(more.min.x - 8.0 - wide / 2.0, y), vec2(wide, kit::FIELD));
+    let text_wide = button.min.x - 8.0 - row.min.x;
+    let name = fitted(ui, &message.name, name_font(), TEXT, text_wide, 1);
+    let top = y - (name.size().y + sub.size().y) / 2.0;
+    let below_name = top + name.size().y;
+    ui.painter().galley(pos2(row.min.x, top), name, TEXT);
+    ui.painter().galley(pos2(row.min.x, below_name), sub, TEXT_FAINT);
+
+    let hint = if showing {
+        crate::keys::action_hint(
+            keys,
+            t("tools.message.hide.hint", "Take this message off the screens"),
+            crate::key_table::KeyAction::ClearMessages,
         )
-        .hint(t("quickhelp.tools.message.words", "The words this message shows on the screens."))
-        .changed();
-    ui.horizontal(|ui| {
-        let add_token = t("tools.message.add_token", "Add Token…");
-        egui::ComboBox::from_id_salt(("add token", message.id))
-            .selected_text(add_token)
-            .width(130.0)
-            .show_ui(ui, |ui| {
-                if ui.button(t("tools.message.token.clock", "System Clock")).clicked() {
-                    message.text.push_str(crate::messages::CLOCK_TOKEN);
-                    changed = true;
-                }
-                for name in timer_names {
-                    if ui.button(tf("tools.message.token.timer", "Timer: {name}", &[("name", name)])).clicked() {
-                        message.text.push_str(&crate::messages::timer_token(name));
-                        changed = true;
-                    }
-                }
-            })
-            .response
-            .hint(t(
-                "quickhelp.tools.message.token",
-                "Put the clock or a timer in the words, kept up to date as it shows.",
-            ));
-        // Wide enough for the longest look in the language set, beside the arrow.
-        let names: Vec<&str> = crate::messages::Look::ALL.iter().map(|look| look.name()).collect();
-        let font = egui::TextStyle::Button.resolve(ui.style());
-        let wide = (crate::studio::widest(ui, &names, &font) + 40.0).max(150.0);
-        egui::ComboBox::from_id_salt(("message look", message.id))
-            .selected_text(message.look.name())
-            .width(wide)
-            .show_ui(ui, |ui| {
-                for look in crate::messages::Look::ALL {
-                    if ui.add(egui::Button::selectable(message.look == look, look.name())).clicked() {
-                        message.look = look;
-                        changed = true;
-                    }
-                }
-            })
-            .response
-            .hint(t("quickhelp.tools.message.look", "How the message looks on the screens."));
-    });
-    let leaves = |choice: Option<u32>| match choice {
-        None => t("tools.message.stays", "Stays until taken off").to_owned(),
-        Some(seconds) => {
-            tf("tools.message.leaves_after", "Leaves after {seconds} seconds", &[("seconds", &seconds.to_string())])
-        }
+    } else {
+        t("tools.message.show.hint", "Show this message over the slides on the audience screens").to_owned()
     };
-    let choices = [None, Some(5), Some(10), Some(15), Some(20), Some(30), Some(45), Some(60)];
-    let labels: Vec<String> = choices.iter().map(|choice| leaves(*choice)).collect();
-    // Wide enough for the longest choice in the language set, beside the arrow.
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    let wide =
-        (crate::studio::widest(ui, &labels.iter().map(String::as_str).collect::<Vec<_>>(), &font) + 40.0).max(180.0);
-    let shown = leaves(message.dismiss_after);
-    egui::ComboBox::from_id_salt(("dismiss", message.id))
-        .selected_text(shown)
-        .width(wide)
-        .show_ui(ui, |ui| {
-            for (choice, label) in choices.into_iter().zip(labels) {
-                if ui.add(egui::Button::selectable(message.dismiss_after == choice, label)).clicked() {
-                    message.dismiss_after = choice;
+    let toggle = kit::word_key(
+        ui,
+        button,
+        egui::Id::unique(("message show", id)),
+        if showing { hide } else { show },
+        showing,
+        true,
+    )
+    .hint(hint);
+    let more = more_key(ui, more, egui::Id::unique(("message more", id)));
+    let menu = kit::menu(&more, message_menu).flatten();
+    if clicked_by_pointer(&toggle) { Some(MessageAsk::Show(!showing)) } else { menu }
+}
+
+/// The settings kept under a saved message's card. Returns true if any setting changed.
+fn message_settings(ui: &mut egui::Ui, message: &mut Message, select_name: bool) -> bool {
+    let id = message.id;
+    let mut changed = false;
+    kit::fold_row(ui, t("dialogs.new.name", "Name"), |ui, rect| {
+        let field = egui::Id::unique(("message name", id));
+        if select_name {
+            kit::select_all(ui, field, &message.name);
+        }
+        let edited = kit::edit_field(ui, rect, field, &message.name, "");
+        edited.response.hint(t("quickhelp.tools.message.name", "This message\u{2019}s name in the list."));
+        if let Some(name) = edited.kept {
+            message.name = name;
+            changed = true;
+        }
+    });
+    let words_caption = t("dialogs.new.words", "Words");
+    kit::fold_row(ui, words_caption, |ui, rect| {
+        let edited = kit::EditField::new(egui::Id::unique(("message words", id)), &message.text)
+            .takes_empty()
+            .faint(t("tools.message.words_hint", "Words to show"))
+            .show(ui, rect);
+        edited.response.hint(t("quickhelp.tools.message.words", "The words this message shows on the screens."));
+        if let Some(words) = edited.kept {
+            message.text = words;
+            changed = true;
+        }
+    });
+    kit::fold_row(ui, t("dash.message.look", "Look"), |ui, rect| {
+        let hint = t("quickhelp.tools.message.look", "How the message looks on the screens.");
+        let choice =
+            kit::choice(ui, rect, egui::Id::unique(("message look", id)), message.look.name(), kit::ChoiceLook::Window)
+                .hint(hint);
+        kit::menu(&choice, |ui| {
+            let usual = [Look::BottomBand, Look::Centre, Look::LowerThird];
+            let saved = message.look;
+            for look in usual.into_iter().chain((!usual.contains(&saved)).then_some(saved)) {
+                if kit::menu_row(ui, Some(message.look == look), None, look.name()).hint(hint).clicked()
+                    && message.look != look
+                {
+                    message.look = look;
                     changed = true;
                 }
             }
-        })
-        .response
-        .hint(t("quickhelp.tools.message.leaves", "Whether the message stays until taken off, or leaves by itself."));
+        });
+    });
+    let on = message.dismiss_after.is_some();
+    let about = if on {
+        t("dash.message.leaves.on", "After these seconds")
+    } else {
+        t("dash.message.leaves.off", "Stays until you hide it")
+    };
+    let (keys, chosen, field) = kit::fold_switch_with_field(
+        ui,
+        egui::Id::unique(("message leaves", id)),
+        t("dash.message.leaves", "Leaves by itself"),
+        about,
+        on,
+        on.then_some(46.0),
+    );
+    for key in keys {
+        key.hint(t(
+            "quickhelp.tools.message.leaves",
+            "Whether the message stays until taken off, or leaves by itself.",
+        ));
+    }
+    if let (Some(seconds), Some(rect)) = (message.dismiss_after, field) {
+        let edited = kit::EditField::new(egui::Id::unique(("message seconds", id)), &seconds.to_string())
+            .fixed_width()
+            .centred()
+            .show(ui, rect);
+        edited.response.hint(t("dash.message.seconds.hint", "How many seconds the message stays on screen."));
+        if let Some(kept) = edited.kept
+            && let Ok(seconds) = kept.parse::<u32>()
+            && seconds > 0
+        {
+            message.dismiss_after = Some(seconds);
+            changed = true;
+        }
+    }
+    if let Some(on) = chosen {
+        message.dismiss_after = on.then_some(15);
+        changed = true;
+    }
+    if changed {
+        ui.ctx().request_repaint();
+    }
     changed
 }
 
@@ -961,6 +1232,7 @@ fn prop_theme() -> &'static sp_model::Theme {
         name: "Props".to_owned(),
         background: None,
         background_picture: None,
+        background_picture_name: None,
         ..sp_model::Theme::builtin()
     })
 }
@@ -969,7 +1241,7 @@ fn prop_theme() -> &'static sp_model::Theme {
 /// Edit view.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PropAsk {
-    Toggle,
+    Show(bool),
     Edit,
     Rename,
     Duplicate,
@@ -981,14 +1253,9 @@ pub enum PropAsk {
     Move(bool),
 }
 
-/// A prop's menu: behind its ⋯ and a right-click on its card in the Props tab, and a
-/// right-click on its picture in the Edit view (`in_editor`), where it is open already, so
-/// Edit in the Editor isn't offered, and where Delete asks first.
-pub fn prop_menu(ui: &mut egui::Ui, auto_clear: Option<u32>, in_editor: bool) -> Option<PropAsk> {
+/// The Edit view's prop menu. The prop opens from its picture and Delete asks first here.
+pub fn prop_menu(ui: &mut egui::Ui, auto_clear: Option<u32>) -> Option<PropAsk> {
     let mut asked = None;
-    if !in_editor && ui.button(t("tools.prop.edit", "Edit in the Editor")).clicked() {
-        asked = Some(PropAsk::Edit);
-    }
     ui.menu_button(t("tools.prop.clears_itself", "Clears Itself"), |ui| {
         for choice in [None, Some(5), Some(10), Some(15), Some(20), Some(30), Some(45), Some(60)] {
             let label = choice.map_or(t("tools.prop.never", "Never").to_owned(), |seconds| {
@@ -1029,18 +1296,14 @@ pub fn carry_out_prop_ask(state: &mut HomeState, index: usize, ask: PropAsk) -> 
     }
     let id = state.props.get(index)?.id;
     match ask {
-        PropAsk::Toggle => {
-            if state.props_live.iter().any(|(live, _)| *live == id) {
-                state.props_live.retain(|(live, _)| *live != id);
-            } else {
-                state.props_live.push((id, Instant::now()));
-            }
+        PropAsk::Show(show) => {
+            crate::do_state_action(state, &sp_model::ShowAction::Prop { id, show }, Instant::now());
         }
         PropAsk::Edit => {
             // The prop opens in the editor, as a slide of its own.
             state.editing = crate::studio::prop_draft(state, index);
             state.bible_open = false;
-            state.reflow = None;
+            state.leave_words();
         }
         PropAsk::Rename => {
             state.prop_rename = Some((id, state.props[index].name.clone()));
@@ -1074,13 +1337,32 @@ pub fn carry_out_prop_ask(state: &mut HomeState, index: usize, ask: PropAsk) -> 
     None
 }
 
-fn props_tab(ui: &mut egui::Ui, state: &mut HomeState, thumb: &mut Thumb) {
-    let (_, add) = heading(ui, t("right.tab.props", "Props"), Some(t("tools.prop.new", "New prop")));
-    if add {
-        carry_out_prop_ask(state, 0, PropAsk::New);
+/// A Props tab card's menu, behind ⋯ and a right-click.
+fn prop_card_menu(ui: &mut egui::Ui) -> Option<PropAsk> {
+    let edit = kit::menu_row(ui, None, None, t("dash.prop.edit_in_editor", "Edit in the Editor"))
+        .hint(t("dash.prop.open_editor.hint", "Change what this prop shows in the editor."))
+        .clicked();
+    let duplicate = kit::menu_row(ui, None, None, t("tools.menu.duplicate", "Duplicate"))
+        .hint(t("dash.prop.duplicate.hint", "Make a copy of this prop."))
+        .clicked();
+    kit::menu_line(ui);
+    let delete = kit::menu_row(ui, None, None, t("tools.menu.delete", "Delete"))
+        .hint(t("dash.prop.delete.hint", "Delete this prop. Undo puts it back."))
+        .clicked();
+    if edit {
+        Some(PropAsk::Edit)
+    } else if duplicate {
+        Some(PropAsk::Duplicate)
+    } else {
+        delete.then_some(PropAsk::Delete)
     }
-    if state.props.is_empty() {
-        empty_note(
+}
+
+fn props_tab(ui: &mut egui::Ui, show: &sp_engine::Show, state: &mut HomeState, thumb: &mut Thumb) {
+    let (_, add) = heading(ui, t("right.tab.props", "Props"), Some(t("tools.prop.new", "New prop")));
+    kit::under_heading(ui);
+    if state.props.is_empty() && !add {
+        kit::note(
             ui,
             t(
                 "tools.prop.none",
@@ -1089,127 +1371,318 @@ fn props_tab(ui: &mut egui::Ui, state: &mut HomeState, thumb: &mut Thumb) {
         );
         return;
     }
-    let mut asked: Option<(usize, PropAsk)> = None;
-    let mut renamed: Option<Option<(sp_model::Uuid, String)>> = None;
-    let mut rename_started = std::mem::take(&mut state.rename_started);
-    let button_font = FontId::proportional(12.5);
-    let button_wide = flat_button_width(ui, &[t("tools.show", "Show"), t("tools.hide", "Hide")], &button_font, 13.0);
-    // The picture, 16 to 9.
-    let picture = vec2(62.0, 62.0 * 9.0 / 16.0);
-    for index in 0..state.props.len() {
-        let id = state.props[index].id;
-        let showing = state.props_live.iter().any(|(live, _)| *live == id);
-        card(ui, if showing { CARD_SHOWN } else { CARD }, |ui| {
-            let prop = &state.props[index];
-            let width = ui.available_width();
-            let text_wide = width - picture.x - CARD_KEY - button_wide - 3.0 * CARD_GAP;
-            let name = fitted(ui, &prop.name, name_font(), TEXT, text_wide, 2);
-            // In one line beside the picture: a short form where the usual words don't fit.
-            let small = FontId::proportional(12.0);
-            let leaves = match prop.auto_clear {
-                None => fitting(
-                    ui,
-                    tk("tools.prop.stays", "Stays until taken off"),
-                    &[],
-                    small.clone(),
-                    0.0,
-                    text_wide,
-                    false,
-                ),
-                Some(seconds) => fitting(
-                    ui,
-                    tk("tools.prop.clears_after", "Clears itself after {seconds} s"),
-                    &[("seconds", &seconds.to_string())],
-                    small.clone(),
-                    0.0,
-                    text_wide,
-                    false,
-                ),
-            };
-            let sub = fitted(ui, &leaves, small, TEXT_FAINT, text_wide, 1);
-            let block = name.size().y + sub.size().y;
-            let (row, _) = ui.allocate_exact_size(vec2(width, block.max(CARD_KEY).max(picture.y)), Sense::hover());
-            let back = card_back(ui, row, egui::Id::unique(("prop card", id)));
-            if numbered(ui, state, row, index) {
-                asked = Some((index, PropAsk::Toggle));
+
+    ui.spacing_mut().item_spacing.y = kit::CARD_APART;
+    let mut asked = None;
+    let mut next_open = state.prop_open;
+    let select_name = std::mem::take(&mut state.prop_name_focus);
+    for (index, prop) in state.props.iter_mut().enumerate() {
+        let id = prop.id;
+        let showing = state.props_live.iter().any(|(live, _)| live.id == id);
+        let open = state.prop_open == Some(id);
+        let card_id = egui::Id::unique(("prop card", id));
+        let shown = kit::Card::new(card_id).open(open).lamp(showing.then_some(kit::HOT)).show(
+            ui,
+            prop,
+            |ui, row, prop| prop_head(ui, row, thumb, prop, showing),
+            |ui, prop| prop_settings(ui, prop, show, select_name, &mut state.notices),
+        );
+        let toggled = shown.toggled();
+        let head = shown.head.hint(t(
+            "dash.prop.card.hint",
+            "Open or close this prop's settings. A double-click opens it in the editor.",
+        ));
+        if numbered_at(ui, &state.numbers, head.rect, index) {
+            asked = Some((index, PropAsk::Show(!showing)));
+        }
+        if let Some(action) = shown.inner {
+            asked = Some((index, action));
+        }
+        if toggled {
+            next_open = (!open).then_some(id);
+            ui.ctx().request_repaint();
+            // A pointer click also puts any saved edits to a live prop on screen.
+            if showing && clicked_by_pointer(&head) {
+                asked = Some((index, PropAsk::Show(true)));
             }
-            let y = row.center().y;
-            let place = Rect::from_min_size(pos2(row.min.x, y - picture.y / 2.0), picture);
-            prop_picture(ui, thumb, place, 4.0, prop);
-            let left = place.max.x + CARD_GAP;
-            let top = y - block / 2.0;
-            let (name_tall, first_line) = (name.size().y, name.rows.first().map_or(15.0, |row| row.height()));
-            match state.prop_rename.as_mut().filter(|(renaming, _)| *renaming == id) {
-                Some((_, typed)) => {
-                    let start = pos2(left, top + first_line / 2.0);
-                    let look = crate::studio::Lettering::plain(name_font(), TEXT);
-                    let field = crate::studio::rename_field_at(ui, typed, &look, start, left + text_wide);
-                    if std::mem::take(&mut rename_started) {
-                        field.request_focus();
-                    }
-                    let (enter, escape) =
-                        ui.input(|input| (input.key_pressed(egui::Key::Enter), input.key_pressed(egui::Key::Escape)));
-                    if escape {
-                        renamed = Some(None);
-                    } else if enter || field.lost_focus() {
-                        renamed = Some(Some((id, typed.clone())));
-                    }
-                }
-                None => {
-                    ui.painter().galley(pos2(left, top), name, TEXT);
-                }
-            }
-            ui.painter().galley(pos2(left, top + name_tall), sub, TEXT_FAINT);
-            let more = Rect::from_min_size(pos2(row.max.x - CARD_KEY, y - CARD_KEY / 2.0), vec2(CARD_KEY, CARD_KEY));
-            let button =
-                Rect::from_min_size(pos2(more.min.x - CARD_GAP - button_wide, y - 15.0), vec2(button_wide, 30.0));
-            let (words, look, hint) = if showing {
-                (t("tools.hide", "Hide"), Flat::On, t("tools.prop.hide.hint", "Take this prop off the screens"))
-            } else {
-                (
-                    t("tools.show", "Show"),
-                    Flat::Plain,
-                    t("tools.prop.show.hint", "Show this prop over the slides on the audience screens"),
-                )
-            };
-            let toggle = egui::Id::unique(("prop show", id));
-            if flat_button(ui, button, toggle, words, button_font.clone(), look, true).hint(hint).clicked() {
-                asked = Some((index, PropAsk::Toggle));
-            }
-            let auto_clear = prop.auto_clear;
-            let more = more_key(ui, more, egui::Id::unique(("prop more", id)));
-            egui::Popup::menu(&more).show(|ui| {
-                if let Some(ask) = prop_menu(ui, auto_clear, false) {
-                    asked = Some((index, ask));
-                }
-            });
-            if back.double_clicked() {
+        }
+        if let Some(PropFolded { changed, edit, design_was }) = shown.fold {
+            state.props_changed |= changed;
+            if edit {
                 asked = Some((index, PropAsk::Edit));
             }
-            back.hint(t("tools.prop.double_click", "Double-click to change it in the editor")).context_menu(|ui| {
-                if let Some(ask) = prop_menu(ui, auto_clear, false) {
-                    asked = Some((index, ask));
-                }
-            });
-        });
-    }
-    state.rename_started = rename_started;
-    match renamed {
-        Some(Some((id, name))) => {
-            if let Some(prop) = state.props.iter_mut().find(|prop| prop.id == id)
-                && !name.trim().is_empty()
-            {
-                prop.name = name.trim().to_owned();
-                state.props_changed = true;
+            // A picture chosen is one step for Undo, as the prop's other changes are.
+            if let Some(was) = design_was {
+                let (name, now) = (prop.name.clone(), prop.slide.clone());
+                let (was, now) = (Box::new(was), Box::new(now));
+                state.removed.push(crate::removed::Removed::PropDesign { prop: id, name, was, now });
             }
-            state.prop_rename = None;
         }
-        Some(None) => state.prop_rename = None,
-        None => {}
+        if head.double_clicked() {
+            asked = Some((index, PropAsk::Edit));
+        }
+        if let Some(action) = kit::context_menu(&head, prop_card_menu).flatten() {
+            asked = Some((index, action));
+        }
     }
-    if let Some((index, ask)) = asked {
-        carry_out_prop_ask(state, index, ask);
+    state.prop_open = next_open;
+    if let Some((index, action)) = asked {
+        if action == PropAsk::Delete && state.prop_open == Some(state.props[index].id) {
+            state.prop_open = None;
+        }
+        carry_out_prop_ask(state, index, action);
+        ui.ctx().request_repaint();
     }
+
+    if add {
+        let base = t("tools.prop.default_name", "Prop");
+        let name = kit::fresh_name(state.props.iter().map(|prop| prop.name.as_str()), base);
+        let prop = crate::props::Prop::new(name);
+        state.prop_open = Some(prop.id);
+        state.prop_name_focus = true;
+        state.props.push(prop);
+        state.props_changed = true;
+        ui.ctx().request_repaint();
+    }
+}
+
+fn prop_head(
+    ui: &mut egui::Ui,
+    row: Rect,
+    thumb: &mut Thumb,
+    prop: &crate::props::Prop,
+    showing: bool,
+) -> Option<PropAsk> {
+    let id = prop.id;
+    let y = row.center().y;
+    let picture = Rect::from_min_size(pos2(row.min.x, y - 17.0), vec2(34.0 * 16.0 / 9.0, 34.0));
+    kit::window(ui.painter(), picture, 4.0);
+    prop_picture(ui, thumb, picture, 4.0, prop);
+
+    let (show, hide) = (t("tools.show", "Show"), t("tools.hide", "Hide"));
+    let wide = kit::word_key_width(ui, &[show, hide]);
+    let more = Rect::from_center_size(pos2(row.max.x - 13.0, y), vec2(26.0, 26.0));
+    let button = Rect::from_center_size(pos2(more.min.x - 8.0 - wide / 2.0, y), vec2(wide, kit::FIELD));
+    let left = picture.max.x + 8.0;
+    let room = button.min.x - 8.0 - left;
+    let name = fitted(ui, &prop.name, name_font(), TEXT, room, 1);
+    let words = prop.auto_clear.map_or_else(
+        || t("dash.prop.stays", "Stays until taken off").to_owned(),
+        |seconds| tf("dash.prop.clears_after", "Clears itself after {seconds}s", &[("seconds", &seconds.to_string())]),
+    );
+    let sub = fitted(ui, &words, FontId::proportional(12.0), TEXT_FAINT, room, 1);
+    let top = y - (name.size().y + sub.size().y) / 2.0;
+    let below_name = top + name.size().y;
+    ui.painter().galley(pos2(left, top), name, TEXT);
+    ui.painter().galley(pos2(left, below_name), sub, TEXT_FAINT);
+
+    let hint = if showing {
+        t("tools.prop.hide.hint", "Take this prop off the screens")
+    } else {
+        t("tools.prop.show.hint", "Show this prop over the slides on the audience screens")
+    };
+    let toggle = kit::word_key(
+        ui,
+        button,
+        egui::Id::unique(("prop show", id)),
+        if showing { hide } else { show },
+        showing,
+        true,
+    )
+    .hint(hint);
+    let more = more_key(ui, more, egui::Id::unique(("prop more", id)));
+    let menu = kit::menu(&more, prop_card_menu).flatten();
+    if clicked_by_pointer(&toggle) { Some(PropAsk::Show(!showing)) } else { menu }
+}
+
+/// What a prop's fold did: whether a setting changed, whether the editor was asked for, and
+/// what the prop showed before a picture was chosen for it (for Undo).
+struct PropFolded {
+    changed: bool,
+    edit: bool,
+    design_was: Option<sp_model::Slide>,
+}
+
+/// The fold keeps each setting as it is left.
+fn prop_settings(
+    ui: &mut egui::Ui,
+    prop: &mut crate::props::Prop,
+    show: &sp_engine::Show,
+    select_name: bool,
+    notices: &mut crate::notices::Notices,
+) -> PropFolded {
+    let id = prop.id;
+    let mut changed = false;
+    kit::fold_row(ui, t("dialogs.new.name", "Name"), |ui, rect| {
+        let field = egui::Id::unique(("prop name", id));
+        if select_name {
+            kit::select_all(ui, field, &prop.name);
+        }
+        let edited = kit::edit_field(ui, rect, field, &prop.name, "");
+        edited.response.hint(t("dash.prop.name.hint", "This prop's name in the list."));
+        if let Some(name) = edited.kept {
+            prop.name = name;
+            changed = true;
+        }
+    });
+    let edit = kit::fold_row(ui, t("dash.prop.design", "Design"), |ui, rect| {
+        kit::word_key(
+            ui,
+            rect,
+            egui::Id::unique(("prop open editor", id)),
+            t("dash.prop.open_editor", "Open in the editor"),
+            false,
+            true,
+        )
+        .hint(t("dash.prop.open_editor.hint", "Change what this prop shows in the editor."))
+        .clicked()
+    });
+    let mut design_was = None;
+    kit::fold_row(ui, t("dash.prop.picture", "Picture"), |ui, rect| {
+        let media = show.media();
+        match prop_picture_choice(ui, rect, prop, media, crate::images::import, crate::pack::same_contents) {
+            Ok(was) => design_was = was,
+            Err(problem) => notices.refuse(problem),
+        }
+    });
+    changed |= design_was.is_some();
+
+    let on = prop.auto_clear.is_some();
+    let about = if on {
+        t("dash.prop.clears.on", "After these seconds")
+    } else {
+        t("dash.prop.clears.off", "Stays until you hide it")
+    };
+    let (keys, chosen, field) = kit::fold_switch_with_field(
+        ui,
+        egui::Id::unique(("prop clears", id)),
+        t("dash.prop.clears", "Clears itself"),
+        about,
+        on,
+        on.then_some(46.0),
+    );
+    for key in keys {
+        key.hint(t("dash.prop.clears.hint", "Choose whether the prop clears itself after a time."));
+    }
+    if let (Some(seconds), Some(rect)) = (prop.auto_clear, field) {
+        let edited = kit::EditField::new(egui::Id::unique(("prop seconds", id)), &seconds.to_string())
+            .fixed_width()
+            .centred()
+            .show(ui, rect);
+        edited.response.hint(t("dash.prop.seconds.hint", "How many seconds the prop stays on screen."));
+        if let Some(kept) = edited.kept
+            && let Ok(seconds) = kept.parse::<u32>()
+            && seconds > 0
+        {
+            prop.auto_clear = Some(seconds);
+            changed = true;
+        }
+    }
+    if let Some(on) = chosen {
+        prop.auto_clear = on.then_some(30);
+        changed = true;
+    }
+    if changed {
+        ui.ctx().request_repaint();
+    }
+    PropFolded { changed, edit, design_was }
+}
+
+/// The prop's Picture: a choice whose menu lists the media's pictures, the one it shows ticked.
+/// A picture chosen is imported (`import`) and becomes all the prop shows. Returns what the prop
+/// showed before, when a picture was chosen, for Undo. Which one to tick is worked out once each
+/// time the menu opens (`same` may read two files whole, `prop_picture_item`), not on every frame
+/// it is open.
+fn prop_picture_choice(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    prop: &mut crate::props::Prop,
+    media: &[sp_model::MediaItem],
+    import: impl FnOnce(&std::path::Path) -> Result<crate::images::Imported, String>,
+    same: impl Fn(&std::path::Path, &std::path::Path) -> bool,
+) -> Result<Option<sp_model::Slide>, String> {
+    let words = prop_picture_name(prop).unwrap_or_else(|| t("dash.prop.made_in_editor", "Made in the editor"));
+    let hint = t("dash.prop.picture.hint", "The picture this prop shows.");
+    let field = egui::Id::unique(("prop picture field", prop.id));
+    let choice = kit::choice(ui, rect, field, words, kit::ChoiceLook::Window).hint(hint);
+    let ticked = field.with("ticked");
+    let shown = kit::menu(&choice, |ui| {
+        let mut pictures = media.iter().filter(|item| !crate::media::is_video(&item.path)).peekable();
+        if pictures.peek().is_none() {
+            let words = t("dash.prop.picture.none", "No pictures in the media yet");
+            ui.scope(|ui| {
+                ui.disable();
+                kit::menu_row(ui, Some(false), None, words).reason(words);
+            });
+            return None;
+        }
+        let selected = ui.data(|data| data.get_temp::<Option<sp_model::Uuid>>(ticked)).unwrap_or_else(|| {
+            let found = prop_picture_item(prop, pictures.clone(), &same);
+            ui.data_mut(|data| data.insert_temp(ticked, found));
+            found
+        });
+        let mut picked = None;
+        for item in pictures {
+            let label = crate::media::label(&item.name, media);
+            if kit::menu_row(ui, Some(selected == Some(item.id)), None, &label).hint(hint).clicked() {
+                picked = Some(&item.path);
+            }
+        }
+        picked
+    });
+    let picked = shown.flatten();
+    if shown.is_none() || picked.is_some() {
+        ui.data_mut(|data| data.remove::<Option<sp_model::Uuid>>(ticked));
+    }
+    let Some(path) = picked else { return Ok(None) };
+    let imported = import(path)?;
+    Ok(Some(std::mem::replace(&mut prop.slide, sp_model::Slide::new(vec![imported.object()]))))
+}
+
+/// The media item the prop's picture came from, among `pictures`: the same file, or (for a
+/// picture imported into a copy of its own) the item of its source's name, told from another
+/// of that name by its contents (`same`).
+fn prop_picture_item<'a>(
+    prop: &crate::props::Prop,
+    mut pictures: impl Iterator<Item = &'a sp_model::MediaItem> + Clone,
+    same: impl Fn(&std::path::Path, &std::path::Path) -> bool,
+) -> Option<sp_model::Uuid> {
+    let (file, _) = prop_picture_file(prop)?;
+    let stored = crate::images::resolve(file);
+    if let Some(item) = pictures.clone().find(|item| stored.as_ref() == Some(&item.path)) {
+        return Some(item.id);
+    }
+    // Imported pictures have a copy of their own. The source name identifies the bin's item,
+    // with a contents comparison if two folders supplied files with that name.
+    let name = prop_picture_name(prop)?;
+    let matches_name = |item: &&sp_model::MediaItem| {
+        item.name == name || item.path.file_name().and_then(|file| file.to_str()) == Some(name)
+    };
+    let first = pictures.find(matches_name)?;
+    if let Some(second) = pictures.find(matches_name) {
+        let stored = stored?;
+        [first, second]
+            .into_iter()
+            .chain(pictures.filter(matches_name))
+            .find(|item| same(&stored, &item.path))
+            .map(|item| item.id)
+    } else {
+        Some(first.id)
+    }
+}
+
+fn prop_picture_file(prop: &crate::props::Prop) -> Option<(&str, Option<&str>)> {
+    let [object] = prop.slide.objects.as_slice() else { return None };
+    let sp_model::ObjectKind::Image { file, file_name, .. } = &object.kind else { return None };
+    if object.hidden || crate::media::is_video(std::path::Path::new(file)) {
+        return None;
+    }
+    Some((file, file_name.as_deref()))
+}
+
+fn prop_picture_name(prop: &crate::props::Prop) -> Option<&str> {
+    let (file, file_name) = prop_picture_file(prop)?;
+    file_name.filter(|name| !name.is_empty()).or_else(|| std::path::Path::new(file).file_name()?.to_str())
 }
 
 /// The songs an action can name, each with its key: those in the library, in order.
@@ -1306,7 +1779,7 @@ impl StepGroup {
             StepGroup::Props => t("right.tab.props", "Props"),
             StepGroup::Timers => t("right.tab.timers", "Timers"),
             StepGroup::Audience => t("tools.steps.audience", "Audience Screens"),
-            StepGroup::Song => t("tools.steps.song", "Go to a Song"),
+            StepGroup::Song => t("tools.steps.song", "Go to a Presentation"),
             StepGroup::Media => t("tools.steps.media", "Show a Picture or Video"),
             StepGroup::Announcements => t("tools.steps.announcements", "Announcements"),
             StepGroup::Version => t("tools.steps.version", "Theme Version"),
@@ -1323,14 +1796,24 @@ fn submenu<R>(ui: &mut egui::Ui, marked: bool, title: &str, contents: impl FnOnc
     SubMenuButton::from_button(button).ui(ui, contents).1.map(|shown| shown.inner)
 }
 
-/// A small heading at the top of a menu, in faint capitals.
+/// A small heading at the top of a menu, in faint capitals, in a row as tall as a control. The
+/// row is taken whole, so a list that scrolls (the inspector's Shows menu) counts it as tall as
+/// it is drawn and its last line is never cut off.
 pub(crate) fn menu_heading(ui: &mut egui::Ui, words: &str) {
     let indent = ui.spacing().button_padding.x;
-    ui.horizontal(|ui| {
-        ui.add_space(indent);
-        let words = egui::RichText::new(words.to_uppercase()).font(fixed_semibold(9.5)).extra_letter_spacing(0.7);
-        ui.label(words.color(TEXT_FAINT));
-    });
+    let said = words.to_uppercase();
+    let words = egui::RichText::new(said.as_str()).font(fixed_semibold(9.5)).extra_letter_spacing(0.7);
+    let galley = egui::WidgetText::from(words.color(TEXT_FAINT)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Body,
+    );
+    let size = vec2(indent + galley.size().x, galley.size().y.max(ui.spacing().interact_size.y));
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    let at = pos2(rect.min.x + indent, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(at, galley, TEXT_FAINT);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &said));
 }
 
 /// The steps of one group, each a button, the one `current` is marked; Announcements has a
@@ -1454,7 +1937,7 @@ fn group_steps(
                 });
             });
             let marked = matches!(playing, Some(Announced::Song { .. }));
-            submenu(ui, marked, t("tools.steps.announce_song", "Song"), |ui| {
+            submenu(ui, marked, t("tools.steps.announce_song", "Presentation"), |ui| {
                 egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                     for (key, song) in listed_songs(show, state, hidden) {
                         offer(ui, song.title.as_str(), announce(Announced::Song { key: key.to_owned() }));
@@ -1491,7 +1974,7 @@ fn group_steps(
 }
 
 /// Every step a macro or a slide can do, in groups (Clear, Messages, Props, Timers, Audience
-/// Screens, Go to a Song, Show a Picture or Video, Announcements, Theme Version), each opening
+/// Screens, Go to a Presentation, Show a Picture or Video, Announcements, Theme Version), each opening
 /// its steps, and Sync from Canva on its own. The one menu that adds a step, changes one, and
 /// adds a slide's action, so they never drift apart. `current` is the step being changed: its
 /// group and its step are marked. Returns the one chosen.
@@ -1514,8 +1997,8 @@ fn step_groups(
     chosen
 }
 
-/// A macro's menu of steps under a heading: "Add a step" from + Add a step, "Change this step
-/// to" from a step, with `current` that step. Returns the step chosen.
+/// A macro step's menu under the heading "Change this step to", with `current` that step.
+/// Returns the step chosen.
 fn step_menu(
     ui: &mut egui::Ui,
     show: &sp_engine::Show,
@@ -1535,8 +2018,6 @@ pub fn add_action_menu(ui: &mut egui::Ui, show: &sp_engine::Show, state: &HomeSt
 /// Something asked of a macro from its card.
 enum MacroAsk {
     Run,
-    Steps,
-    Rename,
     Color(sp_model::Rgba),
     Startup,
     Add(sp_model::ShowAction),
@@ -1550,34 +2031,30 @@ enum MacroAsk {
 }
 
 /// A macro's menu, behind its ⋯ and a right-click on its card.
-fn macro_menu(ui: &mut egui::Ui, made: &crate::macros::Macro, open: bool) -> Option<MacroAsk> {
-    let mut asked = None;
-    if ui.add(egui::Button::selectable(open, t("tools.macro.edit_steps", "Edit Steps…"))).clicked() {
-        asked = Some(MacroAsk::Steps);
+fn macro_menu(ui: &mut egui::Ui, made: &crate::macros::Macro) -> Option<MacroAsk> {
+    let startup = kit::menu_row(
+        ui,
+        Some(made.on_startup),
+        None,
+        t("tools.macro.run_at_start.menu", "Run When SoftPresenter Opens"),
+    )
+    .hint(t("tools.macro.run_at_start.hint", "Run this macro's steps as SoftPresenter opens"))
+    .clicked();
+    kit::menu_line(ui);
+    let duplicate = kit::menu_row(ui, None, None, t("tools.menu.duplicate", "Duplicate"))
+        .hint(t("dash.macro.duplicate.hint", "Make a copy of this macro."))
+        .clicked();
+    kit::menu_line(ui);
+    let delete = kit::menu_row(ui, None, None, t("tools.menu.delete", "Delete"))
+        .hint(t("dash.macro.delete.hint", "Delete this macro. Undo puts it back."))
+        .clicked();
+    if startup {
+        Some(MacroAsk::Startup)
+    } else if duplicate {
+        Some(MacroAsk::Duplicate)
+    } else {
+        delete.then_some(MacroAsk::Delete)
     }
-    ui.menu_button(t("tools.macro.colour", "Colour"), |ui| {
-        for ((key, english), color) in crate::macros::COLORS {
-            if ui.add(egui::Button::selectable(made.color == color, t(key, english))).clicked() {
-                asked = Some(MacroAsk::Color(color));
-                ui.close();
-            }
-        }
-    });
-    let startup = t("tools.macro.run_at_start.menu", "Run When SoftPresenter Opens");
-    if ui.add(egui::Button::selectable(made.on_startup, startup)).clicked() {
-        asked = Some(MacroAsk::Startup);
-    }
-    if ui.button(t("tools.menu.rename", "Rename")).clicked() {
-        asked = Some(MacroAsk::Rename);
-    }
-    if ui.button(t("tools.menu.duplicate", "Duplicate")).clicked() {
-        asked = Some(MacroAsk::Duplicate);
-    }
-    ui.separator();
-    if ui.button(t("tools.menu.delete", "Delete")).clicked() {
-        asked = Some(MacroAsk::Delete);
-    }
-    asked
 }
 
 /// Testing aid: SOFTPRESENTER_MACRO_STEPS opens the first macro's steps (`open`), and with them
@@ -1593,7 +2070,7 @@ enum StepsAid {
 fn steps_aid() -> Option<StepsAid> {
     static ASKED: std::sync::OnceLock<Option<StepsAid>> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
-        let asked = std::env::var("SOFTPRESENTER_MACRO_STEPS").ok()?;
+        let asked = crate::testing_aids::var("SOFTPRESENTER_MACRO_STEPS")?;
         match asked.split_once('=') {
             None if asked == "open" => Some(StepsAid::Open),
             Some(("menu", step)) => Some(StepsAid::Menu(step.parse().ok()?)),
@@ -1638,34 +2115,17 @@ pub fn steps_aid_events(ctx: &egui::Context) -> Vec<egui::Event> {
     crate::home::pointer_drag(step - SETTLE, from.center(), to, false).unwrap_or_default()
 }
 
-/// The room inside a macro's card, round its first line.
-const MACRO_MARGIN: egui::Margin = egui::Margin { left: 12, right: 4, top: 6, bottom: 6 };
-
 fn macros_tab(ui: &mut egui::Ui, show: &sp_engine::Show, state: &mut HomeState) {
-    use crate::macros::Macro;
-    // The macro whose steps are open under it, kept by the window.
-    let open_id = egui::Id::unique("macro steps open");
-    let mut open_macro = ui.data(|data| data.get_temp::<sp_model::Uuid>(open_id));
     // Testing aid: SOFTPRESENTER_MACRO_STEPS opens the first macro's steps, once.
     static AID_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if steps_aid().is_some() && !state.macros.is_empty() && !AID_OPENED.swap(true, std::sync::atomic::Ordering::Relaxed)
     {
-        open_macro = state.macros.first().map(|made| made.id);
+        state.macro_open = state.macros.first().map(|made| made.id);
     }
     let (_, add) = heading(ui, t("right.tab.macros", "Macros"), Some(t("tools.macro.new", "New macro")));
-    if add {
-        let taken = |name: &str| state.macros.iter().any(|m| m.name == name);
-        let base = t("tools.macro.default_name", "Macro");
-        let name = (1..).map(|n| format!("{base} {n}")).find(|name| !taken(name)).unwrap_or_default();
-        let made = Macro::new(name.clone());
-        state.macro_rename = Some((made.id, name));
-        state.rename_started = true;
-        open_macro = Some(made.id);
-        state.macros.push(made);
-        state.macros_changed = true;
-    }
-    if state.macros.is_empty() {
-        empty_note(
+    kit::under_heading(ui);
+    if state.macros.is_empty() && !add {
+        kit::note(
             ui,
             t(
                 "tools.macro.none",
@@ -1674,289 +2134,80 @@ fn macros_tab(ui: &mut egui::Ui, show: &sp_engine::Show, state: &mut HomeState) 
         );
         return;
     }
-    let mut asked: Option<(usize, MacroAsk)> = None;
-    let mut renamed: Option<Option<(sp_model::Uuid, String)>> = None;
-    let mut rename_started = std::mem::take(&mut state.rename_started);
-    let run_font = semibold(12.5);
+
+    ui.spacing_mut().item_spacing.y = kit::CARD_APART;
+    let mut asked = None;
+    let mut next_open = state.macro_open;
+    let select_name = std::mem::take(&mut state.macro_name_focus);
     let run_word = t("tools.macro.run", "Run");
-    let run_wide =
-        12.0 + 10.0 + 6.0 + ui.painter().layout_no_wrap(run_word.to_owned(), run_font.clone(), TEXT).size().x + 12.0;
+    let run_width = kit::word_key_width(ui, &[run_word]);
     for index in 0..state.macros.len() {
         let made = &state.macros[index];
         let id = made.id;
-        let open = open_macro == Some(id);
-        let steps: Vec<(String, bool)> = made.actions.iter().map(|action| step_words(show, state, action)).collect();
-        egui::Frame::new().fill(CARD).corner_radius(RADIUS_CARD as u8).inner_margin(MACRO_MARGIN).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let made = &state.macros[index];
-            let width = ui.available_width();
-            let (row, _) = ui.allocate_exact_size(vec2(width, 34.7), Sense::hover());
-            if numbered(ui, state, row, index) {
-                asked = Some((index, MacroAsk::Run));
-            }
-            let reach = Rect::from_min_max(
-                row.min - vec2(f32::from(MACRO_MARGIN.left), f32::from(MACRO_MARGIN.top)),
-                row.max + vec2(f32::from(MACRO_MARGIN.right), f32::from(MACRO_MARGIN.bottom)),
-            );
-            let back = ui.interact(reach, egui::Id::unique(("macro card", id)), Sense::click());
-            let back = back.hint(t("quickhelp.tools.macro.card", "A macro: steps run one after another, from Run or a key."));
-            let y = row.center().y;
-            // From the right: ⋯, the chevron that opens the steps, and Run.
-            let more = Rect::from_min_size(pos2(row.max.x - 28.0, y - 14.0), vec2(28.0, 28.0));
-            let chevron = Rect::from_min_size(pos2(more.min.x - 2.0 - 28.0, y - 14.0), vec2(28.0, 28.0));
-            let run = Rect::from_min_size(pos2(chevron.min.x - 6.0 - run_wide, y - 15.0), vec2(run_wide, 30.0));
-            let text_wide = run.min.x - 8.0 - row.min.x;
-            // The name with the macro's colour as a dot before it, and under it how many steps.
-            let colour = crate::home::color32(made.color);
-            let name_left = row.min.x + 9.0 + 7.0;
-            let name = fitted(ui, &made.name, name_font(), TEXT, text_wide - 16.0, 1);
-            let count = made.actions.len();
-            let steps_said = tn("tools.macro.steps", count as u64, "{n} step", "{n} steps", &[]);
-            let said = if made.on_startup {
-                tf("tools.macro.steps.at_start", "{steps} \u{b7} when SoftPresenter opens", &[("steps", &steps_said)])
-            } else {
-                steps_said
-            };
-            let sub = fitted(ui, &said, FontId::proportional(12.0), TEXT_FAINT, text_wide, 1);
-            let name_y = row.min.y + 17.5 / 2.0;
-            ui.painter().circle_filled(pos2(row.min.x + 4.5, name_y), 4.5, colour);
-            match state.macro_rename.as_mut().filter(|(renaming, _)| *renaming == id) {
-                Some((_, typed)) => {
-                    let start = pos2(name_left, name_y);
-                    let look = crate::studio::Lettering::plain(name_font(), TEXT);
-                    let field = crate::studio::rename_field_at(ui, typed, &look, start, row.min.x + text_wide);
-                    if std::mem::take(&mut rename_started) {
-                        field.request_focus();
-                    }
-                    let (enter, escape) =
-                        ui.input(|input| (input.key_pressed(egui::Key::Enter), input.key_pressed(egui::Key::Escape)));
-                    if escape {
-                        renamed = Some(None);
-                    } else if enter || field.lost_focus() {
-                        renamed = Some(Some((id, typed.clone())));
-                    }
-                }
-                None => {
-                    ui.painter().galley(pos2(name_left, name_y - name.size().y / 2.0), name, TEXT);
-                }
-            }
-            ui.painter().galley(pos2(row.min.x, row.min.y + 18.5), sub, TEXT_FAINT);
-            // Run: the only thing that runs the macro.
-            let run_response = ui.interact(run, egui::Id::unique(("macro run", id)), Sense::click());
-            crate::studio::paint_flat(ui.painter(), run, 9.0, Flat::Plain, run_response.hovered());
-            let word = ui.painter().layout_no_wrap(run_word.to_owned(), run_font.clone(), TEXT);
-            let icon = Rect::from_center_size(pos2(run.min.x + 12.0 + 5.0, y), vec2(10.0, 10.0));
-            crate::icons::paint(ui.painter(), Icon::Play, icon, TEXT);
-            ui.painter().galley(pos2(icon.max.x + 6.0, y - word.size().y / 2.0), word, TEXT);
-            if run_response.hint(t("tools.macro.run.hint", "Run this macro now")).clicked() {
-                asked = Some((index, MacroAsk::Run));
-            }
-            let glyph = if open { Icon::ChevronUp } else { Icon::ChevronDown };
-            let hint = if open { t("tools.macro.hide_steps", "Hide its steps") } else { t("tools.macro.show_steps", "Its steps") };
-            if quiet_icon(ui, chevron, egui::Id::unique(("macro steps", id)), glyph, 13.0, 0.78, None)
-                .hint(hint)
-                .clicked()
-            {
-                asked = Some((index, MacroAsk::Steps));
-            }
-            let more = quiet_icon(ui, more, egui::Id::unique(("macro more", id)), Icon::More, 16.0, 0.6, None)
-                .hint(t("tools.more", "More"));
-            egui::Popup::menu(&more).show(|ui| {
-                if let Some(ask) = macro_menu(ui, made, open) {
-                    asked = Some((index, ask));
-                }
-            });
-            let summary = if steps.is_empty() {
-                t("tools.macro.no_steps", "No steps yet").to_owned()
-            } else {
-                steps.iter().map(|(words, _)| words.as_str()).collect::<Vec<_>>().join("\n")
-            };
-            back.status(summary).context_menu(|ui| {
-                if let Some(ask) = macro_menu(ui, made, open) {
-                    asked = Some((index, ask));
-                }
-            });
-            if !open {
-                return;
-            }
-            // Whether it runs as SoftPresenter opens, in plain view (also in its menu).
-            ui.add_space(6.0);
-            let width_here = ui.available_width();
-            ui.allocate_ui_with_layout(
-                vec2(width_here, 22.0),
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
-                    let hint = t("tools.macro.run_at_start.hint", "Run this macro's steps as SoftPresenter opens");
-                    if crate::home::switch(ui, made.on_startup, hint) {
-                        asked = Some((index, MacroAsk::Startup));
-                    }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(t("tools.macro.run_at_start", "Run when SoftPresenter opens"))
-                                .font(FontId::proportional(12.5))
-                                .color(TEXT),
-                        );
-                    });
-                },
-            );
-            ui.label(
-                egui::RichText::new(t(
-                    "tools.macro.audience_off_note",
-                    "Audience Screens Off here takes effect before any screen draws, so the audience screens never flash on.",
-                ))
-                .font(FontId::proportional(11.5))
-                .color(TEXT_FAINT),
-            );
-            // Its steps, in the order they are done. Each is a button (its words and a faint chevron)
-            // that changes what it does, in place; its row is dragged to another place; × removes
-            // it. Words naming something gone are amber, and wrap to a second line before they
-            // are cut short.
-            ui.add_space(6.0);
-            ui.spacing_mut().item_spacing.y = 2.0;
-            let inner = width - 4.0;
-            if steps.is_empty() {
-                empty_note(ui, t("tools.macro.no_steps", "No steps yet"));
-            }
-            let mut rows: Vec<Rect> = Vec::with_capacity(steps.len());
-            let (mut dragging, mut dropped) = (None, None);
-            let font = FontId::proportional(12.5);
-            // From the left: the number, the button (6 points of room round its words and the
-            // chevron), and ×.
-            let (number_wide, remove_wide, pad, mark) = (16.0, 26.0, 6.0, 9.0);
-            let button_wide = inner - number_wide - remove_wide - 6.0;
-            for (at, (words, gone)) in steps.iter().enumerate() {
-                let ink = if *gone { crate::studio::CARE } else { TEXT };
-                let text = fitted(ui, words, font.clone(), ink, button_wide - 3.0 * pad - mark, 2);
-                let (line, _) = ui.allocate_exact_size(vec2(inner, (text.size().y + 6.0).max(26.0)), Sense::hover());
-                rows.push(line);
-                let cy = line.center().y;
-                let button =
-                    Rect::from_min_size(pos2(line.min.x + number_wide, line.min.y), vec2(button_wide, line.height()));
-                // The whole row takes the press, ahead of ×, which is laid over it.
-                let response = ui.interact(line, egui::Id::unique(("macro step", id, at)), Sense::click_and_drag());
-                // Testing aid: SOFTPRESENTER_MACRO_STEPS=menu=N opens step N's menu, once.
-                static AID_MENU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                if index == 0
-                    && matches!(steps_aid(), Some(StepsAid::Menu(step)) if step == at + 1)
-                    && !AID_MENU.swap(true, std::sync::atomic::Ordering::Relaxed)
-                {
-                    egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&response));
-                }
-                let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
-                if response.hovered() || menu_open {
-                    ui.painter().rect_filled(button, 6.0, crate::studio::BUTTON);
-                }
-                let number = format!("{}", at + 1);
-                ui.painter().text(pos2(line.min.x, cy), Align2::LEFT_CENTER, number, fixed(12.0), TEXT_FAINT);
-                ui.painter().galley(pos2(button.min.x + pad, cy - text.size().y / 2.0), text, ink);
-                let chevron = Rect::from_center_size(pos2(button.max.x - pad - mark / 2.0, cy), vec2(mark, mark));
-                crate::icons::paint(ui.painter(), Icon::ChevronDown, chevron, TEXT_FAINT);
-                if response.dragged() {
-                    dragging = Some(at);
-                }
-                if crate::studio::drag_let_go(&response) {
-                    dropped = Some(at);
-                }
-                // A step whose thing has gone says why, always (it is drawn in amber).
-                let response = if *gone {
-                    response.greyed(t("tools.macro.step_gone.hint", "What this step names has gone: click to choose another"))
-                } else {
-                    response.hint(t("tools.macro.step.hint", "Click to change this step; drag it to another place"))
-                };
-                // A click (or a right-click) opens every step in groups, its own marked; the one
-                // chosen takes its place.
-                let change = |ui: &mut egui::Ui, asked: &mut Option<(usize, MacroAsk)>| {
-                    let current = &made.actions[at];
-                    let heading = t("tools.macro.change_step", "Change this step to");
-                    if let Some(step) = step_menu(ui, show, state, heading, Some(current)) {
-                        if step != *current {
-                            *asked = Some((index, MacroAsk::Change(at, step)));
-                        }
-                        ui.close();
-                    }
-                };
-                let opened = response.clicked() || response.secondary_clicked();
-                egui::Popup::menu(&response)
-                    .open_memory(opened.then_some(egui::SetOpenCommand::Toggle))
-                    .show(|ui| change(ui, &mut asked));
-                let remove = Rect::from_min_size(pos2(line.max.x - remove_wide, cy - 13.0), vec2(remove_wide, 26.0));
-                if quiet_icon(
+        let open = state.macro_open == Some(id);
+        let card_id = egui::Id::unique(("macro card", id));
+        let steps: Vec<_> = made.actions.iter().map(|action| step_words(show, state, action)).collect();
+        let shown = kit::Card::new(card_id).open(open).lamp(Some(crate::home::color32(made.color))).show_with_underlay(
+            ui,
+            &mut (),
+            |ui, row, ()| {
+                let (run, _) = macro_keys(row, run_width);
+                carry_card(
                     ui,
-                    remove,
-                    egui::Id::unique(("macro step remove", id, at)),
-                    Icon::Close,
-                    11.0,
-                    0.6,
-                    Some(crate::studio::BUTTON),
-                )
-                .hint(t("tools.macro.remove_step", "Remove this step"))
-                .clicked()
-                {
-                    asked = Some((index, MacroAsk::Remove(at)));
-                }
-            }
-            if index == 0 && steps_aid().is_some() {
-                ui.data_mut(|data| data.insert_temp(steps_aid_rows(), rows.clone()));
-            }
-            // A step being dragged goes faint, its words follow the pointer, and an ink line shows
-            // where it will go, by which half of a step the pointer is over; letting go moves it
-            // there, and Escape leaves it where it was (as the playlist's items do).
-            if let Some(y) = ui.input(|input| input.pointer.interact_pos()).map(|at| at.y) {
-                let slot = crate::studio::drop_slot(&rows, y);
-                if let Some(from) = dragging {
-                    crate::studio::paint_rows_moving(ui.painter(), &rows, |at| at == from, slot, CARD);
-                    crate::studio::paint_carried(ui.ctx(), &steps[from].0);
-                }
-                if let Some(from) = dropped {
-                    let to = if slot > from { slot - 1 } else { slot };
-                    if to != from {
-                        asked = Some((index, MacroAsk::Move(from, to)));
-                    }
-                }
-            }
-            // + Add a step: a small button opening every step, in their groups.
-            ui.add_space(6.0);
-            let small = FontId::proportional(11.5);
-            let words = t("tools.macro.add_step", "+ Add a step");
-            let (place, _) = ui.allocate_exact_size(vec2(inner, 24.0), Sense::hover());
-            let button = Rect::from_min_size(place.min, vec2(flat_button_width(ui, &[words], &small, 9.0), 24.0));
-            let adding =
-                flat_button(ui, button, egui::Id::unique(("macro add step", id)), words, small, Flat::Plain, true)
-                    .hint(t("tools.macro.add_step.hint", "Add a step at the end"));
-            egui::Popup::menu(&adding).show(|ui| {
-                if let Some(action) = step_menu(ui, show, state, t("tools.macro.add_step.heading", "Add a step"), None) {
-                    asked = Some((index, MacroAsk::Add(action)));
-                    ui.close();
-                }
-            });
-            ui.add_space(3.0);
-        });
-    }
-    state.rename_started = rename_started;
-    match renamed {
-        Some(Some((id, name))) => {
-            if let Some(made) = state.macros.iter_mut().find(|m| m.id == id)
-                && !name.trim().is_empty()
-            {
-                made.name = name.trim().to_owned();
+                    row.with_max_x(run.min.x - 8.0),
+                    egui::Id::unique(("macro carried", id)),
+                    crate::home::CardDrag::Macro(id),
+                    &made.name,
+                );
+            },
+            |ui, row, ()| macro_head(ui, row, made, run_word, run_width),
+            |ui, ()| {
+                let (name, colour) = macro_name_and_colour(ui, made, select_name);
+                let steps = macro_steps(ui, show, state, made, &steps, index == 0);
+                (name, steps.or(colour))
+            },
+        );
+        if shown.toggled() {
+            next_open = (!open).then_some(id);
+            ui.ctx().request_repaint();
+        }
+        let summary = if steps.is_empty() {
+            t("tools.macro.no_steps", "No steps yet").to_owned()
+        } else {
+            steps.iter().map(|(words, _)| words.as_str()).collect::<Vec<_>>().join("\n")
+        };
+        let head = shown
+            .head
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .hint(t(
+                "dash.macro.card.hint",
+                "Open or close this macro's settings. Dragged onto a slide, it runs when that slide goes on screen.",
+            ))
+            .status(summary);
+        if numbered_at(ui, &state.numbers, head.rect, index) {
+            asked = Some((index, MacroAsk::Run));
+        }
+        if let Some(action) = shown.inner {
+            asked = Some((index, action));
+        }
+        if let Some(action) = kit::context_menu(&head, |ui| macro_menu(ui, made)).flatten() {
+            asked = Some((index, action));
+        }
+        if let Some((name, action)) = shown.fold {
+            if let Some(name) = name {
+                state.macros[index].name = name;
                 state.macros_changed = true;
             }
-            state.macro_rename = None;
+            if let Some(action) = action {
+                asked = Some((index, action));
+            }
         }
-        Some(None) => state.macro_rename = None,
-        None => {}
     }
+    state.macro_open = next_open;
     if let Some((index, ask)) = asked {
-        let id = state.macros[index].id;
-        // Running a macro or opening its steps changes nothing to save.
-        state.macros_changed |= !matches!(ask, MacroAsk::Run | MacroAsk::Steps);
+        state.macros_changed |= !matches!(ask, MacroAsk::Run);
         match ask {
             MacroAsk::Run => state.actions_to_run.extend(state.macros[index].actions.iter().cloned()),
-            MacroAsk::Steps => open_macro = if open_macro == Some(id) { None } else { Some(id) },
-            MacroAsk::Rename => {
-                state.macro_rename = Some((id, state.macros[index].name.clone()));
-                state.rename_started = true;
-            }
             MacroAsk::Color(color) => state.macros[index].color = color,
             MacroAsk::Startup => state.macros[index].on_startup = !state.macros[index].on_startup,
             MacroAsk::Add(action) => state.macros[index].actions.push(action),
@@ -1978,179 +2229,391 @@ fn macros_tab(ui: &mut egui::Ui, show: &sp_engine::Show, state: &mut HomeState) 
                 state.delete_macro(index);
             }
         }
+        ui.ctx().request_repaint();
     }
-    ui.data_mut(|data| match open_macro {
-        Some(id) => {
-            data.insert_temp(open_id, id);
-        }
-        None => data.remove::<sp_model::Uuid>(open_id),
-    });
+    if add {
+        let base = t("tools.macro.default_name", "Macro");
+        let name = kit::fresh_name(state.macros.iter().map(|made| made.name.as_str()), base);
+        let made = crate::macros::Macro::new(name);
+        state.macro_open = Some(made.id);
+        state.macro_name_focus = true;
+        state.macros.push(made);
+        state.macros_changed = true;
+        ui.ctx().request_repaint();
+    }
 }
 
-/// A line to drag along, as the Audio tab's place in the track and its level are: a slim track,
-/// filled up to `fraction` in `fill`, with a round handle there. Returns where along it the
-/// pointer is while it is pressed or dragged (`None` otherwise), and the response, whose
-/// `drag_stopped` or `clicked` says when to act.
+fn macro_keys(row: Rect, run_width: f32) -> (Rect, Rect) {
+    let more = Rect::from_center_size(pos2(row.max.x - 13.0, row.center().y), vec2(26.0, 26.0));
+    let run =
+        Rect::from_center_size(pos2(more.min.x - 6.0 - run_width / 2.0, row.center().y), vec2(run_width, kit::FIELD));
+    (run, more)
+}
+
+fn macro_head(
+    ui: &mut egui::Ui,
+    row: Rect,
+    made: &crate::macros::Macro,
+    run_word: &str,
+    run_width: f32,
+) -> Option<MacroAsk> {
+    let (run, more) = macro_keys(row, run_width);
+    let text_width = run.min.x - 8.0 - row.min.x;
+    let name = fitted(ui, &made.name, name_font(), TEXT, text_width, 1);
+    let steps = tn("tools.macro.steps", made.actions.len() as u64, "{n} step", "{n} steps", &[]);
+    let said = if made.on_startup {
+        tf("tools.macro.steps.at_start", "{steps} \u{b7} when SoftPresenter opens", &[("steps", &steps)])
+    } else {
+        steps
+    };
+    let sub = fitted(ui, &said, FontId::proportional(12.0), TEXT_FAINT, text_width, 1);
+    let top = row.center().y - (name.size().y + sub.size().y) / 2.0;
+    let below_name = top + name.size().y;
+    ui.painter().galley(pos2(row.min.x, top), name, TEXT);
+    ui.painter().galley(pos2(row.min.x, below_name), sub, TEXT_FAINT);
+
+    let id = made.id;
+    let run = kit::word_key(ui, run, egui::Id::unique(("macro run", id)), run_word, false, true)
+        .hint(t("tools.macro.run.hint", "Run this macro now"));
+    let more = more_key(ui, more, egui::Id::unique(("macro more", id)));
+    let menu = kit::menu(&more, |ui| macro_menu(ui, made)).flatten();
+    if clicked_by_pointer(&run) { Some(MacroAsk::Run) } else { menu }
+}
+
+fn macro_name_and_colour(
+    ui: &mut egui::Ui,
+    made: &crate::macros::Macro,
+    select_name: bool,
+) -> (Option<String>, Option<MacroAsk>) {
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), kit::FIELD), Sense::hover());
+    let name_id = egui::Id::unique(("macro name", made.id));
+    if select_name {
+        kit::select_all(ui, name_id, &made.name);
+    }
+    let name = kit::edit_field(ui, row.with_max_x(row.max.x - 34.0), name_id, &made.name, "");
+    name.response.hint(t("dash.macro.name.hint", "This macro's name in the list."));
+
+    let key = Rect::from_min_max(pos2(row.max.x - kit::FIELD, row.min.y), row.max);
+    let (colour, face) = kit::key(ui, key, egui::Id::unique(("macro colour", made.id)), &kit::Key::small());
+    let colour = colour.hint(t("dash.macro.colour.hint", "This macro's colour"));
+    ui.painter().circle_filled(face.center(), 6.0, crate::home::color32(made.color));
+    let chosen = kit::menu(&colour, |ui| {
+        let mut chosen = None;
+        for ((key, english), colour) in crate::macros::COLORS {
+            let in_use = made.color == colour;
+            let words = t(key, english);
+            if kit::menu_row(ui, Some(in_use), Some(crate::home::color32(colour)), words)
+                .hint(tf("dash.macro.colour.choose", "Give this macro the colour {colour}.", &[("colour", words)]))
+                .clicked()
+                && !in_use
+            {
+                chosen = Some(MacroAsk::Color(colour));
+            }
+        }
+        chosen
+    })
+    .flatten();
+    (name.kept, chosen)
+}
+
+fn macro_steps(
+    ui: &mut egui::Ui,
+    show: &sp_engine::Show,
+    state: &HomeState,
+    made: &crate::macros::Macro,
+    steps: &[(String, bool)],
+    first: bool,
+) -> Option<MacroAsk> {
+    let id = made.id;
+    let mut asked = None;
+    let mut rows = Vec::with_capacity(steps.len());
+    let (mut dragging, mut dropped) = (None, None);
+    for (at, (words, gone)) in steps.iter().enumerate() {
+        let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), kit::FIELD), Sense::hover());
+        rows.push(line);
+        let remove = Rect::from_center_size(pos2(line.max.x - 13.0, line.center().y), vec2(26.0, 26.0));
+        let field = Rect::from_min_max(pos2(line.min.x + 18.0, line.min.y), pos2(remove.min.x - 6.0, line.max.y));
+        let ink = if *gone { crate::studio::CARE } else { TEXT };
+        let response = kit::choice(
+            ui,
+            field,
+            egui::Id::unique(("macro step", id, at)),
+            words,
+            kit::ChoiceLook::DraggableWindow { reach: line, ink },
+        );
+        ui.painter().text(
+            pos2(line.min.x, line.center().y),
+            Align2::LEFT_CENTER,
+            crate::i18n::count(at as u64 + 1),
+            fixed(12.0),
+            TEXT_FAINT,
+        );
+        if response.dragged() {
+            dragging = Some(at);
+        }
+        if crate::studio::drag_let_go(&response) {
+            dropped = Some(at);
+        }
+        let response = if *gone {
+            response.greyed(t("tools.macro.step_gone.hint", "What this step names has gone: click to choose another"))
+        } else {
+            response.hint(t("tools.macro.step.hint", "Click to change this step; drag it to another place"))
+        };
+        // Testing aid: SOFTPRESENTER_MACRO_STEPS=menu=N opens step N's menu once it is visible.
+        static AID_MENU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if first
+            && matches!(steps_aid(), Some(StepsAid::Menu(step)) if step == at + 1)
+            && ui.clip_rect().contains(field.center())
+            && !AID_MENU.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&response));
+        }
+        let current = &made.actions[at];
+        let opened = response.clicked() || response.secondary_clicked();
+        egui::Popup::menu(&response)
+            .open_memory(opened.then_some(egui::SetOpenCommand::Toggle))
+            .anchor(field)
+            .frame(kit::menu_frame())
+            .show(|ui| {
+                let heading = t("tools.macro.change_step", "Change this step to");
+                if let Some(step) = step_menu(ui, show, state, heading, Some(current)) {
+                    if step != *current {
+                        asked = Some(MacroAsk::Change(at, step));
+                    }
+                    ui.close();
+                }
+            });
+        if quiet_icon(ui, remove, egui::Id::unique(("macro step remove", id, at)), Icon::Close, 11.0, 0.6, None)
+            .hint(t("tools.macro.remove_step", "Remove this step"))
+            .clicked()
+        {
+            asked = Some(MacroAsk::Remove(at));
+        }
+    }
+    if first && steps_aid().is_some() {
+        ui.data_mut(|data| data.insert_temp(steps_aid_rows(), rows.clone()));
+    }
+    if let Some(y) = ui.input(|input| input.pointer.interact_pos()).map(|at| at.y) {
+        let slot = crate::studio::drop_slot(&rows, y);
+        if let Some(from) = dragging {
+            crate::studio::paint_rows_moving(ui.painter(), &rows, |at| at == from, slot, kit::PLATE[1]);
+            crate::studio::paint_carried(ui.ctx(), &steps[from].0);
+        }
+        if let Some(from) = dropped {
+            let to = if slot > from { slot - 1 } else { slot };
+            if to != from {
+                asked = Some(MacroAsk::Move(from, to));
+            }
+        }
+    }
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), kit::FIELD), Sense::hover());
+    let words = t("dash.macro.add_step", "Add a step");
+    let add = kit::word_key(ui, row, egui::Id::unique(("macro add step", id)), words, false, true)
+        .hint(t("tools.macro.add_step.hint", "Add a step at the end"));
+    egui::Popup::menu(&add)
+        .frame(kit::menu_frame())
+        .show(|ui| {
+            menu_heading(ui, t("tools.macro.add_step.heading", "Add a step"));
+            let step = add_action_menu(ui, show, state);
+            if step.is_some() {
+                ui.close();
+            }
+            step.map(MacroAsk::Add)
+        })
+        .and_then(|popup| popup.inner)
+        .or(asked)
+}
+
+/// A line to drag, for the Audio tab's place in the track and its level, as the design's ranges
+/// there: a groove 6 deep, lit as far as the cap and dark beyond, cut in, with a hairline of
+/// light under it, and a fader's cap that stands between its ends. Pressed on the groove, the
+/// cap goes to the pointer; pressed on the cap, it stays until the pointer moves. One that can't
+/// be used (`enabled` false) is seen through at .4 over `ground`, as the design's `:disabled`.
+/// The fraction the pointer puts it at, from the press to the frame it is let go in, and its
+/// response.
 fn drag_line(
     ui: &egui::Ui,
     rect: Rect,
     id: egui::Id,
     fraction: f32,
-    fill: Color32,
     enabled: bool,
+    ground: Color32,
 ) -> (Option<f32>, egui::Response) {
     let sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
     let response = ui.interact(rect, id, sense);
-    let held = response.is_pointer_button_down_on() || response.dragged();
-    let at = (held || response.clicked() || response.drag_stopped())
-        .then(|| response.interact_pointer_pos())
-        .flatten()
-        .map(|pointer| ((pointer.x - rect.min.x) / rect.width()).clamp(0.0, 1.0));
-    let shown = at.unwrap_or(fraction).clamp(0.0, 1.0);
+    let was = fraction.clamp(0.0, 1.0);
+    let groove = Rect::from_center_size(rect.center(), vec2(rect.width(), 6.0));
+    let cap_at = |fraction| {
+        let x = kit::fader_x(groove, fraction, kit::FADER_CAP);
+        Rect::from_center_size(pos2(x, groove.center().y), vec2(kit::FADER_CAP, 18.0))
+    };
+    let at = if enabled {
+        kit::fader_pointer(ui, &response, cap_at(was)).map(|x| kit::fader_fraction(rect, x, kit::FADER_CAP))
+    } else {
+        None
+    };
+    if enabled && (response.hovered() || response.is_pointer_button_down_on()) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let shown = at.unwrap_or(was);
+    let opacity = if enabled { 1.0 } else { 0.4 };
+    let tone = |colour| kit::seen_through(colour, ground, opacity);
     let painter = ui.painter();
-    let fade = if enabled { 1.0 } else { 0.4 };
-    let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 5.0));
-    painter.rect_filled(track, 2.5, crate::studio::BUTTON_HOVER.gamma_multiply(fade));
-    let filled = Rect::from_min_max(track.min, pos2(track.min.x + track.width() * shown, track.max.y));
-    painter.rect_filled(filled, 2.5, fill.gamma_multiply(fade));
-    let knob = pos2(track.min.x + track.width() * shown, track.center().y);
-    painter.circle_filled(knob + vec2(0.0, 1.0), 7.5, Color32::from_black_alpha(90));
-    painter.circle_filled(knob, 7.0, TEXT.gamma_multiply(fade));
+    // On whole pixels, as a browser draws a range's groove.
+    let groove = egui::emath::GuiRounding::round_to_pixels(groove, painter.pixels_per_point());
+    // The design's `0 1px 0 rgba(255,255,255,.06)`, under the groove's foot.
+    painter.rect_filled(groove.translate(vec2(0.0, 1.0)), 3.0, tone(Color32::from_white_alpha(15)));
+    painter.rect_filled(groove, 3.0, tone(Color32::from_gray(0x07)));
+    let lit = groove.with_max_x(groove.min.x + groove.width() * shown).intersect(painter.clip_rect());
+    if lit.is_positive() {
+        painter.with_clip_rect(lit).rect_filled(groove, 3.0, tone(TEXT_DIM));
+    }
+    // Cut in: `inset 0 1px 2px rgba(0,0,0,.9)`.
+    kit::groove_shade(painter, groove, 3.0, tone(Color32::from_black_alpha(230)));
+    kit::fader_cap(painter, cap_at(shown), &kit::FaderCap::AUDIO.seen_through(ground, opacity));
     (at, response)
 }
 
-/// A round key of the audio player, `rect` wide (round, or a capsule when wider than tall):
-/// the button grey, lighter under the pointer, or the ink for the big play key.
-fn player_key(ui: &egui::Ui, rect: Rect, id: egui::Id, main: bool, enabled: bool) -> egui::Response {
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let response = ui.interact(rect, id, sense);
-    let hovered = enabled && response.hovered();
-    let fill = match (main, hovered) {
-        (true, true) => Color32::WHITE,
-        (true, false) => TEXT,
-        (false, true) => crate::studio::BUTTON_HOVER,
-        (false, false) => crate::studio::BUTTON,
-    };
-    ui.painter().rect_filled(rect, rect.height() / 2.0, if enabled { fill } else { fill.gamma_multiply(0.5) });
-    response
+/// A momentary transport mark, greyed as −15 and +15 are while it has nothing to do.
+fn transport_mark(ui: &egui::Ui, rect: Rect, id: egui::Id, icon: Icon, glyph: f32, enabled: bool) -> egui::Response {
+    kit::mark_key_enabled(ui, rect, id, icon, glyph, false, enabled)
 }
 
-/// Something asked of a track from its row.
 enum TrackAsk {
-    Play,
-    Up,
-    Down,
     Rename,
     Remove,
 }
 
 /// A track's menu, behind its ⋯ and a right-click on its row.
-fn track_menu(ui: &mut egui::Ui, first: bool, last: bool) -> Option<TrackAsk> {
-    let mut asked = None;
-    if ui.button(t("tools.audio.play", "Play")).clicked() {
-        asked = Some(TrackAsk::Play);
-    }
-    ui.separator();
-    let up = ui.add_enabled(!first, egui::Button::new(t("tools.audio.move_up", "Move Up")));
-    if up.reason(crate::studio::at_top()).clicked() {
-        asked = Some(TrackAsk::Up);
-    }
-    let down = ui.add_enabled(!last, egui::Button::new(t("tools.audio.move_down", "Move Down")));
-    if down.reason(crate::studio::at_bottom()).clicked() {
-        asked = Some(TrackAsk::Down);
-    }
-    if ui.button(t("tools.menu.rename", "Rename")).clicked() {
-        asked = Some(TrackAsk::Rename);
-    }
-    ui.separator();
-    if ui.button(t("tools.audio.remove", "Remove")).clicked() {
-        asked = Some(TrackAsk::Remove);
-    }
-    asked
+fn track_menu(ui: &mut egui::Ui) -> Option<TrackAsk> {
+    let rename = kit::menu_row(ui, None, None, t("tools.menu.rename", "Rename"))
+        .hint(t("dash.audio.track.rename.hint", "Rename this track in the playlist"))
+        .clicked();
+    kit::menu_line(ui);
+    let remove = kit::menu_row(ui, None, None, t("tools.audio.remove", "Remove"))
+        .hint(t("dash.audio.track.remove.hint", "Remove this track from the playlist"))
+        .clicked();
+    if rename { Some(TrackAsk::Rename) } else { remove.then_some(TrackAsk::Remove) }
 }
 
-/// The Audio tab's heading: the playlist shown, chosen from a drop-down, its ⋯ (Rename, New
-/// Audio Playlist…, Delete) and + for a new audio playlist. A new one is shown with its name
-/// ready to type where the drop-down was.
-fn audio_heading(ui: &mut egui::Ui, state: &mut HomeState) {
-    let (row, add) =
-        heading(ui, t("right.tab.audio", "Audio"), Some(t("tools.audio.new_playlist", "New Audio Playlist\u{2026}")));
-    let more = Rect::from_min_size(pos2(row.max.x - 28.0 - 8.0 - 28.0, row.min.y), vec2(28.0, 28.0));
-    let select = Rect::from_min_size(pos2(more.min.x - 8.0 - 140.0, row.center().y - 12.0), vec2(140.0, 24.0));
-    let renaming_id = egui::Id::unique("audio playlist renaming");
-    let new_playlist = |ui: &egui::Ui, state: &mut HomeState| {
-        let made = crate::audio::Playlist::new(state.audio.new_name());
-        ui.data_mut(|data| data.insert_temp(renaming_id, made.name.clone()));
-        state.audio.playlists.push(made);
-        state.audio.current = state.audio.playlists.len() - 1;
-        state.audio_changed = true;
-    };
-    if add {
-        new_playlist(ui, state);
+/// The id of the item being renamed, and whether its text still needs to be selected.
+type AudioRename = (sp_model::Uuid, bool);
+
+const AUDIO_PLAYLIST_RENAMING: &str = "audio playlist renaming";
+const AUDIO_TRACK_RENAMING: &str = "audio track renaming";
+
+fn audio_name_field(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    renaming_id: egui::Id,
+    (id, starting): AudioRename,
+    current: &str,
+    hint: &str,
+) -> Option<String> {
+    let field = renaming_id.with(id);
+    if starting {
+        kit::select_all(ui, field, current);
+        ui.data_mut(|data| data.insert_temp(renaming_id, (id, false)));
     }
-    let renaming = ui.data(|data| data.get_temp::<String>(renaming_id));
-    let name = state.audio.shown().name.clone();
-    match renaming {
-        Some(mut typed) => {
-            // The menu stays drawn round the name, which is typed where it was shown.
-            small_select(ui, select, egui::Id::unique("audio playlist picker"), "").no_hint();
-            let start = pos2(select.min.x + 8.0, select.center().y);
-            let look = crate::studio::Lettering::plain(FontId::proportional(11.5), TEXT);
-            let field = crate::studio::rename_field_at(ui, &mut typed, &look, start, select.max.x - 22.0);
-            let (enter, escape) =
-                ui.input(|input| (input.key_pressed(egui::Key::Enter), input.key_pressed(egui::Key::Escape)));
-            if !field.has_focus() && !field.lost_focus() {
-                field.request_focus();
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    let edited = kit::edit_field(&mut child, rect, field, current, "");
+    if starting {
+        edited.response.scroll_to_me(None);
+    }
+    if edited.response.lost_focus() {
+        ui.data_mut(|data| data.remove::<AudioRename>(renaming_id));
+    }
+    edited.response.hint(hint);
+    edited.kept
+}
+
+fn audio_heading(ui: &mut egui::Ui) -> bool {
+    let (_, add) =
+        heading(ui, t("right.tab.audio", "Audio"), Some(t("dash.audio.new_playlist.hint", "New audio playlist")));
+    kit::under_heading(ui);
+    add
+}
+
+enum AudioPlaylistAsk {
+    Show(usize),
+    Delete,
+}
+
+fn audio_playlist_row(ui: &mut egui::Ui, state: &mut HomeState) -> Option<AudioPlaylistAsk> {
+    let mut asked = None;
+    kit::fold_row(ui, t("dash.audio.playlist", "Playlist"), |ui, row| {
+        let more = Rect::from_center_size(pos2(row.max.x - 13.0, row.center().y), vec2(26.0, 26.0));
+        let select = row.with_max_x(more.min.x - 6.0);
+        let renaming_id = egui::Id::unique(AUDIO_PLAYLIST_RENAMING);
+        let playlist = state.audio.shown();
+        let id = playlist.id;
+        let renaming = ui.data(|data| data.get_temp::<AudioRename>(renaming_id));
+        if let Some(renaming) = renaming.filter(|(target, _)| *target == id) {
+            // Align the edit window's text with the choice's text.
+            let field = select.with_min_x(select.min.x + 1.0).with_max_y(select.max.y - 2.0);
+            if let Some(name) = audio_name_field(
+                ui,
+                field,
+                renaming_id,
+                renaming,
+                &playlist.name,
+                t("dash.audio.playlist.rename.hint", "Rename this audio playlist"),
+            ) {
+                state.audio.shown_mut().name = name;
+                state.audio_changed = true;
             }
-            if escape {
-                ui.data_mut(|data| data.remove::<String>(renaming_id));
-            } else if enter || field.lost_focus() {
-                if !typed.trim().is_empty() {
-                    state.audio.shown_mut().name = typed.trim().to_owned();
-                    state.audio_changed = true;
-                }
-                ui.data_mut(|data| data.remove::<String>(renaming_id));
-            } else {
-                ui.data_mut(|data| data.insert_temp(renaming_id, typed));
+        } else {
+            if renaming.is_some() {
+                ui.data_mut(|data| data.remove::<AudioRename>(renaming_id));
             }
-        }
-        None => {
-            let picker = small_select(ui, select, egui::Id::unique("audio playlist picker"), &name)
-                .hint(t("tools.audio.choose_playlist", "Choose an audio playlist"));
-            egui::Popup::menu(&picker).show(|ui| {
-                let names: Vec<String> = state.audio.playlists.iter().map(|playlist| playlist.name.clone()).collect();
-                for (at, other) in names.iter().enumerate() {
-                    if ui.add(egui::Button::selectable(at == state.audio.current, other.as_str())).clicked() {
-                        state.audio.current = at;
-                        state.audio_changed = true;
+            let hint = t("tools.audio.choose_playlist", "Choose an audio playlist");
+            let picker = kit::choice(
+                ui,
+                select,
+                egui::Id::unique("audio playlist picker"),
+                &playlist.name,
+                kit::ChoiceLook::Key,
+            )
+            .hint(hint);
+            kit::menu(&picker, |ui| {
+                for (at, other) in state.audio.playlists.iter().enumerate() {
+                    if kit::menu_row(ui, Some(other.id == id), None, &other.name).hint(hint).clicked() {
+                        asked = Some(AudioPlaylistAsk::Show(at));
                     }
                 }
             });
         }
-    }
-    let more = quiet_icon(ui, more, egui::Id::unique("audio playlist more"), Icon::More, 16.0, 0.6, Some(CARD))
-        .hint(t("tools.more", "More"));
-    let many = state.audio.playlists.len() > 1;
-    egui::Popup::menu(&more).show(|ui| {
-        if ui.button(t("tools.menu.rename", "Rename")).clicked() {
-            ui.data_mut(|data| data.insert_temp(renaming_id, name.clone()));
-        }
-        if ui.button(t("tools.audio.new_playlist", "New Audio Playlist\u{2026}")).clicked() {
-            new_playlist(ui, state);
-        }
-        ui.separator();
-        // At once, asking nothing: Undo puts it back (the files stay on this computer).
-        let delete = ui.add_enabled(many, egui::Button::new(t("tools.menu.delete", "Delete")));
-        if delete.reason(t("tools.audio.one_playlist", "There is always one audio playlist")).clicked() {
-            state.delete_audio_playlist(state.audio.current.min(state.audio.playlists.len() - 1));
-        }
+        let more = quiet_icon(ui, more, egui::Id::unique("audio playlist more"), Icon::More, 16.0, 0.6, None)
+            .hint(t("tools.more", "More"));
+        let many = state.audio.playlists.len() > 1;
+        kit::menu(&more, |ui| {
+            if kit::menu_row(ui, None, None, t("tools.menu.rename", "Rename"))
+                .hint(t("dash.audio.playlist.rename.hint", "Rename this audio playlist"))
+                .clicked()
+            {
+                let id = state.audio.shown().id;
+                ui.data_mut(|data| data.insert_temp(renaming_id, (id, true)));
+                ui.ctx().request_repaint();
+            }
+            kit::menu_line(ui);
+            let words = format!("{}…", t("tools.menu.delete", "Delete"));
+            let delete = ui
+                .add_enabled_ui(many, |ui| kit::menu_row(ui, None, None, &words))
+                .inner
+                .hint(t("dash.audio.playlist.delete.hint", "Delete this audio playlist. Undo puts it back."))
+                .reason(t("tools.audio.one_playlist", "There is always one audio playlist"));
+            if delete.clicked() {
+                asked = Some(AudioPlaylistAsk::Delete);
+            }
+        });
     });
+    asked
 }
 
 fn audio_tab(ui: &mut egui::Ui, state: &mut HomeState) {
     use crate::audio::clock;
     use crate::home::AudioRequest;
-    audio_heading(ui, state);
+    let new_playlist = audio_heading(ui);
     let playing = state.audio_playing;
     // The track the player shows: the one playing, or the one ready to play next (the first of
     // the playlist to begin with), kept by the window.
@@ -2172,275 +2635,192 @@ fn audio_tab(ui: &mut egui::Ui, state: &mut HomeState) {
 
     // The player: what plays and how far in, its keys, its level, and how tracks follow on.
     let mut request: Option<AudioRequest> = None;
-    egui::Frame::new()
-        .fill(CARD)
-        .corner_radius(RADIUS_CARD as u8)
-        .inner_margin(egui::Margin { left: 14, right: 14, top: 14, bottom: 12 })
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 12.0;
-            let width = ui.available_width();
-            // What plays.
-            let (now, _) = ui.allocate_exact_size(vec2(width, 39.0), Sense::hover());
-            let (said, said_ink) = match (playing.track, playing.paused, current) {
-                (Some(_), false, _) => (t("tools.audio.playing", "PLAYING"), READY),
-                (Some(_), true, _) => (t("tools.audio.paused", "PAUSED"), TEXT_FAINT),
-                (None, _, Some(_)) => (t("tools.audio.ready", "READY"), TEXT_FAINT),
-                (None, _, None) => (t("tools.audio.nothing", "NOTHING TO PLAY"), TEXT_FAINT),
-            };
-            paint_spaced(ui, now.min, Align2::LEFT_TOP, said, fixed_semibold(11.5), said_ink, 0.6);
-            let (title, ink) = match current.and_then(|id| state.audio.track(id)) {
-                Some(track) => (track.name.as_str(), TEXT),
-                None => (t("tools.audio.add_a_track", "Add a track to this playlist"), TEXT_DIM),
-            };
-            let title = fitted(ui, title, semibold(16.0), ink, width, 1);
-            ui.painter().galley(pos2(now.min.x, now.max.y - title.size().y), title, ink);
+    let background = ui.painter().add(egui::Shape::Noop);
+    // What is under a line that can't be used, seen through it: the plate where it was drawn.
+    let plate_id = egui::Id::unique("audio plate");
+    let plate_was: Option<Rect> = ui.data(|data| data.get_temp(plate_id));
+    let ground_at = |y: f32| {
+        plate_was.map_or(kit::PLATE[0], |plate| {
+            kit::mixed(kit::PLATE[1], kit::PLATE[0], (y - plate.min.y) / plate.height().max(1.0))
+        })
+    };
+    let plate = egui::Frame::new().inner_margin(12.0).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 12.0;
+        let width = ui.available_width();
+        // What plays.
+        let (now, _) = ui.allocate_exact_size(vec2(width, 39.0), Sense::hover());
+        let (said, said_ink) = match (playing.track, playing.paused, current) {
+            (Some(_), false, _) => (t("tools.audio.playing", "PLAYING"), kit::OK),
+            (Some(_), true, _) => (t("tools.audio.paused", "PAUSED"), TEXT_FAINT),
+            (None, _, Some(_)) => (t("tools.audio.ready", "READY"), TEXT_FAINT),
+            (None, _, None) => (t("tools.audio.nothing", "NOTHING TO PLAY"), TEXT_FAINT),
+        };
+        paint_spaced(ui, now.min, Align2::LEFT_TOP, said, fixed_semibold(11.5), said_ink, 0.6);
+        let (title, ink) = match current.and_then(|id| state.audio.track(id)) {
+            Some(track) => (track.name.as_str(), TEXT),
+            None => (t("tools.audio.add_a_track", "Add a track to this playlist"), TEXT_DIM),
+        };
+        let title = fitted(ui, title, semibold(16.0), ink, width, 1);
+        ui.painter().galley(pos2(now.min.x, now.max.y - title.size().y), title, ink);
 
-            // How far in: the time gone, a line to drag, the time left.
-            let (seek, _) = ui.allocate_exact_size(vec2(width, 22.0), Sense::hover());
-            let length = playing.length.filter(|_| playing.track.is_some());
-            let fraction = length.map_or(0.0, |length| {
-                (playing.position.as_secs_f32() / length.as_secs_f32().max(0.001)).clamp(0.0, 1.0)
+        // How far in: the time gone, a line to drag, the time left.
+        let (seek, _) = ui.allocate_exact_size(vec2(width, 22.0), Sense::hover());
+        let length = playing.length.filter(|_| playing.track.is_some());
+        let fraction = length
+            .map_or(0.0, |length| (playing.position.as_secs_f32() / length.as_secs_f32().max(0.001)).clamp(0.0, 1.0));
+        let line = Rect::from_min_max(pos2(seek.min.x + 52.0, seek.min.y), pos2(seek.max.x - 52.0, seek.max.y));
+        let (dragged, response) =
+            drag_line(ui, line, egui::Id::unique("audio seek"), fraction, length.is_some(), ground_at(line.center().y));
+        let shown = match (dragged, length) {
+            (Some(at), Some(length)) => length.mul_f32(at),
+            _ => playing.position,
+        };
+        if (response.drag_stopped() || response.clicked())
+            && let (Some(at), Some(length)) = (dragged, length)
+        {
+            let to = length.as_secs_f32() * at;
+            request = Some(AudioRequest::Skip(to - playing.position.as_secs_f32()));
+        }
+        response.hint(t("tools.audio.seek.hint", "Where in the track: drag to move through it"));
+        let gone = if length.is_some() { clock(shown) } else { "0:00".to_owned() };
+        let left =
+            length.map_or("0:00".to_owned(), |length| format!("\u{2212}{}", clock(length.saturating_sub(shown))));
+        let time = fixed(12.0);
+        ui.painter().text(seek.left_center(), Align2::LEFT_CENTER, gone, time.clone(), TEXT_DIM);
+        ui.painter().text(seek.right_center(), Align2::RIGHT_CENTER, left, time, TEXT_DIM);
+
+        // The keys: previous, back 15 seconds, play or pause, forward 15, next.
+        let (keys, _) = ui.allocate_exact_size(vec2(width, 40.0), Sense::hover());
+        let y = keys.center().y;
+        let mut x = keys.center().x - (4.0 * 40.0 + 50.0 + 4.0 * 8.0) / 2.0;
+        let mut next_rect = |wide: f32, tall: f32| {
+            let rect = Rect::from_min_size(pos2(x, y - tall / 2.0), vec2(wide, tall));
+            x += wide + 8.0;
+            rect
+        };
+        let (previous, back, play, forward, next) = (
+            next_rect(40.0, 32.0),
+            next_rect(40.0, 32.0),
+            next_rect(50.0, 36.0),
+            next_rect(40.0, 32.0),
+            next_rect(40.0, 32.0),
+        );
+        let loaded = playing.track.is_some();
+        let steps = list.len() > 1 || loaded;
+        if transport_mark(ui, previous, egui::Id::unique("audio previous"), Icon::ChevronLeft, 14.0, steps)
+            .hint(t("tools.audio.previous", "Previous track (the start of this one first)"))
+            .clicked()
+        {
+            if loaded && playing.position.as_secs_f32() > 3.0 {
+                request = Some(AudioRequest::Skip(-(playing.position.as_secs_f32() + 1.0)));
+            } else if let Some(at) = place.filter(|_| !list.is_empty()) {
+                let before = list[(at + list.len() - 1) % list.len()];
+                if loaded {
+                    request = Some(AudioRequest::Play(before));
+                }
+                ready_now = Some(before);
+            }
+        }
+        if kit::word_key(ui, back, egui::Id::unique("audio back"), "−15", false, loaded)
+            .hint(t("tools.audio.back", "Back 15 seconds"))
+            .clicked()
+        {
+            request = Some(AudioRequest::Skip(-15.0));
+        }
+        let can_play = loaded || current.is_some();
+        let pausing = loaded && !playing.paused;
+        let hint = if pausing { t("tools.audio.pause", "Pause") } else { t("tools.audio.play", "Play") };
+        let icon = if pausing { Icon::Pause } else { Icon::Play };
+        if transport_mark(ui, play, egui::Id::unique("audio play"), icon, 16.0, can_play).hint(hint).clicked() {
+            request = Some(match (loaded, current) {
+                (true, _) => AudioRequest::TogglePause,
+                (false, Some(id)) => AudioRequest::Play(id),
+                (false, None) => AudioRequest::TogglePause,
             });
-            let line = Rect::from_min_max(pos2(seek.min.x + 52.0, seek.min.y), pos2(seek.max.x - 52.0, seek.max.y));
-            let fill = if playing.track.is_some() && !playing.paused { READY } else { TEXT };
-            let (dragged, response) =
-                drag_line(ui, line, egui::Id::unique("audio seek"), fraction, fill, length.is_some());
-            let shown = match (dragged, length) {
-                (Some(at), Some(length)) => length.mul_f32(at),
-                _ => playing.position,
+        }
+        if kit::word_key(ui, forward, egui::Id::unique("audio forward"), "+15", false, loaded)
+            .hint(t("tools.audio.forward", "Forward 15 seconds"))
+            .clicked()
+        {
+            request = Some(AudioRequest::Skip(15.0));
+        }
+        let can_next = list.len() > 1;
+        if transport_mark(ui, next, egui::Id::unique("audio next"), Icon::ChevronRight, 14.0, can_next)
+            .hint(t("tools.audio.next", "Next track"))
+            .clicked()
+            && let Some(at) = place
+        {
+            let pick = |count: usize| (sp_model::Uuid::new_v4().as_u128() % count as u128) as usize;
+            let after = match current {
+                Some(id) if loaded => state.audio.next_by_hand(id, pick).map(|track| track.id),
+                _ => Some(list[(at + 1) % list.len()]),
             };
-            if (response.drag_stopped() || response.clicked())
-                && let (Some(at), Some(length)) = (dragged, length)
-            {
-                let to = length.as_secs_f32() * at;
-                request = Some(AudioRequest::Skip(to - playing.position.as_secs_f32()));
+            if let Some(after) = after {
+                if loaded {
+                    request = Some(AudioRequest::Play(after));
+                }
+                ready_now = Some(after);
             }
-            response.hint(t("tools.audio.seek.hint", "Where in the track: drag to move through it"));
-            let gone = if length.is_some() { clock(shown) } else { "0:00".to_owned() };
-            let left =
-                length.map_or("0:00".to_owned(), |length| format!("\u{2212}{}", clock(length.saturating_sub(shown))));
-            let time = fixed(12.0);
-            ui.painter().text(seek.left_center(), Align2::LEFT_CENTER, gone, time.clone(), TEXT_DIM);
-            ui.painter().text(seek.right_center(), Align2::RIGHT_CENTER, left, time, TEXT_DIM);
+        }
 
-            // The keys: previous, back 15 seconds, play or pause, forward 15, next.
-            let (keys, _) = ui.allocate_exact_size(vec2(width, 48.0), Sense::hover());
-            let y = keys.center().y;
-            let mut x = keys.center().x - 120.0;
-            let mut next_rect = |wide: f32, tall: f32| {
-                let rect = Rect::from_min_size(pos2(x, y - tall / 2.0), vec2(wide, tall));
-                x += wide + 10.0;
-                rect
-            };
-            let (previous, back, play, forward, next) = (
-                next_rect(36.0, 36.0),
-                next_rect(40.0, 36.0),
-                next_rect(48.0, 48.0),
-                next_rect(40.0, 36.0),
-                next_rect(36.0, 36.0),
-            );
-            let loaded = playing.track.is_some();
-            let steps = list.len() > 1 || loaded;
-            let glyph = |rect: Rect, icon: Icon, side: f32, ink: Color32| {
-                crate::icons::paint(ui.painter(), icon, Rect::from_center_size(rect.center(), vec2(side, side)), ink);
-            };
-            let ink = |enabled: bool| if enabled { TEXT } else { TEXT_FAINT };
-            if player_key(ui, previous, egui::Id::unique("audio previous"), false, steps)
-                .hint(t("tools.audio.previous", "Previous track (the start of this one first)"))
-                .clicked()
-            {
-                if loaded && playing.position.as_secs_f32() > 3.0 {
-                    request = Some(AudioRequest::Skip(-(playing.position.as_secs_f32() + 1.0)));
-                } else if let Some(at) = place.filter(|_| !list.is_empty()) {
-                    let before = list[(at + list.len() - 1) % list.len()];
-                    if loaded {
-                        request = Some(AudioRequest::Play(before));
-                    }
-                    ready_now = Some(before);
-                }
-            }
-            glyph(previous, Icon::ChevronLeft, 14.0, ink(steps));
-            let font = fixed_semibold(11.5);
-            if player_key(ui, back, egui::Id::unique("audio back"), false, loaded)
-                .hint(t("tools.audio.back", "Back 15 seconds"))
-                .clicked()
-            {
-                request = Some(AudioRequest::Skip(-15.0));
-            }
-            ui.painter().text(back.center(), Align2::CENTER_CENTER, "\u{2212}15", font.clone(), ink(loaded));
-            let can_play = loaded || current.is_some();
-            let pausing = loaded && !playing.paused;
-            let hint = if pausing { t("tools.audio.pause", "Pause") } else { t("tools.audio.play", "Play") };
-            if player_key(ui, play, egui::Id::unique("audio play"), true, can_play).hint(hint).clicked() {
-                request = Some(match (loaded, current) {
-                    (true, _) => AudioRequest::TogglePause,
-                    (false, Some(id)) => AudioRequest::Play(id),
-                    (false, None) => AudioRequest::TogglePause,
-                });
-            }
-            let (icon, nudge) = if pausing { (Icon::Pause, 0.0) } else { (Icon::Play, 1.5) };
-            glyph(play.translate(vec2(nudge, 0.0)), icon, 16.0, Color32::from_gray(17));
-            if player_key(ui, forward, egui::Id::unique("audio forward"), false, loaded)
-                .hint(t("tools.audio.forward", "Forward 15 seconds"))
-                .clicked()
-            {
-                request = Some(AudioRequest::Skip(15.0));
-            }
-            ui.painter().text(forward.center(), Align2::CENTER_CENTER, "+15", font, ink(loaded));
-            let can_next = list.len() > 1;
-            if player_key(ui, next, egui::Id::unique("audio next"), false, can_next)
-                .hint(t("tools.audio.next", "Next track"))
-                .clicked()
-                && let Some(at) = place
-            {
-                let pick = |count: usize| (sp_model::Uuid::new_v4().as_u128() % count as u128) as usize;
-                let after = match current {
-                    Some(id) if loaded => state.audio.next_by_hand(id, pick).map(|track| track.id),
-                    _ => Some(list[(at + 1) % list.len()]),
-                };
-                if let Some(after) = after {
-                    if loaded {
-                        request = Some(AudioRequest::Play(after));
-                    }
-                    ready_now = Some(after);
-                }
-            }
-            glyph(next, Icon::ChevronRight, 14.0, ink(can_next));
-
-            // The level: mute, a line to drag, and the level in numbers.
-            let (level_row, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
-            let mute = Rect::from_min_size(pos2(level_row.min.x, level_row.center().y - 14.0), vec2(28.0, 28.0));
-            let mute_response = ui.interact(mute, egui::Id::unique("audio mute"), Sense::click());
-            if mute_response.hovered() {
-                ui.painter().rect_filled(mute, crate::studio::RADIUS, crate::studio::BUTTON);
-            }
-            let (icon, ink, hint) = match muted_from {
-                Some(_) => (
-                    Icon::Muted,
-                    crate::studio::CARE,
-                    t("tools.audio.muted.hint", "Muted. Click to bring the sound back"),
-                ),
-                None => (Icon::Sound, TEXT_DIM, t("tools.audio.mute", "Mute")),
-            };
-            crate::icons::paint(ui.painter(), icon, Rect::from_center_size(mute.center(), vec2(15.0, 15.0)), ink);
-            if mute_response.hint(hint).clicked() {
-                match muted_from {
-                    Some(level) => {
-                        state.audio_volume = level;
-                        request = Some(AudioRequest::Volume(level));
-                        state.audio_muted_from = None;
-                    }
-                    None => {
-                        state.audio_muted_from = Some(state.audio_volume);
-                        state.audio_volume = 0.0;
-                        request = Some(AudioRequest::Volume(0.0));
-                    }
-                }
-            }
-            // The level goes up to half as loud again as the track itself.
-            const LOUDEST: f32 = 1.5;
-            let level = muted_from.unwrap_or(state.audio_volume);
-            let line = Rect::from_min_max(
-                pos2(level_row.min.x + 36.0, level_row.center().y - 11.0),
-                pos2(level_row.max.x - 52.0, level_row.center().y + 11.0),
-            );
-            let (moved, response) = drag_line(ui, line, egui::Id::unique("audio level"), level / LOUDEST, TEXT, true);
-            if let Some(at) = moved {
-                let level = (at * LOUDEST * 100.0).round() / 100.0;
-                if level != state.audio_volume || muted_from.is_some() {
-                    // Moving the level brings the sound back.
-                    state.audio_muted_from = None;
+        // The level: mute, a line to drag, and the level in numbers.
+        let (level_row, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
+        let mute = Rect::from_min_size(pos2(level_row.min.x, level_row.center().y - 14.0), vec2(28.0, 28.0));
+        let mute_id = egui::Id::unique("audio mute");
+        let mute_response = if muted_from.is_some() {
+            let (response, face) = kit::key(ui, mute, mute_id, &kit::Key::small().latched(true));
+            let mark = Rect::from_center_size(face.center(), vec2(15.0, 15.0));
+            crate::icons::paint(ui.painter(), Icon::Muted, mark, TEXT);
+            response.hint(t("tools.audio.muted.hint", "Muted. Click to bring the sound back"))
+        } else {
+            kit::mark_key(ui, mute, mute_id, Icon::Sound, 15.0, true).hint(t("tools.audio.mute", "Mute"))
+        };
+        if mute_response.clicked() {
+            match muted_from {
+                Some(level) => {
                     state.audio_volume = level;
                     request = Some(AudioRequest::Volume(level));
+                    state.audio_muted_from = None;
+                }
+                None => {
+                    state.audio_muted_from = Some(state.audio_volume);
+                    state.audio_volume = 0.0;
+                    request = Some(AudioRequest::Volume(0.0));
                 }
             }
-            response.hint(t("tools.audio.volume", "Volume"));
-            // Right of the level's line, clear of its handle at the loudest: a short form where the
-            // usual word is longer.
-            let words = match muted_from {
-                Some(_) => fitting(ui, tk("tools.audio.muted", "Muted"), &[], fixed(12.0), 0.0, 44.0, false),
-                None => format!("{:.0}%", state.audio_volume * 100.0),
-            };
-            ui.painter().text(level_row.right_center(), Align2::RIGHT_CENTER, words, fixed(12.0), TEXT_DIM);
+        }
+        // The level goes up to half as loud again as the track itself.
+        const LOUDEST: f32 = 1.5;
+        let level = muted_from.unwrap_or(state.audio_volume);
+        let line = Rect::from_min_max(
+            pos2(level_row.min.x + 36.0, level_row.center().y - 11.0),
+            pos2(level_row.max.x - 52.0, level_row.center().y + 11.0),
+        );
+        let (moved, response) =
+            drag_line(ui, line, egui::Id::unique("audio level"), level / LOUDEST, true, ground_at(line.center().y));
+        if let Some(at) = moved {
+            let level = (at * LOUDEST * 100.0).round() / 100.0;
+            if level != state.audio_volume || muted_from.is_some() {
+                // Moving the level brings the sound back.
+                state.audio_muted_from = None;
+                state.audio_volume = level;
+                request = Some(AudioRequest::Volume(level));
+            }
+        }
+        response.hint(t("tools.audio.volume", "Volume"));
+        // Right of the level's line, clear of its handle at the loudest: a short form where the
+        // usual word is longer.
+        let words = match muted_from {
+            Some(_) => fitting(ui, tk("tools.audio.muted", "Muted"), &[], fixed(12.0), 0.0, 44.0, false),
+            None => format!("{:.0}%", state.audio_volume * 100.0),
+        };
+        ui.painter().text(level_row.right_center(), Align2::RIGHT_CENTER, words, fixed(12.0), TEXT_DIM);
 
-            // How tracks follow one another, under a line.
-            // Play through, Shuffle and Loop in a row, and the crossfade in the row under them.
-            let (options, _) = ui.allocate_exact_size(vec2(width, 35.0 + 30.0), Sense::hover());
-            ui.painter().hline(options.x_range(), options.min.y, egui::Stroke::new(1.0, crate::studio::LINE));
-            let y = options.min.y + 10.0 + 12.0;
-            let small = FontId::proportional(11.5);
-            let through_words = t("tools.audio.through", "Play through");
-            let through_wide = flat_button_width(ui, &[through_words], &small, 9.0);
-            let through = Rect::from_min_size(pos2(options.min.x, y - 12.0), vec2(through_wide, 24.0));
-            let look = if state.audio.through { Flat::On } else { Flat::Plain };
-            if flat_button(ui, through, egui::Id::unique("audio through"), through_words, small.clone(), look, true)
-                .hint(t("tools.audio.through.hint", "When a track ends, go on to the next"))
-                .clicked()
-            {
-                state.audio.through = !state.audio.through;
-                state.audio_changed = true;
-            }
-            let shuffle_words = t("tools.audio.shuffle", "Shuffle");
-            let shuffle_wide = flat_button_width(ui, &[shuffle_words], &small, 9.0);
-            let shuffle = Rect::from_min_size(pos2(through.max.x + 6.0, y - 12.0), vec2(shuffle_wide, 24.0));
-            let look = if state.audio.shuffle { Flat::On } else { Flat::Plain };
-            if flat_button(ui, shuffle, egui::Id::unique("audio shuffle"), shuffle_words, small.clone(), look, true)
-                .hint(t("tools.audio.shuffle.hint", "Play the tracks in a random order"))
-                .clicked()
-            {
-                state.audio.shuffle = !state.audio.shuffle;
-                state.audio_changed = true;
-            }
-            let loop_words = t("tools.audio.loop", "Loop");
-            let loop_wide = flat_button_width(ui, &[loop_words], &small, 9.0);
-            let looping = Rect::from_min_size(pos2(shuffle.max.x + 6.0, y - 12.0), vec2(loop_wide, 24.0));
-            let look = if state.audio.looping { Flat::On } else { Flat::Plain };
-            if flat_button(ui, looping, egui::Id::unique("audio loop"), loop_words, small, look, true)
-                .hint(t(
-                    "tools.audio.loop.hint",
-                    "Keep playing until stopped: after the last track, start again from the first (with Play through off, play this track again)",
-                ))
-                .clicked()
-            {
-                state.audio.looping = !state.audio.looping;
-                state.audio_changed = true;
-            }
-            let fade = state.audio.crossfade;
-            let fade_words = |seconds: f32| {
-                if seconds <= 0.0 {
-                    t("tools.audio.crossfade.off", "Off").to_owned()
-                } else {
-                    crate::i18n::seconds(f64::from(seconds))
-                }
-            };
-            let y = y + 30.0;
-            let select = Rect::from_min_size(pos2(options.max.x - 70.0, y - 12.0), vec2(70.0, 24.0));
-            paint_spaced(
-                ui,
-                pos2(options.min.x, y),
-                Align2::LEFT_CENTER,
-                t("tools.audio.crossfade", "CROSSFADE"),
-                fixed_semibold(11.5),
-                TEXT_FAINT,
-                0.6,
-            );
-            let picker = small_select(ui, select, egui::Id::unique("audio crossfade"), &fade_words(fade))
-                .hint(t("tools.audio.crossfade.hint", "How long one track fades into the next"));
-            egui::Popup::menu(&picker).show(|ui| {
-                let mut choices = vec![0.0, 1.0, 2.0, 3.0, 5.0, 8.0, 10.0];
-                if !choices.contains(&fade) {
-                    choices.push(fade);
-                    choices.sort_by(f32::total_cmp);
-                }
-                for seconds in choices {
-                    if ui.add(egui::Button::selectable(fade == seconds, fade_words(seconds))).clicked() {
-                        state.audio.crossfade = seconds;
-                        state.audio_changed = true;
-                    }
-                }
-            });
-        });
+        audio_modes(ui, state);
+    });
+    ui.painter().set(background, kit::plate_shape(plate.response.rect, 10.0, false));
+    ui.data_mut(|data| data.insert_temp(plate_id, plate.response.rect));
     if playing.track.is_some() {
         ready_now = playing.track;
     }
@@ -2451,115 +2831,237 @@ fn audio_tab(ui: &mut egui::Ui, state: &mut HomeState) {
         None => data.remove::<sp_model::Uuid>(ready_id),
     });
 
-    // The tracks: how many, Add tracks, and a row each to play it, drag it to another place or
-    // open its menu.
-    let count = shown_tracks.len();
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-    let says = tn("tools.audio.tracks", count as u64, "{n} track", "{n} tracks", &[]);
-    paint_spaced(ui, row.left_center(), Align2::LEFT_CENTER, &says.to_uppercase(), fixed_semibold(11.5), TEXT_DIM, 0.6);
-    let small = FontId::proportional(11.5);
-    let add_words = t("tools.audio.add_tracks", "+ Add tracks…");
-    let add_wide = flat_button_width(ui, &[add_words], &small, 9.0);
-    let add = Rect::from_min_size(pos2(row.max.x - add_wide, row.min.y), vec2(add_wide, 24.0));
-    if flat_button(ui, add, egui::Id::unique("audio add tracks"), add_words, small, Flat::Plain, true)
-        .hint(t("tools.audio.add_tracks.hint", "Add music files from this computer to this playlist"))
-        .clicked()
+    let playlist_ask = audio_playlist_row(ui, state);
+    if let Some(asked) = audio_tracks(ui, state, ready_id) {
+        request = Some(asked);
+    }
+    let (add, _) = ui.allocate_exact_size(vec2(ui.available_width(), kit::FIELD + 2.0), Sense::hover());
+    if kit::word_key(
+        ui,
+        add.with_max_y(add.max.y - 2.0),
+        egui::Id::unique("audio add tracks"),
+        t("tools.audio.add_tracks", "Add tracks…"),
+        false,
+        true,
+    )
+    .hint(t("tools.audio.add_tracks.hint", "Add music files from this computer to this playlist"))
+    .clicked()
     {
         request = Some(AudioRequest::Add);
     }
-    if count == 0 {
-        empty_note(ui, t("tools.audio.no_tracks", "No tracks yet. Add music files from this computer."));
+    if let Some(request) = request {
+        state.audio_request = Some(request);
     }
-    let renaming_id = egui::Id::unique("audio track renaming");
-    let mut renaming = ui.data(|data| data.get_temp::<(sp_model::Uuid, String)>(renaming_id));
-    let mut renamed: Option<(sp_model::Uuid, String)> = None;
-    let mut asked: Option<(usize, TrackAsk)> = None;
-    let mut rows: Vec<Rect> = Vec::with_capacity(count);
-    let mut dragging: Option<usize> = None;
+
+    // Keep the old rows through the click so any name being edited can be kept on losing focus.
+    if new_playlist {
+        let made = crate::audio::Playlist::new(state.audio.new_name());
+        ui.data_mut(|data| data.insert_temp(egui::Id::unique(AUDIO_PLAYLIST_RENAMING), (made.id, true)));
+        state.audio.playlists.push(made);
+        state.audio.current = state.audio.playlists.len() - 1;
+        state.audio_changed = true;
+        ui.ctx().request_repaint();
+    } else if let Some(ask) = playlist_ask {
+        match ask {
+            AudioPlaylistAsk::Show(at) => {
+                state.audio.current = at;
+                state.audio_changed = true;
+            }
+            AudioPlaylistAsk::Delete => {
+                state.delete_audio_playlist(state.audio.current.min(state.audio.playlists.len() - 1));
+            }
+        }
+        ui.ctx().request_repaint();
+    }
+}
+
+/// How tracks follow one another: the three play modes and the crossfade.
+fn audio_modes(ui: &mut egui::Ui, state: &mut HomeState) {
     let width = ui.available_width();
-    for (at, track) in state.audio.shown().tracks.iter().enumerate() {
-        let (line, _) = ui.allocate_exact_size(vec2(width, 34.0), Sense::hover());
-        rows.push(line);
+    let (options, _) = ui.allocate_exact_size(vec2(width, kit::ROCKER + 2.0), Sense::hover());
+    let wide = (options.width() - 12.0) / 3.0;
+    for (at, (id, words, hint, on)) in [
+        (
+            "audio through",
+            t("tools.audio.through", "Play through"),
+            t("tools.audio.through.hint", "When a track ends, go on to the next"),
+            &mut state.audio.through,
+        ),
+        (
+            "audio shuffle",
+            t("tools.audio.shuffle", "Shuffle"),
+            t("tools.audio.shuffle.hint", "Play the tracks in a random order"),
+            &mut state.audio.shuffle,
+        ),
+        (
+            "audio loop",
+            t("tools.audio.loop", "Loop"),
+            t(
+                "tools.audio.loop.hint",
+                "Keep playing until stopped: after the last track, start again from the first (with Play through off, play this track again)",
+            ),
+            &mut state.audio.looping,
+        ),
+    ].into_iter().enumerate() {
+        let min = options.min + vec2(at as f32 * (wide + 6.0), 0.0);
+        let rect = Rect::from_min_size(min, vec2(wide, kit::ROCKER));
+        if kit::word_key(ui, rect, egui::Id::unique(id), words, *on, true).hint(hint).clicked() {
+            *on = !*on;
+            state.audio_changed = true;
+        }
+    }
+    let fade = state.audio.crossfade;
+    let fade_words = |seconds: f32| {
+        if seconds <= 0.0 {
+            t("tools.audio.crossfade.off", "Off").to_owned()
+        } else {
+            crate::i18n::seconds(f64::from(seconds))
+        }
+    };
+    let (row, _) = ui.allocate_exact_size(vec2(width, kit::FIELD), Sense::hover());
+    let select = row.with_min_x(row.max.x - 84.0);
+    paint_spaced(
+        ui,
+        row.left_center(),
+        Align2::LEFT_CENTER,
+        t("tools.audio.crossfade", "CROSSFADE"),
+        fixed_semibold(11.5),
+        TEXT_FAINT,
+        0.6,
+    );
+    let hint = t("tools.audio.crossfade.hint", "How long one track fades into the next");
+    let picker = kit::choice(ui, select, egui::Id::unique("audio crossfade"), &fade_words(fade), kit::ChoiceLook::Key)
+        .hint(hint);
+    kit::menu(&picker, |ui| {
+        let mut choices = vec![0.0, 1.0, 2.0, 3.0, 5.0, 8.0, 10.0];
+        if !choices.contains(&fade) {
+            choices.push(fade);
+            choices.sort_by(f32::total_cmp);
+        }
+        for seconds in choices {
+            if kit::menu_row(ui, Some(fade == seconds), None, &fade_words(seconds)).hint(hint).clicked() {
+                state.audio.crossfade = seconds;
+                state.audio_changed = true;
+            }
+        }
+    });
+}
+
+fn audio_tracks(ui: &mut egui::Ui, state: &mut HomeState, ready_id: egui::Id) -> Option<crate::home::AudioRequest> {
+    use crate::home::AudioRequest;
+
+    const TRACK_TALL: f32 = 34.0;
+    const TRACK_GAP: f32 = 4.0;
+    let tracks = &state.audio.shown().tracks;
+    let renaming_id = egui::Id::unique(AUDIO_TRACK_RENAMING);
+    let renaming = ui.data(|data| data.get_temp::<AudioRename>(renaming_id));
+    if renaming.is_some_and(|(target, _)| !tracks.iter().any(|track| track.id == target)) {
+        ui.data_mut(|data| data.remove::<AudioRename>(renaming_id));
+    }
+    if tracks.is_empty() {
+        kit::note(ui, t("tools.audio.no_tracks", "No tracks yet. Add music files from this computer."));
+        return None;
+    }
+    let mut renamed = None;
+    let mut asked = None;
+    let mut play = None;
+    let mut rows = Vec::with_capacity(tracks.len());
+    let mut dragging = None;
+    let width = ui.available_width();
+    let playing = state.audio_playing;
+    let spacing = ui.spacing().item_spacing.y;
+    ui.spacing_mut().item_spacing.y = TRACK_GAP;
+    for (at, track) in tracks.iter().enumerate() {
         let id = track.id;
-        let response = ui.interact(line, egui::Id::unique(("audio track", id)), Sense::click_and_drag());
+        let card = egui::Id::unique(("audio track", id));
+        let top_left = ui.next_widget_position();
+        let mut hit = None;
+        let shown = kit::Card::new(card).plain().tall(TRACK_TALL).show_with_underlay(
+            ui,
+            &mut hit,
+            |ui, _, hit| {
+                let line = Rect::from_min_size(top_left, vec2(width, TRACK_TALL));
+                *hit = Some(ui.interact(line, card, Sense::click_and_drag()));
+            },
+            |ui, row, _| {
+                let y = row.center().y;
+                let loaded = playing.track == Some(id);
+                if loaded && !playing.paused {
+                    let mark = Rect::from_center_size(pos2(row.min.x + 7.0, y), vec2(10.0, 10.0));
+                    crate::icons::paint(ui.painter(), Icon::Play, mark, kit::OK);
+                } else {
+                    let number = format!("{:02}", at + 1);
+                    ui.painter().text(row.left_center(), Align2::LEFT_CENTER, number, fixed(12.0), TEXT_FAINT);
+                }
+                let more = Rect::from_center_size(pos2(row.max.x - 13.0, y), vec2(26.0, 26.0));
+                let length_right = more.min.x - 6.0;
+                let mut length_wide: f32 = 38.0;
+                if loaded && let Some(length) = playing.length {
+                    let length = ui.painter().text(
+                        pos2(length_right, y),
+                        Align2::RIGHT_CENTER,
+                        crate::audio::clock(length),
+                        fixed(12.0),
+                        TEXT_FAINT,
+                    );
+                    length_wide = length_wide.max(length.width());
+                }
+                let name = Rect::from_min_max(
+                    pos2(row.min.x + 22.0 - 9.0, y - kit::FIELD / 2.0),
+                    pos2(length_right - length_wide + 3.0, y + kit::FIELD / 2.0),
+                );
+                let mut cut = false;
+                if let Some(renaming) = renaming.filter(|(target, _)| *target == id) {
+                    if let Some(name) = audio_name_field(
+                        ui,
+                        name,
+                        renaming_id,
+                        renaming,
+                        &track.name,
+                        t("dash.audio.track.rename.hint", "Rename this track in the playlist"),
+                    ) {
+                        renamed = Some((id, name));
+                    }
+                } else {
+                    let text = fitted(ui, &track.name, FontId::proportional(13.0), TEXT, name.width() - 18.0, 1);
+                    cut = text.elided;
+                    ui.painter().galley(pos2(name.min.x + 9.0, y - text.size().y / 2.0), text, TEXT);
+                }
+                let more =
+                    quiet_icon(ui, more, egui::Id::unique(("audio track more", id)), Icon::More, 16.0, 0.6, None)
+                        .hint(t("tools.more", "More"));
+                (cut, kit::menu(&more, track_menu).flatten())
+            },
+            |_, _| {},
+        );
+        shown.head.no_hint();
+        let (cut, menu) = shown.inner;
+        let response = hit.expect("the track underlay was drawn").full_name_and_hint(
+            t("tools.audio.track.hint", "Click to play this track; drag it to another place"),
+            cut.then_some(track.name.as_str()),
+        );
+        let line = response.rect;
+        rows.push(line);
         if response.dragged() || response.drag_stopped() {
             dragging = Some(at);
         }
-        let on = playing.track == Some(id);
-        let chosen = current == Some(id);
-        let fill = if on {
-            Some(CARD_RUNNING)
-        } else if chosen || response.hovered() {
-            Some(CARD)
-        } else {
-            None
-        };
-        if let Some(fill) = fill {
-            ui.painter().rect_filled(line, crate::studio::RADIUS, fill);
+        let numbered = numbered_at(ui, &state.numbers, line, at);
+        if response.clicked() || numbered {
+            play = Some(id);
         }
-        let y = line.center().y;
-        if on && !playing.paused {
-            let mark = Rect::from_center_size(pos2(line.min.x + 10.0 + 8.0, y), vec2(10.0, 10.0));
-            crate::icons::paint(ui.painter(), Icon::Play, mark, READY);
-        } else {
-            let number = format!("{:02}", at + 1);
-            ui.painter().text(pos2(line.min.x + 10.0, y), Align2::LEFT_CENTER, number, fixed(12.0), TEXT_FAINT);
+        if let Some(ask) = menu.or_else(|| kit::context_menu(&response, track_menu).flatten()) {
+            asked = Some((id, ask));
         }
-        let more = Rect::from_min_size(pos2(line.max.x - 28.0 - 3.0, y - 14.0), vec2(28.0, 28.0));
-        let name_left = line.min.x + 10.0 + 24.0 + 8.0;
-        let name_right = more.min.x - 8.0;
-        match renaming.as_mut().filter(|(renamed, _)| *renamed == id) {
-            Some((_, typed)) => {
-                let font = if chosen { semibold(13.0) } else { FontId::proportional(13.0) };
-                let look = crate::studio::Lettering::plain(font, TEXT);
-                let field = crate::studio::rename_field_at(ui, typed, &look, pos2(name_left, y), name_right);
-                if !field.has_focus() && !field.lost_focus() {
-                    field.request_focus();
-                }
-                let (enter, escape) =
-                    ui.input(|input| (input.key_pressed(egui::Key::Enter), input.key_pressed(egui::Key::Escape)));
-                if escape {
-                    renaming = None;
-                } else if enter || field.lost_focus() {
-                    if !typed.trim().is_empty() {
-                        renamed = Some((id, typed.trim().to_owned()));
-                    }
-                    renaming = None;
-                }
-            }
-            None => {
-                let font = if chosen { semibold(13.0) } else { FontId::proportional(13.0) };
-                let name = fitted(ui, &track.name, font, TEXT, name_right - name_left, 1);
-                ui.painter().galley(pos2(name_left, y - name.size().y / 2.0), name, TEXT);
-            }
-        }
-        let first = at == 0;
-        let last = at + 1 == count;
-        let more = quiet_icon(ui, more, egui::Id::unique(("audio track more", id)), Icon::More, 16.0, 0.55, None)
-            .hint(t("tools.more", "More"));
-        egui::Popup::menu(&more).show(|ui| {
-            if let Some(ask) = track_menu(ui, first, last) {
-                asked = Some((at, ask));
-            }
-        });
-        if response.clicked() || numbered_at(ui, &state.numbers, line, at) {
-            asked = Some((at, TrackAsk::Play));
-        }
-        response.hint(t("tools.audio.track.hint", "Click to play this track; drag it to another place")).context_menu(
-            |ui| {
-                if let Some(ask) = track_menu(ui, first, last) {
-                    asked = Some((at, ask));
-                }
-            },
-        );
     }
+    ui.spacing_mut().item_spacing.y = spacing;
+
     // A track being dragged: an ink line shows where it would go, by which half of a row the
     // pointer is over; letting go moves it there.
     if let (Some(from), Some(pointer)) = (dragging, ui.ctx().pointer_latest_pos()) {
         let gap = rows.iter().position(|row| pointer.y < row.center().y).unwrap_or(rows.len());
         let y = match rows.get(gap) {
-            Some(row) => row.min.y - GAP / 2.0,
-            None => rows.last().map_or(0.0, |row| row.max.y + GAP / 2.0),
+            Some(row) => row.min.y - TRACK_GAP / 2.0,
+            None => rows.last().map_or(0.0, |row| row.max.y + TRACK_GAP / 2.0),
         };
         if gap != from && gap != from + 1 {
             ui.painter().hline(rows[0].x_range(), y, egui::Stroke::new(2.0, TEXT));
@@ -2572,69 +3074,28 @@ fn audio_tab(ui: &mut egui::Ui, state: &mut HomeState) {
         }
     }
     if let Some((id, name)) = renamed
-        && let Some(track) = state.audio.playlists.iter_mut().flat_map(|p| p.tracks.iter_mut()).find(|t| t.id == id)
+        && let Some(track) = state.audio.shown_mut().tracks.iter_mut().find(|track| track.id == id)
     {
         track.name = name;
         state.audio_changed = true;
     }
-    ui.data_mut(|data| match renaming {
-        Some(renaming) => {
-            data.insert_temp(renaming_id, renaming);
+    match asked {
+        Some((id, TrackAsk::Rename)) => {
+            ui.data_mut(|data| data.insert_temp(renaming_id, (id, true)));
+            ui.ctx().request_repaint();
         }
-        None => data.remove::<(sp_model::Uuid, String)>(renaming_id),
-    });
-    if let Some((at, ask)) = asked {
-        let id = state.audio.shown().tracks[at].id;
-        match ask {
-            TrackAsk::Play => {
-                request = Some(AudioRequest::Play(id));
-                ui.data_mut(|data| data.insert_temp(ready_id, id));
-            }
-            TrackAsk::Up | TrackAsk::Down => {
-                let to = if matches!(ask, TrackAsk::Up) { at.saturating_sub(1) } else { (at + 1).min(count - 1) };
-                state.audio.shown_mut().tracks.swap(at, to);
-                state.audio_changed = true;
-            }
-            TrackAsk::Rename => {
-                let name = state.audio.shown().tracks[at].name.clone();
-                ui.data_mut(|data| data.insert_temp(renaming_id, (id, name)));
-            }
-            TrackAsk::Remove => request = Some(AudioRequest::Remove(id)),
-        }
+        Some((id, TrackAsk::Remove)) => return Some(AudioRequest::Remove(id)),
+        None => {}
     }
-    if let Some(request) = request {
-        state.audio_request = Some(request);
-    }
+    play.map(|id| {
+        ui.data_mut(|data| data.insert_temp(ready_id, id));
+        AudioRequest::Play(id)
+    })
 }
-
-/// A small drop-down, as the design draws one: its words and a chevron on the card grey, lighter
-/// under the pointer. Open its choices with `egui::Popup::menu` on what it returns.
-fn small_select(ui: &egui::Ui, rect: Rect, id: egui::Id, words: &str) -> egui::Response {
-    let reach = ((crate::studio::LEAST_CLICK - rect.height()) / 2.0).max(0.0);
-    let response = ui.interact(rect.expand2(vec2(0.0, reach)), id, Sense::click());
-    let fill = if response.hovered() { crate::studio::BUTTON } else { CARD };
-    ui.painter().rect_filled(rect, crate::studio::RADIUS, fill);
-    let text = fitted(ui, words, FontId::proportional(11.5), TEXT, rect.width() - 30.0, 1);
-    ui.painter().galley(pos2(rect.min.x + 8.0, rect.center().y - text.size().y / 2.0), text, TEXT);
-    let mark = Rect::from_center_size(pos2(rect.max.x - 12.0, rect.center().y), vec2(10.0, 10.0));
-    crate::icons::paint(ui.painter(), Icon::ChevronDown, mark, TEXT_DIM);
-    response
-}
-
-/// A tick, as the layout in use has before its name.
-fn paint_tick(painter: &egui::Painter, rect: Rect, ink: Color32) {
-    let at = |x: f32, y: f32| pos2(rect.min.x + x * rect.width(), rect.min.y + y * rect.height());
-    let points = vec![at(0.12, 0.55), at(0.4, 0.8), at(0.9, 0.22)];
-    painter.add(egui::Shape::line(points, egui::Stroke::new(1.8, ink)));
-}
-
-/// The role of the timer's box in a stage layout.
-const STAGE_TIMER: &str = "timer";
 
 /// What the stage would show now, to draw a picture of each stage layout with: the slide on
-/// screen and the next, the song's title and the group, the stage message and a timer that
-/// runs. The Stage tab and the Edit view's list of layouts draw them the same way, and share
-/// them.
+/// screen and the next, the song's title and the group, the stage message and the timers. The
+/// Stage tab and the Edit view's list of layouts draw them the same way, and share them.
 #[derive(Default)]
 pub struct StagePictures<'a> {
     now: Option<&'a sp_model::Slide>,
@@ -2659,7 +3120,8 @@ impl<'a> StagePictures<'a> {
         };
         let overlay = crate::output::Overlay {
             stage_message: state.stage_message_live.then(|| state.stage_message.clone()),
-            timers: state.timers.iter().filter(|timer| timer.running()).take(1).cloned().collect(),
+            timers: state.timers.clone(),
+            clock_12: state.clock.known().twelve,
             ..Default::default()
         };
         StagePictures { now, next, about, overlay }
@@ -2667,43 +3129,188 @@ impl<'a> StagePictures<'a> {
 
     /// The stage's picture in `layout`, in `rect` with corners of `corner`, drawn again when
     /// what it shows changes: a new slide, the stage message, the clock's minute, the layout
-    /// itself. A running timer is named but its time is left out, so the pictures are not drawn
-    /// again every second.
+    /// itself. A timer shows the time it starts from, never its name, and not its time now, so
+    /// the pictures are not drawn again every second.
     pub fn paint(&self, ui: &egui::Ui, thumb: &mut Thumb, rect: Rect, corner: f32, layout: &sp_model::ThemeTemplate) {
-        let mut stage = crate::stage::slide(self.now, self.next, &self.overlay, &self.about, layout);
-        let timer_name = self.overlay.timers.first().map(|timer| timer.name.clone());
-        for object in &mut stage.objects {
-            if object.role.as_ref().is_some_and(|role| role.0 == STAGE_TIMER)
-                && let Some(name) = &timer_name
-            {
-                *object = sp_model::Object::text(sp_model::Role(STAGE_TIMER.to_owned()), name.clone());
-            }
-        }
-        let texts = format!("{:?}", stage.texts());
-        let said = signature(&[&texts, &serde_json::to_string(layout).unwrap_or_default()]);
+        let stage = crate::stage::still(self.now, self.next, &self.overlay, &self.about, layout);
+        // No timer's time is in what says the picture changed (a countdown to a time of day
+        // starts from what is left until then, which changes every second): the timers'
+        // settings are, and which of them run (a timer item shows the first that runs).
+        let shown = crate::stage::still_said(self.now, self.next, &self.overlay, &self.about, layout);
+        let running: Vec<_> =
+            self.overlay.timers.iter().filter(|timer| timer.running()).map(|timer| timer.id).collect();
+        let timers = format!("{} {running:?}", crate::links::timers_said(&self.overlay.timers));
+        let said = signature(&[&shown, &timers, &serde_json::to_string(layout).unwrap_or_default()]);
         let key = sp_model::Uuid::from_u128(layout.id.as_u128() ^ 0x7374_6167_6570_6963_7475_7265_0000_0000);
         own_picture(ui, thumb, rect, corner, key, &stage, &crate::stage::theme_for(layout), said);
     }
+}
+
+fn stage_heading(ui: &mut egui::Ui, id: &str, words: &str, hint: &str) -> bool {
+    let (row, _) = heading(ui, t("right.tab.stage", "Stage"), None);
+    let wide = kit::word_key_width(ui, &[words]);
+    let rect = Rect::from_min_size(pos2(row.max.x - wide, row.center().y - 13.0), vec2(wide, 24.0));
+    let key = kit::word_key(ui, rect, egui::Id::unique(id), words, false, true).hint(hint);
+    kit::under_heading(ui);
+    key.clicked()
+}
+
+/// The Stage tab with no stage screen set up: the key that adds one at the heading's right
+/// (where the other tabs have their +), one line saying there is none, and the layouts as
+/// pictures of what a stage screen would show now, so a first-timer sees what a stage screen
+/// gives. The tab fits its column without scrolling: only the rows of pictures that fit whole
+/// are shown, and where none does (the smallest window) the line says what a stage screen
+/// shows instead of pointing at pictures. Nothing here switches anything: there is no stage
+/// screen to switch.
+fn no_stage_screen(ui: &mut egui::Ui, show: &sp_engine::Show, state: &mut HomeState, thumb: &mut Thumb) {
+    // The tab is drawn in a scroll area as tall as the column's room (`live_tabs`), whose foot
+    // has the room the tab ends with (the gap after its last row, and 4 points).
+    let bottom = ui.max_rect().max.y - GAP - 4.0;
+    if stage_heading(
+        ui,
+        "stage add screen",
+        t("tools.stage.add_screen", "Add a Stage Screen…"),
+        t(
+            "quickhelp.tools.stage.add_screen",
+            "Add a stage screen and open it in Settings › Screens to choose where it goes.",
+        ),
+    ) {
+        add_stage_screen(state);
+    }
+    let these = t(
+        "tools.stage.none",
+        "There is no stage screen yet. Add one to show the people on stage one of these layouts.",
+    );
+    // Whether a row of pictures fits whole under the line that points at them.
+    let wrap = ui.available_width();
+    let note = ui.painter().layout(these.to_owned(), FontId::proportional(12.0), TEXT_FAINT, wrap);
+    let first_row = ui.cursor().min.y + note.size().y + GAP + layout_tile_size(wrap).2;
+    if first_row <= bottom {
+        kit::note(ui, these);
+        layout_tiles(ui, show, state, thumb, None, Some(bottom));
+    } else {
+        kit::note(
+            ui,
+            t(
+                "tools.stage.none_short",
+                "There is no stage screen yet. Add one to show the people on stage the words and what comes next.",
+            ),
+        );
+    }
+}
+
+const STAGE_TILE_GAP: f32 = 8.0;
+const STAGE_TILE_INSET: f32 = 6.0;
+const STAGE_TILE_NAME_TALL: f32 = 17.0;
+
+/// A layout tile's width, its picture's size and its height, in a column `width` wide: two
+/// tiles across, 8 points apart, each a picture of the stage over the layout's name.
+fn layout_tile_size(width: f32) -> (f32, egui::Vec2, f32) {
+    let tile_wide = (width - STAGE_TILE_GAP) / 2.0;
+    let picture_wide = tile_wide - 2.0 * STAGE_TILE_INSET;
+    let picture = vec2(picture_wide, picture_wide * 9.0 / 16.0);
+    (tile_wide, picture, picture.y + STAGE_TILE_NAME_TALL + 3.0 * STAGE_TILE_INSET)
+}
+
+/// Adds a stage screen and opens its editor in Settings › Screens.
+/// It goes nowhere until it is told where, so nothing changes on any display by surprise.
+fn add_stage_screen(state: &mut HomeState) {
+    let name = crate::screens::next_name(&state.screens, Kind::Stage);
+    state.screens.push(crate::screens::Screen::stage(name, crate::screens::Output::Off));
+    state.screens_changed = true;
+    state.configure_screens(Some(state.screens.len() - 1));
+}
+
+/// Every layout as a tile with a picture of what the stage would show in it now, two across,
+/// all the same height. With stage screens (`screens` is the layout they all show, or none when
+/// they differ) the one in use is outlined, with a green lamp, and a click or its number switches:
+/// the layout asked for is returned. With no stage screen (`None`) the tiles are pictures only.
+/// With a `bottom`, only the rows that end above it are drawn: never a row cut in half.
+fn layout_tiles(
+    ui: &mut egui::Ui,
+    show: &sp_engine::Show,
+    state: &mut HomeState,
+    thumb: &mut Thumb,
+    screens: Option<Option<sp_model::Uuid>>,
+    bottom: Option<f32>,
+) -> Option<sp_model::Uuid> {
+    if state.stage_layouts.is_empty() {
+        state.stage_layouts = crate::stage::builtin_layouts();
+    }
+    let pictures = StagePictures::of(show, state);
+    let width = ui.available_width();
+    let (tile_wide, picture, tile_tall) = layout_tile_size(width);
+    let mut switch_to = None;
+    for (row_number, layouts) in state.stage_layouts.chunks(2).enumerate() {
+        let space = if row_number == 0 { 0.0 } else { STAGE_TILE_GAP - ui.spacing().item_spacing.y };
+        if bottom.is_some_and(|bottom| ui.cursor().min.y + space + tile_tall > bottom) {
+            break;
+        }
+        ui.add_space(space);
+        let (row, _) = ui.allocate_exact_size(vec2(width, tile_tall), Sense::hover());
+        for (column, layout) in layouts.iter().enumerate() {
+            let tile = Rect::from_min_size(
+                row.min + vec2((tile_wide + STAGE_TILE_GAP) * column as f32, 0.0),
+                vec2(tile_wide, tile_tall),
+            );
+            let id = egui::Id::unique(("stage layout tile", layout.id));
+            let response = screens.map(|_| ui.interact(tile, id, Sense::click()));
+            let on = screens.flatten() == Some(layout.id);
+            let hovered = response.as_ref().is_some_and(egui::Response::hovered);
+            let fill = match (on, hovered) {
+                (true, _) => kit::SEL,
+                (false, true) => kit::KEY_HI,
+                (false, false) => kit::KEY,
+            };
+            let painter = ui.painter();
+            painter.rect_filled(tile.translate(vec2(0.0, 2.0)), 10.0, Color32::BLACK);
+            painter.rect_filled(tile, 10.0, fill);
+            painter.hline(
+                (tile.min.x + 7.0)..=(tile.max.x - 7.0),
+                tile.min.y + 0.5,
+                egui::Stroke::new(1.0, Color32::from_white_alpha(18)),
+            );
+            if on {
+                let edge = egui::Stroke::new(1.0, Color32::from_white_alpha(36));
+                painter.rect_stroke(tile, 10.0, edge, egui::StrokeKind::Inside);
+            }
+            let shot = Rect::from_min_size(tile.min + egui::Vec2::splat(STAGE_TILE_INSET), picture);
+            pictures.paint(ui, thumb, shot, 4.0, layout);
+            let name_y = shot.max.y + STAGE_TILE_INSET + STAGE_TILE_NAME_TALL / 2.0;
+            let lamp = pos2(shot.min.x + 3.0, name_y);
+            kit::lamp(ui, lamp, 6.0, id.with("lamp"), on.then_some(kit::OK), kit::Pace::Lamp);
+            let left = lamp.x + 3.0 + STAGE_TILE_INSET;
+            let ink = if on { TEXT } else { TEXT_DIM };
+            let font = if on { semibold(12.0) } else { FontId::proportional(12.0) };
+            let name = fitted(ui, &layout.name, font, ink, shot.max.x - left, 1);
+            ui.painter().galley(pos2(left, name_y - name.size().y / 2.0), name, ink);
+            let Some(response) = response else { continue };
+            let picked = numbered_at(ui, &state.numbers, tile, row_number * 2 + column);
+            let hint = tf("tools.stage.switch_to", "Switch the stage to {name}", &[("name", &layout.name)]);
+            // Only the pointer's click or its number switches: never Return or Space on a tile
+            // while it has the keyboard.
+            if clicked_by_pointer(&response.hint(hint)) || picked {
+                switch_to = Some(layout.id);
+            }
+        }
+    }
+    switch_to
 }
 
 fn stage_tab(ui: &mut egui::Ui, show: &sp_engine::Show, state: &mut HomeState, thumb: &mut Thumb) {
     let stages: Vec<usize> =
         state.screens.iter().enumerate().filter(|(_, screen)| screen.kind == Kind::Stage).map(|(at, _)| at).collect();
     if stages.is_empty() {
-        heading(ui, t("right.tab.stage", "Stage"), None);
-        empty_note(ui, t("tools.stage.none", "No stage screens. Add one in Settings, under Screens."));
-        let (place, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-        let font = FontId::proportional(11.5);
-        let set_up = t("tools.stage.set_up_screens", "Set Up Screens…");
-        let wide = flat_button_width(ui, &[set_up], &font, 9.0);
-        let rect = Rect::from_min_size(place.min, vec2(wide, 24.0));
-        if flat_button(ui, rect, egui::Id::unique("stage set up screens"), set_up, font, Flat::Plain, true)
-            .hint(t("quickhelp.tools.stage.set_up", "Open the Screens window, to add a stage screen."))
-            .clicked()
-        {
-            state.settings_open = true;
-        }
+        no_stage_screen(ui, show, state, thumb);
         return;
+    }
+    if stage_heading(
+        ui,
+        "stage edit layouts",
+        t("tools.stage.edit_layouts", "Edit layouts…"),
+        t("tools.stage.edit_layouts.hint", "Lay out what the stage screens show"),
+    ) {
+        state.edit_kind_request = Some(crate::home::EditKind::Stage);
     }
     // Which stage screens the layouts are for: all of them, or the one chosen (kept by the
     // window). With one stage screen there is nothing to choose.
@@ -2712,30 +3319,26 @@ fn stage_tab(ui: &mut egui::Ui, show: &sp_engine::Show, state: &mut HomeState, t
         .data(|data| data.get_temp::<sp_model::Uuid>(chosen_id))
         .filter(|id| stages.iter().any(|&at| state.screens[at].id == *id));
     if stages.len() > 1 {
-        // The heading and the picker share a row: short forms where the usual words don't fit.
-        let room = ui.available_width() - 150.0 - 8.0;
-        let which = tk("tools.stage.which_screen", "Which stage screen");
-        let (row, _) = heading(ui, &fitting(ui, which, &[], fixed_semibold(11.5), 0.6, room, true), None);
-        let all = tk("tools.stage.all_screens", "All stage screens");
-        let all_words = fitting(ui, all, &[], FontId::proportional(11.5), 0.0, 150.0 - 30.0, false);
+        let all = t("tools.stage.all_screens", "All stage screens");
         let words = chosen
             .and_then(|id| state.screens.iter().find(|screen| screen.id == id))
-            .map_or(all_words.as_str(), |screen| screen.name.as_str());
-        let rect = Rect::from_min_size(pos2(row.max.x - 150.0, row.center().y - 12.0), vec2(150.0, 24.0));
-        let picker = small_select(ui, rect, egui::Id::unique("stage screen picker"), words)
-            .hint(t("quickhelp.tools.stage.screen", "Which stage screens the layouts below are for."));
-        egui::Popup::menu(&picker).show(|ui| {
-            if ui.add(egui::Button::selectable(chosen.is_none(), t(all.0, all.1))).clicked() {
+            .map_or(all, |screen| screen.name.as_str());
+        let hint = t("quickhelp.tools.stage.screen", "Which stage screens the layouts below are for.");
+        let picker = kit::fold_row(ui, t("right.tab.stage", "Stage"), |ui, rect| {
+            kit::choice(ui, rect, egui::Id::unique("stage screen picker"), words, kit::ChoiceLook::Key).hint(hint)
+        });
+        kit::menu(&picker, |ui| {
+            if kit::menu_row(ui, Some(chosen.is_none()), None, all).hint(hint).clicked() {
                 ui.data_mut(|data| data.remove::<sp_model::Uuid>(chosen_id));
             }
             for &at in &stages {
                 let screen = &state.screens[at];
-                if ui.add(egui::Button::selectable(chosen == Some(screen.id), screen.name.as_str())).clicked() {
-                    let id = screen.id;
-                    ui.data_mut(|data| data.insert_temp(chosen_id, id));
+                if kit::menu_row(ui, Some(chosen == Some(screen.id)), None, &screen.name).hint(hint).clicked() {
+                    ui.data_mut(|data| data.insert_temp(chosen_id, screen.id));
                 }
             }
         });
+        kit::fold_row(ui, t("tools.stage.layout", "Layout"), |_, _| {});
     }
     let targets: Vec<usize> =
         stages.iter().copied().filter(|&at| chosen.is_none_or(|id| state.screens[at].id == id)).collect();
@@ -2756,214 +3359,102 @@ fn stage_tab(ui: &mut egui::Ui, show: &sp_engine::Show, state: &mut HomeState, t
                 "The stage screens are off. The layout still changes, ready for when it is on.",
             )
         };
-        egui::Frame::new()
-            .corner_radius(RADIUS_CARD as u8)
-            .stroke(egui::Stroke::new(1.0, crate::studio::LINE))
-            .inner_margin(egui::Margin::symmetric(11, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(egui::RichText::new(words).size(12.5).color(crate::studio::CARE));
-            });
+        kit::note(ui, words);
     }
-    let title = if stages.len() > 1 {
-        t("tools.stage.layout", "Layout").to_owned()
-    } else {
-        tf("tools.stage.layout_of", "{screen} \u{b7} Layout", &[("screen", &state.screens[stages[0]].name)])
-    };
-    let (row, _) = heading(ui, &title, None);
-    let font = FontId::proportional(11.5);
-    let edit_layouts = t("tools.stage.edit_layouts", "Edit layouts…");
-    let wide = flat_button_width(ui, &[edit_layouts], &font, 9.0);
-    let rect = Rect::from_min_size(pos2(row.max.x - wide, row.center().y - 12.0), vec2(wide, 24.0));
-    if flat_button(ui, rect, egui::Id::unique("stage edit layouts"), edit_layouts, font, Flat::Plain, true)
-        .hint(t("tools.stage.edit_layouts.hint", "Lay out what the stage screens show"))
-        .clicked()
-    {
-        state.edit_kind_request = Some(crate::home::EditKind::Stage);
-    }
-
-    // Every layout as a tile with a picture of what the stage would show in it now; the one in
-    // use is outlined, with a tick. One click switches.
-    if state.stage_layouts.is_empty() {
-        state.stage_layouts = crate::stage::builtin_layouts();
-    }
-    let pictures = StagePictures::of(show, state);
-    let width = ui.available_width();
-    let tile_wide = (width - 8.0) / 2.0;
-    let picture = vec2(tile_wide - 12.0, (tile_wide - 12.0) * 9.0 / 16.0);
-    let tile_tall = 6.0 + picture.y + 6.0 + 17.0 + 8.0;
-    let mut switch_to = None;
-    let mut row = Rect::NOTHING;
-    for (place, layout) in state.stage_layouts.iter().enumerate() {
-        if place % 2 == 0 {
-            if place > 0 {
-                ui.add_space(1.0);
-            }
-            row = ui.allocate_exact_size(vec2(width, tile_tall), Sense::hover()).0;
-        }
-        let tile = Rect::from_min_size(
-            pos2(row.min.x + (tile_wide + 8.0) * (place % 2) as f32, row.min.y),
-            vec2(tile_wide, tile_tall),
-        );
-        let response = ui.interact(tile, egui::Id::unique(("stage layout tile", layout.id)), Sense::click());
-        let on = same && layout.id == shown;
-        let fill = if on || response.hovered() { crate::studio::BUTTON } else { CARD };
-        ui.painter().rect_filled(tile, 10.0, fill);
-        if on {
-            let edge = egui::Stroke::new(2.0, crate::studio::SELECTED);
-            ui.painter().rect_stroke(tile, 10.0, edge, egui::StrokeKind::Inside);
-        }
-        let shot = Rect::from_min_size(tile.min + vec2(6.0, 6.0), picture);
-        pictures.paint(ui, thumb, shot, 5.0, layout);
-        let name_y = shot.max.y + 6.0 + 8.5;
-        let mut left = tile.min.x + 9.0;
-        if on {
-            paint_tick(ui.painter(), Rect::from_center_size(pos2(left + 6.0, name_y), vec2(12.0, 12.0)), READY);
-            left += 17.0;
-        }
-        let (font, ink) = if on { (semibold(12.5), TEXT) } else { (FontId::proportional(12.5), TEXT_DIM) };
-        let name = fitted(ui, &layout.name, font, ink, tile.max.x - 9.0 - left, 1);
-        ui.painter().galley(pos2(left, name_y - name.size().y / 2.0), name, ink);
-        let picked = numbered_at(ui, &state.numbers, tile, place);
-        let hint = tf("tools.stage.switch_to", "Switch the stage to {name}", &[("name", &layout.name)]);
-        if response.hint(hint).clicked() || picked {
-            switch_to = Some(layout.id);
-        }
-    }
-    if let Some(layout) = switch_to {
+    if let Some(layout) = layout_tiles(ui, show, state, thumb, Some(same.then_some(shown)), None) {
         for &at in &targets {
             state.screens[at].stage_layout = Some(layout);
         }
         state.screens_changed = true;
     }
-
-    // The note for the people on stage: typed here, sent with Show on stage (or Change it while
-    // one shows), taken off with Clear. What is typed waits until it is sent.
-    ui.add_space(6.0);
-    let live = state.stage_message_live;
-    let title = if live {
-        t("tools.stage.message.showing", "Stage message \u{b7} showing")
-    } else {
-        t("tools.stage.message", "Stage message")
-    };
-    heading(ui, title, None);
-    let draft_id = egui::Id::unique("stage message draft");
-    let mut words = ui.data(|data| data.get_temp::<String>(draft_id)).unwrap_or_else(|| state.stage_message.clone());
-    let field = ui
-        .add(
-            egui::TextEdit::singleline(&mut words)
-                .desired_width(f32::INFINITY)
-                .min_size(vec2(0.0, 32.0))
-                .margin(egui::Margin::symmetric(10, 8))
-                .background_color(CARD)
-                .hint_text(t("tools.stage.message.field", "A note for the people on stage")),
-        )
-        .hint(t("quickhelp.tools.stage.message", "Words for the stage screens only, such as a note to the band."));
-    if field.changed() {
-        ui.data_mut(|data| data.insert_temp(draft_id, words.clone()));
-    }
-    let changed = words != state.stage_message;
-    let can_send = !words.trim().is_empty() && (!live || changed);
-    let entered = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-    let (place, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-    let font = FontId::proportional(12.5);
-    let (show_on_stage, change_it) =
-        (t("tools.stage.message.show", "Show on stage"), t("tools.stage.message.change", "Change it"));
-    let send_wide = flat_button_width(ui, &[show_on_stage, change_it], &font, 13.0);
-    let send = Rect::from_min_size(place.min, vec2(send_wide, 30.0));
-    let (send_words, send_look) = if live { (change_it, Flat::Plain) } else { (show_on_stage, Flat::Main) };
-    let send_response =
-        flat_button(ui, send, egui::Id::unique("stage message show"), send_words, font.clone(), send_look, can_send)
-            .hint(t("tools.stage.message.show.hint", "Show these words at the top of the stage screens (Return)"));
-    if (send_response.clicked() || entered) && can_send {
-        state.stage_message = words.trim().to_owned();
-        state.stage_message_live = true;
-        ui.data_mut(|data| data.remove::<String>(draft_id));
-    }
-    let clear_words = t("tools.stage.message.clear", "Clear");
-    let clear_wide = flat_button_width(ui, &[clear_words], &font, 13.0);
-    let clear = Rect::from_min_size(pos2(send.max.x + 6.0, place.min.y), vec2(clear_wide, 30.0));
-    if flat_button(ui, clear, egui::Id::unique("stage message clear"), clear_words, font, Flat::Plain, live)
-        .hint(t("tools.stage.message.clear.hint", "Take the message off the stage screens"))
-        .clicked()
-    {
-        state.stage_message_live = false;
-    }
 }
 
-/// The VoxLive tab: the church's VoxLive screens, a card each. Show puts that screen's captions
-/// on the screens in place of what is there (a verse, a song); a click on a verse brings the
-/// verse back. On the Bible page too, where this column stays.
+/// The VoxLive tab: the church's VoxLive screens, a card each. A click on a card (or its Show)
+/// puts that screen's captions on the screens in place of what is there (a verse, a song); a
+/// click on it again leaves them there. Only On screen, the key of the card on screen, takes
+/// them off; a click on a verse puts the verse on in their place. On the Bible page too, where
+/// this column stays.
 fn voxlive_tab(ui: &mut egui::Ui, show: &sp_engine::Show, state: &mut HomeState) {
     let Some(slot) = state.voxlive_slot else { return };
     let Some(item) = show.presentations().get(slot) else { return };
-    heading(ui, t("tools.voxlive.screens", "VoxLive screens"), None);
+    // The page is named for what it does, and says at its right where the captions come from.
+    let (row, _) = heading(ui, t("dash.tab.translation", "Translation"), None);
+    let from = t("dash.translation.from", "from VoxLive");
+    ui.painter().text(row.right_center(), Align2::RIGHT_CENTER, from, FontId::proportional(11.5), TEXT_FAINT);
+    kit::under_heading(ui);
     let live = show.live().filter(|at| at.presentation == slot).map(|at| at.slide);
-    let button_font = FontId::proportional(12.5);
-    let (show_words, on_screen) = (t("tools.show", "Show"), t("tools.voxlive.on_screen", "On screen"));
-    let button_wide = flat_button_width(ui, &[show_words, on_screen], &button_font, 13.0);
+    let (show_words, on_screen) = (t("tools.show", "Show"), t("dash.translation.on_screen", "On screen"));
+    let button_wide = kit::word_key_width(ui, &[show_words, on_screen]);
+    let show_hint = t("tools.voxlive.show.hint", "Put these captions on the screens, in place of what is there");
     for (index, (group, _)) in item.slides().enumerate() {
         let on = live == Some(index);
-        card(ui, if on { CARD_SHOWN } else { CARD }, |ui| {
-            let width = ui.available_width();
-            let text_wide = width - button_wide - CARD_GAP;
-            let name = fitted(ui, &group.name, name_font(), TEXT, text_wide, 2);
-            // Under the name, the screen's language and what it shows, as VoxLive says them
-            // (the screen found by its own id, which the slide's is made from).
-            let about = crate::voxlive::screen_of(&state.voxlive.screens, group).map(|screen| {
-                let shows = match screen.mode.as_str() {
-                    "captions" => t("tools.voxlive.captions", "Captions"),
-                    "reference" => t("tools.voxlive.reference", "Bible passage"),
-                    other => other,
-                };
-                [screen.language.to_uppercase(), shows.to_owned()]
-                    .into_iter()
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" \u{b7} ")
-            });
-            let sub = about
-                .filter(|about| !about.is_empty())
-                .map(|about| fitted(ui, &about, FontId::proportional(12.0), TEXT_FAINT, text_wide, 1));
-            let block = name.size().y + sub.as_ref().map_or(0.0, |sub| sub.size().y);
-            let (row, _) = ui.allocate_exact_size(vec2(width, block.max(30.0)), Sense::hover());
-            let y = row.center().y;
-            let top = y - block / 2.0;
-            let name_tall = name.size().y;
-            ui.painter().galley(pos2(row.min.x, top), name, TEXT);
-            if let Some(sub) = sub {
-                ui.painter().galley(pos2(row.min.x, top + name_tall), sub, TEXT_FAINT);
-            }
-            let button = Rect::from_min_size(pos2(row.max.x - button_wide, y - 15.0), vec2(button_wide, 30.0));
-            let (words, look, hint) = if on {
-                (
-                    on_screen,
-                    Flat::On,
-                    t("tools.voxlive.on_screen.hint", "On the screens now. A verse or a slide clicked brings it back"),
-                )
-            } else {
-                (
-                    show_words,
-                    Flat::Plain,
-                    t("tools.voxlive.show.hint", "Put these captions on the screens, in place of what is there"),
-                )
+        let card =
+            kit::Card::new(egui::Id::unique(("voxlive card", index))).plain().pressed().lamp(on.then_some(kit::HOT));
+        // The name, two lines at most, and under it the screen's language and what it shows, as
+        // VoxLive says them (the screen found by its own id, which the slide's is made from): laid
+        // out first, so the card is as tall as they need (`two_line_card`).
+        let text_wide = card.head_width(ui.available_width()) - button_wide - CARD_GAP;
+        let about = crate::voxlive::screen_of(&state.voxlive.screens, group).map(|screen| {
+            let shows = match screen.mode.as_str() {
+                "captions" => t("tools.voxlive.captions", "Captions"),
+                "reference" => t("tools.voxlive.reference", "Bible passage"),
+                other => other,
             };
-            let id = egui::Id::unique(("voxlive show", index));
-            let picked = numbered(ui, state, row, index);
-            if flat_button(ui, button, id, words, button_font.clone(), look, true).hint(hint).clicked() || picked {
-                state.voxlive_go = Some(index);
-            }
+            [screen.language.to_uppercase(), shows.to_owned()]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" \u{b7} ")
         });
+        let sub = about
+            .filter(|about| !about.is_empty())
+            .map(|about| fitted(ui, &about, FontId::proportional(12.0), TEXT_FAINT, text_wide, 1));
+        let under = sub.as_ref().map_or(0.0, |sub| sub.size().y);
+        let (name, tall) = two_line_card(under, |rows| fitted(ui, &group.name, name_font(), TEXT, text_wide, rows));
+        let shown = card.tall(tall).show(
+            ui,
+            state,
+            |ui, row, state| {
+                let y = row.center().y;
+                let button =
+                    Rect::from_center_size(pos2(row.max.x - button_wide / 2.0, y), vec2(button_wide, kit::FIELD));
+                let block = name.size().y + under;
+                let top = y - block / 2.0;
+                let name_tall = name.size().y;
+                ui.painter().galley(pos2(row.min.x, top), name, TEXT);
+                if let Some(sub) = sub {
+                    ui.painter().galley(pos2(row.min.x, top + name_tall), sub, TEXT_FAINT);
+                }
+                let id = egui::Id::unique(("voxlive show", index));
+                let (words, hint) = if on {
+                    (on_screen, t("tools.voxlive.off_screen.hint", "Take these captions off the screens"))
+                } else {
+                    (show_words, show_hint)
+                };
+                let key = kit::word_key(ui, button, id, words, on, true).hint(hint);
+                if clicked_by_pointer(&key) {
+                    if on {
+                        state.voxlive_off = true;
+                    } else {
+                        state.voxlive_go = Some((index, crate::voxlive::PutOnBy::Click));
+                    }
+                }
+            },
+            |_, _| {},
+        );
+        // Return and Space are for the show. A pointer click or the card's number puts its
+        // captions on, and only the key takes them off.
+        let clicked = clicked_by_pointer(&shown.head);
+        let head = shown.head.hint(show_hint);
+        let picked = numbered_at(ui, &state.numbers, head.rect, index);
+        if !on {
+            if clicked {
+                state.voxlive_go = Some((index, crate::voxlive::PutOnBy::Click));
+            } else if picked {
+                state.voxlive_go = Some((index, crate::voxlive::PutOnBy::Number));
+            }
+        }
     }
-    ui.label(
-        egui::RichText::new(t(
-            "tools.voxlive.note",
-            "LIVE CAPTIONS TAKE THE PLACE OF THE SLIDE. CLICK A VERSE OR A SLIDE TO BRING IT BACK.",
-        ))
-        .font(fixed(11.5))
-        .extra_letter_spacing(0.6)
-        .color(TEXT_DIM),
-    );
 }
 
 #[cfg(test)]
@@ -2980,8 +3471,52 @@ mod tests {
         sp_engine::Show::new(vec![Arc::new(parse_song_text("One", "Words\n"))])
     }
 
+    /// What a drawing left on screen: each text with its place, and each filled block with its colour.
+    type Drawn = (Vec<(String, Rect)>, Vec<(Rect, egui::Color32)>);
+
     /// Runs one frame of the tabs in a column as wide as the window's, with these events.
-    /// Returns each piece of text it drew, with where, in the order drawn (menus last).
+    /// Returns each piece of text it drew, with where, in the order drawn (menus last), and each
+    /// filled block, with its colour.
+    fn drawn(
+        ctx: &egui::Context,
+        show: &sp_engine::Show,
+        state: &mut HomeState,
+        events: Vec<Event>,
+        time: f64,
+    ) -> Drawn {
+        fn walk(shape: &egui::Shape, texts: &mut Vec<(String, Rect)>, blocks: &mut Vec<(Rect, egui::Color32)>) {
+            match shape {
+                egui::Shape::Text(text) => texts.push((text.galley.text().to_owned(), text.visual_bounding_rect())),
+                egui::Shape::Rect(rect) if rect.fill.a() > 0 => blocks.push((rect.rect, rect.fill)),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, texts, blocks)),
+                _ => {}
+            }
+        }
+        let output = draw_output(ctx, show, state, events, time);
+        let mut texts = Vec::new();
+        let mut blocks = Vec::new();
+        output.shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut texts, &mut blocks));
+        output.drop_without_applying_deltas();
+        (texts, blocks)
+    }
+
+    fn draw_output(
+        ctx: &egui::Context,
+        show: &sp_engine::Show,
+        state: &mut HomeState,
+        events: Vec<Event>,
+        time: f64,
+    ) -> egui::FullOutput {
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(340.0, 1400.0))),
+            time: Some(time),
+            events,
+            ..RawInput::default()
+        };
+        ctx.run_ui(raw, |ui| live_tabs(ui, show, state, &mut |_| None))
+    }
+
+    /// As `drawn`, giving only the text.
     fn frame(
         ctx: &egui::Context,
         show: &sp_engine::Show,
@@ -2989,29 +3524,205 @@ mod tests {
         events: Vec<Event>,
         time: f64,
     ) -> Vec<(String, Rect)> {
-        fn walk(shape: &egui::Shape, into: &mut Vec<(String, Rect)>) {
-            match shape {
-                egui::Shape::Text(text) => into.push((text.galley.text().to_owned(), text.visual_bounding_rect())),
-                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, into)),
-                _ => {}
-            }
-        }
-        let raw = RawInput {
-            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(340.0, 1400.0))),
-            time: Some(time),
-            events,
-            ..RawInput::default()
-        };
-        let output = ctx.run_ui(raw, |ui| live_tabs(ui, show, state, &mut |_| None));
-        let mut texts = Vec::new();
-        output.shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut texts));
-        output.drop_without_applying_deltas();
-        texts
+        drawn(ctx, show, state, events, time).0
     }
 
     /// A moment after the last frame.
     fn next(ctx: &egui::Context) -> f64 {
         ctx.input(|input| input.time) + 0.1
+    }
+
+    #[test]
+    fn timer_time_accepts_short_and_local_clock_forms() {
+        let day = crate::clock::TimeForm::default();
+        let twelve = crate::clock::TimeForm { twelve: true, pad_hour: false, ..day.clone() };
+        for (typed, expected) in [
+            ("10:30", (10, 30, 0)),
+            ("1030", (10, 30, 0)),
+            ("10.30", (10, 30, 0)),
+            ("7 pm", (19, 0, 0)),
+            ("7:15pm", (19, 15, 0)),
+            ("7:15 PM", (19, 15, 0)),
+            (" 7.15 p.m. ", (19, 15, 0)),
+            ("12 am", (0, 0, 0)),
+            ("12pm", (12, 0, 0)),
+            ("0730", (7, 30, 0)),
+            ("730", (7, 30, 0)),
+            ("7:5", (7, 5, 0)),
+            ("7:05:27", (7, 5, 27)),
+        ] {
+            for form in [&day, &twelve] {
+                assert_eq!(form.parse_timer_time(typed, 6), Some(expected), "{typed}");
+            }
+        }
+        for form in [&day, &twelve] {
+            for typed in ["25:00", "10:75", "13 pm", "abc", "123456", ""] {
+                assert_eq!(form.parse_timer_time(typed, 19), None, "{typed}");
+            }
+        }
+        assert_eq!(day.parse_timer_time("0730", 19), Some((7, 30, 0)));
+        assert_eq!(twelve.parse_timer_time("0730", 19), Some((19, 30, 0)));
+        let local = crate::clock::TimeForm { am: "vorm.".into(), pm: "nachm.".into(), marker_first: true, ..twelve };
+        assert_eq!(local.time_of_day(19, 5, 8), "nachm. 7:05:08");
+        assert_eq!(local.parse_timer_time("nachm. 7:05:08", 6), Some((19, 5, 8)));
+    }
+
+    #[test]
+    fn timer_pad_steps_and_wraps() {
+        use TimeStep::*;
+        for (time, step, expected) in [
+            ((7, 12, 5), MinuteUp, (7, 15, 0)),
+            ((7, 12, 5), MinuteDown, (7, 10, 0)),
+            ((23, 55, 5), MinuteUp, (0, 0, 0)),
+            ((0, 0, 5), MinuteDown, (23, 55, 0)),
+            ((23, 12, 5), HourUp, (0, 12, 0)),
+            ((0, 12, 5), HourDown, (23, 12, 0)),
+            ((7, 12, 5), Period(true), (19, 12, 0)),
+            ((19, 12, 5), Period(false), (7, 12, 0)),
+            ((12, 12, 5), Period(false), (0, 12, 0)),
+        ] {
+            assert_eq!(step_time(time, step), expected);
+        }
+    }
+
+    #[test]
+    fn timer_pad_draws_the_clock_form_and_aligns_to_the_time_row() {
+        for (twelve, hour, y) in [(true, "7", 40.0), (false, "19", 40.0), (true, "7", 350.0)] {
+            let ctx = egui::Context::default();
+            crate::studio::apply_style(&ctx);
+            let id = egui::Id::unique("time field");
+            let popup = id.with("pad").with("popup");
+            let form = crate::clock::TimeForm { twelve, ..Default::default() };
+            let rect = Rect::from_min_size(pos2(40.0, y), vec2(240.0, kit::FIELD));
+            let mut labels = Vec::new();
+            for step in 0..4 {
+                let raw = RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0))),
+                    time: Some(f64::from(step) * 0.1),
+                    ..RawInput::default()
+                };
+                if step == 1 {
+                    egui::Popup::open_id(&ctx, popup);
+                }
+                let output = ctx.run_ui(raw, |ui| {
+                    assert_eq!(timer_time_field(ui, rect, id, &form, (19, 15, 0)), (19, 15, 0));
+                });
+                labels = output
+                    .shapes
+                    .iter()
+                    .filter_map(|clipped| {
+                        if let egui::Shape::Text(text) = &clipped.shape {
+                            Some(text.galley.text().to_owned())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                output.drop_without_applying_deltas();
+            }
+            for expected in [hour, "15", "HOUR", "MINUTE", ":"] {
+                assert!(labels.iter().any(|words| words == expected), "{expected}: {labels:?}");
+            }
+            assert_eq!(labels.iter().any(|words| words == "AM"), twelve);
+            assert_eq!(labels.iter().any(|words| words == "PM"), twelve);
+            let plate = ctx.memory(|memory| memory.area_rect(popup)).expect("time pad");
+            assert!((plate.max.x - rect.max.x).abs() <= 1.0, "plate {plate:?}, row {rect:?}");
+            let gap = if y < 100.0 { plate.min.y - rect.max.y } else { rect.min.y - plate.max.y };
+            assert!((gap - 6.0).abs() <= 1.0, "plate {plate:?}, row {rect:?}");
+        }
+    }
+
+    #[test]
+    fn timer_inks_change_without_latching_its_keys() {
+        fn readout(shapes: &[egui::Shape]) -> Option<Color32> {
+            shapes.iter().find_map(|shape| match shape {
+                egui::Shape::Text(text) if text.galley.text().matches(':').count() == 2 => Some(text.fallback_color),
+                egui::Shape::Vec(children) => readout(children),
+                _ => None,
+            })
+        }
+        let (ctx, show, mut state) = (egui::Context::default(), show(), HomeState::default());
+        let timer = Timer::new("Sermon".to_owned());
+        let id = timer.id;
+        state.timers.push(timer);
+        let verify = |state: &mut HomeState, time, ink| {
+            let output = draw_output(&ctx, &show, state, vec![], time);
+            assert_eq!(
+                output.shapes.iter().find_map(|clipped| readout(std::slice::from_ref(&clipped.shape))),
+                Some(ink)
+            );
+            output.drop_without_applying_deltas();
+            let (_, blocks) = drawn(&ctx, &show, state, vec![], next(&ctx));
+            let face = |part| {
+                let response = ctx.read_response(egui::Id::unique((part, id))).expect("timer key");
+                let (rect, color) = blocks
+                    .iter()
+                    .find(|(rect, _)| {
+                        rect.x_range() == response.rect.x_range()
+                            && rect.height() < response.rect.height()
+                            && rect.contains(response.rect.center())
+                            && rect.min.y <= response.rect.min.y + 1.0
+                    })
+                    .expect("key face");
+                (rect.translate(-response.rect.min.to_vec2()), *color)
+            };
+            let (reset, start) = (face("timer reset"), face("timer start"));
+            assert_eq!(reset, start);
+            assert_eq!(start.1, kit::KEY);
+        };
+        verify(&mut state, 0.1, TEXT_FAINT);
+        state.timers[0].start(Instant::now());
+        frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        verify(&mut state, 1.0, kit::OK);
+        state.timers[0].reset(0);
+        frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        verify(&mut state, 2.0, TEXT_FAINT);
+    }
+
+    #[test]
+    fn duplicating_a_timer_places_a_stopped_copy_after_it() {
+        let (ctx, show, mut state) = (egui::Context::default(), show(), HomeState::default());
+        let mut sermon = Timer::new("Sermon".to_owned());
+        sermon.allow_overrun = true;
+        sermon.start(Instant::now() - Duration::from_secs(20));
+        let id = sermon.id;
+        state.timers = vec![sermon, Timer::new("Walk-in".to_owned())];
+        click(&ctx, &show, &mut state, egui::Id::unique(("timer more", id)), vec2(0.0, 0.0));
+        let texts = frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        point(&ctx, &show, &mut state, place_of(&texts, "Duplicate"), true);
+        let names: Vec<_> = state.timers.iter().map(|timer| timer.name.as_str()).collect();
+        assert_eq!(names, ["Sermon", "Sermon 2", "Walk-in"]);
+        let copy = &state.timers[1];
+        assert!(state.timers[0].running());
+        assert_ne!(copy.id, id);
+        assert_eq!(copy.kind, state.timers[0].kind);
+        assert!(copy.allow_overrun);
+        assert!(!copy.running());
+        assert_eq!(copy.text(Instant::now(), 0), "00:05:00");
+        assert!(state.timers_changed);
+    }
+
+    #[test]
+    fn adding_a_timer_selects_its_name_on_the_next_frame() {
+        let (ctx, show, mut state) = (egui::Context::default(), show(), HomeState::default());
+        state.timers.push(Timer::new("Timer".to_owned()));
+        click(&ctx, &show, &mut state, egui::Id::unique(("tab heading +", "Timers")), egui::Vec2::ZERO);
+        let timer = &state.timers[1];
+        assert_eq!(timer.name, "Timer 2");
+        assert_eq!(state.timer_open, Some(timer.id));
+        let name = egui::Id::unique(("timer name", timer.id));
+        assert!(ctx.memory(|memory| memory.has_focus(name)));
+        let words = vec![Event::Text("Prayer".to_owned())];
+        frame(&ctx, &show, &mut state, words, next(&ctx));
+        let enter = Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        frame(&ctx, &show, &mut state, vec![enter], next(&ctx));
+        assert_eq!(state.timers[1].name, "Prayer");
     }
 
     #[test]
@@ -3111,9 +3822,16 @@ mod tests {
         made.actions = steps;
         let id = made.id;
         state.macros.push(made);
-        let ctx = egui::Context::default();
-        ctx.data_mut(|data| data.insert_temp(egui::Id::unique("macro steps open"), id));
-        (ctx, state, id)
+        state.macro_open = Some(id);
+        (egui::Context::default(), state, id)
+    }
+
+    /// Draws the new fold until its fields are in view.
+    fn settled_macro_fold(ctx: &egui::Context, show: &sp_engine::Show, state: &mut HomeState) -> Vec<(String, Rect)> {
+        for _ in 0..3 {
+            frame(ctx, show, state, vec![], next(ctx));
+        }
+        frame(ctx, show, state, vec![], next(ctx))
     }
 
     /// Clicks the middle of what was drawn under `id` (or a point `nudge` from it), as the
@@ -3134,10 +3852,11 @@ mod tests {
         }
     }
 
-    /// Where along what was drawn under `id` a share `along` of its width is, at its middle.
+    /// Where the cap of the line drawn under `id` stands for a share `along` of it (between the
+    /// line's ends, as a range keeps its thumb), at its middle.
     fn along(ctx: &egui::Context, id: egui::Id, along: f32) -> egui::Pos2 {
         let rect = ctx.read_response(id).expect("drawn").rect;
-        pos2(rect.min.x + rect.width() * along, rect.center().y)
+        pos2(kit::fader_x(rect, along, kit::FADER_CAP), rect.center().y)
     }
 
     /// Presses at `from`, drags to `to` in a few steps, and lets go there, as the pointer would.
@@ -3167,6 +3886,131 @@ mod tests {
     }
 
     #[test]
+    fn audio_transport_keys_share_a_centre_line_with_a_larger_play_key() {
+        let show = show();
+        let mut state = HomeState { live_tab: 5, ..HomeState::default() };
+        state.audio_playing.track = Some(tracks(&mut state, &["One", "Two"])[0]);
+        let ctx = egui::Context::default();
+        let (_, blocks) = drawn(&ctx, &show, &mut state, vec![], 0.0);
+        let faces = ["audio previous", "audio back", "audio play", "audio forward", "audio next"].map(|name| {
+            let key = ctx.read_response(egui::Id::unique(name)).expect("transport key").rect;
+            blocks
+                .iter()
+                .find_map(|(face, fill)| {
+                    (*fill == kit::KEY && face.min == key.min && face.width() == key.width()).then_some(*face)
+                })
+                .expect("the key's face")
+        });
+        assert_eq!(faces[2].size(), vec2(50.0, 36.0));
+        for (at, face) in faces.iter().enumerate() {
+            if at != 2 {
+                assert_eq!(face.size(), vec2(40.0, 32.0));
+            }
+            assert_eq!(face.center().y, faces[2].center().y);
+        }
+        assert!(faces.windows(2).all(|pair| pair[1].min.x - pair[0].max.x == 8.0));
+    }
+
+    #[test]
+    fn audio_heading_holds_the_add_key_and_the_playlist_row_follows_the_player() {
+        let show = show();
+        let mut state = HomeState { live_tab: 5, ..HomeState::default() };
+        state.audio.shown_mut().name = "Walk-in".to_owned();
+        let id = tracks(&mut state, &["Prelude"])[0];
+        let ctx = egui::Context::default();
+        let texts = frame(&ctx, &show, &mut state, vec![], 0.0);
+        let rect = |id| ctx.read_response(id).expect("drawn").rect;
+        let plus = rect(egui::Id::unique(("tab heading +", "Audio")));
+        let picker = rect(egui::Id::unique("audio playlist picker"));
+        let more = rect(egui::Id::unique("audio playlist more"));
+        let fade = rect(egui::Id::unique("audio crossfade"));
+        let track = rect(egui::Id::unique(("audio track", id)));
+        let add_tracks = rect(egui::Id::unique("audio add tracks"));
+        assert!(plus.y_range().contains(place_of(&texts, "AUDIO").y));
+        assert!(plus.max.y < fade.min.y);
+        assert!(fade.max.y < picker.min.y && fade.max.y < more.min.y);
+        assert!(picker.contains(place_of(&texts, "Walk-in")));
+        let caption = place_of(&texts, "PLAYLIST");
+        assert!(picker.y_range().contains(caption.y) && caption.x < picker.min.x);
+        assert!(picker.max.y < track.min.y && more.max.y < track.min.y);
+        assert!(track.max.y < add_tracks.min.y);
+        assert_eq!(track.x_range(), add_tracks.x_range());
+    }
+
+    #[test]
+    fn play_through_draws_a_held_face_only_while_on() {
+        let show = show();
+        let mut state = HomeState { live_tab: 5, ..HomeState::default() };
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("audio through");
+        for (step, (on, fill, offset)) in
+            [(false, kit::KEY, 0.0), (true, kit::SEL, 1.0), (false, kit::KEY, 0.0)].into_iter().enumerate()
+        {
+            let (_, blocks) = drawn(&ctx, &show, &mut state, vec![Event::PointerMoved(pos2(2.0, 2.0))], next(&ctx));
+            let key = ctx.read_response(id).expect("Play through").rect;
+            assert_eq!(state.audio.through, on);
+            assert!(blocks.iter().any(|(face, colour)| {
+                *colour == fill
+                    && face.x_range() == key.x_range()
+                    && face.min.y == key.min.y + offset
+                    && face.height() == 26.0
+            }));
+            if !on {
+                assert!(!blocks.iter().any(|(face, colour)| *colour == kit::SEL && face.contains(key.center())));
+            }
+            if step < 2 {
+                click(&ctx, &show, &mut state, id, egui::Vec2::ZERO);
+                assert!(state.audio_changed);
+                state.audio_changed = false;
+            }
+        }
+    }
+
+    #[test]
+    fn the_playing_audio_track_replaces_its_number_with_a_green_play_mark() {
+        let show = show();
+        let mut state = HomeState { live_tab: 5, ..HomeState::default() };
+        let ids = tracks(&mut state, &["One", "Two", "Three"]);
+        let ctx = egui::Context::default();
+        let idle = frame(&ctx, &show, &mut state, vec![], 0.0);
+        for number in ["01", "02", "03"] {
+            place_of(&idle, number);
+        }
+        state.audio_playing.track = Some(ids[1]);
+        let output = draw_output(&ctx, &show, &mut state, vec![], next(&ctx));
+        use crate::studio::tests::place_of as text_place;
+        assert!(text_place(&output, "01").is_some() && text_place(&output, "03").is_some());
+        assert!(text_place(&output, "02").is_none());
+        let row = ctx.read_response(egui::Id::unique(("audio track", ids[1]))).expect("playing row").rect;
+        assert!(output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Path(mark)
+                if mark.fill == kit::OK && mark.points.len() == 3 && mark.points.iter().all(|point| row.contains(*point)))
+        }));
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn audio_menus_offer_rename_and_remove_for_tracks_and_rename_and_delete_for_playlists() {
+        let show = show();
+        let mut state = HomeState { live_tab: 5, ..HomeState::default() };
+        let id = tracks(&mut state, &["Prelude"])[0];
+        for (menu, action) in [
+            (egui::Id::unique(("audio track more", id)), "Remove"),
+            (egui::Id::unique("audio playlist more"), "Delete…"),
+        ] {
+            let ctx = egui::Context::default();
+            let before = frame(&ctx, &show, &mut state, vec![], 0.0);
+            click(&ctx, &show, &mut state, menu, egui::Vec2::ZERO);
+            let texts = frame(&ctx, &show, &mut state, vec![], next(&ctx));
+            let mut labels = texts.iter().map(|(text, _)| text.as_str());
+            for (label, _) in &before {
+                assert_eq!(labels.next(), Some(label.as_str()));
+            }
+            assert_eq!(labels.collect::<Vec<_>>(), ["Rename", action]);
+        }
+    }
+
+    #[test]
     fn dragging_the_level_sets_the_volume_where_it_is_let_go() {
         let show = show();
         let mut state = HomeState { live_tab: 5, audio_volume: 0.5, ..HomeState::default() };
@@ -3178,6 +4022,36 @@ mod tests {
         let Some(AudioRequest::Volume(volume)) = state.audio_request else { panic!("{:?}", state.audio_request) };
         assert!((volume - 1.35).abs() < 0.02, "{volume}");
         assert_eq!(state.audio_volume, volume);
+    }
+
+    /// As a range's thumb: a click on the level's cap leaves it where it is; pressed on the
+    /// cap and moved, the cap's middle goes under the pointer.
+    #[test]
+    fn a_press_on_the_levels_cap_moves_it_only_when_the_pointer_moves() {
+        let show = show();
+        let mut state = HomeState { live_tab: 5, audio_volume: 0.75, ..HomeState::default() };
+        let ctx = egui::Context::default();
+        frame(&ctx, &show, &mut state, vec![], 0.0);
+        let level = egui::Id::unique("audio level");
+        // Half way: 75% of the line's 150%.
+        let on_cap = along(&ctx, level, 0.5) + vec2(4.0, 0.0);
+        drag(&ctx, &show, &mut state, on_cap, on_cap);
+        assert!(state.audio_request.is_none(), "{:?}", state.audio_request);
+        assert_eq!(state.audio_volume, 0.75);
+        // Nor a tap: pressed and let go in one frame.
+        let button = |pressed| Event::PointerButton {
+            pos: on_cap,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(&ctx, &show, &mut state, vec![Event::PointerMoved(on_cap)], next(&ctx));
+        frame(&ctx, &show, &mut state, vec![button(true), button(false)], next(&ctx));
+        frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        assert!(state.audio_request.is_none(), "{:?}", state.audio_request);
+        drag(&ctx, &show, &mut state, on_cap, along(&ctx, level, 0.8));
+        let Some(AudioRequest::Volume(volume)) = state.audio_request else { panic!("{:?}", state.audio_request) };
+        assert!((volume - 1.2).abs() < 0.005, "{volume}");
     }
 
     #[test]
@@ -3259,9 +4133,12 @@ mod tests {
         assert_eq!(state.audio.playlists.len(), before + 1);
         assert_eq!(state.audio.current, before, "the new one is shown");
         assert_eq!(state.audio.shown().name, "New Audio Playlist");
-        let typing = ctx.data(|data| data.get_temp::<String>(egui::Id::unique("audio playlist renaming")));
-        assert_eq!(typing.as_deref(), Some("New Audio Playlist"), "its name is ready to type");
         assert!(state.audio_changed);
+        let field = egui::Id::unique("audio playlist renaming").with(state.audio.shown().id);
+        assert!(ctx.memory(|memory| memory.has_focus(field)), "its name is ready to type");
+        frame(&ctx, &show, &mut state, vec![Event::Text("Walk-in music".to_owned())], next(&ctx));
+        frame(&ctx, &show, &mut state, vec![crate::studio::tests::key(egui::Key::Enter)], next(&ctx));
+        assert_eq!(state.audio.shown().name, "Walk-in music", "typing replaces the selected name");
     }
 
     #[test]
@@ -3273,11 +4150,199 @@ mod tests {
         let id = made.id;
         state.macros.push(made);
         let ctx = egui::Context::default();
-        // The card's name, at its left.
-        click(&ctx, &show, &mut state, egui::Id::unique(("macro card", id)), vec2(-100.0, 0.0));
-        assert!(state.actions_to_run.is_empty(), "the name alone does nothing");
-        click(&ctx, &show, &mut state, egui::Id::unique(("macro run", id)), vec2(0.0, 0.0));
+        frame(&ctx, &show, &mut state, vec![], 0.0);
+        let texts = frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        point(&ctx, &show, &mut state, place_of(&texts, "Opening"), true);
+        assert_eq!(state.macro_open, Some(id), "the name opens the steps");
+        assert!(state.actions_to_run.is_empty());
+        click(&ctx, &show, &mut state, egui::Id::unique(("macro run", id)), egui::Vec2::ZERO);
         assert_eq!(state.actions_to_run.len(), 1);
+        assert_eq!(state.macro_open, Some(id), "Run leaves the steps open");
+    }
+
+    #[test]
+    fn only_one_macro_card_folds_out_at_a_time() {
+        let show = show();
+        let (ctx, mut state, first) = opened(Vec::new());
+        let second = crate::macros::Macro::new("Closing".to_owned());
+        let closing = egui::Id::unique(("macro card", second.id)).with("card");
+        let second_id = second.id;
+        state.macros.push(second);
+        // Give the first fold time to grow before aiming at the card below it.
+        settled_macro_fold(&ctx, &show, &mut state);
+        assert_eq!(state.macro_open, Some(first));
+        click(&ctx, &show, &mut state, closing, egui::Vec2::ZERO);
+        assert_eq!(state.macro_open, Some(second_id));
+        click(&ctx, &show, &mut state, closing, egui::Vec2::ZERO);
+        assert_eq!(state.macro_open, None);
+        assert!(!state.macros_changed);
+    }
+
+    #[test]
+    fn a_macros_colour_menu_names_every_colour_and_changes_its_lamp() {
+        let show = show();
+        let (ctx, mut state, id) = opened(Vec::new());
+        let key = egui::Id::unique(("macro colour", id));
+        let lamp = egui::Id::unique(("macro card", id)).with("card lamp");
+        settled_macro_fold(&ctx, &show, &mut state);
+        let colour = || ctx.data(|data| data.get_temp::<Color32>(lamp.with("lamp colour")));
+        assert_eq!(colour(), Some(crate::home::color32(state.macros[0].color)));
+        assert_eq!(kit::lit_amount(&ctx, lamp, true, kit::Pace::Lamp), 1.0);
+        click(&ctx, &show, &mut state, key, egui::Vec2::ZERO);
+        let texts = frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        let names = crate::macros::COLORS.map(|((_, english), _)| english);
+        let centres = names.map(|words| place_of(&texts, words));
+        assert!(centres.windows(2).all(|pair| pair[0].y < pair[1].y));
+        let chosen = 3;
+        point(&ctx, &show, &mut state, centres[chosen], true);
+        let wanted = crate::macros::COLORS[chosen].1;
+        assert_eq!(state.macros[0].color, wanted);
+        assert_eq!(colour(), Some(crate::home::color32(wanted)));
+        assert!(state.macros_changed);
+    }
+
+    #[test]
+    fn a_macros_three_menu_rows_include_startup_and_the_card_reads_it() {
+        use sp_model::ClearWhat::{All, Media, Slide};
+        let show = show();
+        let (ctx, mut state, id) = opened(clearing(&[All, Media, Slide]));
+        state.macro_open = None;
+        let more = egui::Id::unique(("macro more", id));
+        let card = egui::Id::unique(("macro card", id)).with("card");
+        let texts = frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        place_of(&texts, "3 steps");
+        click(&ctx, &show, &mut state, more, egui::Vec2::ZERO);
+        let texts = frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        let head = ctx.read_response(card).expect("drawn").rect;
+        let rows: Vec<_> =
+            texts.iter().filter(|(_, rect)| rect.center().y > head.max.y).map(|(words, _)| words.as_str()).collect();
+        let startup = "Run When SoftPresenter Opens";
+        assert_eq!(rows, [startup, "Duplicate", "Delete"]);
+        let texts = point(&ctx, &show, &mut state, place_of(&texts, startup), true);
+        assert!(state.macros[0].on_startup);
+        assert!(state.macros_changed);
+        assert!(state.actions_to_run.is_empty());
+        let subtitle = place_of(&texts, "3 steps · when SoftPresenter opens");
+        assert!(head.contains(subtitle));
+        assert!(subtitle.y > place_of(&texts, "Opening").y);
+    }
+
+    #[test]
+    fn adding_macros_names_them_opens_the_fold_and_selects_the_name() {
+        let (ctx, show, mut state) =
+            (egui::Context::default(), show(), HomeState { live_tab: 3, ..HomeState::default() });
+        let add = egui::Id::unique(("tab heading +", "Macros"));
+        for (index, expected) in ["Macro", "Macro 2"].into_iter().enumerate() {
+            click(&ctx, &show, &mut state, add, egui::Vec2::ZERO);
+            assert_eq!(state.macros.len(), index + 1);
+            let made = &state.macros[index];
+            assert_eq!(made.name, expected);
+            assert_eq!(state.macro_open, Some(made.id));
+            let name = egui::Id::unique(("macro name", made.id));
+            assert!(ctx.memory(|memory| memory.has_focus(name)));
+        }
+        frame(&ctx, &show, &mut state, vec![Event::Text("Prayer".to_owned())], next(&ctx));
+        assert_eq!(state.macros[1].name, "Macro 2", "typing changes the draft");
+        let enter = crate::studio::tests::key(egui::Key::Enter);
+        frame(&ctx, &show, &mut state, vec![enter], next(&ctx));
+        assert_eq!(state.macros[1].name, "Prayer");
+    }
+
+    #[test]
+    fn a_click_on_a_timer_card_opens_its_settings_and_a_click_on_one_of_its_keys_does_only_that() {
+        let show = show();
+        let mut state = HomeState { live_tab: 0, ..HomeState::default() };
+        state.timers.push(Timer::new("Sermon".to_owned()));
+        state.timers.push(Timer::new("Walk-in".to_owned()));
+        let (sermon, walk_in) = (state.timers[0].id, state.timers[1].id);
+        let ctx = egui::Context::default();
+        frame(&ctx, &show, &mut state, vec![], 0.0);
+        let card = |id| egui::Id::unique(("timer card", id)).with("card");
+        // A click on the card itself, on its name at its left.
+        let on_card =
+            |ctx: &egui::Context, state: &mut HomeState, id| click(ctx, &show, state, card(id), vec2(-100.0, 0.0));
+        // A key does only its own thing: Start starts the timer, Reset puts it back, and no
+        // settings open.
+        click(&ctx, &show, &mut state, egui::Id::unique(("timer start", sermon)), vec2(0.0, 0.0));
+        assert!(state.timers[0].running(), "Start started it");
+        assert_eq!(state.timer_open, None, "and opened nothing");
+        click(&ctx, &show, &mut state, egui::Id::unique(("timer reset", sermon)), vec2(0.0, 0.0));
+        assert!(!state.timers[0].running(), "Reset reset it");
+        assert_eq!(state.timer_open, None, "and opened nothing");
+        // A click on the card opens its settings; another folds them away; a click on another
+        // card opens that one's instead.
+        on_card(&ctx, &mut state, sermon);
+        assert_eq!(state.timer_open, Some(sermon), "a click on the card opens its settings");
+        on_card(&ctx, &mut state, sermon);
+        assert_eq!(state.timer_open, None, "a second click on it folds them away");
+        on_card(&ctx, &mut state, walk_in);
+        assert_eq!(state.timer_open, Some(walk_in));
+        on_card(&ctx, &mut state, sermon);
+        assert_eq!(state.timer_open, Some(sermon), "a click on another card opens that one's");
+        // While its settings are open, its keys go on doing only their own thing.
+        click(&ctx, &show, &mut state, egui::Id::unique(("timer start", sermon)), vec2(0.0, 0.0));
+        assert!(state.timers[0].running(), "Start started it");
+        assert_eq!(state.timer_open, Some(sermon), "and didn't fold the settings away");
+        // The fold stays open when ⋯ opens its menu.
+        let fold = frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        assert!(fold.iter().any(|(words, _)| words == "COUNTS"), "the settings are drawn");
+        assert!(!fold.iter().any(|(words, _)| words == "Done"), "the fold has no Done key");
+        assert!(ctx.read_response(egui::Id::unique(("timer done", sermon))).is_none());
+        click(&ctx, &show, &mut state, egui::Id::unique(("timer more", sermon)), vec2(0.0, 0.0));
+        let texts = frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        assert!(texts.iter().any(|(words, _)| words == "Duplicate"));
+        assert!(texts.iter().any(|(words, _)| words == "Delete"));
+        assert!(!texts.iter().any(|(words, _)| words == "Edit…"));
+        assert_eq!(state.timer_open, Some(sermon), "⋯ opened its menu only");
+        click(&ctx, &show, &mut state, egui::Id::unique(("timer more", sermon)), vec2(0.0, 0.0));
+        on_card(&ctx, &mut state, sermon);
+        assert_eq!(state.timer_open, None, "a click on the card folds them away");
+        // A double-click, as those used to opening the settings give, opens them too: its first
+        // click did, and its second changes nothing.
+        // One frame first: the fold just made moves the cards up, and the place must be this one's.
+        frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        let at = ctx.read_response(card(walk_in)).expect("drawn").rect.center() + vec2(-100.0, 0.0);
+        let press = |pressed| Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let time = next(&ctx);
+        let frames = [
+            vec![Event::PointerMoved(at)],
+            vec![press(true)],
+            vec![press(false)],
+            vec![press(true)],
+            vec![press(false)],
+            vec![],
+        ];
+        for (n, events) in frames.into_iter().enumerate() {
+            frame(&ctx, &show, &mut state, events, time + 0.05 * n as f64);
+        }
+        assert_eq!(state.timer_open, Some(walk_in), "a double-click opens them, and they stay open");
+        on_card(&ctx, &mut state, walk_in);
+        assert_eq!(state.timer_open, None);
+        // The plate lightens under the pointer, and keeps its resting colour over a key.
+        let center = ctx.read_response(card(walk_in)).expect("drawn").rect.center();
+        let (name, key) = (
+            center + vec2(-100.0, 0.0),
+            ctx.read_response(egui::Id::unique(("timer start", walk_in))).expect("drawn").rect.center(),
+        );
+        let lighter = |state: &mut HomeState, at: egui::Pos2, fill: egui::Color32| {
+            let (_, blocks) = drawn(&ctx, &show, state, vec![Event::PointerMoved(at)], next(&ctx));
+            blocks.iter().any(|(rect, colour)| *colour == fill && rect.contains(at) && rect.contains(center))
+        };
+        // (The card is the kit's plate, whose face is a little lighter at its top than at its
+        // foot: `plate_face` is the colour in its middle.)
+        let hover = kit::plate_face(true);
+        assert_ne!(hover, kit::plate_face(false));
+        assert!(lighter(&mut state, name, hover), "the card is lighter under the pointer");
+        assert!(!lighter(&mut state, key, hover), "not over one of its keys");
+        click(&ctx, &show, &mut state, egui::Id::unique(("timer start", walk_in)), vec2(0.0, 0.0));
+        assert!(state.timers[1].running());
+        assert!(lighter(&mut state, name, hover), "a running card uses the same hover plate");
+        assert!(!lighter(&mut state, key, hover));
     }
 
     #[test]
@@ -3286,6 +4351,7 @@ mod tests {
         let show = show();
         let (ctx, mut state, id) = opened(vec![ShowAction::Clear { what: ClearWhat::All }]);
         let logo = state.props[0].id;
+        settled_macro_fold(&ctx, &show, &mut state);
         click(&ctx, &show, &mut state, egui::Id::unique(("macro add step", id)), vec2(0.0, 0.0));
         let texts = frame(&ctx, &show, &mut state, vec![], next(&ctx));
         place_of(&texts, "ADD A STEP");
@@ -3295,7 +4361,7 @@ mod tests {
             "Props",
             "Timers",
             "Audience Screens",
-            "Go to a Song",
+            "Go to a Presentation",
             "Show a Picture or Video",
             "Announcements",
             "Theme Version",
@@ -3316,6 +4382,7 @@ mod tests {
         use sp_model::ClearWhat;
         let show = show();
         let (ctx, mut state, id) = opened(vec![ShowAction::Clear { what: ClearWhat::All }]);
+        settled_macro_fold(&ctx, &show, &mut state);
         click(&ctx, &show, &mut state, egui::Id::unique(("macro add step", id)), vec2(0.0, 0.0));
         let texts = frame(&ctx, &show, &mut state, vec![], next(&ctx));
         let texts = point(&ctx, &show, &mut state, place_of(&texts, "Clear"), false);
@@ -3399,7 +4466,7 @@ mod tests {
         use sp_model::ClearWhat::{All, Media, Props, Slide};
         let show = show();
         let (ctx, mut state, id) = opened(clearing(&[All, Slide, Media, Props]));
-        frame(&ctx, &show, &mut state, vec![], 0.0);
+        settled_macro_fold(&ctx, &show, &mut state);
         let rows = step_rows(&ctx, id, 4);
         // The first step, over the lower half of the third: its words follow the pointer, and it
         // goes after the third.
@@ -3423,7 +4490,7 @@ mod tests {
         use sp_model::ClearWhat::{All, Media, Slide};
         let show = show();
         let (ctx, mut state, id) = opened(clearing(&[All, Slide, Media]));
-        frame(&ctx, &show, &mut state, vec![], 0.0);
+        settled_macro_fold(&ctx, &show, &mut state);
         let rows = step_rows(&ctx, id, 3);
         let to = rows[2].center() + vec2(0.0, rows[2].height() / 4.0);
         hold(&ctx, &show, &mut state, rows[0].center(), to);
@@ -3438,7 +4505,7 @@ mod tests {
         use sp_model::ClearWhat::{All, Slide};
         let show = show();
         let (ctx, mut state, id) = opened(clearing(&[All, Slide]));
-        frame(&ctx, &show, &mut state, vec![], 0.0);
+        settled_macro_fold(&ctx, &show, &mut state);
         let rows = step_rows(&ctx, id, 2);
         // Pressed on the first, moved 3 points towards the second, let go.
         let at = rows[0].center();
@@ -3458,6 +4525,7 @@ mod tests {
         let off = ShowAction::Audience { on: false };
         state.macros[0].actions =
             vec![ShowAction::Clear { what: All }, ShowAction::Prop { id: logo, show: true }, off.clone()];
+        settled_macro_fold(&ctx, &show, &mut state);
         click(&ctx, &show, &mut state, egui::Id::unique(("macro step", id, 1)), vec2(0.0, 0.0));
         let texts = frame(&ctx, &show, &mut state, vec![], next(&ctx));
         place_of(&texts, "CHANGE THIS STEP TO");
@@ -3473,8 +4541,8 @@ mod tests {
         let show = show();
         let gone = ShowAction::Announce { what: sp_model::Announced::Song { key: "nowhere".to_owned() } };
         let (ctx, mut state, _) = opened(vec![gone]);
-        let texts = frame(&ctx, &show, &mut state, vec![], 0.0);
-        place_of(&texts, "Play on the Announcements Layer: (a song no longer in the library)");
+        let texts = settled_macro_fold(&ctx, &show, &mut state);
+        place_of(&texts, "Play on the Announcements Layer: (a presentation no longer in the library)");
     }
 
     #[test]
@@ -3487,7 +4555,7 @@ mod tests {
         ];
         let (ctx, mut state, id) = opened(steps);
         state.versions = vec![offering.clone()];
-        let texts = frame(&ctx, &show, &mut state, vec![], 0.0);
+        let texts = settled_macro_fold(&ctx, &show, &mut state);
         place_of(&texts, "Use the Offering version until switched back");
         place_of(&texts, "Use (a version that has been removed)");
         // Its menu offers the version's steps under Theme Version; one chosen takes its place.
@@ -3503,7 +4571,7 @@ mod tests {
         use sp_model::ClearWhat::{All, Slide};
         let show = show();
         let (ctx, mut state, id) = opened(clearing(&[All, Slide]));
-        frame(&ctx, &show, &mut state, vec![], 0.0);
+        settled_macro_fold(&ctx, &show, &mut state);
         let at = step_rows(&ctx, id, 2)[1].center();
         let button = |pressed| Event::PointerButton {
             pos: at,
@@ -3520,7 +4588,7 @@ mod tests {
 
     #[test]
     fn a_steps_song_is_found_as_running_the_step_finds_it() {
-        // The song One is kept under another key than its id: Go to Song finds it by its id, as a
+        // The song One is kept under another key than its id: Go to Presentation finds it by its id, as a
         // playlist does, but the Announcements layer plays only the song kept under the key itself.
         let show = show();
         let id = show.presentations()[0].id.to_string();
@@ -3531,9 +4599,9 @@ mod tests {
         ];
         let (ctx, mut state, _) = opened(steps);
         state.song_keys = vec!["one-file".to_owned()];
-        let texts = frame(&ctx, &show, &mut state, vec![], 0.0);
-        place_of(&texts, "Go to Song: One");
-        place_of(&texts, "Play on the Announcements Layer: (a song no longer in the library)");
+        let texts = settled_macro_fold(&ctx, &show, &mut state);
+        place_of(&texts, "Go to Presentation: One");
+        place_of(&texts, "Play on the Announcements Layer: (a presentation no longer in the library)");
         place_of(&texts, "Play on the Announcements Layer: One");
     }
 
@@ -3547,11 +4615,477 @@ mod tests {
         let ctx = egui::Context::default();
         let key = egui::Id::unique(("message show", id));
         click(&ctx, &show, &mut state, key, vec2(0.0, 0.0));
-        assert_eq!(state.message_live.map(|(live, _)| live), Some(id));
+        assert_eq!(state.message_live.as_ref().map(|(live, _)| live.id), Some(id));
         let wide = ctx.read_response(key).expect("drawn").rect.width();
         click(&ctx, &show, &mut state, key, vec2(0.0, 0.0));
         assert_eq!(state.message_live, None);
         assert_eq!(ctx.read_response(key).expect("drawn").rect.width(), wide, "Show and Hide are as wide");
+    }
+
+    #[test]
+    fn prop_cards_fold_and_show_does_only_that() {
+        let (ctx, show) = (egui::Context::default(), show());
+        let props = ["Logo", "Welcome"].map(|name| crate::props::Prop::new(name.to_owned()));
+        let [logo, welcome] = props.each_ref().map(|prop| prop.id);
+        let mut state = HomeState { live_tab: 2, props: Vec::from(props), ..HomeState::default() };
+        let card = |id| egui::Id::unique(("prop card", id)).with("card");
+        let show_key = egui::Id::unique(("prop show", logo));
+        click(&ctx, &show, &mut state, show_key, egui::Vec2::ZERO);
+        assert_eq!(state.props_live[0].0.id, logo);
+        assert_eq!(state.prop_open, None);
+        click(&ctx, &show, &mut state, card(logo), egui::Vec2::ZERO);
+        assert_eq!(state.prop_open, Some(logo));
+        click(&ctx, &show, &mut state, show_key, egui::Vec2::ZERO);
+        assert!(state.props_live.is_empty());
+        assert_eq!(state.prop_open, Some(logo));
+        click(&ctx, &show, &mut state, card(welcome), egui::Vec2::ZERO);
+        assert_eq!(state.prop_open, Some(welcome));
+        click(&ctx, &show, &mut state, card(welcome), egui::Vec2::ZERO);
+        assert_eq!(state.prop_open, None);
+        assert!(state.props_live.is_empty(), "clicking a hidden prop's card never shows it");
+    }
+
+    #[test]
+    fn a_live_prop_has_a_plain_plate_lit_lamp_and_latched_hide() {
+        let (ctx, show) = (egui::Context::default(), show());
+        let prop = crate::props::Prop::new("Logo".to_owned());
+        let id = prop.id;
+        let mut state = HomeState { live_tab: 2, props: vec![prop], ..HomeState::default() };
+        let key = egui::Id::unique(("prop show", id));
+        let card = egui::Id::unique(("prop card", id));
+        let lamp = card.with("card lamp");
+        frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        let dark = kit::lit_amount(&ctx, lamp, false, kit::Pace::Lamp);
+        assert_eq!(dark, 0.0);
+        click(&ctx, &show, &mut state, key, egui::Vec2::ZERO);
+        let (texts, blocks) = drawn(&ctx, &show, &mut state, vec![Event::PointerMoved(pos2(2.0, 2.0))], next(&ctx));
+        let key = ctx.read_response(key).expect("prop key").rect;
+        let plate = ctx.read_response(card.with("card")).expect("prop card").rect;
+        assert!(key.contains(place_of(&texts, "Hide")));
+        assert!(
+            blocks.iter().any(|(rect, fill)| {
+                *fill == kit::SEL && rect.contains(key.center()) && rect.min.y == key.min.y + 1.0
+            })
+        );
+        assert!(blocks.iter().any(|(rect, fill)| *fill == kit::plate_face(false) && *rect == plate));
+        assert_eq!(ctx.data(|data| data.get_temp::<Color32>(lamp.with("lamp colour"))), Some(kit::HOT));
+        assert!(kit::lit_amount(&ctx, lamp, true, kit::Pace::Lamp) > dark);
+    }
+
+    #[test]
+    fn a_prop_keeps_its_clear_time_until_switched_off() {
+        use crate::studio::tests::key;
+        let (ctx, show) = (egui::Context::default(), show());
+        let prop = crate::props::Prop::new("Logo".to_owned());
+        let id = prop.id;
+        let mut state = HomeState { live_tab: 2, prop_open: Some(id), props: vec![prop], ..HomeState::default() };
+        for _ in 0..4 {
+            frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        }
+        let clears = egui::Id::unique(("prop clears", id));
+        click(&ctx, &show, &mut state, clears.with("on"), egui::Vec2::ZERO);
+        assert_eq!(state.props[0].auto_clear, Some(30));
+        let seconds = egui::Id::unique(("prop seconds", id));
+        let (_, blocks) = drawn(&ctx, &show, &mut state, vec![], next(&ctx));
+        let field = ctx.read_response(seconds).expect("seconds field");
+        assert!(blocks.iter().any(|(rect, fill)| {
+            *fill == kit::WINDOW && rect.width() == 46.0 && rect.contains(field.rect.center())
+        }));
+        click(&ctx, &show, &mut state, seconds, egui::Vec2::ZERO);
+        let select_all = Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        frame(&ctx, &show, &mut state, vec![select_all], next(&ctx));
+        frame(&ctx, &show, &mut state, vec![Event::Text("45".to_owned())], next(&ctx));
+        assert_eq!(state.props[0].auto_clear, Some(30), "the draft waits in the field");
+        frame(&ctx, &show, &mut state, vec![key(egui::Key::Enter)], next(&ctx));
+        assert_eq!(state.props[0].auto_clear, Some(45));
+        click(&ctx, &show, &mut state, clears.with("off"), egui::Vec2::ZERO);
+        assert_eq!(state.props[0].auto_clear, None);
+    }
+
+    #[test]
+    fn prop_cards_describe_when_they_clear() {
+        let (ctx, show) = (egui::Context::default(), show());
+        let stays = crate::props::Prop::new("Logo".to_owned());
+        let clears = crate::props::Prop { auto_clear: Some(30), ..crate::props::Prop::new("Welcome".to_owned()) };
+        let ids = [stays.id, clears.id];
+        let mut state = HomeState { live_tab: 2, props: vec![stays, clears], ..HomeState::default() };
+        let texts = frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        for (id, summary) in ids.into_iter().zip(["Stays until taken off", "Clears itself after 30s"]) {
+            let card = egui::Id::unique(("prop card", id)).with("card");
+            let rect = ctx.read_response(card).expect("prop card").rect;
+            assert_eq!(rect.height(), kit::CARD_TALL);
+            assert!(rect.contains(place_of(&texts, summary)));
+        }
+    }
+
+    #[test]
+    fn prop_picture_menu_lists_only_pictures_and_keeps_the_props_settings() {
+        let ctx = egui::Context::default();
+        let mut show = show();
+        for name in ["Logo.png", "Walk-in.mp4", "Welcome.jpg"] {
+            show.add_media(sp_model::MediaItem::new(name.into(), name.into()));
+        }
+        let mut prop = crate::props::Prop { auto_clear: Some(30), ..crate::props::Prop::new("Notice".to_owned()) };
+        let id = prop.id;
+        let popup = egui::Id::unique(("prop picture field", id)).with("popup");
+        let imported = std::cell::RefCell::new(None);
+        let made_in_editor = prop.slide.clone();
+        let replaced = std::cell::RefCell::new(None);
+        let draw = |prop: &mut crate::props::Prop, events: Vec<Event>| {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(340.0, 500.0))),
+                time: Some(next(&ctx)),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                kit::fold_row(ui, "Picture", |ui, rect| {
+                    let before = prop.slide.id;
+                    let import = |path: &std::path::Path| {
+                        let file_name = crate::images::source_file_name(path);
+                        *imported.borrow_mut() = file_name.clone();
+                        Ok(crate::images::Imported {
+                            file: "saved.jpg".into(),
+                            name: "Picture".into(),
+                            file_name,
+                            width: 16,
+                            height: 9,
+                        })
+                    };
+                    let was = prop_picture_choice(ui, rect, prop, show.media(), import, |_, _| false)
+                        .expect("the test import succeeds");
+                    assert_eq!(was.is_some(), prop.slide.id != before);
+                    if was.is_some() {
+                        *replaced.borrow_mut() = was;
+                    }
+                });
+            })
+        };
+        draw(&mut prop, vec![]).drop_without_applying_deltas();
+        egui::Popup::open_id(&ctx, popup);
+        draw(&mut prop, vec![]).drop_without_applying_deltas();
+        let output = draw(&mut prop, vec![]);
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.visual_bounding_rect())),
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            texts.iter().map(|(words, _)| words.as_str()).collect::<Vec<_>>(),
+            ["PICTURE", "Made in the editor", "Logo", "Welcome"]
+        );
+        let at = place_of(&texts, "Welcome");
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        for events in [vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
+            draw(&mut prop, events).drop_without_applying_deltas();
+        }
+        assert_eq!(imported.borrow().as_deref(), Some("Welcome.jpg"));
+        assert_eq!(prop_picture_name(&prop), Some("Welcome.jpg"));
+        assert_eq!((prop.id, prop.name.as_str(), prop.auto_clear), (id, "Notice", Some(30)));
+        assert_eq!(replaced.borrow().as_ref(), Some(&made_in_editor), "what it showed before, for Undo");
+        let pictures = || show.media().iter().filter(|item| !crate::media::is_video(&item.path));
+        assert_eq!(prop_picture_item(&prop, pictures(), |_, _| false), Some(show.media()[2].id));
+    }
+
+    #[test]
+    fn the_picture_ticked_is_worked_out_once_each_time_the_menu_opens() {
+        let ctx = egui::Context::default();
+        let mut show = show();
+        // Two pictures of one name, from two folders: telling them apart reads the files.
+        let folder = std::env::temp_dir();
+        for place in ["first", "second"] {
+            show.add_media(sp_model::MediaItem::new("Logo.png".into(), folder.join(place).join("Logo.png")));
+        }
+        let mut prop = crate::props::Prop::new("Logo".to_owned());
+        let picture = crate::images::Imported {
+            file: folder.join("kept").join("Logo.png").to_string_lossy().into_owned(),
+            name: "Logo".into(),
+            file_name: Some("Logo.png".into()),
+            width: 16,
+            height: 9,
+        };
+        prop.slide = sp_model::Slide::new(vec![picture.object()]);
+        let popup = egui::Id::unique(("prop picture field", prop.id)).with("popup");
+        let reads = std::cell::Cell::new(0);
+        let draw = |prop: &mut crate::props::Prop| {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(340.0, 500.0))),
+                time: Some(next(&ctx)),
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                kit::fold_row(ui, "Picture", |ui, rect| {
+                    let refused = |_: &std::path::Path| Err("no import in this test".to_owned());
+                    let same = |_: &std::path::Path, item: &std::path::Path| {
+                        reads.set(reads.get() + 1);
+                        item.starts_with(folder.join("second"))
+                    };
+                    let was = prop_picture_choice(ui, rect, prop, show.media(), refused, same);
+                    assert_eq!(was, Ok(None));
+                });
+            })
+            .drop_without_applying_deltas();
+        };
+        draw(&mut prop);
+        assert_eq!(reads.get(), 0, "nothing is read while the menu is closed");
+        egui::Popup::open_id(&ctx, popup);
+        for _ in 0..10 {
+            draw(&mut prop);
+        }
+        assert_eq!(reads.get(), 2, "read once for this opening, not on each of its frames");
+        let ticked = egui::Id::unique(("prop picture field", prop.id)).with("ticked");
+        let found = ctx.data(|data| data.get_temp::<Option<sp_model::Uuid>>(ticked));
+        assert_eq!(found, Some(Some(show.media()[1].id)), "the second folder's Logo.png is ticked");
+        egui::Popup::close_id(&ctx, popup);
+        draw(&mut prop);
+        draw(&mut prop);
+        assert_eq!(ctx.data(|data| data.get_temp::<Option<sp_model::Uuid>>(ticked)), None, "let go once closed");
+        egui::Popup::open_id(&ctx, popup);
+        for _ in 0..10 {
+            draw(&mut prop);
+        }
+        assert_eq!(reads.get(), 4, "and read again when it opens again");
+    }
+
+    #[test]
+    fn a_picture_chosen_for_a_prop_is_one_step_for_undo() {
+        use crate::removed::Removed;
+        let prop = crate::props::Prop::new("Logo".to_owned());
+        let id = prop.id;
+        let was = prop.slide.clone();
+        let picture = crate::images::Imported {
+            file: "saved.jpg".into(),
+            name: "Logo".into(),
+            file_name: Some("Logo.png".into()),
+            width: 16,
+            height: 9,
+        };
+        let now = sp_model::Slide::new(vec![picture.object()]);
+        let mut state = HomeState { props: vec![prop], ..HomeState::default() };
+        state.props[0].slide = now.clone();
+        let (name, boxed) = ("Logo".to_owned(), (Box::new(was.clone()), Box::new(now.clone())));
+        let step = Removed::PropDesign { prop: id, name, was: boxed.0, now: boxed.1 };
+        // Undo puts back what it showed, Redo the picture.
+        assert!(step.redo(&mut state, true));
+        assert_eq!(state.props[0].slide, was);
+        assert!(state.props_changed);
+        assert_eq!(step.said(true), "Put back what the prop Logo showed before its picture was chosen.");
+        assert!(step.redo(&mut state, false));
+        assert_eq!(state.props[0].slide, now);
+        assert_eq!(step.said(false), "Gave the prop Logo the picture chosen again.");
+        // Changed since (in the editor, say), it is left as it is.
+        let other = sp_model::Slide::new(Vec::new());
+        state.props[0].slide = other.clone();
+        assert!(!step.redo(&mut state, true));
+        assert_eq!(state.props[0].slide, other);
+        assert_eq!(step.changed_since(), "The prop Logo has changed since, so that can't be undone.");
+        // Gone, nothing is done.
+        state.props.clear();
+        assert!(!step.redo(&mut state, true));
+    }
+
+    #[test]
+    fn a_props_design_key_opens_the_editor() {
+        let (ctx, show) = (egui::Context::default(), show());
+        let mut prop = crate::props::Prop::new("Logo".to_owned());
+        let id = prop.id;
+        assert_eq!(prop_picture_name(&prop), None);
+        prop.slide = sp_model::Slide::new(vec![sp_model::Object::image(
+            "Images/logo.png".to_owned(),
+            "Logo".to_owned(),
+            200,
+            100,
+        )]);
+        let mut state = HomeState { live_tab: 2, prop_open: Some(id), props: vec![prop], ..HomeState::default() };
+        for _ in 0..4 {
+            frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        }
+        let texts = frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        place_of(&texts, "logo.png");
+        let editor = egui::Id::unique(("prop open editor", id));
+        click(&ctx, &show, &mut state, editor, egui::Vec2::ZERO);
+        let draft = state.editing.expect("the prop opened in the editor");
+        assert_eq!((draft.at.presentation, draft.at.slide), (crate::props::PROP_SLOT, 0));
+    }
+
+    #[test]
+    fn adding_props_names_them_and_selects_the_newest_name() {
+        use crate::studio::tests::key;
+        let (ctx, show) = (egui::Context::default(), show());
+        let mut state = HomeState { live_tab: 2, ..HomeState::default() };
+        let add = egui::Id::unique(("tab heading +", "Props"));
+        click(&ctx, &show, &mut state, add, egui::Vec2::ZERO);
+        click(&ctx, &show, &mut state, add, egui::Vec2::ZERO);
+        let names: Vec<_> = state.props.iter().map(|prop| prop.name.as_str()).collect();
+        assert_eq!(names, ["Prop", "Prop 2"]);
+        let second = state.props[1].id;
+        assert_eq!(state.prop_open, Some(second));
+        let name = egui::Id::unique(("prop name", second));
+        assert!(ctx.memory(|memory| memory.has_focus(name)));
+        frame(&ctx, &show, &mut state, vec![Event::Text("Logo".to_owned())], next(&ctx));
+        frame(&ctx, &show, &mut state, vec![key(egui::Key::Enter)], next(&ctx));
+        assert_eq!(state.props[1].name, "Logo");
+    }
+
+    #[test]
+    fn a_prop_cards_menus_offer_edit_duplicate_and_delete() {
+        use crate::studio::tests::click_frames;
+        let show = show();
+        for right_click in [false, true] {
+            let ctx = egui::Context::default();
+            let prop = crate::props::Prop::new("Logo".to_owned());
+            let id = prop.id;
+            let mut state = HomeState { live_tab: 2, props: vec![prop], ..HomeState::default() };
+            let before = frame(&ctx, &show, &mut state, vec![], next(&ctx));
+            if right_click {
+                let card = egui::Id::unique(("prop card", id)).with("card");
+                let at = ctx.read_response(card).expect("prop card").rect.center();
+                for events in click_frames(at, egui::PointerButton::Secondary) {
+                    frame(&ctx, &show, &mut state, events, next(&ctx));
+                }
+            } else {
+                let more = egui::Id::unique(("prop more", id));
+                click(&ctx, &show, &mut state, more, egui::Vec2::ZERO);
+            }
+            let texts = frame(&ctx, &show, &mut state, vec![], next(&ctx));
+            let mut labels = texts.iter().map(|(text, _)| text.as_str());
+            for (label, _) in &before {
+                assert_eq!(labels.next(), Some(label.as_str()));
+            }
+            assert_eq!(labels.collect::<Vec<_>>(), ["Edit in the Editor", "Duplicate", "Delete"]);
+            assert_eq!(state.prop_open, None, "the menu leaves the fold closed");
+        }
+    }
+
+    #[test]
+    fn clicking_live_overlay_cards_takes_edits_and_leaves_unchanged_overlays_alone() {
+        let show = show();
+        let ctx = egui::Context::default();
+        let mut state = HomeState { live_tab: 1, ..HomeState::default() };
+        let mut message = Message::new("Notice".to_owned());
+        message.text = "First notice".to_owned();
+        let message_id = message.id;
+        let prop = crate::props::Prop::new("First prop".to_owned());
+        let prop_id = prop.id;
+        state.messages.push(message);
+        state.props.push(prop);
+
+        let message_key = egui::Id::unique(("message show", message_id));
+        let message_card = egui::Id::unique(("message card", message_id)).with("card");
+        let prop_key = egui::Id::unique(("prop show", prop_id));
+        let prop_card = egui::Id::unique(("prop card", prop_id)).with("card");
+        click(&ctx, &show, &mut state, message_key, egui::Vec2::ZERO);
+        state.live_tab = 2;
+        click(&ctx, &show, &mut state, prop_key, egui::Vec2::ZERO);
+        let before = crate::overlay_update(&mut state, None, None, Instant::now()).unwrap();
+
+        state.messages[0].text = "Current notice".to_owned();
+        state.props[0].slide.objects[0].set_text("Current prop");
+        assert!(crate::overlay_update(&mut state, Some(&before), None, Instant::now()).is_none());
+
+        press_enter_and_space_on(&ctx, &show, &mut state, prop_card, |state, pressed| {
+            assert_eq!(state.props_live[0].0.slide.texts()[0].1, "First prop", "{pressed:?}");
+        });
+        click(&ctx, &show, &mut state, prop_card, egui::Vec2::ZERO);
+        state.live_tab = 1;
+        press_enter_and_space_on(&ctx, &show, &mut state, message_card, |state, pressed| {
+            assert_eq!(
+                state.message_live.as_ref().map(|(live, _)| live.text.as_str()),
+                Some("First notice"),
+                "{pressed:?}"
+            );
+        });
+        click(&ctx, &show, &mut state, message_card, egui::Vec2::ZERO);
+        let after = crate::overlay_update(&mut state, Some(&before), None, Instant::now()).unwrap();
+        assert_eq!(after.message.as_ref().unwrap().0, "Current notice");
+        assert_eq!(after.props[0].texts()[0].1, "Current prop");
+
+        click(&ctx, &show, &mut state, message_card, egui::Vec2::ZERO);
+        assert!(crate::overlay_update(&mut state, Some(&after), None, Instant::now()).is_none());
+    }
+
+    /// A message or a prop on screen reads Hide, and one press of it (or of its number) takes it
+    /// off, once it has been renamed or had its words changed since it was shown: never Show,
+    /// which would put the changed one up instead.
+    #[test]
+    fn a_message_or_prop_on_screen_comes_off_with_one_press_once_renamed_or_edited() {
+        use crate::keys::{Numbers, NumbersOf};
+        let show = show();
+        let ctx = egui::Context::default();
+        let mut state = HomeState::default();
+        let mut message = Message::new("Notice".to_owned());
+        message.text = "First notice".to_owned();
+        let message_key = egui::Id::unique(("message show", message.id));
+        state.messages.push(message);
+        let prop = crate::props::Prop::new("First prop".to_owned());
+        let prop_key = egui::Id::unique(("prop show", prop.id));
+        state.props.push(prop);
+        let on_screen = |state: &HomeState, tab: usize| match tab {
+            1 => state.message_live.is_some(),
+            _ => !state.props_live.is_empty(),
+        };
+        for (tab, key) in [(1, message_key), (2, prop_key)] {
+            state.live_tab = tab;
+            for (round, words_too) in [false, true].into_iter().enumerate() {
+                for by_number in [false, true] {
+                    let texts = frame(&ctx, &show, &mut state, vec![], next(&ctx));
+                    let button = ctx.read_response(key).expect("drawn").rect;
+                    let label = |texts: &[(String, Rect)], word: &str| {
+                        texts.iter().filter(|(text, rect)| text == word && button.contains(rect.center())).count()
+                    };
+                    assert_eq!(label(&texts, "Show"), 1, "Show while it is off screen");
+                    click(&ctx, &show, &mut state, key, egui::Vec2::ZERO);
+                    assert!(on_screen(&state, tab), "Show puts it on screen");
+                    // Renamed, and with words_too its words changed as well.
+                    let name = format!("Renamed {round} {by_number}");
+                    let words = format!("Changed words {round} {by_number}");
+                    match tab {
+                        1 => {
+                            state.messages[0].name = name;
+                            if words_too {
+                                state.messages[0].text = words;
+                            }
+                        }
+                        _ => {
+                            state.props[0].name = name;
+                            if words_too {
+                                state.props[0].slide.objects[0].set_text(&words);
+                            }
+                        }
+                    }
+                    let texts = frame(&ctx, &show, &mut state, vec![], next(&ctx));
+                    assert_eq!(
+                        (label(&texts, "Hide"), label(&texts, "Show")),
+                        (1, 0),
+                        "tab {tab}, words changed {words_too}"
+                    );
+                    if by_number {
+                        let since = ctx.input(|input| input.time);
+                        state.numbers = Some(Numbers { of: NumbersOf::Tab, since, picked: Some(0) });
+                        frame(&ctx, &show, &mut state, vec![], next(&ctx));
+                        state.numbers = None;
+                    } else {
+                        click(&ctx, &show, &mut state, key, egui::Vec2::ZERO);
+                    }
+                    assert!(!on_screen(&state, tab), "tab {tab}, words changed {words_too}, by number {by_number}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -3562,10 +5096,24 @@ mod tests {
         let id = timer.id;
         state.timers.push(timer);
         let ctx = egui::Context::default();
-        click(&ctx, &show, &mut state, egui::Id::unique(("timer start", id)), vec2(0.0, 0.0));
+        let start = egui::Id::unique(("timer start", id));
+        let reset = egui::Id::unique(("timer reset", id));
+        press_enter_and_space_on(&ctx, &show, &mut state, start, |state, pressed| {
+            assert!(!state.timers[0].running(), "{pressed:?} does not start the timer");
+        });
+        click(&ctx, &show, &mut state, start, egui::Vec2::ZERO);
         assert!(state.timers[0].running());
-        click(&ctx, &show, &mut state, egui::Id::unique(("timer reset", id)), vec2(0.0, 0.0));
+        for button in [start, reset] {
+            press_enter_and_space_on(&ctx, &show, &mut state, button, |state, pressed| {
+                assert!(state.timers[0].running(), "{pressed:?} leaves the timer running");
+            });
+        }
+        click(&ctx, &show, &mut state, reset, egui::Vec2::ZERO);
         assert!(!state.timers[0].running());
+        click(&ctx, &show, &mut state, start, egui::Vec2::ZERO);
+        assert!(state.timers[0].running());
+        click(&ctx, &show, &mut state, start, egui::Vec2::ZERO);
+        assert!(!state.timers[0].running(), "a click stops it");
     }
 
     #[test]
@@ -3585,6 +5133,290 @@ mod tests {
         assert_eq!(state.screens[2].stage_layout, Some(layouts[1].id));
         assert_eq!(state.screens[0].stage_layout, None, "an audience screen has no layout");
         assert!(state.screens_changed);
+    }
+
+    #[test]
+    fn stage_layout_tiles_are_two_across_at_every_column_width() {
+        use crate::screens::{Output, Screen};
+        let show = show();
+        let mut state = HomeState { live_tab: 4, ..HomeState::default() };
+        state.screens = vec![Screen::stage("Band".to_owned(), Output::Window)];
+        state.stage_layouts = crate::stage::builtin_layouts();
+        state.stage_layouts.truncate(3);
+        for width in (280..=400).map(|width| width as f32) {
+            let ctx = egui::Context::default();
+            let (pictures, _) = frame_sized(&ctx, &show, &mut state, vec2(width, 1400.0));
+            assert_eq!(pictures, 3);
+            let tile = |index: usize| {
+                let id = egui::Id::unique(("stage layout tile", state.stage_layouts[index].id));
+                ctx.read_response(id).expect("a tile").rect
+            };
+            let (first, second, third) = (tile(0), tile(1), tile(2));
+            assert_eq!(first.size(), second.size());
+            assert_eq!(first.size(), third.size());
+            assert_eq!(first.min.y, second.min.y);
+            assert_eq!(first.min.x, third.min.x);
+            assert_eq!(second.min.x - first.max.x, 8.0);
+            assert_eq!(third.min.y - first.max.y, 8.0);
+            assert_eq!(first.width(), (width - 8.0) / 2.0);
+        }
+    }
+
+    #[test]
+    fn pressing_and_switching_a_stage_layout_tile_keeps_it_in_place() {
+        use crate::screens::{Output, Screen};
+        let show = show();
+        let mut state = HomeState { live_tab: 4, ..HomeState::default() };
+        state.screens = vec![Screen::stage("Band".to_owned(), Output::Window)];
+        let ctx = egui::Context::default();
+        let (texts, blocks) = drawn(&ctx, &show, &mut state, vec![], next(&ctx));
+        let layout = state.stage_layouts[1].id;
+        let name = state.stage_layouts[1].name.clone();
+        let name_at = place_of(&texts, &name);
+        let name_anchor = |state: &mut HomeState| {
+            let output = draw_output(&ctx, &show, state, vec![], next(&ctx));
+            let anchor = output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == name => {
+                    Some(pos2(text.pos.x, text.pos.y + text.galley.size().y / 2.0))
+                }
+                _ => None,
+            });
+            output.drop_without_applying_deltas();
+            anchor.expect("layout name")
+        };
+        let anchor = name_anchor(&mut state);
+        let id = egui::Id::unique(("stage layout tile", layout));
+        let response = || ctx.read_response(id).expect("the tile");
+        let rest = response().rect;
+        let first_id = egui::Id::unique(("stage layout tile", state.stage_layouts[0].id));
+        let first = ctx.read_response(first_id).expect("the selected tile").rect;
+        assert!(blocks.contains(&(first, kit::SEL)));
+        assert!(blocks.contains(&(rest, kit::KEY)));
+        let at = rest.center();
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(&ctx, &show, &mut state, vec![Event::PointerMoved(at)], next(&ctx));
+        let pressed = frame(&ctx, &show, &mut state, vec![button(true)], next(&ctx));
+        assert!(response().is_pointer_button_down_on());
+        assert_eq!(response().rect, rest);
+        assert_eq!(place_of(&pressed, &name), name_at);
+        frame(&ctx, &show, &mut state, vec![button(false)], next(&ctx));
+        let (_, blocks) = drawn(&ctx, &show, &mut state, vec![], next(&ctx));
+        assert_eq!(state.screens[0].stage_layout, Some(layout));
+        assert_eq!(response().rect, rest);
+        assert!(blocks.contains(&(rest, kit::SEL)));
+        assert!(blocks.contains(&(first, kit::KEY)));
+        // Measure where the text is placed. Its visual bounds change with the font weight.
+        assert_eq!(name_anchor(&mut state), anchor);
+    }
+
+    #[test]
+    fn edit_layouts_is_at_the_right_of_the_stage_heading() {
+        use crate::screens::{Output, Screen};
+        let show = show();
+        let mut state = HomeState { live_tab: 4, ..HomeState::default() };
+        state.screens = vec![Screen::stage("Band".to_owned(), Output::Window)];
+        let ctx = egui::Context::default();
+        let (_, texts) = frame_with_pictures(&ctx, &show, &mut state);
+        let id = egui::Id::unique("stage edit layouts");
+        let key = ctx.read_response(id).expect("Edit layouts").rect;
+        let stage = t("right.tab.stage", "Stage").to_uppercase();
+        let (_, heading) = texts.iter().rfind(|(said, _)| *said == stage).expect("the Stage heading");
+        assert!(heading.max.x < key.min.x);
+        assert!(key.y_range().contains(heading.center().y));
+        click(&ctx, &show, &mut state, id, egui::Vec2::ZERO);
+        assert_eq!(state.edit_kind_request, Some(crate::home::EditKind::Stage));
+    }
+
+    /// One frame of the tabs as [`frame`] runs it, counting the pictures of a slide with a theme
+    /// of its own (a stage layout's) that were asked for. Returns the count and the words drawn.
+    fn frame_with_pictures(
+        ctx: &egui::Context,
+        show: &sp_engine::Show,
+        state: &mut HomeState,
+    ) -> (usize, Vec<(String, Rect)>) {
+        frame_sized(ctx, show, state, vec2(340.0, 1400.0))
+    }
+
+    /// A frame of the tabs at `size`: how many pictures of their own were drawn, and every text
+    /// with where it was drawn.
+    fn frame_sized(
+        ctx: &egui::Context,
+        show: &sp_engine::Show,
+        state: &mut HomeState,
+        size: egui::Vec2,
+    ) -> (usize, Vec<(String, Rect)>) {
+        fn walk(shape: &egui::Shape, into: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => into.push((text.galley.text().to_owned(), text.visual_bounding_rect())),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, into)),
+                _ => {}
+            }
+        }
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+            time: Some(next(ctx)),
+            ..RawInput::default()
+        };
+        let mut pictures = 0;
+        let output = ctx.run_ui(raw, |ui| {
+            live_tabs(ui, show, state, &mut |of| {
+                if matches!(of, crate::home::ThumbOf::Own(..)) {
+                    pictures += 1;
+                }
+                None
+            });
+        });
+        let mut texts = Vec::new();
+        output.shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut texts));
+        output.drop_without_applying_deltas();
+        (pictures, texts)
+    }
+
+    #[test]
+    fn with_no_stage_screen_the_stage_tab_shows_the_layouts_and_adds_one() {
+        use crate::screens::{Output, Screen};
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let show = show();
+            let mut state = HomeState { live_tab: 4, ..HomeState::default() };
+            state.screens = vec![Screen::new("Room".to_owned(), Output::Window)];
+            let room = state.screens[0].clone();
+            let layouts = crate::stage::builtin_layouts();
+            let ctx = egui::Context::default();
+            let (pictures, texts) = frame_with_pictures(&ctx, &show, &mut state);
+            let has = |texts: &[(String, Rect)], wanted: &str| texts.iter().any(|(said, _)| said == wanted);
+            // One line saying there is none, the key that adds one, and every layout as a picture.
+            assert!(has(
+                &texts,
+                "There is no stage screen yet. Add one to show the people on stage one of these layouts."
+            ));
+            assert!(has(&texts, "STAGE") && has(&texts, "Add a Stage Screen\u{2026}"));
+            assert!(!has(&texts, "Edit layouts\u{2026}"), "one thing to do: add a stage screen");
+            assert_eq!(pictures, layouts.len(), "a picture of the stage in every layout");
+            for layout in &layouts {
+                assert!(has(&texts, &layout.name), "{}", layout.name);
+                // Pictures only: there is no stage screen for a click to switch.
+                assert!(ctx.read_response(egui::Id::unique(("stage layout tile", layout.id))).is_none());
+            }
+            assert!(!texts.iter().any(|(said, _)| said.starts_with("STAGE MESSAGE")), "nobody to send a message to");
+            assert!(!state.screens_changed, "looking at the tab changes nothing");
+            // The key adds a stage screen that goes nowhere yet, and opens it in the Screens window.
+            click(&ctx, &show, &mut state, egui::Id::unique("stage add screen"), vec2(0.0, 0.0));
+            assert_eq!(state.screens.len(), 2);
+            let added = &state.screens[1];
+            assert_eq!((added.kind, &added.output, added.name.as_str()), (Kind::Stage, &Output::Off, "Stage Screen 1"));
+            assert!(state.screens_changed && state.screens_settings_open() && state.screen_details_open);
+            assert_eq!(state.screen_selected, 1);
+            assert_eq!(state.screens[0], room, "the audience screen is as it was");
+            // With a stage screen the layouts can be switched.
+            let (pictures, texts) = frame_with_pictures(&ctx, &show, &mut state);
+            assert_eq!(pictures, layouts.len());
+            assert!(has(&texts, "Edit layouts\u{2026}"));
+            assert!(!has(&texts, "LAYOUT"), "with one stage screen the tiles need no caption");
+            assert!(!has(&texts, "STAGE MESSAGE"), "the message field lives in Messages");
+            assert!(!has(&texts, "Add a Stage Screen\u{2026}"));
+            click(&ctx, &show, &mut state, egui::Id::unique(("stage layout tile", layouts[1].id)), vec2(0.0, 0.0));
+            assert_eq!(state.screens[1].stage_layout, Some(layouts[1].id));
+        });
+    }
+
+    #[test]
+    fn with_no_stage_screen_the_stage_tab_fits_its_column_in_every_language() {
+        use crate::i18n::Language;
+        use crate::screens::{Output, Screen};
+        for language in [Language::English, Language::Spanish, Language::Russian, Language::Ukrainian, Language::German]
+        {
+            crate::i18n::with_language(language, || {
+                let show = show();
+                let mut state = HomeState { live_tab: 4, ..HomeState::default() };
+                state.screens = vec![Screen::new("Room".to_owned(), Output::Window)];
+                // In the window's own faces, which the app carries: the same on every computer.
+                let ctx = crate::studio::tests::styled();
+                let (_, texts) = frame_with_pictures(&ctx, &show, &mut state);
+                let key = ctx.read_response(egui::Id::unique("stage add screen")).expect("the key").rect;
+                let words = t("tools.stage.add_screen", "Add a Stage Screen\u{2026}");
+                let said = texts.iter().find(|(said, _)| said == words).map(|(_, rect)| *rect).expect("its words");
+                // The key's words have room either side, the heading ends short of the
+                // key, and nothing passes the column or is cut short.
+                assert!(
+                    said.min.x >= key.min.x + 8.0 && said.max.x <= key.max.x - 8.0,
+                    "{language:?}: {said:?} in {key:?}"
+                );
+                let heading = t("right.tab.stage", "Stage").to_uppercase();
+                // (The tab's key says the same word, above: the heading is the one drawn last.)
+                let heading = texts.iter().rfind(|(said, _)| *said == heading).map(|(_, rect)| *rect).expect("heading");
+                assert!(heading.max.x + 8.0 <= key.min.x, "{language:?}: {heading:?} and {key:?}");
+                assert!(key.y_range().contains(heading.center().y), "{language:?}: {heading:?} on {key:?}'s row");
+                for (said, rect) in texts.iter().filter(|(said, _)| !said.is_empty()) {
+                    assert!(rect.max.x <= 340.5, "{language:?}: \u{201c}{said}\u{201d} ends at {}", rect.max.x);
+                }
+                // The tiles are two across and all one height: the names under each pair of
+                // pictures are level.
+                let names: Vec<Rect> = state
+                    .stage_layouts
+                    .iter()
+                    .map(|layout| {
+                        texts.iter().find(|(said, _)| *said == layout.name).map(|(_, rect)| *rect).expect("a name")
+                    })
+                    .collect();
+                for pair in names.chunks(2).filter(|pair| pair.len() == 2) {
+                    assert!((pair[0].min.y - pair[1].min.y).abs() < 2.0, "{language:?}: {pair:?}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn with_no_stage_screen_the_stage_tab_shows_only_rows_of_layouts_that_fit_whole() {
+        use crate::i18n::Language;
+        use crate::screens::{Output, Screen};
+        let layouts = crate::stage::builtin_layouts().len();
+        for language in [Language::English, Language::Spanish, Language::Russian, Language::Ukrainian, Language::German]
+        {
+            crate::i18n::with_language(language, || {
+                let show = show();
+                let these = t(
+                    "tools.stage.none",
+                    "There is no stage screen yet. Add one to show the people on stage one of these layouts.",
+                );
+                let short = t(
+                    "tools.stage.none_short",
+                    "There is no stage screen yet. Add one to show the people on stage the words and what comes next.",
+                );
+                let mut seen = Vec::new();
+                // From a column with no room for a picture to one with room for every layout.
+                for tall in (200..=1000).step_by(6).map(|tall| tall as f32) {
+                    let mut state = HomeState { live_tab: 4, ..HomeState::default() };
+                    state.screens = vec![Screen::new("Room".to_owned(), Output::Window)];
+                    let (pictures, texts) =
+                        frame_sized(&egui::Context::default(), &show, &mut state, vec2(340.0, tall));
+                    let has = |wanted: &str| texts.iter().any(|(said, _)| said == wanted);
+                    // Nothing goes on past the column's foot: a row is shown whole or not at all.
+                    for (said, rect) in &texts {
+                        assert!(
+                            rect.max.y <= tall,
+                            "{language:?} at {tall}: \u{201c}{said}\u{201d} ends at {}",
+                            rect.max.y
+                        );
+                    }
+                    assert!(pictures == layouts || pictures % 2 == 0, "{language:?} at {tall}: {pictures} pictures");
+                    let names = state.stage_layouts.iter().filter(|layout| has(&layout.name)).count();
+                    assert_eq!(names, pictures, "{language:?} at {tall}: a name under every picture, and no other");
+                    // The line points at the pictures only when there are some.
+                    assert_eq!((has(these), has(short)), (pictures > 0, pictures == 0), "{language:?} at {tall}");
+                    assert!(has(t("tools.stage.add_screen", "Add a Stage Screen\u{2026}")), "{language:?} at {tall}");
+                    if !seen.contains(&pictures) {
+                        seen.push(pictures);
+                    }
+                }
+                // None, some rows and then every layout were shown along the way.
+                assert!(seen.contains(&0) && seen.contains(&2) && seen.contains(&layouts), "{language:?}: {seen:?}");
+            });
+        }
     }
 
     #[test]
@@ -3615,14 +5447,14 @@ mod tests {
 
     #[test]
     fn a_card_or_track_renamed_in_place_keeps_its_name_where_and_as_it_was_and_its_height() {
-        use crate::studio::tests::{drawn, key, letters, same_letters, styled};
+        use crate::studio::tests::{click_frames, drawn, key, last_place_of, letters, same_letters, styled};
         let ctx = styled();
         let show = show();
         let mut state = HomeState::default();
         state.messages.push(Message::new("Notice for parents".to_owned()));
         state.props.push(crate::props::Prop::new("Logo".to_owned()));
         state.macros.push(crate::macros::Macro::new("Start the service".to_owned()));
-        let track = tracks(&mut state, &["Prelude"])[0];
+        let track = tracks(&mut state, &["Walk-in", "Prelude"])[1];
         let ids = [state.messages[0].id, state.props[0].id, state.macros[0].id, track];
         let places = [("message card", 1), ("prop card", 2), ("macro card", 3), ("audio track", 5)];
         let names = ["Notice for parents", "Logo", "Start the service", "Prelude"];
@@ -3631,31 +5463,241 @@ mod tests {
             let drawn_tab = |state: &mut HomeState, events: Vec<Event>| {
                 drawn(&ctx, events, |ui| live_tabs(ui, &show, state, &mut |_| None))
             };
-            let card = || ctx.read_response(egui::Id::unique((place, id))).expect("drawn").rect;
+            let card_id = egui::Id::unique((place, id));
+            let card_id = if tab == 5 { card_id } else { card_id.with("card") };
+            let card = || ctx.read_response(card_id).expect("drawn").rect;
             let before = letters(drawn_tab(&mut state, vec![]), words);
             let was = card();
-            let renaming = (id, words.to_owned());
             match tab {
-                1 => state.message_rename = Some(renaming),
-                2 => state.prop_rename = Some(renaming),
-                3 => state.macro_rename = Some(renaming),
+                1 => {
+                    state.message_selected = Some(id);
+                    state.message_name_focus = true;
+                }
+                2 => {
+                    state.prop_open = Some(id);
+                    state.prop_name_focus = true;
+                }
+                3 => {
+                    state.macro_open = Some(id);
+                    state.macro_name_focus = true;
+                }
                 _ => ctx.data_mut(|data| {
-                    data.insert_temp(egui::Id::unique("audio track renaming"), renaming);
+                    data.insert_temp(egui::Id::unique("audio track renaming"), (id, true));
                 }),
             }
             state.rename_started = true;
             drawn_tab(&mut state, vec![]).drop_without_applying_deltas();
-            same_letters(&before, &letters(drawn_tab(&mut state, vec![]), words), place);
+            let edited = letters(drawn_tab(&mut state, vec![]), words);
+            if tab == 5 {
+                assert_eq!(before.0, edited.0, "{place}: same lettering");
+                assert_eq!(before.1.len(), edited.1.len());
+                for ((old, was), (new, now)) in before.1.iter().zip(&edited.1) {
+                    assert_eq!(old, new);
+                    assert!(was.distance(*now) <= 1.0, "{place}: {old} moved from {was:?} to {now:?}");
+                }
+            } else {
+                same_letters(&before, &edited, place);
+            }
             assert_eq!(card(), was, "{place}: as tall, in the same place");
-            drawn_tab(&mut state, vec![key(egui::Key::Escape)]).drop_without_applying_deltas();
-            let left = state.message_rename.is_none() && state.prop_rename.is_none() && state.macro_rename.is_none();
-            assert!(left, "{place}: Escape ends it");
+            if tab != 5 {
+                let field = match tab {
+                    1 => "message name",
+                    2 => "prop name",
+                    _ => "macro name",
+                };
+                let name = egui::Id::unique((field, id));
+                assert!(ctx.memory(|memory| memory.has_focus(name)));
+                drawn_tab(&mut state, vec![Event::Text("Another name".to_owned())]).drop_without_applying_deltas();
+                drawn_tab(&mut state, vec![key(egui::Key::Escape)]).drop_without_applying_deltas();
+                assert!(!ctx.memory(|memory| memory.has_focus(name)), "{place}: Escape ends it");
+                let saved = match tab {
+                    1 => &state.messages[0].name,
+                    2 => &state.props[0].name,
+                    _ => &state.macros[0].name,
+                };
+                assert_eq!(saved, words, "Escape drops the draft");
+            } else {
+                let field = egui::Id::unique("audio track renaming").with(id);
+                assert!(ctx.memory(|memory| memory.has_focus(field)));
+                state.audio_playing = crate::audio::Playing {
+                    track: Some(id),
+                    position: Duration::from_secs(45),
+                    length: Some(Duration::from_secs(187)),
+                    paused: false,
+                };
+                let output = drawn_tab(&mut state, vec![Event::Text("Another name".to_owned())]);
+                let length = last_place_of(&output, "3:07").expect("the track length stays visible while typing");
+                assert!(card().contains(length));
+                output.drop_without_applying_deltas();
+                drawn_tab(&mut state, vec![key(egui::Key::Escape)]).drop_without_applying_deltas();
+                assert!(!ctx.memory(|memory| memory.has_focus(field)), "{place}: Escape ends it");
+                assert_eq!(
+                    ctx.data(|data| data.get_temp::<AudioRename>(egui::Id::unique("audio track renaming"))),
+                    None
+                );
+                assert_eq!(state.audio.shown().tracks[1].name, words, "Escape drops the draft");
+                ctx.data_mut(|data| {
+                    data.insert_temp(egui::Id::unique(AUDIO_TRACK_RENAMING), (id, true));
+                });
+                drawn_tab(&mut state, vec![]).drop_without_applying_deltas();
+                drawn_tab(&mut state, vec![Event::Text("Another name".to_owned())]).drop_without_applying_deltas();
+                let timers = ctx.read_response(egui::Id::unique(("live tab key", 0_usize))).expect("Timers tab");
+                for events in click_frames(timers.rect.center(), egui::PointerButton::Primary) {
+                    drawn_tab(&mut state, events).drop_without_applying_deltas();
+                }
+                assert_eq!(state.live_tab, 0);
+                assert_eq!(state.audio.shown().tracks[1].name, "Another name", "leaving the field keeps the draft");
+            }
+        }
+    }
+
+    /// How another tab is opened while a field has the keyboard.
+    #[derive(Clone, Copy, Debug)]
+    enum OpenedBy {
+        /// A click on its key.
+        Key,
+        /// The View menu's item, which sets the tab between two passes (`App::menu_action`).
+        Menu,
+    }
+
+    /// A message (leaving by itself), a prop, a macro and a timer, each with its fold open, and
+    /// the tabs open at `tab`.
+    fn one_of_each(tab: usize) -> HomeState {
+        let mut state = HomeState { live_tab: tab, ..HomeState::default() };
+        let mut message = Message::new("Notice".to_owned());
+        message.text = "Parents to the hall".to_owned();
+        message.dismiss_after = Some(15);
+        state.message_selected = Some(message.id);
+        state.messages.push(message);
+        let prop = crate::props::Prop::new("Logo".to_owned());
+        state.prop_open = Some(prop.id);
+        state.props.push(prop);
+        let made = crate::macros::Macro::new("Start".to_owned());
+        state.macro_open = Some(made.id);
+        state.macros.push(made);
+        let timer = Timer::new("Sermon".to_owned());
+        state.timer_open = Some(timer.id);
+        state.timers.push(timer);
+        state
+    }
+
+    /// The field `field`, drawn in the open tab of `state`, is given the keyboard and `words`
+    /// are typed over what it says; then tab `to` is opened `by` its key or the View menu.
+    /// Returns the state after.
+    fn typed_then_left(mut state: HomeState, field: egui::Id, words: &str, to: usize, by: OpenedBy) -> HomeState {
+        use crate::studio::tests::{click_frames, drawn, styled};
+        let ctx = styled();
+        let show = show();
+        let pass = |state: &mut HomeState, events: Vec<Event>| {
+            drawn(&ctx, events, |ui| live_tabs(ui, &show, state, &mut |_| None)).drop_without_applying_deltas();
+        };
+        // The folds open and grown.
+        for _ in 0..20 {
+            pass(&mut state, vec![]);
+        }
+        ctx.memory_mut(|memory| memory.request_focus(field));
+        pass(&mut state, vec![]);
+        assert!(ctx.memory(|memory| memory.has_focus(field)), "{field:?} is drawn");
+        let all = Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        pass(&mut state, vec![all]);
+        pass(&mut state, vec![Event::Text(words.to_owned())]);
+        match by {
+            OpenedBy::Key => {
+                let key = ctx.read_response(egui::Id::unique(("live tab key", to))).expect("the tab key").rect;
+                for events in click_frames(key.center(), egui::PointerButton::Primary) {
+                    pass(&mut state, events);
+                }
+            }
+            OpenedBy::Menu => {
+                state.live_tab = to;
+                pass(&mut state, vec![]);
+                pass(&mut state, vec![]);
+            }
+        }
+        assert_eq!(state.live_tab, to, "{by:?}");
+        assert!(!ctx.memory(|memory| memory.has_focus(field)), "{by:?}: the field gave up the keyboard");
+        let page = ctx.data(|data| data.get_temp::<usize>(egui::Id::unique(PAGE_DRAWN)));
+        assert_eq!(page, Some(to), "{by:?}: the page opened is drawn");
+        state
+    }
+
+    #[test]
+    fn what_is_typed_in_a_fold_is_kept_when_another_tab_is_opened() {
+        for by in [OpenedBy::Key, OpenedBy::Menu] {
+            // Messages: the name, the words and the seconds it stays.
+            let state = one_of_each(1);
+            let id = state.messages[0].id;
+            let state = typed_then_left(state, egui::Id::unique(("message name", id)), "Car park", 0, by);
+            assert_eq!(state.messages[0].name, "Car park", "{by:?}: a message's name");
+            assert!(state.messages_changed);
+            let state = one_of_each(1);
+            let id = state.messages[0].id;
+            let state = typed_then_left(state, egui::Id::unique(("message words", id)), "Lights on, please", 0, by);
+            assert_eq!(state.messages[0].text, "Lights on, please", "{by:?}: a message's words");
+            let state = one_of_each(1);
+            let id = state.messages[0].id;
+            let state = typed_then_left(state, egui::Id::unique(("message seconds", id)), "40", 2, by);
+            assert_eq!(state.messages[0].dismiss_after, Some(40), "{by:?}: a message's seconds");
+            // A prop's name, a macro's and a timer's.
+            let state = one_of_each(2);
+            let id = state.props[0].id;
+            let state = typed_then_left(state, egui::Id::unique(("prop name", id)), "Church logo", 0, by);
+            assert_eq!(state.props[0].name, "Church logo", "{by:?}: a prop's name");
+            assert!(state.props_changed);
+            let state = one_of_each(3);
+            let id = state.macros[0].id;
+            let state = typed_then_left(state, egui::Id::unique(("macro name", id)), "Walk-in", 1, by);
+            assert_eq!(state.macros[0].name, "Walk-in", "{by:?}: a macro's name");
+            let state = one_of_each(0);
+            let id = state.timers[0].id;
+            let state = typed_then_left(state, egui::Id::unique(("timer name", id)), "Preaching", 1, by);
+            assert_eq!(state.timers[0].name, "Preaching", "{by:?}: a timer's name");
+        }
+        // The View menu's tab items set the tab as the test above does.
+        let source = include_str!("main.rs");
+        for (item, tab) in ["TimersTab", "MessagesTab", "PropsTab", "MacrosTab", "StageTab", "AudioTab"].iter().zip(0..)
+        {
+            assert!(source.contains(&format!("A::{item} => state.live_tab = {tab},")), "{item}");
         }
     }
 
     #[test]
+    fn a_field_elsewhere_keeps_the_keyboard_when_the_view_menu_opens_a_tab() {
+        use crate::studio::tests::{drawn, styled};
+        let ctx = styled();
+        let show = show();
+        let mut state = one_of_each(1);
+        // A field drawn left of the column, as the find box or a Settings page is.
+        let elsewhere = egui::Id::unique("a field left of the tabs");
+        let pass = |state: &mut HomeState| {
+            drawn(&ctx, vec![], |ui| {
+                ui.horizontal_top(|ui| {
+                    let mut words = String::from("Grace");
+                    ui.add_sized(vec2(200.0, 28.0), egui::TextEdit::singleline(&mut words).id(elsewhere));
+                    ui.vertical(|ui| live_tabs(ui, &show, state, &mut |_| None));
+                });
+            })
+            .drop_without_applying_deltas();
+        };
+        pass(&mut state);
+        ctx.memory_mut(|memory| memory.request_focus(elsewhere));
+        pass(&mut state);
+        state.live_tab = 0;
+        pass(&mut state);
+        pass(&mut state);
+        assert!(ctx.memory(|memory| memory.has_focus(elsewhere)), "the View menu takes no keyboard from it");
+        assert_eq!(ctx.data(|data| data.get_temp::<usize>(egui::Id::unique(PAGE_DRAWN))), Some(0));
+    }
+
+    #[test]
     fn an_audio_playlist_renamed_keeps_its_menu_round_it_and_its_name_where_it_was() {
-        use crate::studio::tests::{drawn, key, letters, same_letters, styled};
+        use crate::studio::tests::{click_frames, drawn, key, last_place_of, letters, styled};
         let ctx = styled();
         let show = show();
         let mut state = HomeState { live_tab: 5, ..HomeState::default() };
@@ -3663,16 +5705,861 @@ mod tests {
         let drawn_tab = |state: &mut HomeState, events: Vec<Event>| {
             drawn(&ctx, events, |ui| live_tabs(ui, &show, state, &mut |_| None))
         };
-        let menu = || ctx.read_response(egui::Id::unique("audio playlist picker")).expect("drawn").rect;
-        let before = letters(drawn_tab(&mut state, vec![]), "Walk-in");
-        let was = menu();
+        let rect = |id| ctx.read_response(id).expect("drawn").rect;
+        let picker = egui::Id::unique("audio playlist picker");
         let renaming = egui::Id::unique("audio playlist renaming");
-        ctx.data_mut(|data| data.insert_temp(renaming, "Walk-in".to_owned()));
-        drawn_tab(&mut state, vec![]).drop_without_applying_deltas();
-        same_letters(&before, &letters(drawn_tab(&mut state, vec![]), "Walk-in"), "audio playlist");
-        assert_eq!(menu(), was, "the menu is still drawn round the name");
-        drawn_tab(&mut state, vec![Event::Text(" music".to_owned())]).drop_without_applying_deltas();
+        let field = renaming.with(state.audio.shown().id);
+        let more = egui::Id::unique("audio playlist more");
+        let before = letters(drawn_tab(&mut state, vec![]), "Walk-in");
+        let (was, menu) = (rect(picker), rect(more));
+        for events in click_frames(menu.center(), egui::PointerButton::Primary) {
+            drawn_tab(&mut state, events).drop_without_applying_deltas();
+        }
+        let output = drawn_tab(&mut state, vec![]);
+        let rename = last_place_of(&output, "Rename").expect("Rename in the playlist menu");
+        output.drop_without_applying_deltas();
+        for events in click_frames(rename, egui::PointerButton::Primary) {
+            drawn_tab(&mut state, events).drop_without_applying_deltas();
+        }
+        let typed = letters(drawn_tab(&mut state, vec![]), "Walk-in");
+        assert_eq!(rect(more), menu, "the menu stays beside the name");
+        assert!(was.contains_rect(rect(field)), "the field is where the choice was");
+        assert!(before.1[0].1.distance(typed.1[0].1) <= 2.0, "the text starts in the same place");
+        assert!(ctx.memory(|memory| memory.has_focus(field)));
+        drawn_tab(&mut state, vec![Event::Text("Walk-in music".to_owned())]).drop_without_applying_deltas();
         drawn_tab(&mut state, vec![key(egui::Key::Enter)]).drop_without_applying_deltas();
         assert_eq!(state.audio.shown().name, "Walk-in music", "Return keeps what was typed");
+        assert_eq!(ctx.data(|data| data.get_temp::<AudioRename>(renaming)), None);
+    }
+
+    /// The VoxLive tab: a click anywhere on a screen's card puts its captions on; a second click
+    /// on the card, with them on screen, leaves them there (it is no switch); the button of the
+    /// card on screen reads On screen, and only it takes them off. Nothing is written under the
+    /// cards.
+    #[test]
+    fn a_voxlive_card_puts_it_up_and_only_off_screen_takes_it_down() {
+        use crate::keys::{Numbers, NumbersOf};
+        use sp_engine::{Command, SlideRef};
+        let screen = crate::voxlive::Screen {
+            id: "abc2345".to_owned(),
+            name: "Spanish".to_owned(),
+            language: "es".to_owned(),
+            mode: "captions".to_owned(),
+            url: "https://voxlive.app/listen/grace/screen/abc2345".to_owned(),
+            ..Default::default()
+        };
+        let label = screen.label();
+        let item = crate::voxlive::item(std::slice::from_ref(&screen));
+        let mut show = sp_engine::Show::new(vec![Arc::new(parse_song_text("One", "Words\n")), Arc::new(item)]);
+        let ctx = egui::Context::default();
+        let mut state = HomeState { voxlive_slot: Some(1), live_tab: 6, ..HomeState::default() };
+        state.voxlive.screens = vec![screen];
+        let texts = frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        let name = place_of(&texts, &label);
+        assert!(texts.iter().any(|(text, _)| text == "Show"));
+        // A click on the card's name, away from its button.
+        point(&ctx, &show, &mut state, name, true);
+        assert_eq!(
+            state.voxlive_go,
+            Some((0, crate::voxlive::PutOnBy::Click)),
+            "a click on the card puts its captions on"
+        );
+        assert!(!state.voxlive_off);
+        // The app puts them on.
+        state.voxlive_go = None;
+        show.apply(Command::GoTo(SlideRef { presentation: 1, slide: 0 }));
+        let texts = point(&ctx, &show, &mut state, name, true);
+        assert!(!state.voxlive_off, "a second click on the card leaves them on");
+        assert_eq!(state.voxlive_go, None, "and asks for nothing: they are on");
+        // Nor does its number.
+        state.numbers = Some(Numbers { of: NumbersOf::Tab, since: ctx.input(|input| input.time), picked: Some(0) });
+        frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        assert_eq!(state.voxlive_go, None, "its number, with them on");
+        // Its button now takes them off.
+        assert!(!texts.iter().any(|(text, _)| text == "Show"), "no Show while on screen");
+        let off = place_of(&texts, "On screen");
+        let texts = point(&ctx, &show, &mut state, off, true);
+        assert!(state.voxlive_off, "On screen takes them off");
+        assert_eq!(state.voxlive_go, None, "and asks for nothing on");
+        // Nothing written under the cards: the last words drawn are the card's.
+        let card_bottom =
+            texts.iter().filter(|(text, _)| *text == label || text == "On screen" || text.ends_with("Captions"));
+        let card_bottom = card_bottom.map(|(_, at)| at.max.y);
+        let card_bottom = card_bottom.fold(f32::MIN, f32::max);
+        let below: Vec<&String> =
+            texts.iter().filter(|(_, at)| at.min.y > card_bottom + 12.0).map(|(text, _)| text).collect();
+        assert!(below.is_empty(), "nothing under the cards: {below:?}");
+    }
+
+    #[test]
+    fn a_live_voxlive_card_has_a_plain_plate_lit_lamp_and_latched_key() {
+        use sp_engine::{Command, SlideRef};
+
+        let screen = crate::voxlive::Screen {
+            id: "abc2345".to_owned(),
+            name: "Spanish".to_owned(),
+            language: "es".to_owned(),
+            mode: "captions".to_owned(),
+            url: "https://voxlive.app/listen/grace/screen/abc2345".to_owned(),
+            ..Default::default()
+        };
+        let item = crate::voxlive::item(std::slice::from_ref(&screen));
+        let mut show = sp_engine::Show::new(vec![Arc::new(item)]);
+        let ctx = egui::Context::default();
+        let mut state = HomeState { voxlive_slot: Some(0), live_tab: 6, ..HomeState::default() };
+        state.voxlive.screens = vec![screen];
+        let card = egui::Id::unique(("voxlive card", 0usize));
+        let key_id = egui::Id::unique(("voxlive show", 0usize));
+        let lamp = card.with("card lamp");
+
+        let (texts, blocks) = drawn(&ctx, &show, &mut state, vec![], next(&ctx));
+        let key = ctx.read_response(key_id).expect("captions key").rect;
+        assert!(key.contains(place_of(&texts, "Show")));
+        assert!(
+            blocks
+                .iter()
+                .any(|(rect, fill)| { *fill == kit::KEY && rect.contains(key.center()) && rect.min.y == key.min.y })
+        );
+        let dark = kit::lit_amount(&ctx, lamp, false, kit::Pace::Lamp);
+        assert_eq!(dark, 0.0);
+
+        show.apply(Command::GoTo(SlideRef { presentation: 0, slide: 0 }));
+        frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        let (texts, blocks) = drawn(&ctx, &show, &mut state, vec![], next(&ctx));
+        let plate = ctx.read_response(card.with("card")).expect("captions card").rect;
+        assert_eq!(ctx.read_response(key_id).expect("captions key").rect, key);
+        assert!(key.contains(place_of(&texts, "On screen")));
+        assert!(
+            blocks.iter().any(|(rect, fill)| {
+                *fill == kit::SEL && rect.contains(key.center()) && rect.min.y == key.min.y + 1.0
+            })
+        );
+        assert!(blocks.iter().any(|(rect, fill)| *fill == kit::plate_face(false) && *rect == plate));
+        assert_eq!(ctx.data(|data| data.get_temp::<Color32>(lamp.with("lamp colour"))), Some(kit::HOT));
+        assert!(kit::lit_amount(&ctx, lamp, true, kit::Pace::Lamp) > dark);
+    }
+
+    #[test]
+    fn a_translation_card_grows_for_a_long_screen_name_and_nothing_leaves_it() {
+        let screen = |id: &str, name: &str| crate::voxlive::Screen {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            language: "es".to_owned(),
+            mode: "captions".to_owned(),
+            url: format!("https://voxlive.app/listen/grace/screen/{id}"),
+            ..Default::default()
+        };
+        let long = "Main sanctuary balcony screen for the Spanish speaking congregation and guests ".repeat(3);
+        let screens = vec![screen("abc2345", "Spanish"), screen("def6789", long.trim())];
+        let item = crate::voxlive::item(&screens);
+        let show = sp_engine::Show::new(vec![Arc::new(item)]);
+        let ctx = crate::studio::tests::styled();
+        let mut state = HomeState { voxlive_slot: Some(0), live_tab: 6, ..HomeState::default() };
+        state.voxlive.screens = screens;
+        frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        let output = draw_output(&ctx, &show, &mut state, vec![], next(&ctx));
+        // Each text drawn: its galley, and where.
+        let mut texts: Vec<(Arc<egui::Galley>, Rect)> = Vec::new();
+        for clipped in &output.shapes {
+            if let egui::Shape::Text(text) = &clipped.shape {
+                texts.push((text.galley.clone(), text.visual_bounding_rect()));
+            }
+        }
+        output.drop_without_applying_deltas();
+        let plates: Vec<Rect> = (0..2_usize)
+            .map(|index| {
+                ctx.read_response(egui::Id::unique(("voxlive card", index)).with("card")).expect("its card").rect
+            })
+            .collect();
+        assert_eq!(plates[0].height(), kit::CARD_TALL, "a short name and its language line fit the usual card");
+        // How many lines of the long name fit depends on the computer's fonts: whatever they are,
+        // the card is one of the two heights and holds everything.
+        assert!([kit::CARD_TALL, TWO_LINE_CARD].contains(&plates[1].height()), "{}", plates[1].height());
+        for (plate, name) in plates.iter().zip(["Spanish", "Main sanctuary"]) {
+            let inside = |words: &str| {
+                texts
+                    .iter()
+                    .find(|(galley, at)| galley.text().starts_with(words) && plate.contains(at.center()))
+                    .unwrap_or_else(|| panic!("{words} is drawn on its card"))
+            };
+            let (name_galley, name_at) = inside(name);
+            let (_, about_at) = inside("ES \u{b7} Captions");
+            for (words, at) in [(name, name_at), ("the language line", about_at)] {
+                assert!(plate.contains_rect(*at), "{words} at {at:?} leaves its card {plate:?}");
+            }
+            assert!(about_at.min.y >= name_at.max.y - 1.0, "the language line is under the name");
+            if name == "Main sanctuary" {
+                let rows = name_galley.rows.len();
+                assert!(rows <= 2, "two lines at most: {rows}");
+                assert!(name_galley.elided, "the long name is cut, with …");
+                if rows == 2 {
+                    assert_eq!(plate.height(), TWO_LINE_CARD, "two lines of a name and the language line");
+                }
+            }
+        }
+    }
+
+    /// Only the pointer's click on a VoxLive card, or the card's number, puts its captions on:
+    /// Return or Space on its Show button or on the card, given the keyboard (by Tab), never
+    /// does, so a key pressed for the show can't start the captions. Each says what did it.
+    #[test]
+    fn voxlive_show_goes_on_by_a_click_never_by_enter_on_its_focused_button() {
+        use crate::keys::{Numbers, NumbersOf};
+        use crate::voxlive::PutOnBy;
+        let screen = crate::voxlive::Screen {
+            id: "abc2345".to_owned(),
+            name: "Spanish".to_owned(),
+            language: "es".to_owned(),
+            mode: "captions".to_owned(),
+            url: "https://voxlive.app/listen/grace/screen/abc2345".to_owned(),
+            ..Default::default()
+        };
+        let item = crate::voxlive::item(std::slice::from_ref(&screen));
+        let show = sp_engine::Show::new(vec![Arc::new(parse_song_text("One", "Words\n")), Arc::new(item)]);
+        let ctx = egui::Context::default();
+        let mut state = HomeState { voxlive_slot: Some(1), live_tab: 6, ..HomeState::default() };
+        state.voxlive.screens = vec![screen];
+        let key =
+            |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let texts = frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        for focused in
+            [egui::Id::unique(("voxlive show", 0usize)), egui::Id::unique(("voxlive card", 0usize)).with("card")]
+        {
+            for pressed in [egui::Key::Enter, egui::Key::Space] {
+                ctx.memory_mut(|memory| memory.request_focus(focused));
+                frame(&ctx, &show, &mut state, vec![], next(&ctx));
+                assert!(ctx.memory(|memory| memory.has_focus(focused)), "the keyboard is on it");
+                frame(&ctx, &show, &mut state, vec![key(pressed)], next(&ctx));
+                assert_eq!(state.voxlive_go, None, "{pressed:?} on {focused:?} puts nothing on");
+            }
+        }
+        // The pointer's click on Show does.
+        point(&ctx, &show, &mut state, place_of(&texts, "Show"), true);
+        assert_eq!(state.voxlive_go.take(), Some((0, PutOnBy::Click)), "a click on Show");
+        // So does the card's number.
+        state.numbers = Some(Numbers { of: NumbersOf::Tab, since: ctx.input(|input| input.time), picked: Some(0) });
+        frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        assert_eq!(state.voxlive_go.take(), Some((0, PutOnBy::Number)), "its number");
+    }
+
+    /// Gives `focused` the keyboard, then presses Enter and Space on it, calling `check` after
+    /// each to see that nothing changed on the screens.
+    fn press_enter_and_space_on(
+        ctx: &egui::Context,
+        show: &sp_engine::Show,
+        state: &mut HomeState,
+        focused: egui::Id,
+        mut check: impl FnMut(&HomeState, egui::Key),
+    ) {
+        let key =
+            |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        frame(ctx, show, state, vec![], next(ctx));
+        for pressed in [egui::Key::Enter, egui::Key::Space] {
+            ctx.memory_mut(|memory| memory.request_focus(focused));
+            frame(ctx, show, state, vec![], next(ctx));
+            assert!(ctx.memory(|memory| memory.has_focus(focused)), "the keyboard is on {focused:?}");
+            frame(ctx, show, state, vec![key(pressed)], next(ctx));
+            check(state, pressed);
+        }
+    }
+
+    /// A message's Show and Hide, and a prop's, are pressed by the pointer's click alone (or by
+    /// the card's number): Return or Space on the key while it has the keyboard (Tab gives it
+    /// that) shows and hides nothing, as for a VoxLive card's Show.
+    #[test]
+    fn a_message_and_a_prop_show_and_hide_by_a_click_never_by_return_or_space_on_their_focused_keys() {
+        let show = show();
+        let ctx = egui::Context::default();
+        let message = Message::new("Phones".to_owned());
+        let message_id = message.id;
+        let mut state = HomeState { live_tab: 1, ..HomeState::default() };
+        state.messages.push(message);
+        let button = egui::Id::unique(("message show", message_id));
+        press_enter_and_space_on(&ctx, &show, &mut state, button, |state, pressed| {
+            assert!(state.message_live.is_none(), "{pressed:?} on the message's Show puts nothing on");
+        });
+        click(&ctx, &show, &mut state, button, egui::Vec2::ZERO);
+        assert_eq!(state.message_live.as_ref().map(|(live, _)| live.id), Some(message_id), "a click shows it");
+        press_enter_and_space_on(&ctx, &show, &mut state, button, |state, pressed| {
+            assert!(state.message_live.is_some(), "{pressed:?} on the message's Hide takes nothing off");
+        });
+        click(&ctx, &show, &mut state, button, egui::Vec2::ZERO);
+        assert!(state.message_live.is_none(), "a click hides it");
+
+        let prop = crate::props::Prop::new("Logo".to_owned());
+        let prop_id = prop.id;
+        state.live_tab = 2;
+        state.props.push(prop);
+        let button = egui::Id::unique(("prop show", prop_id));
+        press_enter_and_space_on(&ctx, &show, &mut state, button, |state, pressed| {
+            assert!(state.props_live.is_empty(), "{pressed:?} on the prop's Show puts nothing on");
+        });
+        click(&ctx, &show, &mut state, button, egui::Vec2::ZERO);
+        assert_eq!(state.props_live.len(), 1, "a click shows it");
+        press_enter_and_space_on(&ctx, &show, &mut state, button, |state, pressed| {
+            assert_eq!(state.props_live.len(), 1, "{pressed:?} on the prop's Hide takes nothing off");
+        });
+        click(&ctx, &show, &mut state, button, egui::Vec2::ZERO);
+        assert!(state.props_live.is_empty(), "a click hides it");
+    }
+
+    /// A macro's Run runs it by the pointer's click alone (or by its number): Return or Space on it
+    /// while it has the keyboard runs nothing.
+    #[test]
+    fn a_macro_runs_by_a_click_never_by_return_or_space_on_its_focused_key() {
+        use crate::keys::{Numbers, NumbersOf};
+        let show = show();
+        let (ctx, mut state, id) = opened(vec![ShowAction::Clear { what: sp_model::ClearWhat::All }]);
+        let button = egui::Id::unique(("macro run", id));
+        press_enter_and_space_on(&ctx, &show, &mut state, button, |state, pressed| {
+            assert!(state.actions_to_run.is_empty(), "{pressed:?} on Run runs nothing");
+        });
+        click(&ctx, &show, &mut state, button, egui::Vec2::ZERO);
+        assert_eq!(state.actions_to_run.len(), 1, "a click runs it");
+        // Its number still runs it.
+        state.numbers = Some(Numbers { of: NumbersOf::Tab, since: ctx.input(|input| input.time), picked: Some(0) });
+        frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        assert_eq!(state.actions_to_run.len(), 2, "its number");
+    }
+
+    /// A macro's card and a timer's card are carried when dragged (to a slide, which takes them
+    /// in `home::slides`): what is carried is the macro or the timer by its id, and the drag
+    /// neither runs the macro nor starts the timer nor opens its settings. A click still does
+    /// what it did.
+    #[test]
+    fn a_macros_or_a_timers_card_dragged_is_carried_and_does_nothing_else() {
+        use crate::home::CardDrag;
+        let show = show();
+        let (ctx, mut state, made) = opened(vec![ShowAction::Clear { what: sp_model::ClearWhat::All }]);
+        let timer = Timer::new("Countdown".to_owned());
+        let timer_id = timer.id;
+        state.timers.push(timer);
+        state.macro_open = None;
+        let button = |at, pressed| Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        for (tab, card, carried) in [
+            (3, egui::Id::unique(("macro carried", made)), CardDrag::Macro(made)),
+            (0, egui::Id::unique(("timer carried", timer_id)), CardDrag::Timer(timer_id)),
+        ] {
+            state.live_tab = tab;
+            frame(&ctx, &show, &mut state, vec![], next(&ctx));
+            // On the card's name, clear of its keys.
+            let rect = ctx.read_response(card).expect("the card's grip").rect;
+            let from = pos2(rect.min.x + 30.0, rect.min.y + 16.0);
+            // A click there carries nothing and opens the card's settings.
+            frame(&ctx, &show, &mut state, vec![Event::PointerMoved(from)], next(&ctx));
+            frame(&ctx, &show, &mut state, vec![button(from, true)], next(&ctx));
+            assert!(!egui::DragAndDrop::has_any_payload(&ctx), "a press alone carries nothing");
+            frame(&ctx, &show, &mut state, vec![button(from, false)], next(&ctx));
+            if tab == 3 {
+                assert_eq!(state.macro_open, Some(made));
+            }
+            state.macro_open = None;
+            state.timer_open = None;
+            frame(&ctx, &show, &mut state, vec![Event::PointerMoved(from)], next(&ctx));
+            frame(&ctx, &show, &mut state, vec![button(from, true)], next(&ctx));
+            for step in 1..=3 {
+                let at = from - vec2(40.0 * step as f32, 0.0);
+                frame(&ctx, &show, &mut state, vec![Event::PointerMoved(at)], next(&ctx));
+            }
+            let held = egui::DragAndDrop::payload::<CardDrag>(&ctx).map(|held| *held);
+            assert_eq!(held, Some(carried), "the card is carried by what it is");
+            let to = from - vec2(120.0, 0.0);
+            frame(&ctx, &show, &mut state, vec![button(to, false)], next(&ctx));
+            frame(&ctx, &show, &mut state, vec![], next(&ctx));
+            assert!(!egui::DragAndDrop::has_payload_of_type::<CardDrag>(&ctx), "let go, nothing is carried");
+            assert!(state.actions_to_run.is_empty(), "carrying a macro doesn't run it");
+            assert!(state.macro_open.is_none(), "carrying a macro leaves its fold closed");
+            assert!(!state.timers[0].running() && state.timer_open.is_none(), "nor start or open a timer");
+        }
+        // A click on the timer's card still opens its settings.
+        click(&ctx, &show, &mut state, egui::Id::unique(("timer card", timer_id)).with("card"), egui::Vec2::ZERO);
+        assert_eq!(state.timer_open, Some(timer_id));
+    }
+
+    #[test]
+    fn a_stage_layout_switches_by_a_click_never_by_return_or_space_when_focused() {
+        use crate::screens::{Output, Screen};
+        let show = show();
+        let layouts = crate::stage::builtin_layouts();
+        let ctx = egui::Context::default();
+        let mut state = HomeState { live_tab: 4, ..HomeState::default() };
+        state.screens = vec![Screen::stage("Band".to_owned(), Output::Window)];
+
+        let tile = egui::Id::unique(("stage layout tile", layouts[1].id));
+        press_enter_and_space_on(&ctx, &show, &mut state, tile, |state, pressed| {
+            assert_eq!(state.screens[0].stage_layout, None, "{pressed:?} on a stage layout changes nothing");
+        });
+        click(&ctx, &show, &mut state, tile, egui::Vec2::ZERO);
+        assert_eq!(state.screens[0].stage_layout, Some(layouts[1].id), "a click switches the stage layout");
+    }
+
+    /// On screen, the key of the VoxLive card that is on screen, is the same as its Show: Return
+    /// or Space on it while it has the keyboard takes nothing off; the pointer's click does.
+    #[test]
+    fn voxlive_off_screen_takes_them_down_by_a_click_never_by_enter_on_its_focused_button() {
+        use sp_engine::{Command, SlideRef};
+        let screen = crate::voxlive::Screen {
+            id: "abc2345".to_owned(),
+            name: "Spanish".to_owned(),
+            language: "es".to_owned(),
+            mode: "captions".to_owned(),
+            url: "https://voxlive.app/listen/grace/screen/abc2345".to_owned(),
+            ..Default::default()
+        };
+        let item = crate::voxlive::item(std::slice::from_ref(&screen));
+        let mut show = sp_engine::Show::new(vec![Arc::new(parse_song_text("One", "Words\n")), Arc::new(item)]);
+        // The app has them on.
+        show.apply(Command::GoTo(SlideRef { presentation: 1, slide: 0 }));
+        let ctx = egui::Context::default();
+        let mut state = HomeState { voxlive_slot: Some(1), live_tab: 6, ..HomeState::default() };
+        state.voxlive.screens = vec![screen];
+        let key = egui::Id::unique(("voxlive show", 0usize));
+        let texts = frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        assert!(texts.iter().any(|(text, _)| text == "On screen"), "the card on screen says On screen");
+        press_enter_and_space_on(&ctx, &show, &mut state, key, |state, pressed| {
+            assert!(!state.voxlive_off, "{pressed:?} on On screen takes nothing off");
+            assert_eq!(state.voxlive_go, None, "and asks for nothing");
+        });
+        click(&ctx, &show, &mut state, key, egui::Vec2::ZERO);
+        assert!(state.voxlive_off, "a click on On screen takes them off");
+    }
+
+    #[test]
+    fn typed_screen_words_show_by_click_or_return_in_the_field() {
+        use crate::studio::tests::key;
+        let show = show();
+        let ctx = egui::Context::default();
+        let mut state = HomeState { live_tab: 1, ..HomeState::default() };
+        let quick = crate::messages::quick_message(&mut state.messages);
+        state.messages[quick].look = crate::messages::Look::Centre;
+        state.messages[quick].dismiss_after = Some(10);
+        let id = egui::Id::unique("typed message");
+        let field = id.with(("field", false));
+        let send = id.with("show");
+        let off = id.with("take off");
+        let (texts, blocks) = drawn(&ctx, &show, &mut state, vec![], next(&ctx));
+        place_of(&texts, "Type a message for the screens");
+        let off_rect = ctx.read_response(off).expect("Take off is drawn").rect;
+        let show_rect = ctx.read_response(send).expect("Show is drawn").rect;
+        let inner = blocks
+            .iter()
+            .find(|(rect, fill)| {
+                *fill == kit::plate_face(false) && rect.contains_rect(show_rect) && rect.contains_rect(off_rect)
+            })
+            .expect("the typed plate")
+            .0
+            .shrink(12.0);
+        assert_eq!(show_rect.width(), off_rect.width());
+        assert_eq!(off_rect.min.x - show_rect.max.x, 6.0);
+        assert_eq!((show_rect.min.x, off_rect.max.x), (inner.min.x, inner.max.x));
+        let depth = kit::Key::small().depth;
+        assert_eq!((show_rect.height() - depth, off_rect.height() - depth), (kit::FIELD, kit::FIELD));
+        assert!(place_of(&texts, "SAVED").y > off_rect.max.y);
+        assert!(ctx.read_response(id.with(("destination", false))).is_none());
+        assert!(ctx.read_response(id.with(("destination", true))).is_none());
+        let quick_card = egui::Id::unique(("message card", state.messages[quick].id)).with("card");
+        assert!(ctx.read_response(quick_card).is_none(), "the typed message has no saved card");
+
+        click(&ctx, &show, &mut state, field, egui::Vec2::ZERO);
+        frame(&ctx, &show, &mut state, vec![Event::Text("Welcome".to_owned())], next(&ctx));
+        assert!(ctx.text_edit_focused());
+        press_enter_and_space_on(&ctx, &show, &mut state, send, |state, pressed| {
+            assert_eq!(state.message_live, None, "{pressed:?} on Show shows nothing");
+        });
+        click(&ctx, &show, &mut state, send, egui::Vec2::ZERO);
+        let (live, _) = state.message_live.as_ref().expect("a click shows the typed words");
+        assert_eq!(live.text, "Welcome");
+        assert_eq!(live.look, crate::messages::Look::BottomBand);
+        assert_eq!(live.dismiss_after, None);
+        assert!(state.messages_changed);
+        assert_eq!(crate::messages::quick_message(&mut state.messages), quick);
+        let texts = frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        place_of(&texts, "Change it");
+        place_of(&texts, "ON SCREEN");
+        assert!(ctx.read_response(quick_card).is_none());
+
+        press_enter_and_space_on(&ctx, &show, &mut state, off, |state, pressed| {
+            assert!(state.message_live.is_some(), "{pressed:?} on Take off takes nothing off");
+        });
+        click(&ctx, &show, &mut state, off, egui::Vec2::ZERO);
+        assert!(state.message_live.is_none());
+        click(&ctx, &show, &mut state, field, egui::Vec2::ZERO);
+        frame(&ctx, &show, &mut state, vec![key(egui::Key::Enter)], next(&ctx));
+        assert_eq!(state.message_live.as_ref().map(|(live, _)| live.text.as_str()), Some("Welcome"));
+
+        // Numbered as `sp message show N` counts: the quick message, made first, is 1 (on no
+        // card), so the first saved card is 2.
+        let saved = Message::new("Phones".to_owned());
+        let saved_id = saved.id;
+        state.messages.push(saved);
+        state.numbers = Some(crate::keys::Numbers {
+            of: crate::keys::NumbersOf::Tab,
+            since: ctx.input(|input| input.time),
+            picked: Some(1),
+        });
+        frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        assert_eq!(state.message_live.as_ref().map(|(live, _)| live.id), Some(saved_id), "the first saved card is 2");
+    }
+
+    #[test]
+    fn typed_stage_words_have_their_own_draft_and_live_keys() {
+        use crate::screens::{Output, Screen};
+        use crate::studio::tests::key;
+        let (ctx, show) = (egui::Context::default(), show());
+        let mut state = HomeState {
+            live_tab: 1,
+            screens: vec![Screen::stage("Band".to_owned(), Output::Window)],
+            message_draft: Some("Audience notice".to_owned()),
+            ..HomeState::default()
+        };
+        let id = egui::Id::unique("typed message");
+        let send = id.with("show");
+        let off = id.with("take off");
+        let output = draw_output(&ctx, &show, &mut state, vec![], next(&ctx));
+        let [screens, stage] = [false, true]
+            .map(|to_stage| ctx.read_response(id.with(("destination", to_stage))).expect("destination key").rect);
+        assert_eq!(stage.min.x - screens.max.x, 3.0);
+        assert_eq!(stage.width(), screens.width());
+        for (rect, words) in [(screens, "SCREENS"), (stage, "STAGE")] {
+            let word = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text)
+                        if text.galley.text() == words && rect.contains(text.visual_bounding_rect().center()) =>
+                    {
+                        Some(text.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .expect("destination label");
+            assert!(
+                output.shapes.iter().any(|clipped| {
+                    matches!(&clipped.shape, egui::Shape::Circle(lamp)
+                    if lamp.radius == 3.0 && lamp.fill == kit::SOCKET
+                        && rect.contains_rect(Rect::from_center_size(lamp.center, egui::Vec2::splat(6.0)))
+                        && lamp.center.x + lamp.radius < word.min.x)
+                }),
+                "{words} has its lamp to the left"
+            );
+        }
+        output.drop_without_applying_deltas();
+        click(&ctx, &show, &mut state, send, egui::Vec2::ZERO);
+        let on_screens = state.message_live.clone();
+        assert!(on_screens.is_some());
+        click(&ctx, &show, &mut state, id.with(("destination", true)), egui::Vec2::ZERO);
+        assert!(state.message_to_stage);
+        let texts = frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        place_of(&texts, "A note for the people on stage");
+        let field = id.with(("field", true));
+        click(&ctx, &show, &mut state, field, egui::Vec2::ZERO);
+        frame(&ctx, &show, &mut state, vec![Event::Text("Check mics".to_owned())], next(&ctx));
+        assert!(ctx.text_edit_focused());
+        frame(&ctx, &show, &mut state, vec![key(egui::Key::Enter)], next(&ctx));
+        assert!(state.stage_message_live, "Return in the field shows the words on stage");
+        assert_eq!(state.stage_message, "Check mics");
+        assert_eq!(state.message_live, on_screens);
+        let texts = frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        place_of(&texts, "ON STAGE");
+        press_enter_and_space_on(&ctx, &show, &mut state, off, |state, pressed| {
+            assert!(state.stage_message_live, "{pressed:?} on Take off takes nothing off");
+        });
+        click(&ctx, &show, &mut state, off, egui::Vec2::ZERO);
+        assert!(!state.stage_message_live, "a click takes the message off stage");
+        press_enter_and_space_on(&ctx, &show, &mut state, send, |state, pressed| {
+            assert!(!state.stage_message_live, "{pressed:?} on Show puts nothing on stage");
+        });
+        click(&ctx, &show, &mut state, send, egui::Vec2::ZERO);
+        assert!(state.stage_message_live, "a click shows the stage message again");
+        assert_eq!(state.message_live, on_screens);
+    }
+
+    #[test]
+    fn take_off_takes_off_whatever_message_the_screens_lamp_shows() {
+        let (ctx, show) = (egui::Context::default(), show());
+        let saved = Message::new("Parking".to_owned());
+        let mut state = HomeState {
+            live_tab: 1,
+            screens: vec![crate::screens::Screen::stage("Band".to_owned(), crate::screens::Output::Window)],
+            message_live: Some((saved.clone(), Instant::now())),
+            messages: vec![saved],
+            ..HomeState::default()
+        };
+        let id = egui::Id::unique("typed message");
+        let off = id.with("take off");
+        // On the stage, which has nothing up, Take off has nothing to take off.
+        state.message_to_stage = true;
+        // Two passes, so the key read is the one drawn after the change.
+        let settled = |state: &mut HomeState| {
+            for _ in 0..2 {
+                frame(&ctx, &show, state, vec![], next(&ctx));
+            }
+        };
+        settled(&mut state);
+        let takes_clicks = |ctx: &egui::Context| ctx.read_response(off).expect("Take off").sense.senses_click();
+        assert!(!takes_clicks(&ctx), "nothing is up on stage");
+        click(&ctx, &show, &mut state, off, egui::Vec2::ZERO);
+        assert!(state.message_live.is_some(), "the screens' message stays");
+        // On the screens, whose lamp is lit for the saved message, it takes that message off.
+        state.message_to_stage = false;
+        settled(&mut state);
+        assert!(takes_clicks(&ctx), "a saved message is up");
+        click(&ctx, &show, &mut state, off, egui::Vec2::ZERO);
+        assert!(state.message_live.is_none(), "the saved message went off");
+        settled(&mut state);
+        assert!(!takes_clicks(&ctx), "and nothing is up now");
+        // The typed one is taken off as before.
+        state.message_draft = Some("Lights".to_owned());
+        click(&ctx, &show, &mut state, id.with("show"), egui::Vec2::ZERO);
+        assert!(state.message_live.as_ref().is_some_and(|(live, _)| live.quick));
+        click(&ctx, &show, &mut state, off, egui::Vec2::ZERO);
+        assert!(state.message_live.is_none());
+    }
+
+    #[test]
+    fn a_saved_messages_number_is_the_one_sp_message_show_takes() {
+        let (ctx, show) = (egui::Context::default(), show());
+        // The quick message was made after the first saved one, so it is second.
+        let mut messages = vec![Message::new("Parking".to_owned())];
+        crate::messages::quick_message(&mut messages);
+        messages.push(Message::new("Phones".to_owned()));
+        messages.push(Message::new("Offering".to_owned()));
+        let names: Vec<String> = messages.iter().map(|message| message.name.clone()).collect();
+        let mut state = HomeState { live_tab: 1, messages, ..HomeState::default() };
+        state.numbers = Some(crate::keys::Numbers {
+            of: crate::keys::NumbersOf::Tab,
+            since: ctx.input(|input| input.time),
+            picked: None,
+        });
+        let output = draw_output(&ctx, &show, &mut state, vec![], next(&ctx));
+        // The tag on each card, read from where it is drawn.
+        let tags: Vec<(usize, Rect)> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => {
+                    text.galley.text().parse::<usize>().ok().map(|number| (number, text.visual_bounding_rect()))
+                }
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        let mut numbered = 0;
+        for (at, message) in state.messages.iter().enumerate().filter(|(_, message)| !message.quick) {
+            let card =
+                ctx.read_response(egui::Id::unique(("message card", message.id)).with("card")).expect("its card").rect;
+            let (number, _) = *tags.iter().find(|(_, tag)| card.contains_rect(*tag)).expect("a tag on the card");
+            assert_eq!(number, at + 1, "{}", message.name);
+            let typed = number.to_string();
+            assert_eq!(crate::control::find("message", &names, &typed), Ok(at), "`sp message show {number}`");
+            numbered += 1;
+        }
+        assert_eq!(numbered, 3);
+        assert!(!tags.iter().any(|(number, _)| *number == 2), "the quick message has no card, so no 2");
+        // Picking 3 shows the card tagged 3.
+        state.numbers = Some(crate::keys::Numbers {
+            of: crate::keys::NumbersOf::Tab,
+            since: ctx.input(|input| input.time),
+            picked: Some(2),
+        });
+        frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        assert_eq!(state.message_live.as_ref().map(|(live, _)| live.name.as_str()), Some("Phones"));
+    }
+
+    #[test]
+    fn saved_messages_use_the_plain_plate_and_a_latched_hide_key() {
+        let (ctx, show) = (egui::Context::default(), show());
+        let message = Message::new("Phones".to_owned());
+        let id = message.id;
+        let mut state = HomeState { live_tab: 1, messages: vec![message], ..HomeState::default() };
+        let key = egui::Id::unique(("message show", id));
+        let card = egui::Id::unique(("message card", id)).with("card");
+        click(&ctx, &show, &mut state, key, egui::Vec2::ZERO);
+        let pointer = pos2(2.0, 2.0);
+        let (texts, blocks) = drawn(&ctx, &show, &mut state, vec![Event::PointerMoved(pointer)], next(&ctx));
+        let card = ctx.read_response(card).expect("saved card").rect;
+        let key = ctx.read_response(key).expect("saved key").rect;
+        assert!(key.contains(place_of(&texts, "Hide")));
+        assert!(
+            blocks.iter().any(|(rect, fill)| {
+                *fill == kit::SEL && rect.contains(key.center()) && rect.min.y == key.min.y + 1.0
+            }),
+            "Hide has the grey face held one point down"
+        );
+        assert!(
+            blocks.iter().any(|(rect, fill)| { *fill == kit::plate_face(false) && *rect == card }),
+            "the card keeps the plain plate"
+        );
+    }
+
+    #[test]
+    fn message_summary_places_the_time_between_the_words_and_look() {
+        let mut message = Message::new("Service".to_owned());
+        message.look = Look::Centre;
+        assert_eq!(message_summary(&message, "Starting soon"), "Starting soon · Box");
+        message.dismiss_after = Some(20);
+        assert_eq!(message_summary(&message, "Starting soon"), "Starting soon · leaves after 20s · Box");
+    }
+
+    #[test]
+    fn saved_message_cards_wrap_and_keep_the_look() {
+        let (ctx, show) = (egui::Context::default(), show());
+        let mut message = Message::new("Service".to_owned());
+        message.look = Look::LowerThird;
+        let card = egui::Id::unique(("message card", message.id)).with("card");
+        let show_key = egui::Id::unique(("message show", message.id));
+        let mut state = HomeState { live_tab: 1, messages: vec![message], ..HomeState::default() };
+        let mut check = |words: String, seconds, height, lines| {
+            state.messages[0].text = words;
+            state.messages[0].dismiss_after = seconds;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(340.0, 1400.0))),
+                time: Some(next(&ctx)),
+                ..Default::default()
+            };
+            let mut geometry = None;
+            let mut output = ctx.run_ui(raw, |ui| {
+                live_tabs(ui, &show, &mut state, &mut |_| None);
+                // Read the rectangles while the same pass that painted the summary still owns
+                // them. After run_ui, read_response can return the preceding pass's rectangles.
+                geometry =
+                    ctx.read_response(card).zip(ctx.read_response(show_key)).map(|(card, show)| (card.rect, show.rect));
+            });
+            output.textures_delta.clear();
+            let (rect, show_rect) = geometry.expect("saved card and Show key");
+            assert_eq!(rect.height(), height, "{}", state.messages[0].text);
+            let (left, summary) = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if rect.contains(text.pos) && text.fallback_color == TEXT_FAINT => {
+                        Some((text.pos.x, text.galley.rows.iter().map(|row| row.text()).collect::<Vec<_>>()))
+                    }
+                    _ => None,
+                })
+                .expect("summary is painted");
+            assert_eq!(summary.len(), lines, "{summary:?}");
+            assert!(summary.last().unwrap().ends_with("Lower third"), "{summary:?}");
+            let room = show_rect.min.x - 8.0 - left;
+            (summary.iter().map(|row| row.trim()).collect::<Vec<_>>().join(" "), room)
+        };
+        let (short, room) = check("Soon".into(), None, 48.0, 1);
+        assert_eq!(short, "Soon · Lower third");
+        // Pick a fixture that needs two lines at the measured width, using egui's ordinary
+        // wrapping without a row limit.
+        let words = ctx
+            .fonts_mut(|fonts| {
+                ["", " today", ". Please take your seats.", ". Please take your seats when the doors open."]
+                    .into_iter()
+                    .map(|end| format!("Service begins in {{timer:Service starts}}{end}"))
+                    .find(|words| {
+                        fonts
+                            .layout(format!("{words} · Lower third"), FontId::proportional(12.0), TEXT_FAINT, room)
+                            .rows
+                            .len()
+                            == 2
+                    })
+            })
+            .expect("a summary that needs two lines");
+        let (wrapped, _) = check(words, None, 57.0, 2);
+        assert!(wrapped.contains("{timer:Service starts}") && !wrapped.contains('…'), "{wrapped}");
+        let (cut, _) = check("Sunday service begins soon ".repeat(20), Some(20), 57.0, 2);
+        assert!(cut.ends_with("… · leaves after 20s · Lower third"), "{cut}");
+    }
+
+    #[test]
+    fn message_look_menu_offers_three_choices_and_keeps_a_saved_caption() {
+        for (look, menu) in [
+            (Look::BottomBand, &["Band", "Box", "Lower third"][..]),
+            (Look::Caption, &["Band", "Box", "Lower third", "Caption"][..]),
+        ] {
+            let (ctx, show) = (egui::Context::default(), show());
+            let message = Message { look, ..Message::new("Notice".to_owned()) };
+            let id = message.id;
+            let mut state =
+                HomeState { live_tab: 1, message_selected: Some(id), messages: vec![message], ..HomeState::default() };
+            let mut before = Vec::new();
+            for _ in 0..4 {
+                before = frame(&ctx, &show, &mut state, vec![], next(&ctx));
+            }
+            assert!(before.iter().any(|(text, _)| text == &format!("No words yet · {}", look.name())));
+            click(&ctx, &show, &mut state, egui::Id::unique(("message look", id)), egui::Vec2::ZERO);
+            let open = frame(&ctx, &show, &mut state, vec![], next(&ctx));
+            assert_eq!(open[before.len()..].iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(), menu);
+            assert_eq!(state.messages[0].look, look);
+        }
+    }
+
+    #[test]
+    fn saved_message_settings_keep_words_and_switch_leaves_by_itself() {
+        use crate::studio::tests::key;
+        let (ctx, show) = (egui::Context::default(), show());
+        let message = Message::new("Phones".to_owned());
+        let id = message.id;
+        let mut state =
+            HomeState { live_tab: 1, message_selected: Some(id), messages: vec![message], ..HomeState::default() };
+        for _ in 0..4 {
+            frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        }
+        let words = egui::Id::unique(("message words", id));
+        click(&ctx, &show, &mut state, words, egui::Vec2::ZERO);
+        frame(&ctx, &show, &mut state, vec![Event::Paste("Starts in {timer:Service starts}".to_owned())], next(&ctx));
+        assert!(state.messages[0].text.is_empty(), "the draft waits in the field");
+        frame(&ctx, &show, &mut state, vec![key(egui::Key::Enter)], next(&ctx));
+        assert_eq!(state.messages[0].text, "Starts in {timer:Service starts}");
+        let leaves = egui::Id::unique(("message leaves", id));
+        click(&ctx, &show, &mut state, leaves.with("on"), egui::Vec2::ZERO);
+        assert_eq!(state.messages[0].dismiss_after, Some(15));
+        let (texts, blocks) = drawn(&ctx, &show, &mut state, vec![], next(&ctx));
+        assert!(texts.iter().any(|(words, _)| words.contains("leaves after 15s")));
+        let response = ctx.read_response(egui::Id::unique(("message seconds", id))).expect("seconds field");
+        assert!(blocks.iter().any(|(rect, fill)| {
+            *fill == kit::WINDOW && rect.width() == 46.0 && rect.contains(response.rect.center())
+        }));
+        click(&ctx, &show, &mut state, leaves.with("off"), egui::Vec2::ZERO);
+        assert_eq!(state.messages[0].dismiss_after, None);
+    }
+
+    #[test]
+    fn a_saved_messages_menu_has_only_duplicate_and_delete() {
+        let (ctx, show) = (egui::Context::default(), show());
+        let message = Message::new("Phones".to_owned());
+        let more = egui::Id::unique(("message more", message.id));
+        let mut state = HomeState { live_tab: 1, messages: vec![message], ..HomeState::default() };
+        let before = frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        click(&ctx, &show, &mut state, more, egui::Vec2::ZERO);
+        let texts = frame(&ctx, &show, &mut state, vec![], next(&ctx));
+        // The menu is painted after the page. Compare labels because empty galleys may have
+        // NaN bounds, which egui refuses to compare.
+        let mut labels = texts.iter().map(|(text, _)| text.as_str());
+        for (label, _) in &before {
+            assert_eq!(labels.next(), Some(label.as_str()));
+        }
+        assert_eq!(labels.collect::<Vec<_>>(), ["Duplicate", "Delete"]);
+    }
+
+    #[test]
+    fn adding_saved_messages_gives_each_a_name_and_selects_it_in_the_fold() {
+        use crate::studio::tests::key;
+        let (ctx, show) = (egui::Context::default(), show());
+        let mut state = HomeState { live_tab: 1, ..HomeState::default() };
+        let add = egui::Id::unique(("tab heading +", "Saved"));
+        click(&ctx, &show, &mut state, add, egui::Vec2::ZERO);
+        click(&ctx, &show, &mut state, add, egui::Vec2::ZERO);
+        let names: Vec<_> = state.messages.iter().map(|message| message.name.as_str()).collect();
+        assert_eq!(names, ["New Message", "New Message 2"]);
+        let second = state.messages[1].id;
+        assert!(state.messages.iter().all(|message| message.text.is_empty()));
+        assert_eq!(state.message_selected, Some(second));
+        let name = egui::Id::unique(("message name", second));
+        assert!(ctx.memory(|memory| memory.has_focus(name)));
+        frame(&ctx, &show, &mut state, vec![Event::Text("Parking".to_owned())], next(&ctx));
+        frame(&ctx, &show, &mut state, vec![key(egui::Key::Enter)], next(&ctx));
+        assert_eq!(state.messages[1].name, "Parking");
     }
 }

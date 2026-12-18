@@ -75,13 +75,13 @@ fn nothing() -> Value {
     json!({"type": "object", "properties": {}, "additionalProperties": false})
 }
 
-const SONG: &str = "The song: its id (from search_songs or read_playlist; best), or its title (in full or in part; a name that fits several songs is refused, never guessed).";
+const SONG: &str = "The song (or any other presentation in the library: slides made from pictures or a file): its id (from search_songs or read_playlist; best), or its title (in full or in part; a name that fits several songs is refused, never guessed).";
 
 pub const TOOLS: &[Tool] = &[
     Tool {
         name: "get_status",
         title: "What is on the screens",
-        description: "What SoftPresenter's audience screens show now (the song or passage, the slide and its words, the media behind it, any message or props), the next slide, what is playing, each screen and what it is doing, and the playlist in front. Look here before changing anything on the screens.",
+        description: "What SoftPresenter's audience screens show now (the song or passage, the slide and its words, the media behind it, any message or props), the next slide, what is playing, each screen and what it is doing, the figures for NDI inputs and outputs, and the playlist in front. Look here before changing anything on the screens.",
         need: Need::Reads,
         screens: false,
         idempotent: true,
@@ -90,7 +90,7 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "search_songs",
         title: "Find songs",
-        description: "Songs in the library whose title or words hold the words given (in any case), each with its id and the slides the words are on. With no words, the library's songs in order. Name songs by these ids in the other tools.",
+        description: "Songs in the library, and its other presentations (slides made from pictures or a file), whose title or words hold the words given (in any case), each with its id and the slides the words are on. A hymn's number (\"105\") lists the song of that number first, then those whose numbers begin with it. With no words, everything in the library in order. Name songs by these ids in the other tools.",
         need: Need::Reads,
         screens: false,
         idempotent: true,
@@ -99,6 +99,24 @@ pub const TOOLS: &[Tool] = &[
                 json!({
                     "query": {"type": "string", "description": "Words of the title or of a line, such as \"amazing grace\" or \"how sweet the sound\". Leave out to list the library."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "How many to give at most (50 unless told)."}
+                }),
+                &[],
+            )
+        },
+    },
+    Tool {
+        name: "song_report",
+        title: "Read the song report",
+        description: "Song use totals and CCLI numbers for an inclusive date range. With no dates, reads all retained history.",
+        need: Need::Reads,
+        screens: false,
+        idempotent: true,
+        schema: || {
+            object(
+                json!({
+                    "from": {"type": "string", "description": "First date, YYYY-MM-DD."},
+                    "to": {"type": "string", "description": "Last date, YYYY-MM-DD."},
+                    "csv": {"type": "boolean", "description": "Return the report text as CSV."}
                 }),
                 &[],
             )
@@ -153,7 +171,7 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "list_playlists",
         title: "List the playlists",
-        description: "The playlists (each service is one), and which is in front in SoftPresenter's window.",
+        description: "The playlists (each service is one), which is in front, and the rev to send when naming one by number.",
         need: Need::Reads,
         screens: false,
         idempotent: true,
@@ -168,7 +186,10 @@ pub const TOOLS: &[Tool] = &[
         idempotent: true,
         schema: || {
             object(
-                json!({"playlist": {"type": "string", "description": "The playlist's name (in full or in part) or its number in list_playlists. Leave out for the one in front."}}),
+                json!({
+                    "playlist": {"type": "string", "description": "The playlist's name (in full or in part) or its number in list_playlists. Leave out for the one in front."},
+                    "rev": {"type": "string", "description": PLAYLIST_REV}
+                }),
                 &[],
             )
         },
@@ -253,6 +274,7 @@ pub const TOOLS: &[Tool] = &[
             object(
                 json!({
                     "playlist": {"type": "string", "description": "The playlist's name (in full or in part) or its number in list_playlists."},
+                    "rev": {"type": "string", "description": PLAYLIST_REV},
                     "items": {
                         "type": "array",
                         "minItems": 1,
@@ -300,6 +322,7 @@ pub const TOOLS: &[Tool] = &[
             object(
                 json!({
                     "playlist": {"type": "string", "description": "The playlist's name (in full or in part) or its number in list_playlists."},
+                    "rev": {"type": "string", "description": PLAYLIST_REV},
                     "item": {"type": "string", "description": "The item: its uid from read_playlist (best), its number, or its title."}
                 }),
                 &["playlist", "item"],
@@ -307,9 +330,30 @@ pub const TOOLS: &[Tool] = &[
         },
     },
     Tool {
+        name: "set_screen",
+        title: "Set up one screen",
+        description: "Renames a screen, changes the NDI name or frame rate on an existing NDI output, changes the format on an existing DeckLink output, or switches one screen off. Only when the person asks for it now; SoftPresenter asks them first, and refuses unless it allows assistants to change the screens.",
+        need: Need::Asks,
+        screens: true,
+        idempotent: false,
+        schema: || {
+            object(
+                json!({
+                    "screen": {"type": "string", "description": "The screen's name or number from get_status."},
+                    "name": {"type": "string", "description": "The new name for the screen."},
+                    "ndi_name": {"type": "string", "description": "The new NDI name, for an existing NDI output."},
+                    "rate": {"type": "string", "enum": ["29.97", "30", "59.94", "60", "25", "50"], "description": "NDI frames a second."},
+                    "mode": {"type": "string", "description": "A format offered by the DeckLink output, such as 1080p29.97."},
+                    "off": {"type": "boolean", "description": "Set true to switch the screen off, keeping where it goes."}
+                }),
+                &["screen"],
+            )
+        },
+    },
+    Tool {
         name: "show_song",
         title: "Put a song on the screens",
-        description: "Puts a slide of a song from the library on the audience screens (its first slide unless told). Only when the person asks for it now; SoftPresenter asks them first, and refuses unless it allows assistants to change the screens.",
+        description: "Puts a slide of a song, or of another presentation, from the library on the audience screens (its first slide unless told). Only when the person asks for it now; SoftPresenter asks them first, and refuses unless it allows assistants to change the screens.",
         need: Need::Asks,
         screens: true,
         idempotent: true,
@@ -335,6 +379,7 @@ pub const TOOLS: &[Tool] = &[
                 json!({
                     "item": {"type": "string", "description": "The item: its uid from read_playlist (best), its number, or its title."},
                     "playlist": {"type": "string", "description": "The playlist's name or number. Leave out for the one in front."},
+                    "rev": {"type": "string", "description": PLAYLIST_REV},
                     "slide": {"type": "integer", "minimum": 1, "description": "The slide, from 1 (1 unless told)."}
                 }),
                 &["item"],
@@ -483,7 +528,7 @@ fn words(list: &[&str]) -> Vec<String> {
 
 /// Sends a command for a tool; the app's refusal or the command's failure as `Err`.
 fn ask(app: &dyn App, tool: &str, args: Vec<String>) -> Result<Reply, String> {
-    let call = McpCall { tool: tool.to_owned(), asked: false, check: false };
+    let call = McpCall { tool: tool.to_owned(), asked: false, check: false, screen_setup: None };
     let reply = app.send(&args, &call)?;
     if reply.ok { Ok(reply) } else { Err(reply.text) }
 }
@@ -540,8 +585,9 @@ fn optional_number(args: &Args, key: &str, low: u64, high: u64) -> Result<Option
 }
 
 /// Whether a character only changes how text around it is shown (right-to-left overrides and
-/// isolates, zero-width spaces and joiners, the soft hyphen, the byte order mark): Unicode's
-/// format characters, which could make words in a question read otherwise than they are.
+/// isolates, zero-width spaces and joiners, the soft hyphen, the byte order mark), or is never
+/// shown at all (the tag letters, which can carry words nobody sees): Unicode's format
+/// characters, which could make words in a question read otherwise than they are.
 pub(super) fn formats_text(c: char) -> bool {
     matches!(
         c,
@@ -554,7 +600,22 @@ pub(super) fn formats_text(c: char) -> bool {
             | '\u{2066}'..='\u{206f}'
             | '\u{feff}'
             | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}'
     )
+}
+
+/// Words from somewhere else (another program's file or output, a service's answer) as the
+/// window shows them: one line, without control or format characters, cut short when longer
+/// than `most` letters (to `most` letters and "…"). Empty when nothing is left.
+pub(crate) fn plain_line(words: &str, most: usize) -> String {
+    let flat: String =
+        words.chars().filter(|c| !formats_text(*c)).map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > most {
+        format!("{}\u{2026}", flat.chars().take(most).collect::<String>().trim_end())
+    } else {
+        flat
+    }
 }
 
 /// Whether a character is a quotation mark, of any kind or width.
@@ -581,7 +642,7 @@ fn quote_mark(c: char) -> bool {
 /// A name or words as a question quotes them: one line, without format characters or quotation
 /// marks of any kind (so nothing in them can close the quote and say more, or show otherwise
 /// than it reads), cut short when long.
-fn quoted_name(name: &str, most: usize) -> String {
+pub(crate) fn quoted_name(name: &str, most: usize) -> String {
     let flat: String = name
         .chars()
         .filter(|c| !formats_text(*c))
@@ -605,6 +666,20 @@ pub fn run(tool: &Tool, args: &Args, app: &dyn App) -> Answer {
     let answered = match tool.name {
         "get_status" => only(args, tool, &[]).and_then(|()| status(app, tool.name)),
         "search_songs" => only(args, tool, &["query", "limit"]).and_then(|()| search_songs(args, app, tool.name)),
+        "song_report" => only(args, tool, &["from", "to", "csv"]).and_then(|()| {
+            let mut command = words(&["songs", "report"]);
+            for (key, flag) in [("from", "--from"), ("to", "--to")] {
+                if let Some(date) = optional_word(args, key, 10)? {
+                    command.extend([flag.to_owned(), date]);
+                }
+            }
+            match args.get("csv") {
+                Some(Value::Bool(true)) => command.push("--csv".to_owned()),
+                Some(Value::Bool(false)) | None => (),
+                Some(_) => return Err("csv is true or false.".to_owned()),
+            }
+            reply_answer(ask(app, tool.name, command))
+        }),
         "read_song" => only(args, tool, &["song"]).and_then(|()| read_song(args, app, tool.name)),
         "look_up_bible" => only(args, tool, &["reference"])
             .and_then(|()| word(args, "reference", 200))
@@ -614,7 +689,7 @@ pub fn run(tool: &Tool, args: &Args, app: &dyn App) -> Answer {
             .and_then(|found| search_bible(app, tool.name, found)),
         "list_bibles" => only(args, tool, &[]).and_then(|()| list_bibles(app, tool.name)),
         "list_playlists" => only(args, tool, &[]).and_then(|()| list_playlists(app, tool.name)),
-        "read_playlist" => only(args, tool, &["playlist"]).and_then(|()| read_playlist(args, app, tool.name)),
+        "read_playlist" => only(args, tool, &["playlist", "rev"]).and_then(|()| read_playlist(args, app, tool.name)),
         "list_media" => only(args, tool, &[]).and_then(|()| {
             let reply = ask(app, tool.name, words(&["media"]))?;
             Ok(Answer::with(reply.text, json!({"pictures_and_videos": reply.data})))
@@ -625,7 +700,7 @@ pub fn run(tool: &Tool, args: &Args, app: &dyn App) -> Answer {
             .and_then(|()| word(args, "name", 120))
             .and_then(|name| reply_answer(ask(app, tool.name, vec!["playlist".into(), "new".into(), name]))),
         "add_to_playlist" => {
-            only(args, tool, &["playlist", "items"]).and_then(|()| add_to_playlist(args, app, tool.name))
+            only(args, tool, &["playlist", "items", "rev"]).and_then(|()| add_to_playlist(args, app, tool.name))
         }
         _ => Err(format!("{} is not a tool that runs at once.", tool.name)),
     };
@@ -831,21 +906,43 @@ fn read_song(args: &Args, app: &dyn App, tool: &str) -> Result<Answer, String> {
     Ok(Answer::with(format!("{}\n\n{words}", info.text), facts))
 }
 
-/// The playlists' names, and the one in front.
-fn playlists(app: &dyn App, tool: &str) -> Result<(Vec<String>, Option<String>), String> {
-    let reply = ask(app, tool, words(&["playlists"]))?;
-    let names: Vec<String> = reply
-        .data
+const PLAYLIST_REV: &str = "The rev from list_playlists when using a playlist number.";
+
+struct PlaylistChoices {
+    names: Vec<String>,
+    front: Option<String>,
+    rev: String,
+}
+
+fn playlists(app: &dyn App, tool: &str) -> Result<PlaylistChoices, String> {
+    let reply = ask(app, tool, words(&["playlists", "--rev"]))?;
+    let names = reply.data["names"]
         .as_array()
         .map(|names| names.iter().filter_map(|n| n.as_str().map(str::to_owned)).collect())
         .unwrap_or_default();
+    let rev = reply.data["rev"].as_str().ok_or("The playlist order is unavailable.")?.to_owned();
     let status = ask(app, tool, words(&["status"]))?;
     let front = status.data.pointer("/playlist/name").and_then(Value::as_str).map(str::to_owned);
-    Ok((names, front))
+    Ok(PlaylistChoices { names, front, rev })
+}
+
+fn check_playlist_rev(args: &Args, rev: &str) -> Result<(), String> {
+    if let Some(given) = optional_word(args, "rev", 32)? {
+        crate::control::check_playlist_order(&given, rev)?;
+    }
+    Ok(())
+}
+
+/// Keeps a place tied to the order it was read from while the command crosses the socket.
+fn playlist_command(mut command: Vec<String>, rev: &str) -> Vec<String> {
+    if command.last().is_some_and(|name| name.parse::<usize>().is_ok()) {
+        command.extend(["--rev".to_owned(), rev.to_owned()]);
+    }
+    command
 }
 
 fn list_playlists(app: &dyn App, tool: &str) -> Result<Answer, String> {
-    let (names, front) = playlists(app, tool)?;
+    let PlaylistChoices { names, front, rev } = playlists(app, tool)?;
     let lines: Vec<String> = names
         .iter()
         .enumerate()
@@ -860,7 +957,7 @@ fn list_playlists(app: &dyn App, tool: &str) -> Result<Answer, String> {
         .enumerate()
         .map(|(at, name)| json!({"number": at + 1, "name": name, "in_front": front.as_deref() == Some(name.as_str())}))
         .collect();
-    Ok(Answer::with(text, json!({"playlists": listed})))
+    Ok(Answer::with(text, json!({"playlists": listed, "rev": rev})))
 }
 
 /// A playlist named as `sp` finds one: its place among the playlists, and its name.
@@ -876,29 +973,33 @@ fn playlist_word(names: &[String], at: usize) -> String {
     let same = names.iter().filter(|other| other.trim().eq_ignore_ascii_case(name.trim())).count();
     let plain = same == 1
         && name.trim().parse::<usize>().is_err()
+        && !name.eq_ignore_ascii_case("list")
         && !crate::control::PLAYLIST_CHANGES.contains(&name.trim().to_lowercase().as_str());
     if plain { name.clone() } else { (at + 1).to_string() }
 }
 
 /// A playlist's items (the one in front without a name): its place and name, and the listing.
-fn playlist_items(args: &Args, app: &dyn App, tool: &str) -> Result<(usize, Vec<String>, Reply), String> {
-    let (names, front) = playlists(app, tool)?;
+fn playlist_items(args: &Args, app: &dyn App, tool: &str) -> Result<(usize, PlaylistChoices, Reply), String> {
+    let choices = playlists(app, tool)?;
+    let PlaylistChoices { names, front, rev } = &choices;
+    check_playlist_rev(args, rev)?;
     let at = match optional_word(args, "playlist", 120)? {
-        Some(typed) => pick_playlist(&names, &typed)?.0,
+        Some(typed) => pick_playlist(names, &typed)?.0,
         None => front
-            .and_then(|front| names.iter().position(|name| *name == front))
+            .as_ref()
+            .and_then(|front| names.iter().position(|name| name == front))
             .ok_or("Which playlist? None is in front.")?,
     };
     // By its name where that is safe, else its number; either way, the listing must be the one
     // meant (a playlist named "2" is found before the second), or nothing is planned from it.
-    let reply = ask(app, tool, vec!["playlist".into(), playlist_word(&names, at)])?;
+    let reply = ask(app, tool, playlist_command(vec!["playlist".into(), playlist_word(names, at)], rev))?;
     if reply.text.lines().next() != Some(names[at].as_str()) {
         return Err(format!(
             "Another playlist's name gets in the way of reading {}; rename one of them in SoftPresenter.",
             names[at]
         ));
     }
-    Ok((at, names, reply))
+    Ok((at, choices, reply))
 }
 
 /// The words of a slide of a song, as `slides` gives them, for a question: so the person sees
@@ -928,7 +1029,7 @@ fn message_words(text: &str) -> String {
 }
 
 fn read_playlist(args: &Args, app: &dyn App, tool: &str) -> Result<Answer, String> {
-    let (at, names, reply) = playlist_items(args, app, tool)?;
+    let (at, PlaylistChoices { names, .. }, reply) = playlist_items(args, app, tool)?;
     let items = reply.data.as_array().cloned().unwrap_or_default();
     let mut lines = vec![names[at].clone()];
     for item in &items {
@@ -1049,8 +1150,9 @@ fn create_song(args: &Args, app: &dyn App, tool: &str) -> Result<Answer, String>
     let title = word(args, "title", 200)?;
     let text = song_text(args.get("sections").unwrap_or(&Value::Null))?;
     let made = ask(app, tool, vec!["song".into(), "new".into(), title.clone(), "--words".into(), text])?;
-    // Its id, for the playlist, when the title names only it.
-    match ask(app, tool, vec!["song".into(), "info".into(), title]) {
+    // Use the new song's id when the app replies with it. Older copies find it by title.
+    let key = made.data.get("id").and_then(Value::as_str).map_or(title, str::to_owned);
+    match ask(app, tool, vec!["song".into(), "info".into(), key]) {
         Ok(info) => {
             let id = info.data.get("id").cloned().unwrap_or(Value::Null);
             let slides = info.data.get("slides").cloned().unwrap_or(Value::Null);
@@ -1091,13 +1193,17 @@ fn add_to_playlist(args: &Args, app: &dyn App, tool: &str) -> Result<Answer, Str
         };
         commands.push((shape, what));
     }
-    let (names, _) = playlists(app, tool)?;
+    let PlaylistChoices { names, rev, .. } = playlists(app, tool)?;
+    check_playlist_rev(args, &rev)?;
     let (at, name) = pick_playlist(&names, &typed)?;
     let named = playlist_word(&names, at);
+    if pick_playlist(&names, &named)?.0 != at {
+        return Err(format!("Another playlist's name gets in the way of adding to {name}; rename one of them."));
+    }
     let mut said = Vec::new();
     for (count, ((sub, joint), what)) in commands.into_iter().enumerate() {
         let command = vec!["playlist".to_owned(), sub.to_owned(), what, joint.to_owned(), named.clone()];
-        match ask(app, tool, command) {
+        match ask(app, tool, playlist_command(command, &rev)) {
             Ok(reply) => said.push(reply.text),
             Err(problem) => {
                 let done = if said.is_empty() { "Nothing was added.".to_owned() } else { said.join("\n") };
@@ -1114,9 +1220,34 @@ fn add_to_playlist(args: &Args, app: &dyn App, tool: &str) -> Result<Answer, Str
 /// The plan of a tool that asks first: what it names, found exactly, and the question.
 pub fn plan(tool: &Tool, args: &Args, app: &dyn App) -> Result<Plan, String> {
     match tool.name {
+        "set_screen" => {
+            only(args, tool, &["screen", "name", "ndi_name", "rate", "mode", "off"])?;
+            let screen = word(args, "screen", 200)?;
+            let mut command = vec!["screen".to_owned(), "set".to_owned(), screen];
+            for (argument, key) in
+                [("name", "name="), ("ndi_name", "output=ndi:"), ("rate", "rate="), ("mode", "mode=")]
+            {
+                if let Some(value) = optional_word(args, argument, 200)? {
+                    super::policy::check_screen_value(args.get(argument).and_then(Value::as_str).unwrap_or(&value))?;
+                    command.push(format!("{key}{value}"));
+                }
+            }
+            match args.get("off") {
+                Some(Value::Bool(true)) => command.push("output=off".to_owned()),
+                None | Some(Value::Bool(false)) => {}
+                _ => return Err("Give true or false for off.".to_owned()),
+            }
+            let call = McpCall { tool: tool.name.to_owned(), asked: true, check: true, screen_setup: None };
+            let reply = app.send(&command, &call)?;
+            if !reply.ok {
+                return Err(reply.text);
+            }
+            let binding = reply.data["binding"].as_str().ok_or("SoftPresenter didn't describe the changes.")?;
+            Ok(Plan { question: reply.text, binding: binding.to_owned(), commands: vec![command] })
+        }
         "remove_from_playlist" => {
-            only(args, tool, &["playlist", "item"])?;
-            let (at, names, listing) = playlist_items(args, app, tool.name)?;
+            only(args, tool, &["playlist", "item", "rev"])?;
+            let (at, PlaylistChoices { names, rev, .. }, listing) = playlist_items(args, app, tool.name)?;
             let (uid, title, number) = pick_item(&listing, &word(args, "item", 200)?, &names[at])?;
             Ok(Plan {
                 question: format!(
@@ -1125,7 +1256,10 @@ pub fn plan(tool: &Tool, args: &Args, app: &dyn App) -> Result<Plan, String> {
                     quoted_name(&names[at], 60)
                 ),
                 binding: format!("remove|{}|{uid}", names[at]),
-                commands: vec![vec!["playlist".into(), "remove".into(), uid, "from".into(), playlist_word(&names, at)]],
+                commands: vec![playlist_command(
+                    vec!["playlist".into(), "remove".into(), uid, "from".into(), playlist_word(&names, at)],
+                    &rev,
+                )],
             })
         }
         "show_song" => {
@@ -1150,8 +1284,8 @@ pub fn plan(tool: &Tool, args: &Args, app: &dyn App) -> Result<Plan, String> {
             })
         }
         "show_playlist_item" => {
-            only(args, tool, &["item", "playlist", "slide"])?;
-            let (at, names, listing) = playlist_items(args, app, tool.name)?;
+            only(args, tool, &["item", "playlist", "slide", "rev"])?;
+            let (at, PlaylistChoices { names, rev, .. }, listing) = playlist_items(args, app, tool.name)?;
             let (uid, title, number) = pick_item(&listing, &word(args, "item", 200)?, &names[at])?;
             let kind = item_kind(&listing, &uid);
             if kind == "header" {
@@ -1175,7 +1309,7 @@ pub fn plan(tool: &Tool, args: &Args, app: &dyn App) -> Result<Plan, String> {
                         "in".into(),
                         playlist_word(&names, at),
                     ];
-                    slide_words(app, tool.name, read, slide)?
+                    slide_words(app, tool.name, playlist_command(read, &rev), slide)?
                 }
                 _ => String::new(),
             };
@@ -1200,14 +1334,17 @@ pub fn plan(tool: &Tool, args: &Args, app: &dyn App) -> Result<Plan, String> {
             Ok(Plan {
                 question: what,
                 binding: format!("item|{}|{uid}|{slide}|{words}", names[at]),
-                commands: vec![vec![
-                    "playlist".into(),
-                    "go".into(),
-                    uid,
-                    slide.to_string(),
-                    "in".into(),
-                    playlist_word(&names, at),
-                ]],
+                commands: vec![playlist_command(
+                    vec![
+                        "playlist".into(),
+                        "go".into(),
+                        uid,
+                        slide.to_string(),
+                        "in".into(),
+                        playlist_word(&names, at),
+                    ],
+                    &rev,
+                )],
             })
         }
         "show_bible_passage" => {
@@ -1387,7 +1524,12 @@ fn item_field(listing: &Reply, uid: &str, field: &str) -> Option<String> {
 
 /// Carries out a plan the person said yes to: its commands, marked as answered yes.
 pub fn carry_out(tool: &Tool, plan: &Plan, app: &dyn App) -> Answer {
-    let call = McpCall { tool: tool.name.to_owned(), asked: true, check: false };
+    let call = McpCall {
+        tool: tool.name.to_owned(),
+        asked: true,
+        check: false,
+        screen_setup: (tool.name == "set_screen").then(|| plan.binding.clone()),
+    };
     let mut said = Vec::new();
     for command in &plan.commands {
         match app.send(command, &call) {
@@ -1402,11 +1544,14 @@ pub fn carry_out(tool: &Tool, plan: &Plan, app: &dyn App) -> Answer {
 /// Whether the app would carry out a plan once the person says yes (the switches and its
 /// list), without doing anything: `Err` with its words when it wouldn't.
 pub fn allowed(tool: &Tool, plan: &Plan, app: &dyn App) -> Result<(), String> {
-    let call = McpCall { tool: tool.name.to_owned(), asked: true, check: true };
+    let call = McpCall { tool: tool.name.to_owned(), asked: true, check: true, screen_setup: None };
     for command in &plan.commands {
         let reply = app.send(command, &call)?;
         if !reply.ok {
             return Err(reply.text);
+        }
+        if tool.name == "set_screen" && reply.data["binding"].as_str() != Some(plan.binding.as_str()) {
+            return Err("The screen setup changed while the question was being prepared. Ask again.".to_owned());
         }
     }
     Ok(())
@@ -1443,7 +1588,7 @@ pub enum JobState {
 /// How a background job stands, checked against the run that numbered it when that is known;
 /// `Err` with the app's words when it doesn't answer about jobs (a refusal, or not open).
 pub fn job_state(app: &dyn App, job: u64, run: Option<&str>) -> Result<JobState, String> {
-    let call = McpCall { tool: "tasks/get".to_owned(), asked: false, check: false };
+    let call = McpCall { tool: "tasks/get".to_owned(), asked: false, check: false, screen_setup: None };
     let reply = app.send(&["job".to_owned(), job.to_string()], &call)?;
     if reply.data.get("job").is_none() {
         return Err(reply.text);

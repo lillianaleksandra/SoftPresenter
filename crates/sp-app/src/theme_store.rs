@@ -10,19 +10,47 @@
 use std::path::{Path, PathBuf};
 
 use std::borrow::Cow;
+use std::sync::{Arc, LazyLock};
 
 use crate::i18n::{t, tf, tk};
 use sp_model::{Theme, Uuid};
 
+/// Blank, a presentation's theme chosen in New Presentation or its Theme menu: it is drawn with
+/// the original built-in styles on plain black, whatever the main theme is, and even when the
+/// library's editable Built-in theme has been changed. No theme file has this id.
+pub const BLANK_THEME_ID: Uuid = Uuid::from_u128(0x4ca7_0294_49c6_49cf_8b3c_435b_6115_d711);
+
+/// The theme Blank draws with: the built-in theme as the app ships it, under Blank's id.
+pub fn blank_theme() -> &'static Arc<Theme> {
+    static BLANK: LazyLock<Arc<Theme>> =
+        LazyLock::new(|| Arc::new(Theme { id: BLANK_THEME_ID, name: "Blank".to_owned(), ..Theme::builtin() }));
+    &BLANK
+}
+
+/// What Blank is called in the window: the same word as the built-in theme's Blank template.
+pub fn blank_theme_name() -> &'static str {
+    t("themes.builtin.blank", "Blank")
+}
+
+/// An item's own theme, or the main theme when it has none or its theme is missing.
+pub fn presentation_theme<'a>(own: Option<Uuid>, main: &'a Arc<Theme>, themes: &'a [Arc<Theme>]) -> &'a Arc<Theme> {
+    match own {
+        Some(BLANK_THEME_ID) => blank_theme(),
+        Some(id) => themes.iter().find(|theme| theme.id == id).unwrap_or(main),
+        None => main,
+    }
+}
+
 /// The words the window shows for the built-in theme's templates, in the order of
 /// [`sp_model::BUILTIN_TEMPLATES`].
-const BUILTIN_TEMPLATE_WORDS: [(&str, &str); 3] = [
+const BUILTIN_TEMPLATE_WORDS: [(&str, &str); 4] = [
     tk("themes.builtin.two_languages", "Two languages"),
     tk("themes.builtin.one_language", "One language"),
     tk("themes.builtin.bible", "Bible"),
+    tk("themes.builtin.blank", "Blank"),
 ];
 
-/// What a template is called in the window. The built-in theme's three templates (and their
+/// What a template is called in the window. The built-in theme's templates (and their
 /// copies in themes made from it, which keep the ids) are called in the language set while they
 /// keep the name the app gave them; their files keep that English name, so the theme reads in
 /// whatever language the app is in. Any other template, or one a church renamed, is called by
@@ -281,7 +309,10 @@ mod tests {
             with_language(Language::English, || shown(&builtin)),
             builtin.templates.iter().map(|template| template.name.clone()).collect::<Vec<_>>()
         );
-        assert_eq!(with_language(Language::Spanish, || shown(&builtin)), ["Dos idiomas", "Un idioma", "Biblia"]);
+        assert_eq!(
+            with_language(Language::Spanish, || shown(&builtin)),
+            ["Dos idiomas", "Un idioma", "Biblia", "En blanco"]
+        );
         // A theme made from the built-in one keeps the ids, and so the words.
         let copy = Theme { id: Uuid::new_v4(), name: "Evening".to_owned(), ..builtin.clone() };
         assert_eq!(with_language(Language::Spanish, || shown(&copy))[0], "Dos idiomas");
@@ -302,7 +333,7 @@ mod tests {
         });
         assert_eq!(
             saved.templates.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
-            ["Two languages", "One language", "Bible"]
+            ["Two languages", "One language", "Bible", "Blank"]
         );
         assert!(saved.all_templates().flat_map(|t| &t.boxes).all(|style| style.name.is_none()), "{saved:?}");
     }

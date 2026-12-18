@@ -16,12 +16,12 @@ Website: [softpresenter.com](https://softpresenter.com)
 
 - **Free.** No licence fee, no account, no subscription.
 - **Two languages on every slide.** The main language and its translation, for churches that sing in Russian or Ukrainian and English side by side.
-- **The Bible done right.** Type a reference in English, Russian or Ukrainian, and the translations line up verse by verse, even where they number verses differently.
+- **The Bible done right.** Type a reference in English, Russian, Ukrainian, German or Spanish, and the translations line up verse by verse, even where they number verses differently.
 - **Light on the computer.** Built to run well on a modest laptop; the screens never wait for the operator's window.
 - **Works with your stream.** NDI, Blackmagic DeckLink, stage screens, and a screen laid out as a lower third.
-- **Brings your songs and slides with you.** SoftProjector, text, ChordPro, Word, and PowerPoint files as editable slides or as pictures.
+- **Brings your songs and slides with you.** SoftProjector, text, ChordPro, Word, and PowerPoint files as editable slides.
 
-> **Coming from SoftProjector?** Its database (`spData.sqlite`), an exported songbook (`.sps`) or a downloaded one, zipped or not, comes straight across: each songbook becomes a library, each song keeps its number, its verses and choruses, and an arrangement that repeats the chorus after every verse, as SoftProjector does. Drop the file on the window; its Bibles (`.spb`) install the same way.
+> **Coming from SoftProjector?** Its database (`spData.sqlite`), an exported songbook (`.sps`) or a downloaded one, zipped or not, comes straight across. Drop the file on the window to add its songs to the playlist or library you have open. Each song keeps its number, verses, choruses and an arrangement that repeats the chorus after every verse. Its Bibles (`.spb`) install the same way.
 
 ## What it looks like
 
@@ -36,22 +36,16 @@ Website: [softpresenter.com](https://softpresenter.com)
   </tr>
   <tr>
     <td width="50%"><img src="docs/images/lower-third.jpg" alt="A stream screen laid out as a lower third: two lines of English in white with the Russian under them in grey, low on a blurred picture of a room with soft lights that stands in for the camera"></td>
-    <td width="50%"><img src="docs/images/import-sheet.png" alt="The sheet that opens when a presentation file is dropped on the window, Import Sunday Sermon.pptx, with two cards: As Slides, ringed, and As Pictures"></td>
+    <td width="50%"><img src="docs/images/styled-words.png" alt="The slide editor with one box holding a bold reference, an italic line and one word in gold"></td>
   </tr>
   <tr>
     <td align="center">A livestream lower third, from a screen of its own (here over a stand-in for the camera picture)</td>
-    <td align="center">A presentation comes in as slides or as pictures</td>
-  </tr>
-  <tr>
-    <td colspan="2" align="center"><img src="docs/images/styled-words.png" width="50%" alt="The slide editor with one box holding words styled differently: a bold reference, an italic line and one word in gold, with the Text tab of the inspector open"></td>
-  </tr>
-  <tr>
-    <td colspan="2" align="center">Words styled inside one box</td>
+    <td align="center">Words styled inside one box</td>
   </tr>
 </table>
 
-**Works with:** NDI, Blackmagic DeckLink, AirPlay from an iPhone, iPad or Mac (unofficial), Canva Sync and
-VoxLive captions, each optional.
+**Works with:** NDI, Blackmagic DeckLink, AirPlay from an iPhone, iPad or Mac (unofficial), Canva Sync,
+VoxLive captions and TimelyChurch, each optional.
 
 ## Who it's for
 
@@ -70,31 +64,59 @@ The full list, area by area, is in [docs/features.md](docs/features.md), and wha
 under Settings › About › What's new. In short:
 
 - **Songs and slides.** Groups (Verse, Chorus, Bridge), arrangements, one-key jumps, playlists
-  with headers, and a slide editor with text, shapes, pictures and video. Words can be styled
-  inside one box (a bold reference, an italic line, one word in a colour). SoftPresenter Sans,
+  with headers (dragged into order, as are libraries), and a slide editor with text, shapes, pictures and video. Words can be styled
+  inside one box (a bold reference, an italic line, one word in a colour), and you type them on
+  the slide as the screens will show them. A slide can run a macro or start a timer when it goes
+  on screen, and a timer's box shows the parts of the time you choose. SoftPresenter Sans,
   with Latin, Cyrillic and Greek, is built in, so slides look the same on every computer. A
   song's last slide can end with a mark (`*  *  *`), under each language when a translation
-  shows, and part names follow the app's language.
-- **Presentations.** A `.pptx` comes in as slides you can edit, read straight from the file, or
-  as pictures of its slides drawn by an app on the Mac that can open it; PDFs and folders of
-  pictures come in as slides.
+  shows, and part names follow the app's language. Typing a hymn number in the find box lists
+  that song first. A song report lists the songs shown in a date range with their CCLI numbers,
+  for the church's CCLI report.
+- **Presentations.** A `.pptx` comes in as slides you can edit. PDFs and pictures
+  come in as slides too. Import puts them into the playlist or library you have open.
 - **Bible.** Four Bibles come with the app and seventy-seven more, in 29 languages, install from
   its Bibles window; up to four translations on one slide, and book names in English, Russian,
   Ukrainian and German.
-- **Media.** Pictures and videos behind the words or on their own, and an announcements layer
-  that loops by itself. Video the Mac plays goes to the screens without being copied. A web page,
-  an NDI source or an AirPlay screen goes on a slide as a box that fills it, behind the words.
+- **Media.** Pictures and videos behind the words or on their own, laid out in rows in the media
+  bin, and an announcements layer that loops by itself, passing over the items you turn off and
+  showing each picture for its own time. One whose file can't be reached stays in
+  the bin, marked Missing, with Locate… to find it. Video the Mac plays goes to the screens
+  without being copied. A web page
+  (on the Mac, on Windows with WebView2 and on Linux with WebKitGTK), an NDI source or an AirPlay
+  screen goes on a slide as a box that fills it, behind the words.
+  Add Video Input, at the end of the media bin, shows every NDI source on the network with its
+  live picture, and on the Mac and Windows the cameras and capture cards on this computer. One
+  added goes behind the words like a video, an NDI source with its sound (a camera's sound isn't
+  brought in yet), and while it is on
+  screen the preview has a sound meter and its stats. Under the preview, a playing video has play/pause, its time left and Sound;
+  CONTROLS opens the rest: what happens at its end, jumps, how loud videos play, and where it
+  starts and ends.
 - **Screens.** Any number of audience screens on displays, in windows, over NDI or out of a
-  DeckLink card, each with its own look and theme; stage screens with layouts you design.
-  VoxLive captions can be left off any screen, such as the livestream.
-- **Remote Control.** Run the show from a computer or tablet on the church's network: switched
+  DeckLink card, each with its own look and theme; stage screens with layouts you design, which
+  can show a song in both languages or only one.
+  VoxLive captions can be left off any screen, such as the livestream. A backdrop picture can
+  stand where the audience screens would be black, so Clear All comes back to it; keyed and
+  stage screens never show it. A DeckLink output that isn't going out says why and what to do,
+  and a notice says when NDI goes over Wi-Fi.
+- **Remote Control.** Run the show from a phone, tablet or computer on the church's network: switched
   on in Settings, the app serves a page over HTTPS behind a password
-  ([docs/remote-api.md](docs/remote-api.md)).
+  ([docs/remote-api.md](docs/remote-api.md)). A program, such as a button panel's, can pair with
+  a one-time code from `sp remote pair` and then only runs the show.
+- **TimelyChurch.** A church on TimelyChurch's Growth or Pro plan connects in Settings ›
+  Integrations › TimelyChurch with a pairing code an administrator makes there. The next four
+  weeks of setlists and service plans come in as playlists, with their songs and translations,
+  and follow the changes made in TimelyChurch; SoftPresenter tells TimelyChurch which songs were
+  shown, for its song use report.
 - **Quick Help.** The ? at the top right switches it on: then pointing at anything says what it
   does. Off, hover hints stay out of the way.
-- **Languages.** SoftPresenter itself speaks English, Spanish, Russian, Ukrainian and German.
-- **Ask for what's missing.** Settings › Integrations › Request an Integration sends what you
-  would like connected, with no account and nothing about you.
+- **Languages.** SoftPresenter itself speaks English, Spanish, Russian, Ukrainian and German,
+  and its What's new comes in each of them from 0.9.0-dev.30 on.
+  Search finds a word with or without ё or its accents, and A–Z follows each alphabet.
+- **Report a problem or ask for something.** Settings › About › Report or Request… tells the
+  project what isn't working, an idea, or an app or device to connect, with no account and
+  nothing about you. It can add the computer's details and a cleaned log, and See What's Sent
+  shows all of it first.
 
 ## A service from start to finish
 
@@ -102,28 +124,33 @@ under Settings › About › What's new. In short:
    your Bibles, the screens): on its Screens step, choose the display the
    congregation sees (the projector or TV) and a stage display if there is one. The Mac's main
    display, where you work, is never filled; on a Mac with one display, the screen opens in a
-   window. Later, the Screens window (Option-Command-1) changes them and adds more, including
+   window. Later, Settings › Screens (Option-Command-1) changes them and adds more, including
    screens sent over NDI. Identify Screens shows each screen's name on it.
-2. **Bring in the songs.** New Song (Command-N) takes the words pasted in: a line in square
+2. **Bring in the songs.** New Presentation (Command-N) takes the words pasted in: a line in square
    brackets starts a group, a blank line starts a new slide, and a line with only `--`
-   separates the main language from the translation. Songs you already have come in with
-   File › Import Songs, or by dropping their files on the window: text (see
-   [the format](#song-text-files)), ChordPro, rich text, Word, lyric-service files, and whole
+   separates the main language from the translation. Songs you already have come in with the
+   Import files button over the left column (File › Import… on a Mac) or by dropping their files
+   on the window: text (see
+   [the format](#song-text-files)), ChordPro, OpenLyrics, rich text, Word, lyric-service files, and whole
    libraries from SoftProjector and other presentation software, keeping each song's groups
-   and arrangements. Settings › Song files › Find songs on this computer looks for the songbooks and
-   song files already on the computer and brings in the ones you tick.
+   and arrangements (and, from other presentation software, the pictures and videos behind its
+   words). A song written in two languages (English with Russian or Ukrainian) comes in with each
+   slide's translation on the same slide. Settings › Song files › Find songs on this computer
+   looks for the songbooks and song files already on the computer and brings in the ones you
+   tick.
 3. **Build the running order.** Make a playlist with the + beside PLAYLISTS (say "Sunday
    Morning"), drag songs into it in order (the find box keeps its search, so you can drag one
    after another), and add headers to group them. Sermon and notice
-   slides that arrive as presentation or PDF files come in with File › Import Slides… or by
-   dropping them on the window. A `.pptx` asks whether to bring it in as slides you can edit
-   or as pictures; a PDF becomes a picture for each page.
+   slides that arrive as presentation or PDF files come in with the Import files button or by
+   dropping them on the window. A `.pptx` becomes editable slides, and a PDF becomes a slide per page.
 4. **Add the readings.** Control-B goes to the Bible page from anywhere. Type a reference such
    as `John 3:16-18` and the chapter fills as you type, or click a book, a chapter and a
    verse; nothing goes on screen until you click a verse or press Enter on the one picked. Pick
    a second translation for the next row, and add the passage to the playlist with one click.
-5. **Add pictures and videos.** Drop them on the window to put them in the media bin. For a
-   loop before the service, group them in a media playlist and choose Play This Playlist, or
+5. **Add pictures and videos to the bin.** On a Mac (and a Linux Wayland desktop), drop them on
+   the media strip; on Windows and Linux under X11, which don't say where a drop lands, pictures
+   and videos dropped by themselves anywhere on the window go into the bin. For a
+   loop before the service, group them in a media playlist and press Play in its view, or
    right-click a song, picture or video and choose Play on Announcements Layer.
 6. **Choose what the stage sees.** In the Stage tab, give each stage screen a layout: Words and
    Next, Words Only, Words and Notes, Clock and Timer, or one you design.
@@ -146,7 +173,7 @@ need:
 
 - **The Xcode Command Line Tools:** `xcode-select --install`.
 - **Rust through [rustup](https://rustup.rs).** `rust-toolchain.toml` pins the version
-  (1.100.0), and rustup installs it by itself.
+  (1.100.1), and rustup installs it by itself.
 
 Then:
 
@@ -179,8 +206,8 @@ It leaves `target/windows-package/SoftPresenter-Windows.zip`: `SoftPresenter.exe
 FFmpeg for Windows (`ffmpeg.exe`, `ffprobe.exe`), the sample backgrounds, the licences and a
 READ ME. The FFmpeg is the project's own build, downloaded from its release and checked against
 the SHA-256s the app expects (`SP_FFMPEG_LOCAL=1` builds it from source instead, but the app
-then fetches its own the first time it starts). The program isn't signed yet, so Windows asks the first time ("More info", then "Run
-anyway").
+then fetches its own the first time it starts). A package built this way isn't signed, so Windows asks the first
+time ("More info", then "Run anyway"); `scripts/windows-sign.sh` signs the project's own builds.
 
 **On Windows** (10 or 11, 64-bit), download `SoftPresenter-<version>-windows.zip` from the
 releases page and unzip it. Keep the `SoftPresenter-Windows` folder together, in Documents, say:
@@ -220,8 +247,9 @@ Two things are optional:
   camera in a slide. Without it, NDI screens say NDI isn't installed and everything else
   works. Install NDI, in Settings › Integrations, downloads it from NDI's own server once you
   accept NDI's licence: into SoftPresenter's own folder on a Mac and Linux, with no password;
-  through NDI's own installer on Windows. An NDI already on the computer (NDI Tools) is used
-  as it is.
+  through NDI's own installer on Windows. On macOS 11 and 12, where NDI 6 doesn't run,
+  SoftPresenter fetches NDI 5.6.1 by itself the first time NDI is needed. An NDI already on the
+  computer (NDI Tools) is used as it is; on a Mac, only one that carries NDI's own signature.
 - **Desktop Video** 16.0 or later (free, from Blackmagic Design) to play a screen out of a
   DeckLink card, on a Mac or Linux. The Windows version has no DeckLink outputs yet. Without
   Desktop Video there are no DeckLink outputs to choose.
@@ -251,7 +279,7 @@ status` instead of `sp status`.
 | C, X, Z | jump to Chorus 1, 2, 3 |
 | B, N, M | jump to Bridge 1, 2, 3 |
 | P, T, I, E, O | Pre-chorus, Tag, Intro, Ending, Outro |
-| Cmd+N | new song |
+| Cmd+N | new presentation |
 | / or Cmd+F | find a song (title or words) or a Bible passage or verse; after a drag from the results, the keys run the slides again and / (or a click in the box) searches again |
 | Cmd+, | Settings |
 | Option+Cmd+1 | Screens |
@@ -312,9 +340,7 @@ complete enough for a large Sunday service, simple enough for a volunteer, light
 old laptop, and open to scripts and AI. First on the list: bringing playlists and media across
 from a church's existing software, and fixing a slide's words from the Service view. After that
 come the whole app in a browser (Remote Control's API is in place; its fuller page is still
-being designed) with a phone remote. Planned with
-[TimelyChurch](https://timelychurch.com): setlists planned there for a service arriving in
-SoftPresenter by themselves. Windows already runs Sunday services beside the Mac, and Linux is
+being designed) with a phone remote. Windows already runs Sunday services beside the Mac, and Linux is
 newer; a first release that isn't a pre-release, on all three, is the other big step.
 
 The full plan, about 170 features with their size and how much each matters on a Sunday, is in
@@ -349,7 +375,10 @@ The code is a Rust workspace:
     crates/sp-ndi      NDI output and input
     crates/sp-decklink DeckLink output (a small C++ bridge to Blackmagic's driver)
     crates/sp-video    videos (macOS's AVFoundation, then FFmpeg), system picture formats, and
-                       web pages drawn off-screen (macOS's web view)
+                       web pages drawn off-screen (macOS's web view, WebView2 on Windows,
+                       WebKitGTK on Linux)
+    crates/sp-capture  cameras and capture cards (AVFoundation on the Mac, Media Foundation on
+                       Windows)
     crates/sp-wayland  files dragged onto the window on a Linux Wayland desktop
     crates/sp-app      the app and its windows
     crates/sp-mirror   softpresenter-mirror, a separate program that receives an iPhone, iPad or
@@ -390,6 +419,20 @@ one at the desk and nothing of the desktop's own session used, and says which of
 runs passed (about three minutes; the script's first lines say what it needs). The last line
 runs the copy's own unit test, which `cargo test --workspace` leaves out (the copy is not a
 workspace crate).
+
+## Support SoftPresenter
+
+SoftPresenter is free and open source, and it stays that way. It is built and tested in spare time,
+on real church services. If it serves your church, you can help keep it going through
+[GitHub Sponsors](https://github.com/sponsors/esraell), once a month or once.
+
+What sponsorship pays for:
+
+- **Code signing for Mac and Windows**, so installing it no longer shows an "unverified developer" warning.
+- **The servers** that deliver updates and receive problem reports.
+- **Test machines**: older Macs and Windows PCs, so it keeps working on the computers churches already have.
+
+Not able to give? Telling another church about it, reporting a problem or translating helps just as much.
 
 ## Contributing, security and conduct
 

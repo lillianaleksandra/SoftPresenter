@@ -31,7 +31,7 @@ fn lasting_context() -> &'static RenderContext {
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             backend_options: wgpu::BackendOptions::from_env_or_default(),
         });
-        RenderContext { instance, devices: Vec::new(), memory_hints: wgpu::MemoryHints::default(), refused: Vec::new() }
+        RenderContext::with_instance(instance)
     } else {
         RenderContext::new()
     };
@@ -70,6 +70,29 @@ fn slide(primary: &str, translation: Option<&str>) -> Slide {
         boxes.push(Object::text(Role::translation(), t));
     }
     Slide::new(boxes)
+}
+
+#[test]
+fn ndi_media_draws_behind_the_slide_words() {
+    let (w, h) = (320, 180);
+    let (device, queue) = gpu();
+    let mut painter = Painter::new(device).expect("painter");
+    let texture = target_texture(device, w, h);
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let words = slide("Live words", None);
+    let theme = Theme::builtin();
+    let mut fonts = Fonts::bundled_only();
+    // Match the target's aspect ratio so the default Fit covers the corner sample.
+    let red = sp_render::Picture::from_rgba(32, 18, [255, 0, 0, 255].repeat(32 * 18)).unwrap();
+    sp_render::show_ndi("T", red);
+    let layers = sp_render::Layers { ndi_media: Some("T"), slide: Some(&words), ..Default::default() };
+    let built = sp_render::build_layers(&mut fonts, &layers, &theme, w, h);
+    sp_render::forget_ndi("T");
+    painter.paint(device, queue, &built.scene, &view, w, h).expect("paint");
+    let pixels = read_pixels(device, queue, &texture).expect("read back");
+    let corner = &pixels[((w + 1) * 4) as usize..((w + 2) * 4) as usize];
+    assert!(corner[0] > 240 && corner[1] < 10 && corner[2] < 10, "{corner:?}");
+    assert!(pixels.as_chunks::<4>().0.iter().filter(|p| p[0] > 220 && p[1] > 220 && p[2] > 220).count() > 10);
 }
 
 fn golden_path(name: &str) -> PathBuf {
@@ -439,6 +462,184 @@ fn outline_and_shadow_are_drawn() {
     assert_eq!(count_lit(&without), count_lit(&with), "a shadow must not eat into the letters");
 }
 
+const SHADOW_SIZE: (u32, u32) = (1920, 1080);
+const SHADOW_BOX: sp_model::SlideRect = sp_model::SlideRect { x: 760.0, y: 490.0, w: 400.0, h: 100.0 };
+
+fn shadow_look(blur: f32) -> sp_model::Shadow {
+    sp_model::Shadow { color: sp_model::Rgba::BLACK, opacity: 0.8, angle: 0.0, offset: 0.0, blur }
+}
+
+fn shadow_shape(shape: sp_model::Shape, blur: f32) -> Object {
+    let mut object = Object::shape(shape);
+    object.frame = Some(SHADOW_BOX);
+    object.fill = None;
+    object.shadow = Some(shadow_look(blur));
+    object
+}
+
+fn shadow_pixels(object: Object) -> Vec<u8> {
+    use sp_render::{Layers, build_layers};
+    let (w, h) = SHADOW_SIZE;
+    let slide = Slide::new(vec![object]);
+    let layers = Layers { slide: Some(&slide), backdrop: Some(sp_model::Rgba::WHITE), ..Layers::default() };
+    let scene = build_layers(&mut Fonts::bundled_only(), &layers, &Theme::builtin(), w, h).scene;
+    paint_to_pixels(&mut Painter::new(gpu().0).expect("painter"), &scene, w, h)
+}
+
+fn shadow_sample(pixels: &[u8], x: u32, y: u32) -> u8 {
+    pixel(pixels, SHADOW_SIZE.0, x, y)[0]
+}
+
+fn assert_shadow_fade(scan: &[u8], limit: u8) {
+    assert_eq!(scan.last(), Some(&255), "the shadow must fall away to white");
+    assert!(scan[0] < 240, "the scan must start in the shadow");
+    assert!(
+        scan.windows(2).all(|pair| pair[0] <= pair[1] && pair[1] - pair[0] <= limit),
+        "shadow must fade monotonically in steps of at most {limit}: {scan:?}"
+    );
+}
+
+#[test]
+fn rectangular_shadow_blurs_without_bands() {
+    use sp_model::Shape;
+    use sp_render::vello::{
+        Scene,
+        kurbo::{Affine, Join, Rect, Stroke},
+        peniko::{Color, Fill},
+    };
+    let (w, h) = SHADOW_SIZE;
+    let after = shadow_pixels(shadow_shape(Shape::Rectangle, 60.0));
+    let mut before = Scene::new();
+    let identity = Affine::IDENTITY;
+    before.fill(Fill::NonZero, identity, Color::WHITE, None, &Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
+    let rect = Rect::new(760.0, 490.0, 1160.0, 590.0);
+    let shade = Color::from_rgba8(0, 0, 0, (255.0 * (1.0 - 0.2_f32.powf(1.0 / 6.0))).round() as u8);
+    // The old box shadow used six fills and six strokes, each with the same alpha.
+    for step in 1..=6 {
+        before.fill(Fill::NonZero, identity, shade, None, &rect);
+        before.stroke(&Stroke::new(f64::from(step) * 20.0).with_join(Join::Round), identity, shade, None, &rect);
+    }
+    let before = paint_to_pixels(&mut Painter::new(gpu().0).expect("painter"), &before, w, h);
+    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/shadow-blur");
+    std::fs::create_dir_all(&folder).expect("shadow picture folder");
+    write_png(&folder.join("before.png"), &before, w, h);
+    write_png(&folder.join("after.png"), &after, w, h);
+
+    let outward = |pixels: &[u8]| (1160..1238).map(|x| shadow_sample(pixels, x, 590)).collect::<Vec<_>>();
+    let before_step = outward(&before).windows(2).map(|pair| pair[0].abs_diff(pair[1])).max().unwrap();
+    let after_scan = outward(&after);
+    let after_step = after_scan.windows(2).map(|pair| pair[0].abs_diff(pair[1])).max().unwrap();
+    eprintln!("box shadow beside the corner: {before_step} levels/pixel before, {after_step} after");
+    assert!(before_step > 2, "the old shadow should show visible bands: {before_step}");
+    assert_shadow_fade(&after_scan, 2);
+    // Vello's Gaussian is steeper halfway along a straight edge than beside a corner.
+    let side = (590..668).map(|y| shadow_sample(&after, 960, y)).collect::<Vec<_>>();
+    assert_shadow_fade(&side, 4);
+    // The 100-unit height leaves the centre just short of full Gaussian coverage.
+    let middle = shadow_sample(&after, 960, 540);
+    assert!(middle.abs_diff(51) <= 5, "centre at 0.8 opacity: {middle}");
+}
+
+#[test]
+fn path_and_glyph_shadow_steps_stay_within_the_layer_caps() {
+    use sp_model::{Align, Rgba, Scaling, Shape, SlideRect};
+    let mut star = shadow_shape(Shape::Star, 60.0);
+    star.frame = Some(SlideRect { y: 340.0, h: 400.0, ..SHADOW_BOX });
+    let pixels = shadow_pixels(star);
+    let outward = (960..1250).map(|x| shadow_sample(&pixels, x, 540)).collect::<Vec<_>>();
+    assert_eq!(outward[0], 51);
+    assert_shadow_fade(&outward, 9);
+
+    let mut words = Object::text(Role::primary(), "I");
+    words.frame = Some(SlideRect { x: 560.0, y: 290.0, w: 800.0, h: 500.0 });
+    let ObjectKind::Text { style, .. } = &mut words.kind else { unreachable!() };
+    style.size = Some(300.0);
+    style.scaling = Some(Scaling::None);
+    style.align = Some(Align::Center);
+    style.fill = Some(Rgba { a: 0, ..Rgba::BLACK });
+    style.outline_width = Some(0.0);
+    style.shadow = Some(true);
+    style.shadow_look = Some(shadow_look(60.0));
+    let pixels = shadow_pixels(words);
+    // Follow the middle of the upright glyph from its leftmost dark rim out to white.
+    let mut rows = (290..790).filter(|&y| (760..1160).any(|x| shadow_sample(&pixels, x, y) <= 53));
+    let first = rows.next().expect("the glyph shadow reaches the chosen opacity");
+    let y = (first + rows.next_back().unwrap()) / 2;
+    let x = (760..1160).find(|&x| shadow_sample(&pixels, x, y) <= 53).expect("dark glyph rim");
+    let outward = (760..=x).rev().map(|x| shadow_sample(&pixels, x, y)).collect::<Vec<_>>();
+    // Words have six passes at most: at 0.8, steps of about 34 levels.
+    assert_shadow_fade(&outward, 35);
+}
+
+#[test]
+fn unblurred_shadow_is_sharp_and_offset_rotates_with_its_box() {
+    use sp_model::Shape;
+    let pixels = shadow_pixels(shadow_shape(Shape::Rectangle, 0.0));
+    assert_eq!(shadow_sample(&pixels, 960, 589), 51);
+    assert_eq!(shadow_sample(&pixels, 960, 590), 255);
+
+    let mut box_object = Object::text(Role::primary(), "");
+    box_object.frame = Some(SHADOW_BOX);
+    box_object.shadow = Some(sp_model::Shadow { offset: 130.0, ..shadow_look(60.0) });
+    box_object.rotation = 90.0;
+    let turned = shadow_pixels(box_object.clone());
+    assert!(shadow_sample(&turned, 960, 670) <= 56, "the shadow offset turns downwards");
+    assert_eq!(shadow_sample(&turned, 1090, 540), 255, "the old offset is clear");
+    box_object.flip_h = true;
+    let flipped = shadow_pixels(box_object);
+    assert!(shadow_sample(&flipped, 960, 410) <= 56, "the shadow offset flips with the box");
+    assert_eq!(shadow_sample(&flipped, 960, 780), 255, "the bottom is clear");
+}
+
+/// Run this same case on each renderer version. The final readback includes the GPU's work.
+#[test]
+#[ignore = "a timing, not a check: run with --ignored --nocapture"]
+fn ten_blurred_text_boxes_cost() {
+    use sp_model::SlideRect;
+    use std::time::Instant;
+
+    let (w, h) = SHADOW_SIZE;
+    let slide = Slide::new(
+        (0..10)
+            .map(|i| {
+                let mut object = Object::text(Role::primary(), "Words on a slide");
+                object.frame = Some(SlideRect {
+                    x: 100.0 + (i % 2) as f32 * 880.0,
+                    y: 70.0 + (i / 2) as f32 * 195.0,
+                    w: 800.0,
+                    h: 140.0,
+                });
+                let ObjectKind::Text { style, .. } = &mut object.kind else { unreachable!() };
+                style.size = Some(52.0);
+                style.shadow = Some(true);
+                style.shadow_look = Some(shadow_look(60.0));
+                object
+            })
+            .collect(),
+    );
+    let (device, queue) = gpu();
+    let mut painter = Painter::new(device).expect("painter");
+    let texture = target_texture(device, w, h);
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut fonts = Fonts::bundled_only();
+    let theme = Theme::builtin();
+    let mut draw = || {
+        let scene = build_scene(&mut fonts, Some(&slide), &theme, w, h).scene;
+        painter.paint(device, queue, &scene, &view, w, h).expect("paint");
+    };
+    for _ in 0..4 {
+        draw();
+    }
+    read_pixels(device, queue, &texture).expect("warm-up");
+    let frames = 40;
+    let began = Instant::now();
+    for _ in 0..frames {
+        draw();
+    }
+    read_pixels(device, queue, &texture).expect("read back");
+    eprintln!("10 text boxes, blur 60: {:.2} ms/frame", began.elapsed().as_secs_f64() * 1000.0 / f64::from(frames));
+}
+
 #[test]
 fn cleared_is_black() {
     let px = render(None, 640, 360);
@@ -462,7 +663,9 @@ fn render_layers(media: Option<&sp_render::Picture>, slide: Option<&Slide>, w: u
         overlay: None,
         time: 0.0,
         backdrop: None,
+        backdrop_picture: None,
         mask: [0.0; 4],
+        ndi_media: None,
         announcement: None,
     };
     let built = sp_render::build_layers(&mut Fonts::bundled_only(), &layers, &Theme::builtin(), w, h);
@@ -757,7 +960,7 @@ fn a_picture_object_sits_in_its_place_as_its_fit_says() {
     let draw = |file: &str, fit: ImageFit| {
         let mut object = Object::image(file.to_owned(), "Picture".to_owned(), 200, 100);
         object.frame = Some(place);
-        object.kind = ObjectKind::Image { file: file.to_owned(), fit };
+        object.kind = ObjectKind::Image { file: file.to_owned(), file_name: None, fit };
         render_layers(None, Some(&Slide::new(vec![object])), w, h)
     };
     // The square's middle, a point near its top (above a fitted picture), and outside it.
@@ -776,6 +979,65 @@ fn a_picture_object_sits_in_its_place_as_its_fit_says() {
     let missing = draw("missing.png", ImageFit::Fit);
     let grey = pixel(&missing, w, near_top.0, near_top.1);
     assert!(grey[0] > 60 && grey[0].abs_diff(grey[2]) < 20, "{grey:?}");
+}
+
+#[test]
+fn shared_box_planes_match_rows_in_two_painters() {
+    use sp_render::{Picture, YuvChroma, YuvColours, YuvMatrix, YuvPlanes};
+
+    let (device, queue) = gpu();
+    let mut output = Painter::new(device).expect("output painter");
+    let mut thumbs = Painter::new(device).expect("thumbnail painter");
+    let (width, height) = (4, 2);
+    let luma = [32, 48, 120, 150, 40, 63, 135, 179];
+    let (cb, cr) = ([95, 168], [175, 80]);
+    let colours = YuvColours { matrix: YuvMatrix::Bt709, full_range: false };
+    let planes = YuvPlanes {
+        width,
+        height,
+        luma: &luma,
+        luma_row: width as usize,
+        chroma: YuvChroma::Separate { cb: &cb, cr: &cr },
+        chroma_row: cb.len(),
+        colours,
+    };
+    let rgba = luma
+        .into_iter()
+        .enumerate()
+        .flat_map(|(i, y)| {
+            let chroma = i % width as usize / 2;
+            let [r, g, b] = colours.rgb(y, cb[chroma], cr[chroma]);
+            [r, g, b, 255]
+        })
+        .collect();
+    let file = "shared-box-planes.mkv";
+    let mut object = Object::image(file.to_owned(), "Video".to_owned(), width, height);
+    object.frame = Some(sp_model::SlideRect { x: 400.0, y: 160.0, w: 700.0, h: 700.0 });
+    object.opacity = 0.6;
+    object.kind = ObjectKind::Image { file: file.to_owned(), file_name: None, fit: sp_model::ImageFit::Fill };
+    let slide = Slide::new(vec![object]);
+    let (w, h) = (192, 108);
+    let scene = || build_scene(&mut Fonts::bundled_only(), Some(&slide), &Theme::builtin(), w, h).scene;
+
+    sp_render::show_picture(file, Picture::from_rgba(width, height, rgba).unwrap());
+    let rows = scene();
+    sp_render::show_picture(file, output.picture_from_planes(device, queue, &planes).unwrap());
+    let shared = scene();
+    sp_render::forget_picture(file);
+
+    let target = target_texture(device, w, h);
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let draw = |painter: &mut Painter, scene: &sp_render::vello::Scene| {
+        painter.paint(device, queue, scene, &view, w, h).expect("paint");
+        read_pixels(device, queue, &target).expect("read back")
+    };
+    let expected = draw(&mut output, &rows);
+    assert!(expected.as_chunks::<4>().0.iter().any(|p| p[0] > 60));
+    for painter in [&mut output, &mut thumbs] {
+        let actual = draw(painter, &shared);
+        assert_eq!(actual.len(), expected.len());
+        assert!(actual.iter().zip(&expected).all(|(a, b)| a.abs_diff(*b) <= 1));
+    }
 }
 
 #[test]
@@ -816,7 +1078,9 @@ fn scrolling_text_starts_in_its_box_and_moves_with_time() {
             overlay: None,
             time,
             backdrop: None,
+            backdrop_picture: None,
             mask: [0.0; 4],
+            ndi_media: None,
             announcement: None,
         };
         let built = sp_render::build_layers(&mut Fonts::bundled_only(), &layers, &Theme::builtin(), 640, 360);
@@ -852,7 +1116,9 @@ fn a_themes_picture_is_behind_its_slides_until_media_shows() {
             overlay: None,
             time: 0.0,
             backdrop: None,
+            backdrop_picture: None,
             mask: [0.0; 4],
+            ndi_media: None,
             announcement: None,
         };
         let built = sp_render::build_layers(&mut Fonts::bundled_only(), &layers, &theme, 160, 90);
@@ -950,7 +1216,9 @@ fn a_screens_colour_fills_the_empty_room_and_its_covered_edges() {
         overlay: None,
         time: 0.0,
         backdrop: Some(teal),
+        backdrop_picture: None,
         mask: [480.0, 0.0, 0.0, 0.0],
+        ndi_media: None,
         announcement: None,
     };
     let built = sp_render::build_layers(&mut Fonts::bundled_only(), &layers, &Theme::builtin(), 160, 120);
@@ -1131,7 +1399,9 @@ fn media_scene(media: &sp_render::Picture, w: u32, h: u32) -> sp_render::vello::
         overlay: None,
         time: 0.0,
         backdrop: None,
+        backdrop_picture: None,
         mask: [0.0; 4],
+        ndi_media: None,
         announcement: None,
     };
     sp_render::build_layers(&mut Fonts::bundled_only(), &layers, &Theme::builtin(), w, h).scene
@@ -1231,8 +1501,12 @@ fn a_moving_picture_let_go_leaves_no_texture_behind() {
     painter.paint(device, queue, &plain, &view, w, h).expect("paint");
     assert_eq!(painter.moving_pictures(), 0);
 
-    // Another painter (the operator's window has its own) draws a moving picture clear.
+    // Another painter (the operator's window has its own) draws a moving picture clear. It
+    // has no texture for the picture, so it sends the picture's own clear pixels, which are
+    // the start of memory shared with a larger moving picture's: as many as its size says.
+    let _larger = painter.moving_picture(device, 16, 8, PixelOrder::Bgra).expect("moving picture");
     let moving = painter.moving_picture(device, 8, 4, PixelOrder::Bgra).expect("moving picture");
+    assert_eq!(moving.picture().pixels(), [0u8; 8 * 4 * 4]);
     let (rows, stride) = two_halves([10, 40, 200, 255], [10, 40, 200, 255]);
     assert!(painter.show_rows(queue, &moving, &rows, stride));
     let mut other = Painter::new(device).expect("painter");
@@ -1332,13 +1606,13 @@ fn a_texture_sent_on_the_gpu_draws_the_same_pixels_as_rows_sent_from_the_cpu() {
     assert!(drawn(&mut painter, &from_gpu) == cpu);
 }
 
-/// A video's two planes, sent to the GPU to be turned into colours there, are drawn in the
+/// A video's planes, sent to the GPU to be turned into colours there, are drawn in the
 /// colours the processor would have turned them into, for SD and HD video in limited and full
-/// range, at an odd size (whose last column and row have colour samples of their own) and with
-/// rows longer than their pixels.
+/// range, in both layouts. The size is odd (its last column and row have colour samples of
+/// their own) and the rows are longer than their pixels.
 #[test]
 fn a_videos_planes_are_drawn_in_the_colours_the_processor_makes_of_them() {
-    use sp_render::{PixelOrder, YuvColours, YuvMatrix, YuvPlanes};
+    use sp_render::{PixelOrder, YuvChroma, YuvColours, YuvMatrix, YuvPlanes};
     let (w, h) = (13u32, 7u32);
     let (cw, ch) = YuvPlanes::chroma_size(w, h);
     let (device, queue) = gpu();
@@ -1347,6 +1621,7 @@ fn a_videos_planes_are_drawn_in_the_colours_the_processor_makes_of_them() {
     let (luma_row, chroma_row) = (w as usize + 3, cw as usize * 2 + 4);
     let luma: Vec<u8> = (0..h as usize * luma_row).map(|n| (n * 37 % 251) as u8).collect();
     let chroma: Vec<u8> = (0..ch as usize * chroma_row).map(|n| (n * 101 % 256) as u8).collect();
+    let (cb, cr): (Vec<_>, Vec<_>) = chroma.as_chunks::<2>().0.iter().map(|&[cb, cr]| (cb, cr)).unzip();
     let texture = target_texture(device, w, h);
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let mut cpu_painter = Painter::new(device).expect("painter");
@@ -1372,7 +1647,15 @@ fn a_videos_planes_are_drawn_in_the_colours_the_processor_makes_of_them() {
                 })
                 .collect();
             assert!(cpu_painter.show_rows(queue, &from_cpu, &rgba, w as usize * 4));
-            let planes = YuvPlanes { width: w, height: h, luma: &luma, luma_row, chroma: &chroma, chroma_row, colours };
+            let planes = YuvPlanes {
+                width: w,
+                height: h,
+                luma: &luma,
+                luma_row,
+                chroma: YuvChroma::Interleaved(&chroma),
+                chroma_row,
+                colours,
+            };
             assert!(painter.show_planes(device, queue, &from_gpu, &planes));
             let (cpu, gpu) = (drawn(&mut cpu_painter, &from_cpu), drawn(&mut painter, &from_gpu));
             let worst = cpu.iter().zip(&gpu).map(|(a, b)| a.abs_diff(*b)).max();
@@ -1384,6 +1667,13 @@ fn a_videos_planes_are_drawn_in_the_colours_the_processor_makes_of_them() {
                 first.map(|i| &cpu[i / 4 * 4..i / 4 * 4 + 4]),
                 first.map(|i| &gpu[i / 4 * 4..i / 4 * 4 + 4])
             );
+            let planar =
+                YuvPlanes { chroma: YuvChroma::Separate { cb: &cb, cr: &cr }, chroma_row: chroma_row / 2, ..planes };
+            assert!(painter.show_planes(device, queue, &from_gpu, &planar));
+            let three_planes = drawn(&mut painter, &from_gpu);
+            assert_eq!(gpu.len(), three_planes.len());
+            let first = gpu.iter().zip(&three_planes).position(|(a, b)| a.abs_diff(*b) > 1);
+            assert!(first.is_none(), "{colours:?}: NV12 and YUV420P differ at byte {first:?}");
             let shades: std::collections::HashSet<&[u8]> = cpu.chunks(4).collect();
             assert!(shades.len() > 40, "{colours:?}: a picture of many colours, not one flat one: {}", shades.len());
             eprintln!("{colours:?}: at most {worst:?} apart, {} colours", shades.len());
@@ -1392,13 +1682,21 @@ fn a_videos_planes_are_drawn_in_the_colours_the_processor_makes_of_them() {
     // Planes short of bytes, of another size, or for a picture made for BGRA bytes are refused,
     // and nothing changes.
     let colours = YuvColours { matrix: YuvMatrix::Bt709, full_range: true };
-    let planes = YuvPlanes { width: w, height: h, luma: &luma, luma_row, chroma: &chroma, chroma_row, colours };
+    let planes = YuvPlanes {
+        width: w,
+        height: h,
+        luma: &luma,
+        luma_row,
+        chroma: YuvChroma::Interleaved(&chroma),
+        chroma_row,
+        colours,
+    };
     let before = drawn(&mut painter, &from_gpu);
     assert!(!painter.show_planes(
         device,
         queue,
         &from_gpu,
-        &YuvPlanes { chroma: &chroma[..chroma.len() - 5], ..planes }
+        &YuvPlanes { chroma: YuvChroma::Interleaved(&chroma[..chroma.len() - 5]), ..planes }
     ));
     assert!(!painter.show_planes(device, queue, &from_gpu, &YuvPlanes { width: w - 1, ..planes }));
     let bgra = painter.moving_picture(device, w, h, PixelOrder::Bgra).expect("moving picture");
@@ -2372,16 +2670,20 @@ fn a_see_through_transition_cross_fades_clear_and_solid_truly() {
 }
 
 /// The graphics are chosen by the app, not left to the order a system lists them in: of the
-/// adapters there are, one of the best kind (a discrete GPU, then an integrated one), and on
-/// Windows the Vulkan one before the DirectX 12 one of the same chip, which was about eighty
-/// times slower to start in a service session and eight in the signed-in user's, on an Intel
-/// UHD 770. Left alone when the person asked for a backend or an adapter themselves.
+/// adapters there are, the one that comes first in the renderer's own order
+/// (`vello::util::adapter_order`: a real GPU through Vulkan or DirectX 12 before any through
+/// OpenGL, one that runs on the processor last), and on Windows the Vulkan one before the
+/// DirectX 12 one of the same chip, which was about eighty times slower to start in a service
+/// session and eight in the signed-in user's, on an Intel UHD 770. Left alone when the person
+/// asked for a backend or an adapter themselves.
 #[test]
 fn the_graphics_are_chosen_deliberately() {
+    use sp_render::vello::util::adapter_order;
     if ["WGPU_BACKEND", "WGPU_ADAPTER_NAME", "WGPU_POWER_PREF"].iter().any(|name| std::env::var_os(name).is_some()) {
         return;
     }
     let cx = context();
+    // The adapters of the backends the context started (on Windows, not OpenGL's).
     let adapters = pollster::block_on(cx.instance.enumerate_adapters(wgpu::Backends::all()));
     let chosen = cx.devices[0].adapter().get_info();
     eprintln!("chosen: {} ({:?}, {:?})", chosen.name, chosen.backend, chosen.device_type);
@@ -2389,23 +2691,19 @@ fn the_graphics_are_chosen_deliberately() {
         let info = adapter.get_info();
         eprintln!("  there is {} ({:?}, {:?})", info.name, info.backend, info.device_type);
     }
-    let kind = |info: &wgpu::AdapterInfo| match info.device_type {
-        wgpu::DeviceType::DiscreteGpu => 0,
-        wgpu::DeviceType::IntegratedGpu => 1,
-        wgpu::DeviceType::VirtualGpu => 2,
-        wgpu::DeviceType::Other => 3,
-        wgpu::DeviceType::Cpu => 4,
-    };
-    let best = adapters.iter().map(|adapter| kind(&adapter.get_info())).min().expect("an adapter");
-    assert_eq!(kind(&chosen), best, "an adapter of the best kind is chosen");
+    let processor = |info: &wgpu::AdapterInfo| info.device_type == wgpu::DeviceType::Cpu;
+    let kind = |info: &wgpu::AdapterInfo| adapter_order(info.device_type, wgpu::Backend::Vulkan);
     if cfg!(windows) {
-        let has_vulkan = adapters.iter().any(|adapter| {
-            let info = adapter.get_info();
-            kind(&info) == best && info.backend == wgpu::Backend::Vulkan
-        });
-        if has_vulkan {
-            assert_eq!(chosen.backend, wgpu::Backend::Vulkan, "Vulkan is chosen before DirectX 12");
-        }
+        let order = |info: &wgpu::AdapterInfo| adapter_order(info.device_type, info.backend);
+        let best = adapters.iter().map(|adapter| order(&adapter.get_info())).min().expect("an adapter");
+        assert_eq!(order(&chosen), best, "the adapter that comes first in the renderer's order is chosen");
+    } else {
+        // wgpu's own choice: of the best kind there is, whatever it is reached through.
+        let best = adapters.iter().map(|adapter| kind(&adapter.get_info())).min().expect("an adapter");
+        assert_eq!(kind(&chosen), best, "an adapter of the best kind is chosen");
+    }
+    if adapters.iter().any(|adapter| !processor(&adapter.get_info())) {
+        assert!(!processor(&chosen), "graphics worked out on the processor are the last resort");
     }
 }
 
@@ -2448,7 +2746,9 @@ fn layers_of<'a>(media: &'a sp_render::Picture, slide: &'a Slide) -> sp_render::
         overlay: None,
         time: 0.0,
         backdrop: None,
+        backdrop_picture: None,
         mask: [0.0; 4],
+        ndi_media: None,
         announcement: None,
     }
 }
@@ -2895,6 +3195,203 @@ fn a_slide_kept_in_a_texture_over_a_changing_picture_matches_the_slide_drawn_who
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A picture of a video, for the tests of slides kept over one: a ramp and squares, lighter by
+/// `shade`.
+fn video_rows(w: u32, h: u32, shade: u8) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let bright = (((x * 255 / w) as u8) / 2).saturating_add(shade);
+            let stripe = if (x / 30 + y / 30) % 2 == 0 { 40 } else { 0 };
+            rgba.extend_from_slice(&[bright, bright.saturating_sub(stripe), 255 - bright, 255]);
+        }
+    }
+    rgba
+}
+
+/// A fade between two slides over a playing video, drawn as the app draws it (the video's
+/// newest picture painted, then the two slides' textures blended over it in one pass:
+/// `FadeBlend::draw_over`), is the fade drawn from the two slides whole, for every kind that is
+/// a sum of its two pictures, at many points, with the video's picture changing at each: within
+/// a level or two between the ends, and at the ends the old and the new slide over the video as
+/// a screen at rest draws them. With the renderer's early stages on the GPU and on the
+/// processor (an Intel Mac's way).
+#[test]
+fn a_fade_blended_over_a_changing_picture_matches_the_fade_drawn_from_the_slides() {
+    use sp_model::{Direction, TransitionKind};
+    let (w, h) = (960, 540);
+    let (device, queue) = gpu();
+    let blend = sp_render::FadeBlend::new(device);
+    let theme = outlined_theme();
+    let first = slide("Glory to God in the highest", Some("Слава Богу в вышних"));
+    let second = slide("And on earth peace", Some("И на земле мир"));
+    let mut report = String::new();
+    let mut failures = Vec::new();
+    for on_processor in [false, true] {
+        let mut painter = if on_processor {
+            Painter::with_early_stages_on_processor(device).expect("painter")
+        } else {
+            Painter::new(device).expect("painter")
+        };
+        let mut fonts = Fonts::bundled_only();
+        let moving = painter.moving_picture(device, w, h, sp_render::PixelOrder::Rgba).expect("moving picture");
+        let video = moving.picture();
+        let (old_layers, new_layers) = (layers_of(&video, &first), layers_of(&video, &second));
+        let from = sp_render::build_layers(&mut fonts, &old_layers, &theme, w, h).scene;
+        let to = sp_render::build_layers(&mut fonts, &new_layers, &theme, w, h).scene;
+        // The part below the two slides is one drawing, which is what lets a step draw it once.
+        assert_eq!(
+            sp_render::under_of(&old_layers, &theme, w, h),
+            sp_render::under_of(&new_layers, &theme, w, h),
+            "two slides over one video have the same lower part"
+        );
+        let old_parts = sp_render::build_layer_parts(&mut fonts, &old_layers, &theme, w, h);
+        let new_parts = sp_render::build_layer_parts(&mut fonts, &new_layers, &theme, w, h);
+        let kept_old = painter.cache_split(device, queue, old_parts.under, &old_parts.over, w, h).expect("cache");
+        let kept_new = painter.cache_split(device, queue, new_parts.under, &new_parts.over, w, h).expect("cache");
+        let texture = target_texture(device, w, h);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let kinds =
+            [TransitionKind::Dissolve, TransitionKind::Fade, TransitionKind::FadeBlack, TransitionKind::FadeWhite];
+        for kind in kinds {
+            for step in 0..=10u8 {
+                let amount = f32::from(step) / 10.0;
+                // The video moves on at every step.
+                assert!(painter.show_rows(queue, &moving, &video_rows(w, h, step * 20), (w * 4) as usize));
+                let whole = sp_render::transition(kind, Direction::FromLeft, &from, &to, amount, w, h);
+                let want = paint_to_pixels(&mut painter, &whole, w, h);
+                let weights = sp_render::blend_weights(kind, amount).expect("a sum of the two");
+                let under = kept_new.under().expect("a slide kept over a part drawn live");
+                painter.paint(device, queue, under, &view, w, h).expect("paint");
+                assert!(blend.fits_over(&kept_old, &kept_new, &texture));
+                assert!(blend.draw_over(device, queue, &kept_old, &kept_new, weights, &texture));
+                let got = read_pixels(device, queue, &texture).expect("read back");
+                let (mean, worst, far) = compare(&want, &got, 2);
+                report.push_str(&format!(
+                    "processor {on_processor} {kind:?} {amount}: mean {mean:.4} worst {worst} off by more than 2: {far}\n"
+                ));
+                // The renderer rounds to a whole level after each layer, the pass once: one level off
+                // at most (seen: a mean of 0.24 for Fade, whose two layers each round, and 0.013 for the rest).
+                if mean > 0.5 || worst > 1 || far > 0 {
+                    failures.push(format!(
+                        "processor {on_processor} {kind:?} at {amount}: mean {mean:.4} worst {worst} far {far}"
+                    ));
+                }
+                // The ends are the two slides over the video as a screen at rest draws them (the
+                // slide's texture laid over the video's picture by the renderer).
+                let at_rest = match (step, kind) {
+                    (
+                        0,
+                        TransitionKind::Dissolve
+                        | TransitionKind::Fade
+                        | TransitionKind::FadeBlack
+                        | TransitionKind::FadeWhite,
+                    ) => Some(&kept_old),
+                    (10, _) => Some(&kept_new),
+                    _ => None,
+                };
+                if let Some(side) = at_rest {
+                    let rest = paint_to_pixels(&mut painter, side.scene(), w, h);
+                    let (mean, worst, _) = compare(&rest, &got, 1);
+                    report.push_str(&format!("  against the slide at rest: mean {mean:.4} worst {worst}\n"));
+                    if mean > 0.02 || worst > 1 {
+                        failures.push(format!(
+                            "processor {on_processor} {kind:?} at {amount} against the slide at rest: mean {mean:.4} worst {worst}"
+                        ));
+                    }
+                }
+            }
+        }
+        // The pass refuses whole pictures and another size, and the plain blend refuses these.
+        let whole_side = painter.cache_whole(device, queue, &to, w, h).expect("cache");
+        let weights = sp_render::blend_weights(TransitionKind::Dissolve, 0.5).expect("weights");
+        assert!(!blend.draw_over(device, queue, &whole_side, &kept_new, weights, &texture));
+        assert!(!blend.draw_over(device, queue, &kept_old, &kept_new, weights, &target_texture(device, w / 2, h / 2)));
+        assert!(!blend.draw(device, queue, &kept_old, &kept_new, weights, &texture));
+    }
+    eprintln!("{report}");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Not a check: times one step of a Dissolve between two slides over a video at 1920 by 1080,
+/// with the renderer's early stages on the processor (an Intel Mac's way, here on this
+/// computer's processor) and on the GPU: drawn from the slides as the app drew it (the old
+/// slide from its texture over the video, the new one whole), and as it draws it now (the
+/// video's picture painted, the two slides' textures blended over it). Each picture is read
+/// back. Run it by name.
+#[test]
+#[ignore = "a timing, not a check: run with --ignored --nocapture"]
+fn fade_step_over_video_cost() {
+    use sp_model::{Direction, TransitionKind};
+    use std::time::Instant;
+    let (w, h) = (1920, 1080);
+    let (device, queue) = gpu();
+    let blend = sp_render::FadeBlend::new(device);
+    let theme = outlined_theme();
+    let first =
+        slide("Glory to God in the highest, and on earth peace to people of good will", Some("Слава Богу в вышних"));
+    let second =
+        slide("We praise you, we bless you, we adore you, we glorify you", Some("Хвалим Тебя, благословляем Тебя"));
+    for on_processor in [true, false] {
+        let mut painter = if on_processor {
+            Painter::with_early_stages_on_processor(device).expect("painter")
+        } else {
+            Painter::new(device).expect("painter")
+        };
+        let mut fonts = Fonts::bundled_only();
+        let moving = painter.moving_picture(device, w, h, sp_render::PixelOrder::Rgba).expect("moving picture");
+        let video = moving.picture();
+        let (old_layers, new_layers) = (layers_of(&video, &first), layers_of(&video, &second));
+        let to = sp_render::build_layers(&mut fonts, &new_layers, &theme, w, h).scene;
+        let old_parts = sp_render::build_layer_parts(&mut fonts, &old_layers, &theme, w, h);
+        let new_parts = sp_render::build_layer_parts(&mut fonts, &new_layers, &theme, w, h);
+        let kept_old = painter.cache_split(device, queue, old_parts.under, &old_parts.over, w, h).expect("cache");
+        let kept_new = painter.cache_split(device, queue, new_parts.under, &new_parts.over, w, h).expect("cache");
+        let rows = video_rows(w, h, 40);
+        let texture = target_texture(device, w, h);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let steps = 40;
+        let mut time = |label: &str, step: &mut dyn FnMut(&mut Painter, f32)| {
+            for at in 0..4 {
+                painter.show_rows(queue, &moving, &rows, (w * 4) as usize);
+                step(&mut painter, at as f32 / steps as f32);
+            }
+            read_pixels(device, queue, &texture).expect("read back");
+            let began = Instant::now();
+            for at in 0..steps {
+                painter.show_rows(queue, &moving, &rows, (w * 4) as usize);
+                step(&mut painter, at as f32 / steps as f32);
+            }
+            read_pixels(device, queue, &texture).expect("read back");
+            eprintln!(
+                "early stages on the {}: {label}: {:.2} ms a step",
+                if on_processor { "processor" } else { "GPU" },
+                began.elapsed().as_secs_f64() * 1000.0 / steps as f64
+            );
+        };
+        time("from the slides (the new one whole)         ", &mut |painter, amount| {
+            let scene = sp_render::transition(
+                TransitionKind::Dissolve,
+                Direction::FromLeft,
+                kept_old.scene(),
+                &to,
+                amount,
+                w,
+                h,
+            );
+            painter.paint(device, queue, &scene, &view, w, h).expect("paint");
+        });
+        time("the two slides' textures over the video     ", &mut |painter, amount| {
+            let weights = sp_render::blend_weights(TransitionKind::Dissolve, amount).expect("weights");
+            painter.paint(device, queue, kept_new.under().expect("split"), &view, w, h).expect("paint");
+            assert!(blend.draw_over(device, queue, &kept_old, &kept_new, weights, &texture));
+        });
+        time("a slide at rest over the video (for scale)  ", &mut |painter, _| {
+            painter.paint(device, queue, kept_new.scene(), &view, w, h).expect("paint");
+        });
+    }
+}
+
 /// Not a check: times one picture of a video behind a slide at 1920 by 1080, drawn whole (as each
 /// picture of the video was) and from the slide's texture laid over the video's. Run it by name.
 #[test]
@@ -3191,4 +3688,45 @@ fn a_slide_too_heavy_for_the_processor_stages_is_refused_and_the_next_one_is_dra
     // Not worked out again and again: that ends in a panic that is caught, which the program's
     // log hears of each time.
     assert!(at_once < worked_out / 2, "refused at once by then: {at_once:?} after {worked_out:?}");
+}
+
+/// The owner, 7 December: "used the round rectangle but coudnt make the edges sharp, can you make
+/// them sharp?" A rectangle with its corners at 0 is painted to its very corner; the rounded one
+/// as it always was leaves the corner to what is behind; fully round leaves more.
+#[test]
+fn a_rectangle_with_its_corners_at_0_is_painted_sharp_to_the_corner() {
+    use sp_model::{Rgba, Shape, SlideRect};
+    let (w, h) = (640, 360);
+    // 900 × 600 on the slide: from (100, 100) to (400, 300) in the picture.
+    let drawn = |kind: ObjectKind| {
+        let mut bar = Object::shape(Shape::RoundedRect);
+        bar.kind = kind;
+        bar.frame = Some(SlideRect { x: 300.0, y: 300.0, w: 900.0, h: 600.0 });
+        bar.fill = Some(Rgba::rgb(255, 0, 0));
+        bar.stroke = None;
+        render(Some(&Slide::new(vec![bar])), w, h)
+    };
+    let red = |p: [u8; 4]| p[0] > 200 && p[1] < 60 && p[2] < 60;
+    let behind = |p: [u8; 4]| p[0] < 100;
+    let rounded = |corner| ObjectKind::Shape { shape: Shape::RoundedRect, corner };
+    // Set to 0 with the slider (the plain rectangle), and a file's rounded one at 0.
+    let mut by_slider = rounded(None);
+    by_slider.set_corner(0.0);
+    for (name, kind) in [("the slider's", by_slider), ("a file's", rounded(Some(0.0)))] {
+        let sharp = drawn(kind);
+        for (x, y) in [(101, 101), (398, 101), (101, 298), (398, 298)] {
+            assert!(red(pixel(&sharp, w, x, y)), "{name}: the corner at ({x}, {y}) is {:?}", pixel(&sharp, w, x, y));
+        }
+        assert!(behind(pixel(&sharp, w, 98, 98)), "{name}: outside it {:?}", pixel(&sharp, w, 98, 98));
+    }
+    // The usual corner (24 pixels here): the same pixels show what is behind.
+    let usual = drawn(rounded(None));
+    for (x, y) in [(101, 101), (398, 101), (101, 298), (398, 298)] {
+        assert!(behind(pixel(&usual, w, x, y)), "the usual corner at ({x}, {y}) is {:?}", pixel(&usual, w, x, y));
+    }
+    assert!(red(pixel(&usual, w, 112, 112)) && red(pixel(&usual, w, 250, 101)));
+    // Ends fully round (100 pixels): further in is still behind, the end's middle is red.
+    let round = drawn(rounded(Some(Shape::CORNER_MOST)));
+    assert!(behind(pixel(&round, w, 112, 112)) && behind(pixel(&round, w, 125, 125)));
+    assert!(red(pixel(&round, w, 102, 200)) && red(pixel(&round, w, 250, 101)));
 }

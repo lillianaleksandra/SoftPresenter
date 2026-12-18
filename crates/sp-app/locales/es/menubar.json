@@ -1,4 +1,5 @@
 {
+  "menubar.screens.configure": "Configurar pantallas…",
   "_note": "Español de España; see topbar.json. The Mac's menu bar (menubar.rs): the menus' titles and items as the menu bar draws them, and the items macOS runs (About, Services, Hide, Minimize...), in the names Apple's own Spanish menus use (Archivo, Edición, Visualización, Ventana, Ayuda; Pegar y adaptar estilo). lang-tables.js rows were used where they exist (Deshacer, Rehacer, Ajustes, Culto, Biblia, Editar, Cerrar, Eliminar). Only the items the menu bar shows are here: the other commands stay English, for sp menu.",
   "menubar.file": "Archivo",
   "menubar.edit": "Edición",
@@ -12,8 +13,11 @@
   "menubar.app.hide_others": "Ocultar otros",
   "menubar.app.show_all": "Mostrar todo",
   "menubar.app.quit": "Salir de SoftPresenter",
-  "menubar.file.new_song": "Canción nueva",
+  "menubar.file.new_song": "Presentación nueva…",
   "menubar.file.import": "Importar…",
+  "menubar.file.import_folder": "Importar carpeta…",
+  "menubar.file.free_songbooks": "Cancioneros gratis…",
+  "menubar.file.song_report": "Informe de canciones…",
   "menubar.file.close_window": "Cerrar ventana",
   "menubar.edit.undo": "Deshacer",
   "menubar.edit.redo": "Rehacer",
@@ -34,6 +38,7 @@
   "menubar.help.website": "Ayuda de SoftPresenter",
   "menubar.help.whats_new": "Novedades de SoftPresenter",
   "menubar.help.keys": "Teclas…",
+  "menubar.help.set_up": "Configurar SoftPresenter…",
   "menubar.help.report_issue": "Informar de un problema…",
   "menubar.app.check_updates": "Buscar actualizaciones…",
   "menubar.app.checking_updates": "Buscando actualizaciones…"

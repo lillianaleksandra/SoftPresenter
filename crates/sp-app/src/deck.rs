@@ -97,13 +97,11 @@ pub fn natural_order(a: &str, b: &str) -> std::cmp::Ordering {
 
 /// A slide showing one picture across the whole slide.
 fn picture_slide(file: String, name: String, width: u32, height: u32) -> sp_model::Slide {
-    let mut picture = Object::image(file, name, width, height);
-    picture.frame = Some(sp_model::WHOLE_SLIDE);
-    sp_model::Slide::new(vec![picture])
+    crate::images::whole_slide(Object::image(file, name, width, height))
 }
 
 /// A presentation of slides, named.
-fn presentation(title: String, slides: Vec<sp_model::Slide>) -> Presentation {
+pub(crate) fn presentation(title: String, slides: Vec<sp_model::Slide>) -> Presentation {
     Presentation {
         id: Uuid::new_v4(),
         title,
@@ -128,13 +126,6 @@ pub enum ImportAs {
 }
 
 impl ImportAs {
-    pub fn name(self) -> &'static str {
-        match self {
-            ImportAs::Slides => "slides",
-            ImportAs::Pictures => "pictures",
-        }
-    }
-
     pub fn from_name(name: &str) -> Option<ImportAs> {
         match name.trim().to_lowercase().as_str() {
             "slides" => Some(ImportAs::Slides),
@@ -144,7 +135,7 @@ impl ImportAs {
     }
 }
 
-/// The kind of presentation file this is, for remembering how its kind is brought in: `pptx`
+/// The kind of presentation file this is, grouped by format: `pptx`
 /// (which `.ppsx` is too), `ppt` (and `.pps`), `odp` or `key`.
 pub fn kind_of(path: &Path) -> &'static str {
     let ending = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -175,7 +166,7 @@ pub enum Source {
 
 impl Source {
     /// What the deck is known by while it is being made.
-    fn key(&self) -> PathBuf {
+    pub(crate) fn key(&self) -> PathBuf {
         match self {
             Source::File(path) | Source::Presentation { path, .. } => path.clone(),
             Source::Pictures { files, .. } => files.first().cloned().unwrap_or_default(),
@@ -197,6 +188,11 @@ impl Source {
 /// folder.
 pub fn chosen_pictures(mut files: Vec<PathBuf>) -> Source {
     files.sort_by(|a, b| natural_order(&a.to_string_lossy(), &b.to_string_lossy()));
+    ordered_pictures(files)
+}
+
+/// Pictures chosen together, keeping the order supplied by the chooser or drop.
+pub fn ordered_pictures(files: Vec<PathBuf>) -> Source {
     let title = files
         .first()
         .and_then(|f| f.parent())
@@ -268,7 +264,10 @@ pub fn lay_out(source: &Source) -> Result<Laid, String> {
             picture.extension().map_or_else(String::new, |e| format!(".{}", e.to_string_lossy().to_lowercase()));
         let file = format!("{}{ending}", Uuid::new_v4());
         let name = picture.file_stem().map_or_else(|| "Picture".to_owned(), |stem| stem.to_string_lossy().into_owned());
-        let slide = picture_slide(file.clone(), name, width, height);
+        let mut slide = picture_slide(file.clone(), name, width, height);
+        if let sp_model::ObjectKind::Image { file_name, .. } = &mut slide.objects[0].kind {
+            *file_name = crate::images::source_file_name(picture);
+        }
         files.push((picture.clone(), slide.id, file));
         slides.push(slide);
     }
@@ -439,8 +438,9 @@ fn fill_pdf(path: &Path, files: &[(Uuid, String)], folder: &Path, each: &(dyn Fn
 /// draw, so a quit part way through a deck can be tried by hand with a short PDF.
 fn slow_down() {
     static SLOW: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let wait =
-        SLOW.get_or_init(|| std::env::var("SOFTPRESENTER_SLOW_PAGES").ok().and_then(|ms| ms.parse().ok()).unwrap_or(0));
+    let wait = SLOW.get_or_init(|| {
+        crate::testing_aids::var("SOFTPRESENTER_SLOW_PAGES").and_then(|ms| ms.parse().ok()).unwrap_or(0)
+    });
     if *wait > 0 {
         std::thread::sleep(std::time::Duration::from_millis(*wait));
     }
@@ -688,6 +688,35 @@ fn save_png(path: &Path, frame: &sp_video::Frame) -> Result<(), String> {
 /// What one deck being made came to.
 pub type Made = (PathBuf, Result<Finished, String>);
 
+/// Hands a deck being made over to the window once, as it is laid out or comes to nothing; a
+/// thread that ends without handing it over (a fault in the making panics part way) hands over
+/// that failure, naming the file, as it goes. An import waits for every deck in it, so a deck
+/// never handed over would hold that import, and say nothing, until the app was quit.
+struct HandOver {
+    tx: Sender<Made>,
+    path: PathBuf,
+    name: String,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    handed: bool,
+}
+
+impl HandOver {
+    fn send(&mut self, made: Result<Finished, String>) {
+        self.handed = true;
+        let _ = self.tx.send((self.path.clone(), made));
+        (self.wake)();
+    }
+}
+
+impl Drop for HandOver {
+    fn drop(&mut self) {
+        if !self.handed {
+            let failed = crate::file_import::went_wrong(&self.name);
+            self.send(Err(failed));
+        }
+    }
+}
+
 /// Decks being made on threads of their own: each is laid out and handed over at once, and its
 /// pictures then fill in, a slide at a time, as they are drawn.
 pub struct Decks {
@@ -707,41 +736,64 @@ impl Default for Decks {
 }
 
 impl Decks {
-    /// Starts making a deck; `wake` is called when it is laid out and as each of its pictures is
-    /// made, to redraw the window. A deck already being made isn't started twice.
-    pub fn start(&mut self, source: Source, wake: impl Fn() + Send + Sync + 'static) {
+    /// True while a deck for `path` is already being laid out or drawn.
+    pub fn is_busy(&self, path: &Path) -> bool {
+        self.busy.iter().any(|busy| busy.as_path() == path)
+    }
+
+    /// Starts making a deck, drawn with `theme` (`None`: the main theme); `wake` is called when
+    /// it is laid out and as each of its pictures is made, to redraw the window. A deck already
+    /// being made isn't started twice.
+    pub fn start(&mut self, source: Source, theme: Option<Uuid>, wake: impl Fn() + Send + Sync + 'static) {
         let path = source.key();
+        self.start_as(path, source, theme, wake);
+    }
+
+    /// Starts a deck under its import batch's key, even if another import chose the same source.
+    pub fn start_as(
+        &mut self,
+        path: PathBuf,
+        source: Source,
+        theme: Option<Uuid>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> bool {
         if self.busy.contains(&path) {
-            return;
+            return false;
         }
         self.busy.push(path.clone());
         let (tx, fills) = (self.tx.clone(), Mutex::new(self.fills_tx.clone()));
         let work = {
             let path = path.clone();
-            move || match lay_out(&source) {
-                Ok(laid) => {
-                    let (finished, pending) = laid.split();
-                    // Written down before the deck is handed over, so before it can be saved.
-                    let job = jobs_folder().and_then(|folder| write_job(&folder, &path, &source.name(), &pending.0));
-                    let _ = tx.send((path.clone(), Ok(finished)));
-                    wake();
-                    fill(pending, path.clone(), &source.name(), &|made| {
-                        if let Ok(fills) = fills.lock() {
-                            let _ = fills.send(made);
-                        }
-                        wake();
-                    });
-                    forget_job(job);
-                }
-                Err(problem) => {
-                    let _ = tx.send((path, Err(problem)));
-                    wake();
+            move || {
+                let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+                let mut hand_over =
+                    HandOver { tx, path: path.clone(), name: source.name(), wake: wake.clone(), handed: false };
+                crate::file_import::pretend_import_panic(&source.name());
+                match lay_out(&source) {
+                    Ok(laid) => {
+                        let (mut finished, pending) = laid.split();
+                        finished.presentation.theme = theme;
+                        // Written down before the deck is handed over, so before it can be saved.
+                        let job =
+                            jobs_folder().and_then(|folder| write_job(&folder, &path, &source.name(), &pending.0));
+                        hand_over.send(Ok(finished));
+                        fill(pending, path.clone(), &source.name(), &|made| {
+                            if let Ok(fills) = fills.lock() {
+                                let _ = fills.send(made);
+                            }
+                            wake();
+                        });
+                        forget_job(job);
+                    }
+                    Err(problem) => hand_over.send(Err(problem)),
                 }
             }
         };
-        if std::thread::Builder::new().name("making slides".to_owned()).spawn(work).is_err() {
+        let started = std::thread::Builder::new().name("making slides".to_owned()).spawn(work).is_ok();
+        if !started {
             self.busy.retain(|busy| *busy != path);
         }
+        started
     }
 
     /// Takes up the decks an earlier run left with pictures still to be drawn (it was quit before
@@ -1078,7 +1130,7 @@ mod tests {
     }
 
     #[test]
-    fn how_a_kind_of_file_comes_in_is_remembered_and_only_a_pptx_can_be_slides() {
+    fn presentation_formats_and_which_can_be_read_as_slides() {
         assert_eq!(ImportAs::from_name("Slides"), Some(ImportAs::Slides));
         assert_eq!(ImportAs::from_name("pictures"), Some(ImportAs::Pictures));
         assert_eq!(ImportAs::from_name("photos"), None);
@@ -1092,16 +1144,6 @@ mod tests {
             (kind_of(Path::new("a.ppsx")), kind_of(Path::new("a.pps")), kind_of(Path::new("a.key"))),
             ("pptx", "ppt", "key")
         );
-
-        let mut state = crate::home::HomeState::default();
-        assert_eq!(state.import_choice("pptx"), ImportAs::Slides, "slides until told otherwise");
-        state.remember_import("pptx", ImportAs::Pictures);
-        // It is kept in the settings and comes back with them, for its own kind only.
-        let saved = serde_json::to_string(&state.prefs()).unwrap();
-        let mut next = crate::home::HomeState::default();
-        next.apply_prefs(&serde_json::from_str(&saved).unwrap());
-        assert_eq!(next.import_choice("pptx"), ImportAs::Pictures);
-        assert_eq!(next.import_choice("odp"), ImportAs::Slides);
     }
 
     #[test]

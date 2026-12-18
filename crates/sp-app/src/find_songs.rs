@@ -89,7 +89,7 @@ impl Ended {
             ),
             Ended::Failed => t(
                 "settings.find.ended.failed",
-                "Something went wrong, so it stopped before it had looked everywhere (the log says what).",
+                "Something went wrong, so it stopped before it had looked everywhere. Report or Request\u{2026} can send us what happened.",
             )
             .to_owned(),
         })
@@ -361,13 +361,14 @@ struct Counted {
 }
 
 impl Counted {
-    fn count(&mut self, song: Presentation, path: &Path, known: &Known) {
+    fn count(&mut self, song: Presentation, path: &Path, other_keys: &[(String, String)], known: &Known) {
         let song = load::as_imported(song, path);
         let hash = key_hash(&load::import_key(&song));
         self.all += 1;
-        if known.keys.contains(&hash) || known.ids.contains(&song.id) {
+        let others = || other_keys.iter().map(key_hash);
+        if known.keys.contains(&hash) || known.ids.contains(&song.id) || others().any(|key| known.keys.contains(&key)) {
             self.here += 1;
-        } else if !self.seen.insert(hash) {
+        } else if others().any(|key| self.seen.contains(&key)) || !self.seen.insert(hash) {
             self.twice += 1;
         } else {
             self.new.push(hash);
@@ -705,11 +706,7 @@ struct Walk<'a> {
 /// each song an import of what it found reads, take that many milliseconds longer, so a picture
 /// can catch the card while it looks and while it brings songs in. Only in a test copy.
 pub fn slow() -> Duration {
-    if !test_copy() {
-        return Duration::ZERO;
-    }
-    std::env::var("SOFTPRESENTER_FIND_SONGS_SLOW")
-        .ok()
+    crate::testing_aids::var("SOFTPRESENTER_FIND_SONGS_SLOW")
         .and_then(|ms| ms.parse().ok())
         .map(Duration::from_millis)
         .unwrap_or_default()
@@ -1012,11 +1009,7 @@ fn marks(entry: &std::fs::DirEntry) -> Marks {
 fn cloud_words() -> &'static [String] {
     static WORDS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     WORDS.get_or_init(|| {
-        let words = if test_copy() {
-            std::env::var("SOFTPRESENTER_FIND_SONGS_CLOUD").unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let words = crate::testing_aids::var("SOFTPRESENTER_FIND_SONGS_CLOUD").unwrap_or_default();
         words.split(',').map(str::trim).filter(|word| !word.is_empty()).map(str::to_owned).collect()
     })
 }
@@ -1024,10 +1017,7 @@ fn cloud_words() -> &'static [String] {
 /// Testing aid: SOFTPRESENTER_FIND_SONGS_FAIL=<n> makes a test copy's search thread panic once it
 /// has listed n sources, so a picture can show a search that went wrong. Only in a test copy.
 fn fail_after() -> Option<usize> {
-    if !test_copy() {
-        return None;
-    }
-    std::env::var("SOFTPRESENTER_FIND_SONGS_FAIL").ok()?.parse().ok()
+    crate::testing_aids::var("SOFTPRESENTER_FIND_SONGS_FAIL")?.parse().ok()
 }
 
 /// What the system says of an entry of a folder: on Windows, from the folder's own listing; on
@@ -1127,7 +1117,7 @@ fn songbook_sources(path: &Path, place: &Where, known: &Known, until: &dyn Fn() 
             books.push((name, Counted::default()));
             books.len() - 1
         });
-        books[at].1.count(song, path, known);
+        books[at].1.count(song, path, &[], known);
     });
     if until() {
         return Err(Cut);
@@ -1243,9 +1233,13 @@ fn folder_source(
         if until() {
             return Err(Cut);
         }
-        let song = if load::is_song_file(&file) { load::read_song_file(&file) } else { load::import_file(&file) };
-        if let Ok(song) = song {
-            counted.count(song, &file, known);
+        let read = if load::is_song_file(&file) {
+            load::read_song_file(&file).map(load::ImportedFile::words)
+        } else {
+            load::import_document_with(&file, sp_model::SongTextMode::PairLanguages).map_err(|refused| refused.said)
+        };
+        if let Ok(read) = read {
+            counted.count(read.song, &file, &read.other_keys, known);
             readable.push(file);
         }
     }
@@ -1293,13 +1287,21 @@ fn text_reads_as_song(path: &Path) -> bool {
     small && std::fs::read(path).is_ok_and(|bytes| load::reads_as_song(&sp_model::decode_text(&bytes)))
 }
 
+/// A song read again to import: the song, the file it came from, and, for a song document of
+/// pictures, what its slides show that comes in with it.
+pub type ReadSong = (load::ImportedFile, PathBuf);
+
 /// Reads a source again to import it, through the import's own readers: its songs, each with
 /// the file it came from, and anything the operator should be told of it.
-pub fn read_again(source: &Source) -> (Vec<(Presentation, PathBuf)>, Vec<String>) {
+pub fn read_again(source: &Source) -> (Vec<ReadSong>, Vec<String>) {
     match &source.read {
         Read::Songbook { file, book } => match load::read_songbook_file(file) {
             Ok(read) => (
-                read.songs.into_iter().filter(|(_, name)| name == book).map(|(song, _)| (song, file.clone())).collect(),
+                read.songs
+                    .into_iter()
+                    .filter(|(_, name)| name == book)
+                    .map(|(song, _)| (load::ImportedFile::words(song), file.clone()))
+                    .collect(),
                 read.cautions,
             ),
             Err(refused) => (Vec::new(), vec![refused.said]),
@@ -1310,12 +1312,15 @@ pub fn read_again(source: &Source) -> (Vec<(Presentation, PathBuf)>, Vec<String>
             for file in files {
                 let name = file.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
                 let song = if load::is_song_file(file) {
-                    load::read_song_file(file).map_err(|reason| format!("{name}: {reason}"))
+                    load::read_song_file(file)
+                        .map(load::ImportedFile::words)
+                        .map_err(|reason| format!("{name}: {reason}"))
                 } else {
-                    load::import_file(file)
+                    load::import_document_with(file, sp_model::SongTextMode::PairLanguages)
+                        .map_err(|refused| refused.said)
                 };
                 match song {
-                    Ok(song) => songs.push((song, file.clone())),
+                    Ok(read) => songs.push((read, file.clone())),
                     Err(problem) => problems.push(problem),
                 }
             }
@@ -1419,18 +1424,36 @@ pub fn brought_words(brought: &Brought) -> [String; 3] {
             &[],
         )
     });
-    let failed = brought.failed.then(|| {
-        t(
-            "settings.find.import_failed",
-            "Something went wrong, so it stopped before every song had come in (the log says what).",
-        )
-        .to_owned()
-    });
+    let failed = brought.failed.then(|| import_failed_words().to_owned());
     let left: String = [left, twice, failed].into_iter().flatten().map(|words| format!(" {words}")).collect();
     match sentence.find(&came) {
         Some(at) => [sentence[..at].to_owned(), came.clone(), format!("{}{left}", &sentence[at + came.len()..])],
         None => [format!("{sentence}{left}"), String::new(), String::new()],
     }
+}
+
+/// What is said of an import that stopped part way: something went wrong on its reading thread.
+pub fn import_failed_words() -> &'static str {
+    t(
+        "settings.find.import_failed",
+        "Something went wrong, so it stopped before every song had come in. Report or Request\u{2026} can send us what happened.",
+    )
+}
+
+/// What the notice says of the songs and files an import couldn't read (or read with a caution):
+/// the first three, as they were said, and how many more the log names. `None` when there were
+/// none.
+pub fn problems_words(problems: &[String]) -> Option<String> {
+    const NAMED: usize = 3;
+    if problems.is_empty() {
+        return None;
+    }
+    let more = problems.len().saturating_sub(NAMED);
+    let mut named: Vec<String> = problems.iter().take(NAMED).cloned().collect();
+    if more > 0 {
+        named.push(tf("notices.bundle.more_in_log", " and {n} more (see the log)", &[("n", &count(more as u64))]));
+    }
+    Some(named.join(" "))
 }
 
 /// How far the card has got.
@@ -1493,6 +1516,9 @@ pub struct Card {
     pub bringing: usize,
     pub progress: f32,
     pub brought: Option<Brought>,
+    /// What went wrong bringing songs in, as the notices said it, until the next search or
+    /// import: the setup's Ready says it, a first start's backdrop hiding the notices.
+    pub problem: Option<String>,
     /// What was clicked, for the app.
     pub asks: Vec<Ask>,
     /// The rows' heights, so only those in view are laid out (see `find_card`).
@@ -1511,6 +1537,19 @@ pub struct RowHeights {
 }
 
 impl Card {
+    /// Bringing songs in couldn't start: why, as the notice says it.
+    pub fn import_refused(&mut self, why: &str) {
+        self.problem = Some(why.to_owned());
+    }
+
+    /// Bringing songs in has ended: whether it stopped part way (`failed`) and what the notice
+    /// said it couldn't read (`trouble`, from [`problems_words`]). What went wrong is kept, or
+    /// nothing when nothing did.
+    pub fn import_ended(&mut self, failed: bool, trouble: Option<&str>) {
+        let said: Vec<&str> = [failed.then(import_failed_words), trouble].into_iter().flatten().collect();
+        self.problem = (!said.is_empty()).then(|| said.join(" "));
+    }
+
     /// A source found: listed, ticked when it has something new.
     pub fn add(&mut self, source: Source) {
         self.ticked.push(source.can_import());
@@ -1765,6 +1804,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn find_counts_as_written_and_pre_pairing_songs_as_already_here() {
+        let tree = Tree::new("different-readings");
+        let verse = "A lamp in the house\nЛампа в доме\n\nThe gate is open\nВорота открыты\n\nA bird on the roof\nПтица на крыше";
+        let written_file = tree.write("Songs/Test Lamps.txt", format!("Verse 1\n{verse}").as_bytes());
+        let older_file = tree.write(
+            "Songs/Test_Older_Song.txt",
+            format!("Verse 1\n{verse}\nChorus\nDown the lane\nVerse 2\nHome again\nChorus\nDown the lane").as_bytes(),
+        );
+        let written = sp_model::parse_song_text("Test Lamps", &format!("[Verse 1]\n{verse}"));
+        let older = sp_model::parse_song_text(
+            "Test_Older_Song",
+            &format!(
+                "[Verse 1]\n{verse}\n\n[Chorus]\nDown the lane\n\n[Verse 2]\nHome again\n\n[Chorus]\nDown the lane"
+            ),
+        );
+        let songs =
+            [Arc::new(load::as_imported(written, &written_file)), Arc::new(load::as_imported(older, &older_file))];
+        for (songs, expected) in [(vec![songs[0].clone()], 1), (vec![songs[1].clone()], 1), (songs.to_vec(), 2)] {
+            let library = Library { songs, ids: HashSet::new() };
+            let found = search(at(&tree, &["Songs"]), library, Vec::new());
+            let [source] = found.as_slice() else { panic!("one folder of songs: {found:?}") };
+            assert_eq!((source.songs, source.here, source.fresh()), (2, expected, 2 - expected));
+        }
+    }
+
+    #[test]
     fn two_copies_ticked_together_count_their_new_songs_once() {
         let tree = tree("twice");
         let mut card = Card::default();
@@ -1920,6 +1985,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn what_went_wrong_bringing_songs_in_is_kept_in_the_notices_words() {
+        use crate::i18n::{Language, with_language};
+        with_language(Language::English, || {
+            let mut card = Card::default();
+            card.import_ended(false, None);
+            assert_eq!(card.problem, None, "nothing went wrong");
+            // It couldn't start: why, as the notice said it.
+            card.import_refused("Songs are being brought in already.");
+            assert_eq!(card.problem.as_deref(), Some("Songs are being brought in already."));
+            // It ended: stopped part way, then what it couldn't read, the first three named and
+            // how many more the log names, as the notice names them.
+            assert_eq!(problems_words(&[]), None);
+            let problems: Vec<String> = (1..=5).map(|n| format!("Song {n}.txt: not a song")).collect();
+            let trouble = problems_words(&problems).expect("five couldn't be read");
+            assert!(trouble.starts_with("Song 1.txt: not a song Song 2.txt: not a song Song 3.txt"), "{trouble}");
+            assert!(!trouble.contains("Song 4") && trouble.ends_with("2 more (see the log)"), "{trouble}");
+            card.import_ended(true, Some(&trouble));
+            assert_eq!(card.problem, Some(format!("{} {trouble}", import_failed_words())));
+            card.import_ended(false, Some("Hymns.sps: not a songbook"));
+            assert_eq!(card.problem.as_deref(), Some("Hymns.sps: not a songbook"));
+            // One that went well takes it back.
+            card.import_ended(false, None);
+            assert_eq!(card.problem, None);
+        });
+    }
+
+    #[test]
     fn files_only_in_the_cloud_are_never_opened_and_are_said() {
         let tree = Tree::new("cloud");
         // None of them is a songbook or a song: read, each would be said to be unreadable.
@@ -1988,7 +2080,7 @@ pub(crate) mod tests {
         let brought = Brought { came: 3, from: vec![("Zkouška".to_owned(), 3)], left_out: 0, twice: 0, failed: true };
         assert_eq!(
             brought_words(&brought).concat(),
-            "3 songs came in: Zkouška (3). Something went wrong, so it stopped before every song had come in (the log says what)."
+            "3 songs came in: Zkouška (3). Something went wrong, so it stopped before every song had come in. Report or Request\u{2026} can send us what happened."
         );
     }
 

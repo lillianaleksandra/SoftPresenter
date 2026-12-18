@@ -6,12 +6,16 @@ prototype, wired to it) and for anyone checking how it is kept safe. What is bui
 **step 1**; what is designed but not built yet is marked **step 2** at the end, so a page
 written now won't need rewriting.
 
-In short: sign in once with the password; open **one WebSocket**; say `hello`; you are sent the
+In short: sign in once with the password (a program [pairs with a code](#programs-pairing-and-the-buttons-role)
+instead); open **one WebSocket**; say `hello`; you are sent the
 whole state as a **snapshot**, then each **change** with a **version** number; you send the
 **same commands as `sp`** ([cli.md](cli.md)) with a request id and get the **same replies**;
 slide pictures come from plain URLs; the live preview comes over the WebSocket as JPEGs.
 
-- [Connecting](#connecting) · [signing in](#signing-in-and-remembered-devices) ·
+- [Connecting](#connecting) ([this computer only](#this-computer-only),
+  [finding the computer](#finding-the-computer)) ·
+  [signing in](#signing-in-and-remembered-devices) ·
+  [programs: pairing and the Buttons role](#programs-pairing-and-the-buttons-role) ·
   [the rules every request goes through](#the-rules-every-request-goes-through) ·
   [endpoints](#endpoints)
 - [The WebSocket](#the-websocket): [hello](#hello), [snapshot](#snapshot),
@@ -27,7 +31,8 @@ slide pictures come from plain URLs; the live preview comes over the WebSocket a
 ## Connecting
 
 Switched on in **Settings › Phone remote** (or `sp remote on`), the app listens on one port
-(4316 unless changed; 1024 up) on every network the computer is on, **HTTPS only**, and
+(4316 unless changed; 1024 up) on every network the computer is on (or on this computer only,
+[when that is chosen](#this-computer-only)), **HTTPS only**, and
 answers only devices on a local network (private and link-local addresses, and the shared
 100.64/10 range some networks and VPNs use): a connection from the internet is closed at once. The pane
 shows the address to open, by the computer's own name (`https://church-mac.local:4316`), and
@@ -43,14 +48,15 @@ touch it, and neither does being offline when it is looked at. (Opened by its ad
 figures, the connection works, as the `Host` check accepts the address it came in on, but the
 browser warns that the certificate is for another name.) It is made again a month before it
 runs out and when the computer's own name changes (looked at when Remote Control is switched on,
-and every ten minutes while no page is connected), and **with the same private key each
-time**. Nobody else vouches for it, so **the browser warns the first time**.
+and every ten minutes while no page is connected and no pairing is open), and **with the same
+private key each time**. Nobody else vouches for it, so **the browser warns the first time**.
 
 What the operator verifies is the **key's fingerprint**: the SHA-256 of the key's public half
 (its DER `SubjectPublicKeyInfo`), shown in Settings › Phone remote and by `sp remote`, 32
 pairs. It does not change when the certificate is made again, so a renewal asks nothing of
-anyone. Only Make a New Certificate makes a new key (every device then sees a new fingerprint
-and a warning again, and the operator is told).
+anyone. The key changes only on Make a New Certificate, or when the key kept can't be read and
+a new one is made (every device then sees a new fingerprint and a warning again, and the
+operator is told, when the app had read the old one).
 
 ### How a new device trusts it
 
@@ -63,8 +69,10 @@ and a warning again, and the operator is told).
          | openssl x509 -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -hex
 
    and compare with the one in Settings › Phone remote. On the computer itself, the same
-   command with `localhost` reads the same key. A browser alone doesn't show the key's
-   fingerprint; without a terminal the first visit rests on being on the computer's own network.
+   command with `-connect 127.0.0.1:4316 -servername localhost` reads the same key (not
+   `-connect localhost:4316`, which may be looked up as `::1`, where another account's program
+   could answer). A browser alone doesn't show the key's fingerprint; without a terminal the
+   first visit rests on being on the computer's own network.
 3. Go on (Chrome: Proceed; Safari: visit this website). Sign in. A certificate made again later
    with the same key (a month before it runs out) warns once more in some browsers; the key
    fingerprint is still the same, and nothing needs checking again.
@@ -77,7 +85,80 @@ names it is opened at) so that, if need be, it can be installed and trusted on t
 device instead (Settings › General › About › Certificate Trust Settings); whether that is
 needed, and works for a certificate that signs itself, is still to be tried.
 
-A test copy started with `SOFTPRESENTER_QUIET=1` listens on 127.0.0.1 only.
+A test copy started with `SOFTPRESENTER_QUIET=1` listens on 127.0.0.1 only, whichever is chosen.
+
+### This computer only
+
+A church whose only remote runs on the computer itself (a button panel's plugin) can keep
+Remote Control there: `sp remote listen this-computer`. It then listens on 127.0.0.1 alone, so
+no other device can connect, whatever network it is on. The choice is kept (`this_computer_only`
+in `remote/settings.json`, left out while false): switched off and on, and when the app opens
+again, it listens here still. `sp remote listen network` goes back to every network.
+
+- **The address, for a program or a browser here:** `https://127.0.0.1:PORT` (4316 unless
+  changed), the figures it listens on. In this mode `sp remote` and its `--json` give that as
+  `address`, with `address_by_ip` `null`, and Settings › Phone remote shows it; `listen` says
+  where it listens (`this-computer` or `network`). The certificate names 127.0.0.1 as an
+  address, so a browser finds the name right (it still warns the first time, as nobody vouches
+  for the certificate), and the `Host` check lets it in. A program pins the key as any program
+  does ([Pin the key first](#pin-the-key-first)).
+- **Never `localhost`.** Remote Control listens on IPv4 only, in either mode, and here on
+  127.0.0.1 alone. A browser or a program that looks `localhost` up as `::1` first would knock
+  at `[::1]:PORT` instead, where another account on this computer could have a program of its
+  own listening; one that doesn't go on to 127.0.0.1 can't connect at all. The figures reach
+  this SoftPresenter only. (A page opened at `localhost` all the same still passes the `Host`
+  check, and the certificate still names it.)
+- **Changing it while Remote Control is on** starts the server again on the new address, as a
+  new port does: every connection closes, a page's or a paired program's (`sp` says how many),
+  and a pairing open closes.
+- A SoftPresenter from before this choice reads past it, and listens on every network; when it
+  saves Remote Control's settings, the choice is gone.
+
+### Finding the computer
+
+**Off for now.** Until it has been tried on real networks (the Mac's question about the local
+network, the Windows firewall), the announcement runs only in a copy started with
+`SOFTPRESENTER_REMOTE_ANNOUNCE=1`; without it, nothing is announced and a program is given the
+address. What follows is what such a copy does.
+
+While Remote Control is on and listens on the network, the app announces itself on the local
+network with DNS-SD over multicast DNS (Bonjour), so a program can list the computer instead of
+someone typing its address.
+
+- **The service:** `_softpresenter._tcp.local.`. Its name is the computer's own name as the
+  address shows it (`church-mac`, for `https://church-mac.local:4316`). Nothing is added to the
+  computer's own name, which the computer already announces on the network.
+- **Its fields (TXT):** `v=1`, the version of these fields; `fp=`, the key's fingerprint, the
+  same 32 bytes as [Pin the key first](#pin-the-key-first) compares, as 64 small hex figures
+  without colons; and `ws=/api/ws`, the WebSocket's path. Nothing else, and nothing secret.
+- **Where to connect:** the port the record gives, at one of the IPv4 addresses it gives, as
+  figures (`https://192.168.1.20:4316`), which the `Host` check accepts. The record gives no IPv6
+  address: Remote Control listens on IPv4 only. Its host (`softpresenter-church-mac.local`) is
+  the announcement's own, so that it never answers for the name the computer's own responder
+  answers for; the `Host` check doesn't accept that host, so don't open the address by it.
+- **`fp` is a hint for showing, never the check.** Anyone on the network can announce a record
+  with any fields. Show `fp` beside the computer's name, or compare it with the fingerprint the
+  person pastes in, but still pin the key the person confirmed, and check the key each
+  connection presents ([Pin the key first](#pin-the-key-first)), never the record.
+- **When it is announced:** only in a copy started with `SOFTPRESENTER_REMOTE_ANNOUNCE=1`, and only
+  while Remote Control is on and listens on the network. Never
+  with [this computer only](#this-computer-only), never in a test copy started with
+  `SOFTPRESENTER_QUIET=1`, and not when the computer has no name on the network (the log says
+  so). Switching Remote Control off, or to this computer only, takes the record back at once,
+  with a goodbye, so lists drop the computer. A new port, a new certificate or one made again
+  when due starts the server again, and the record is replaced where it is, with the new port
+  and key: lists keep the computer, though for about a second after a new port or key they may
+  still give the old one.
+  If it can't be announced (the port for announcing can't be opened, or the record is refused),
+  Remote Control stays on, and the log says so once.
+- **When the app quits** through its own Quit, the record is taken back too, waiting half a
+  second at most for that. The way out the app takes when the system ends it without its Quit
+  takes the record back the same way, but whether a log-out or a shut-down reaches it in time
+  hasn't been checked, on a Mac or on Windows: lists may then keep the computer until the record
+  runs out. After a crash, or the program killed, lists may keep the computer until the record
+  runs out, up to 75 minutes later.
+- **On a Mac,** the app's bundle lists `_softpresenter._tcp` among the Bonjour services it uses,
+  as macOS asks: it blocks a service the list leaves out.
 
 ## Signing in, and remembered devices
 
@@ -114,23 +195,175 @@ cleared.
 A device stays signed in until it is **forgotten** (Settings › Phone remote › Forget, Forget
 All, or `sp remote forget`), the **password changes** (which forgets every device), or it signs
 out. Its open WebSockets close at once with code **4401**: go to `/login`. At most 50 devices
-are remembered at once.
+are remembered at once, pages and [programs](#programs-pairing-and-the-buttons-role) together.
+
+## Programs: pairing and the Buttons role
+
+A program that runs the show from buttons (a button panel's module or plugin) never asks for,
+or keeps, the Remote Control password. The operator opens a **pairing** at the computer, today
+with `sp remote pair` ([cli.md](cli.md#remote-control)); the app says a **one-time code** of
+six figures and the **key fingerprint**. The program sends the code once and is given a
+**device token** of its own, which it keeps as a secret (never in an export or a log) and which
+works until the device is forgotten.
+
+- The code works **once**, for **two minutes**. **Five wrong codes**, from anywhere, close the
+  pairing; wrong codes count toward an address's waits as wrong passwords do (after three in a
+  row it waits 1 s, 2 s, 4 s… up to a minute). A pairing opened again closes the one before, and
+  `sp remote pair off`, switching Remote Control off, a new port, a change of where it listens, a
+  new certificate, a new password and Forget All close it too.
+- The program is kept in the **role chosen when the pairing was opened**, never one it asks
+  for: **Buttons** (`sp remote pair`, runs the show; [below](#what-buttons-may-send))
+  or **Control** (`sp remote pair --editing`, all a page signed in with the password may do).
+
+### Pin the key first
+
+The certificate signs itself: nobody vouches for it. So a program **pins the key**, and never
+accepts any certificate.
+
+1. **What to compare.** The SHA-256 of the server's public key, the DER `SubjectPublicKeyInfo`
+   in the certificate it presents: 32 bytes, written as pairs of capital hex figures with colons
+   between (`3F:A2:…:9C`, 95 characters). `sp remote pair` prints it with the code,
+   `sp remote pair --json` gives it as `fingerprint`, and Settings › Phone remote shows it; the
+   `openssl` line in [How a new device trusts it](#how-a-new-device-trusts-it) prints the same
+   32 bytes in small letters without the colons. Compare the key's fingerprint, never the
+   certificate's own, which changes at each renewal.
+2. **Before pairing, get the person's fingerprint.** Best, let them paste in the one
+   `sp remote pair` printed (or `--json`'s `fingerprint`), so the comparison is exact; else show
+   the one the program found beside the code they type, for them to compare. The code is sent
+   only on a connection whose key gives that fingerprint.
+3. **Check the key on every connection:** the one that sends the code, each request that carries
+   the token, the WebSocket, and each reconnect. Check it as soon as the TLS handshake ends,
+   **before any request is written** on the connection.
+4. **Close the connection at once,** with nothing sent on it, if the key isn't the one the person
+   confirmed (before pairing) or the one kept (after), and say so: the person checks the
+   fingerprint again and pairs again.
+5. **Keep the fingerprint with the token** once paired, and compare against it from then on.
+6. **Switching the TLS library's verification off.** A certificate that signs itself fails a TLS
+   library's own verification (a chain to an authority it trusts, and the name), so the program
+   switches that off. That is safe only with this check in its place: make sure the hook or
+   callback that compares the key still runs, and can still stop the connection, when the
+   library's own verification is off (libraries differ; read yours, and test that a wrong key is
+   refused before anything is sent). Checking the name or the chain instead, or nothing at all,
+   would let anyone on the network who answers in the computer's place take the code and the
+   token.
+
+A renewal keeps the key. The key changes only on Make a New Certificate, or when the key kept
+can't be read and a new one is made (Settings › Phone remote and the notices say so, when the
+app had read the old one); then the person checks the new fingerprint and pairs again.
+
+### POST /api/pair
+
+    POST /api/pair
+    Host: church-mac.local:4316
+    Content-Type: application/json
+
+    {"code": "482913", "name": "Companion on studio-pc"}
+
+No cookie, and **no `Origin`** (a program sends none; one that is there must be this server's,
+as for sign-in). `name` is what the operator will see in the devices list: control characters,
+characters that turn text around and invisible ones become spaces, it is cut to 60 characters,
+and with nothing left it is "A paired device". The checks come in this order, and each answer
+is either **plain text in English** (for the program's author) or **JSON in the app's language**
+([below](#the-apps-language)), `{"ok": false, "text": "…"}`, whose `text` is for the person:
+
+| Answer | Body | When |
+|---|---|---|
+| `421` | text: "This address isn't one SoftPresenter serves." | The `Host` isn't this server's ([rule 1](#the-rules-every-request-goes-through)) |
+| `405` | text: "Pair with POST." | Any other method (a browser's `OPTIONS` too: no cross-origin access is given) |
+| `403` | text: "Not from this page." | An `Origin` that isn't `https://` + the Host: another page's, `null`, or unreadable |
+| `415` | text: "Send JSON." | No `Content-Type: application/json` |
+| `429` | JSON, "Too many wrong tries. Try again in 4 s.", with `"wait": 4` and `Retry-After: 4` | This address must wait, after wrong codes or wrong passwords (the guard counts them together); the code isn't even read |
+| `413` | text: "Too long." | A body over 4 KB |
+| `400` | text: `Send {"code": "…", "name": "…"}.` | Not that shape: the code is a string of its six figures, and `name` may be left out |
+| `409` | JSON, "No pairing is open: choose Pair a Device in SoftPresenter first." | None is open, or it was closed (above) |
+| `401` | JSON, "That code isn't right." | A wrong code, counted; from the fourth in a row, while the address must wait, a `429` instead |
+| `401` | JSON, "Too many wrong codes: the pairing has closed. Open it again in SoftPresenter." | The fifth wrong code, which closes the pairing (the next is `409`) |
+| `410` | JSON, "That code has run out: open Pair a Device again." | The two minutes are over, or the code was used (of two programs sending it at once, one pairs) |
+| `503` | JSON, "Devices were forgotten or the password changed while pairing: open Pair a Device again." | A new password or Forget All came between the code and the device being kept: nothing is kept, and the pairing closes |
+| `503` | JSON, "50 devices are remembered already. Forget one in Settings › Phone remote first.", or why the settings couldn't be written | Nothing is kept; the code works again for the time it has left |
+| `503` | JSON, "Busy." | It can't be told whether the device was kept: the code stays spent, and the operator opens another |
+| `200` | JSON, `{"ok": true, "token": "…", "device": {"id": "Hk3aB9xQzT4w", "name": "Companion on studio-pc", "role": "buttons"}}` | Paired |
+
+"Pair a Device" names the window Settings will have; until then a pairing is opened with
+`sp remote pair`. The token is 256 random bits (43 characters), **in the body only: no cookie is
+set**. The computer keeps only its SHA-256, as for a page.
+
+### Connecting with the token
+
+Send the token back as the cookie a page carries, `Cookie: __Host-sp_device=<token>`, on every
+request, and open the WebSocket (`wss://HOST/api/ws`) with **`Origin: https://<host>`** too,
+`<host>` being the `Host` it connects to, port and all (`https://church-mac.local:4316`): the
+WebSocket refuses any other with `403`. Everything else is as for a page: `hello`, the snapshot,
+changes, commands and their replies, slide pictures. The snapshot's `you.role` says the role,
+`"buttons"` or `"control"`.
+
+A paired program is forgotten as any device is: Forget in Settings, `sp remote forget ID`, Forget
+All, or a **new password**, which forgets every device. Its WebSockets then close with `4401`:
+it can't sign in at `/login` (it has no password), so it says it must be paired again, and the
+operator opens a new pairing. Settings › Phone remote lists it among the devices remembered;
+`sp remote` does too, its name followed by "(runs the show)" or "(may edit)", and
+`sp remote --json` gives each device's `role` and whether it `paired`.
+
+### What Buttons may send
+
+`crates/sp-app/src/remote/policy.rs` decides, command by command (`BUTTONS_OPEN`). The rule: of
+what Control may send, only what **reads**, or changes only **what is on the screens, what plays
+or whether something is shown**. No command open to Buttons makes, deletes, renames, moves, edits
+or sets anything kept itself, but `macro run` runs the steps the operator gave the macro, which
+may include a Canva sync (a new announcements video). Buttons can never do more than Control
+(Control's refusal is asked first).
+
+- **Open:** what is going on (`status`, `help`, the lists, `slides`, a playlist's or a library's
+  items by number, a song's info, arrangements and text, a Bible passage looked up, `search`,
+  `catalog search`); running the show (`next`, `previous`, `first`, `last`, `go`, `select`, the
+  clears, `audience`, `identify`, `stage on|off|message`, `view service|show|edit|bible|themes`
+  (a view switched to keeps what the operator has typed in Edit Words), showing and hiding a
+  message or a prop, a timer's start, stop and reset, `macro run` (the macro's own steps,
+  whatever they are), `announce`, the media and audio players and the video's controls, `group`,
+  `hotkey`, the test patterns, a theme version used or put off).
+- **The video's controls, but not what is kept with its item:** `video play`, `pause`,
+  `restart`, `seek` and `mute` (a video's sound is its own while it plays and is never saved).
+  `video loop on|off` is refused, as `video end` and `media set … loop=` are: it sets the end kept
+  with the media item. With an NDI item on screen, `video mute on|off` is refused too, its sound
+  being kept with the item; this one is told apart by what is on screen, so the app refuses it
+  (`policy::refusal_on_screen`), not the server.
+- **The window's own show-running switches**, open by name though they are remembered:
+  `continuous on|off`, which layout a stage screen shows (`stage layout`), and the audio
+  player's `shuffle`, `through`, `loop` and `crossfade`. They are flipped during a service,
+  change no content, and the same key flips them back.
+- **Refused**, with "A device paired to run the show can't use “WORDS”; pair it again with
+  editing allowed." (in the app's language): everything else, such as `screen …`, `undo`,
+  `redo`, making, renaming or deleting songs, playlists, themes and their versions, `settings
+  set`, `message show --text`, `bible … --add`, `song info SONG key=value`, `view words` and
+  `view reflow` (Edit Words opened again puts the song's words in place of what the operator has
+  typed there and not finished with Done), and everything Control is refused. A first word or
+  second word not listed is refused, so a command or sub-command added later stays closed to
+  Buttons until it is looked at.
+- **Send the lists bare:** `["songs"]`, `["timers"]`, `["macros"]`, never `["songs",
+  "--json"]`. Buttons refuses a word it doesn't list after a command, `--json` too, and the
+  reply's `data` is there either way. The lists that take nothing after them for Buttons are
+  `songs`, `playlists`, `libraries`, `songbooks`, `songbook`, `themes`, `screens`, `timers`,
+  `messages`, `props`, `macros`, `bibles`, `settings`, `groups`, `displays`, `decklink`, `menu`
+  (alone, it lists the menu bar) and `notices`; the rest list theirs in `BUTTONS_OPEN`.
 
 ## The rules every request goes through
 
 1. **Host.** The `Host` header must be the address the connection came in on, as figures with
    the port (`192.168.1.20:4316`; IPv6 in brackets), the computer's own name on the network
    with the port (`church-mac.local:4316`), or `localhost:PORT` on the computer itself. (The
-   certificate names the computer's own name and `localhost`, not the figures, so a browser
-   warns about the figures once more each time the address changes.)
+   certificate names the computer's own name, `localhost` and 127.0.0.1, never the figures of
+   its address on the network, so a browser warns about those once more each time the address
+   changes.)
    Anything else is `421`. So a web page elsewhere that gets its own name pointed at the
    computer (DNS rebinding) is refused.
-2. **A signed-in device**, for everything except `/login`, `/login.js`, `/style.css`, the `/next/` redirects and
-   `/favicon.ico`: otherwise `401` (or `303` to `/login` for `/`).
+2. **A signed-in device** (a page's cookie, or a paired program's token sent as that cookie),
+   for everything except `/login`, `/login.js`, `/style.css`, the `/next/` redirects,
+   `/favicon.ico` and `POST /api/pair`: otherwise `401` (or `303` to `/login` for `/`).
 3. **Origin** must be `https://` + that Host on `POST /api/login`, `POST /api/logout` and the
-   WebSocket upgrade; otherwise `403`. Sign-in also needs `Content-Type: application/json`
-   (a plain form is `415`). Together with SameSite=Strict, no other site's page can use a
-   signed-in browser.
+   WebSocket upgrade; otherwise `403`. `POST /api/pair` also takes none, as a program sends
+   it, but refuses any other (it carries no cookie to misuse, only a code). Sign-in and pairing
+   also need `Content-Type: application/json` (a plain form is `415`). Together with
+   SameSite=Strict, no other site's page can use a signed-in browser.
 4. **No file paths.** Nothing is served from a path in a request: the pages are compiled into
    the app, and pictures are found by a slide's id. Unknown paths are `404`.
 5. **Headers on every answer:**
@@ -156,6 +389,7 @@ put it in with `textContent`, never `innerHTML`.
 | `GET /next/`, `/next/app.js`, `/next/style.css`, `/next/fonts/…` (the same names as above) | no | `307` to the same file at `/` (the page used to be tried out under `/next/`; bookmarks still work). Any other name under `/next/` is `404`; the new address is never made from the request's text |
 | `GET /favicon.ico` | no | 204 |
 | `POST /api/login` | no | Sign in (above) |
+| `POST /api/pair` | no | A program pairs with the code opened at the computer ([above](#post-apipair)) |
 | `POST /api/logout` | yes | Forget this device |
 | `GET /api/ws` | yes | The WebSocket (Origin checked) |
 | `GET /thumb/{slide}/{version}/{look}.jpg` | yes | A slide's picture ([below](#slide-pictures)) |
@@ -214,8 +448,15 @@ page last had. The answer is a snapshot, or (resuming) a change with exactly wha
 Each change carries **whole parts** (replace the part, don't merge into it), only the parts
 that changed, and the version they changed at. Versions go up by one per change, counting from
 1 each time Remote Control is switched on, under a new **epoch** (a random word). Changes are
-coalesced: at most about twenty a second, and none while nothing changes. The state is taken
-from what the app already keeps, never by looking at its window.
+coalesced: about twenty a second at most, and one more for each command, and none while
+nothing changes. A command's change (the page's own, or one sent at the computer with `sp`) is
+sent as soon as the command has been carried out, whatever was sent just before it, and it and
+the command's reply may come in either order. Its seldom-changing parts (`playlists`,
+`library`, `versions`, and `bin` unless the command put the bin in another order or took an
+item out of it) go when they are next due, with a later change. What a key or a click at the
+computer, a clock, or what follows from a command changes goes once the app has done what it
+was doing, which takes a second or more on a computer that is slow to draw its window. The
+state is taken from what the app already keeps, never by looking at its window.
 
 **When the app's language changes** (Settings › Language, the setup's first step,
 `sp settings set language=es` at the computer, or the computer's language answering while the
@@ -249,16 +490,27 @@ reply:
 
     {"type": "reply", "id": 7, "reply": {"ok": true, "text": "On screen: River Song, slide 1 of 6 (Verse 1).", "data": …}}
 
-`reply` is the reply `sp --json` gets, byte for byte, but for two things: any absolute path in it
+`reply` usually follows the form of `sp --json`. Any absolute path in it
 (a picture's file, a folder) is cut to its file name, so the computer's folders and the user's
-name in them stay on the computer (the state is sent the same way); and its words are in the
-app's language where the app has them in it, where `sp` always gets English
-([below](#the-apps-language)). It is carried out on the
+name in them stay on the computer (the state is sent the same way). The words available in the
+app's language follow that language ([below](#the-apps-language)). Commands are carried out on the
 app's main thread by the same handler as `sp` and the window's own buttons. `ok: false` is a **refusal**; `text` is the
 app's own words for why (show it as the cue chip), such as "River Song has 6 slides; there is no
 slide 9.". Next or Previous at an end is not a refusal: `ok: true`, with `data` `{"at_end": true}`,
 and the window shows nothing for it, so a page shouldn't either. Every command gets exactly one reply, within 15
 seconds ("SoftPresenter did not answer in time." otherwise).
+
+`["undo"]` and `["redo"]` use the same history as the computer. A successful reply says what
+happened and who made the original change. For example:
+
+    {"type": "reply", "id": 8, "reply": {"ok": true, "text": "Undid a change to Amazing Grace, made from Safari on an iPad.", "data": {"song": "Amazing Grace", "number": 4, "by": "from Safari on an iPad"}}}
+
+`data.by` is the same wording as in the `undo` part. A page or a program paired with editing
+allowed gets `ok: false` while a song is open in the computer's Edit view. The app leaves the
+history alone and says "A song is being edited at the computer; Undo there, or once the Edit view
+is closed." The command line still uses the Edit view's own Undo and Redo there. Changes to the
+backdrop or a prop's design, adding the sample backgrounds, and file imports can only be undone
+or redone at the computer. A page's refusal leaves that step next in the shared history.
 
 Refused before they reach the app, with words saying so (read as the app would read them:
 `song --library NAME import FILE` is an import):
@@ -295,20 +547,99 @@ And to keep the app responsive: every message a page sends counts, whatever it i
 second (forty in a burst) from one page, past which a command is refused with its id and
 anything else is not answered; at most four commands from a page waiting for the app at once;
 forty commands a second (eighty in a burst) from every page together; a device connects at most
-twelve pages a minute (ten at once).
+twelve pages a minute (ten at once). Each page may send up to ten commands with `expect` in
+any one-second period. Further commands with `expect` get the usual “Too many commands at once;
+slow down.” reply.
 
 A message the server can't read gets `{"type": "error", "text": "…"}` (in the app's language:
 `"Eso no es JSON."`).
+
+### Commands that ask before making a change
+
+For a command that needs confirmation, a page or program with the Control role gets an
+`ask` reply in the app's language. Nothing changes. The text and the question are the same.
+Show `question` with a Cancel button and a button labelled `yes` from the reply.
+
+    {"type":"command","id":8,"args":["theme","delete","Evening"]}
+    {"type":"reply","id":8,"reply":{"ok":false,"text":"Delete the theme \"Evening\"? This can’t be undone.","data":{"ask":{"question":"Delete the theme \"Evening\"? This can’t be undone.","yes":"Delete","token":"example-token"}}}}
+
+When the person confirms, send the same command with a new id and the value of `data.ask.token`
+as the top-level `ask` field, beside `expect` if there was one:
+
+    {"type":"command","id":9,"args":["theme","delete","Evening"],"ask":"example-token"}
+
+The token belongs to the device that got the question, the command's words, and the item those
+words named. A token is valid for less than two minutes and is spent when the app handles a
+command carrying it, including when the command is refused. The app keeps up to 64 tokens per
+device, dropping the oldest first. If the token is missing or fails to match, the app sends a
+fresh question and token. Show that question again before retrying. A page may include an
+optional `--yes` in the command's words. The app ignores that flag when matching the token.
+The app checks policy and `expect` on every request.
+
+These commands ask from a Control page today:
+
+| Command | Where the window asks | `sp` needs `--yes` |
+|---|---|---|
+| `song delete SONG` | Delete Song from Library in the song menu. A song made in SoftPresenter goes to the Trash | Yes |
+| `media delete ITEM` | Delete in the media bin | Yes |
+| `media-playlist delete NAME` | The media playlist menu deletes immediately | Yes |
+| `screen delete SCREEN` | Settings › Screens, the minus button | Yes |
+| `theme delete THEME` | Delete in Themes | Yes |
+| `bible remove NAME` | Remove in the Bibles window acts immediately | Yes |
+| `song reload SONG --now` | Reload under a song changed outside SoftPresenter, or in Notices | No |
+| `song keep SONG` | Keep mine under a song changed outside SoftPresenter, or in Notices | No |
+
+The asks for `catalog remove`, `songbook remove`, and `voxlive`, `canva` and
+`timelychurch disconnect` will apply once their commands open to pages. Today those commands
+are done at the computer.
+
+### Commands that say what they relied on
+
+Pages and programs with the Control role may add `expect` to a command.
+
+    {"type": "command", "id": 7, "args": ["playlist", "rename", "Sunday", "to", "Morning Service"],
+     "expect": {"version": 41, "epoch": "snapshot-epoch", "parts": ["playlist"]}}
+
+Use the epoch from the snapshot and the version the page had applied when it showed the
+state the operator acted on. The version is an unsigned 64-bit integer. Name the [state parts](#the-state-part-by-part) the command
+relies on, up to 16 names of at most 32 bytes each.
+
+| Command | Parts to name |
+|---|---|
+| Rename the playlist in front or edit its items | `playlist` |
+| Rename another playlist, reorder playlists or choose one by number | `playlists` |
+| Step from the slide on screen or from an item in the playlist in front | `live` for the slide on screen, `playlist` for the playlist item |
+| Edit a song from the library or add it to the playlist in front | `library`, plus `playlist` for the add |
+| Move or remove a picture or video from the bin | `bin` |
+| Change a timer, message, prop, macro or screen | `timers`, `messages`, `props`, `macros` or `screens`, respectively |
+
+SoftPresenter publishes the current state on the app's main thread before checking the named
+parts, so changes at the computer count even if they were still waiting to be sent. Changes
+to other parts leave the command free to run. Keep sending any command-specific revisions
+such as `--rev` where the command calls for them.
+
+If a named part changed after that version, the reply has `ok: false`, the text “That changed
+since this page last showed it. Look again, then try.” and `data` such as
+`{"moved": ["playlist"]}` naming the parts that changed. A version ahead of the app gets the
+same refusal with all the named parts in `moved`, as does a missing or different epoch.
+Show the refreshed state before the operator tries again.
+
+An unknown part gets `ok: false` and “This page asked about a part SoftPresenter doesn't have:
+{part}.” with the part's name. A malformed `expect` is refused with the command's id before the
+app sees it. The Buttons role is refused if it sends `expect`. Omit the field for the usual
+command behaviour. Refusal text follows the app's language.
 
 ### The live preview
 
 With `"preview": true` in the hello (or `{"type": "preview", "on": true}` later; `false` stops
 it), the page is sent what the audience sees as **binary messages**: one byte saying what it is,
 then the picture. Byte `1` is the live preview: a 640 × 360 JPEG. It is the picture the
-operator's own Program preview shows, read back on the server's own thread, so it costs the
-screens nothing; sent when it changes, at most ten a second (a playing video, a fade), only the
-newest (a slow page skips pictures rather than falling behind), and nothing while nobody
-watches.
+operator's own Program preview shows of the audience screens, read back on the server's own
+thread, so it costs the screens nothing. It stays the audience's while the operator's preview
+looks at the stage, and while the audience screens are switched off it is what they would
+show (a video plays on in it). It is sent when it changes, at most ten a second (a playing
+video, a fade), only the newest (a slow page skips pictures rather than falling behind), and
+nothing while nobody watches.
 
     socket.binaryType = "blob";
     // on a Blob message: first byte 1 → URL.createObjectURL(blob.slice(1, blob.size, "image/jpeg"))
@@ -324,7 +655,7 @@ browser answers pings by itself) for 45 seconds.
 
 | Code | Why | The page should |
 |---|---|---|
-| 4401 | Signed out: the device was forgotten, or the password changed | go to `/login` |
+| 4401 | Signed out: the device was forgotten, or the password changed | go to `/login` (a paired program: say it must be paired again) |
 | 4000 | Disconnected at the computer (Settings › Phone remote › Disconnect) | stay disconnected until the person asks to connect again |
 | 1001 | Remote Control was switched off | reconnect with the usual pauses |
 | 4008 | Too slow to take what it was sent, silent too long, or no hello in time | reconnect and resume |
@@ -347,6 +678,20 @@ the setting on Automatic, the computer's (English when the computer's isn't one 
 1234 but 13.613; English 1,234). It is sent again, in the same change as every part whose words
 change with it, whenever the language changes ([above](#changes-and-versions)).
 
+**`undo`** — the next step in each direction in the app's shared history, and whether a song is
+open in the Edit view at the computer:
+
+    {"undo": {"undo": {"can": true, "what": "a change to Amazing Grace", "by": "from Safari on an iPad"},
+              "redo": {"can": false, "what": null, "by": null}, "editing": false}}
+
+`can` says whether there is a step in that direction. With no step, `what` and `by` are both
+`null`. Otherwise they describe the original change and who made it, in the app's language.
+The device name is kept as it was when the change was made, so it is still there after the device
+disconnects or is forgotten. `editing` is true for a song in the Edit view. A prop or stage layout
+there leaves it false. While it is true, both commands are refused from a page. A step with
+`"at_computer": true` is available only at the computer. Dim that direction's key on the page
+even when its `can` is true.
+
 **`live`** — what is on screen, and the switches beside it: `sp status --json`'s `data` less what
 ticks (`timers`, `audio`, `token`), plus:
 
@@ -365,8 +710,9 @@ ticks (`timers`, `audio`, `token`), plus:
      "version_id": "<uuid>"}
 
 `live.item`/`live.playlist` say which item of the playlist in front it was opened from (as the
-window would), `live_item` which item went on screen (also when a page started it with
-`--aim`). `build` is the click build step; `advance_at` when the slide goes on by itself (null
+window would), `live_item` which item the slide on screen is from (also when a page started it
+with `--aim`; of a song or passage the playlist has twice, the copy it went on screen from, as
+the window marks it; null with no slide on screen). `build` is the click build step; `advance_at` when the slide goes on by itself (null
 if it doesn't); `captions` whether VoxLive's captions are on screen; `version_id` the theme
 version the screens draw in. A Bible passage on screen is `kind: "passage"`, and a song of the
 song catalog shown from the find box and not in the library `kind: "catalog"` (with no `id` or
@@ -402,9 +748,13 @@ name) are told apart by their order only.
 
 `rev` changes whenever the items do; send it with `--aim` ([below](#the-pages-own-state-open-item-picks-cue)).
 
-**`playlists`** — `[{"number", "name", "items", "rev", "front"}]` (and `built_in`, `label` for the
-untouched first playlist). A playlist's items come on demand: `["playlist", "NAME"]`, or
-`["playlist", "2"]` by its number.
+**`playlists`** — `[{"number", "name", "items", "rev", "order_rev", "front"}]` (and `built_in`, `label` for the
+untouched first playlist). A playlist's items come on demand with `["playlist", "NAME"]`.
+When using a number, send the list's `order_rev` as in `["playlist", "2", "--rev", REV]` or
+`["playlist", "open", "2", "--rev", REV]`. This refuses requests made with an old playlist order.
+With that revision, `playlist open` reads a number as a one-based place.
+With editing allowed, `["playlist", "move", "2", "1", "--rev", REV]` moves the whole playlist and
+`["library", "move", "Hymns", "up"]` moves a library. Places start at 1, and either takes `up` or `down`.
 
 **`library`** — `{"songs": 214, "rev": "…", "libraries": […]}`. The songs come on demand:
 `["songs"]` (all; fetch again when `rev` changes; each `{"number": 2, "title": "Harbour Lights", "id": "829a…", "changed_outside": false}`, where `id` is the song's stable id), `["library", "NAME"]`,
@@ -412,7 +762,14 @@ untouched first playlist). A playlist's items come on demand: `["playlist", "NAM
 `["slides", "item", "3"]` (each slide with `id` and `thumb`).
 
 **`bin`** — the media bin: `{"items": [{"number", "id", "name", "kind": "picture|video", "fit",
-"loop", "poster": "/thumb/<id>/usual/<look>.jpg"}], "playlists": [{"id", "name"}], "by_id": true}`.
+"loop", "poster": "/thumb/<id>/usual/<look>.jpg"}], "playlists": [{"id", "name", "items":
+["<item id>"], "seconds", "off": ["<item id>"], "times": {"<item id>": 5}}], "by_id": true}`.
+A media playlist's `items` array contains its bin item IDs in playlist order, including
+switched-off items. An empty playlist has `items: []`. Its `seconds` is how
+long it shows each picture when it plays, `off` the items switched off in it (passed over when
+it plays, and still in it), and `times` the pictures and videos with a time of their own (a video's is the most it is shown:
+the playlist goes on at the video's end if that comes first; a video not in `times` plays to its
+end) (`sp media-playlist items|off|on|seconds|item-seconds` read and change them).
 `by_id` says that the commands which name a bin item (`media show`, `media delete`, `media move`,
 `media set` and the others) take the item's `id` in place of its number or name. A page should
 send the `id` when `by_id` is there: an item's `number` changes whenever the bin is put in
@@ -424,9 +781,17 @@ changes or an item leaves it.
 **`media`** — what plays on the media layer:
 
     {"showing": {"id", "name"},
-     "video": {"name", "playing", "loop", "mute", "duration_ms", "started_at", "position_ms"},
-     "media_playlist": {"id", "name", "step", "since"},
+     "video": {"name", "playing", "loop", "mute", "duration_ms", "started_at", "position_ms",
+               "end_action", "starts_at", "ends_at", "volume"},
+     "media_playlist": {"id", "name", "step", "since", "advance_at"},
      "announcements": {"words", "step", "item", "since", "on_slide_screens"}}
+
+`advance_at` is the app's time in Unix milliseconds when the playing media playlist expects
+to advance. It is null while the current item has no countdown.
+
+The video reports its playable range in seconds as `starts_at` and `ends_at`, and as `volume`
+the level (0–100) every video plays at (Settings › Sound, VOLUME under the preview). `end_action` is `stop`, `clear`, `loop` or `next`. It is null
+while a media playlist runs the video. `ends_at` can be null while the file opens.
 
 **`audio`** — `{"track", "track_id", "playing", "paused", "length_ms", "started_at",
 "position_ms", "volume" (0–100), "mute", "shuffle", "through", "loop", "crossfade" (seconds)}`.
@@ -434,19 +799,23 @@ changes or an item leaves it.
 false, the track playing plays again). `audio loop on|off` and `audio seek TIME` are open to
 the page like the rest of `audio`.
 
-**`timers`** — `[{"id", "name", "kind", "words", "overrun", "running", "counted_ms", "started_at"}]`.
+**`timers`** — `[{"id", "name", "kind", "words", "description", "overrun", "running",
+"counted_ms", "started_at", "held_seconds", "local_offset_seconds"}]`.
 `kind` is one of `{"type": "countdown", "seconds": 300}`, `{"type": "countdown_to", "hour": 10,
 "minute": 30, "second": 0}` (a time of day, the computer's), `{"type": "elapsed", "start": 0,
 "end": 600}` (`end` null for none); `words` is how `sp timers` says it ("counts down from 5:00").
+A countdown to a time of day also has a localised `description` with the target in the
+computer's 12- or 24-hour format.
 
 **`messages`**, **`props`**, **`macros`** — as `sp messages|props|macros --json` give them
-(which is on screen included).
+(which is on screen included). Each message has a Boolean `quick` field. It is `true` for the
+message used by the typing field and `message show --text` and `false` for saved messages.
 
 **`screens`** — `{"screens": [ … as sp screens --json (each with `"kind": "audience|stage"`), each with "tone": "good|trouble" ],
 "audience_on", "stage_on", "identify"}`. `doing` is the screen's status in words.
 
 **`notices`** — the list under the app's status button, as the app keeps it (`notices.rs`):
-`[{"id", "kind": "info|trouble|ask", "text", "time" (seconds since 1970), "seen", "actions":
+`[{"id", "kind": "info|trouble|ask|keychain-denied", "text", "time" (seconds since 1970), "seen", "actions":
 [{"id", "label"}]}]`, questions first, then newest first. `text` and each action's `label` are
 the window's own words, in the language the app spoke when it said them (a notice said in
 Spanish stays in Spanish, in the window too, after a switch to English). A page's own button mirrors it with
@@ -454,9 +823,14 @@ the same commands as `sp`: `["notices", "answer", "ID", "ACTION_ID"]` answers a 
 of its own actions (`outside:reload`, `outside:keep`; any other is refused), `["notices",
 "seen"]` marks every entry seen (as closing the list does), `["notices", "clear"]` is Clear All
 (a question stays until answered). Entries about security (a new certificate key, wrong
-passwords tried several times in the hour) are the page's to read but not to dismiss: from a
+passwords or pairing codes tried several times in the hour) are the page's to read but not to dismiss: from a
 page, `seen` leaves them unseen and `clear` keeps them until the operator has seen them in the
 app (closing the list there marks them seen).
+
+A `keychain-denied` entry is an amber warning in the app. Its `names` array lists the affected
+sign-ins in order: `VoxLive`, `TimelyChurch`, `Canva Sync`. The entry keeps its id and time as
+the list changes and disappears when the last sign-in is read. Try Again is available at the
+computer, where macOS asks for permission.
 
 **`versions`** — `{"versions": [{"id", "name"}], "on": {"id", "keep", "waiting"}}`.
 
@@ -507,12 +881,14 @@ itself in that language, as the window says it:
   only the command line words (most usage lines, "No item called …") are still in English;
   show `text` whatever language it is in;
 - `{"type": "error"}` texts;
-- the notices and their answers' labels (as the window said them);
+- confirmation questions and their button labels in `data.ask`, and the notices and their
+  answers' labels (as the window says them);
+- the `undo` part's `what` and `by`, and Undo and Redo replies;
 - a playlist item's `text`, in the `playlist` part and in `["playlist", NAME]` replies.
 
 What stays as it is: names and words the church typed (songs, slides, playlists, headers),
-words for the page to read (`kind`, `media_type`, `test_pattern`, `tone`, ids), and an
-`ok: true` reply's `text`, which is as the command made it. `sp` and the log are always in
+words for the page to read (`kind`, `media_type`, `test_pattern`, `tone`, ids), and the
+other `ok: true` replies' `text`, which is as the command made it. `sp` and the log are always in
 English. A page can't change the app's language: `["settings", "set", "language=…"]` is refused.
 
 ## Times
@@ -523,8 +899,12 @@ every snapshot, change and beat carries the server's `now`. Keep
 
 - a **running timer**: `counted = counted_ms + (Date.now() + offset - started_at)`; then a
   countdown shows `seconds*1000 - counted` (below 0 only with `overrun`), a count up
-  `start*1000 + counted` (stopping at `end`), a countdown to a time of day the time left to it;
-  a stopped timer has `started_at: null` and shows `counted_ms`;
+  `start*1000 + counted` (stopping at `end`). A stopped timer has `started_at: null` and
+  calculates its value using only `counted_ms`;
+- a **countdown to a time of day** shows the target minus the app's local seconds since
+  midnight while running (below zero only with `overrun`). Add `local_offset_seconds` to the
+  server time in whole seconds and take it modulo 86,400 to get local seconds since midnight.
+  While stopped, show the signed `held_seconds` sampled by the app at Stop or Reset;
 - a **playing video or track**: position `= Date.now() + offset - started_at`; paused, it is
   `position_ms` (and `started_at` is null);
 - the slide going on by itself at `advance_at`; a media playlist's step began at `since`.
@@ -554,12 +934,11 @@ act "on the open item" are told which item:
 `first`, `last`, `group NAME` and `hotkey KEY` still act on the song the window shows; from a
 page use `go --aim ITEM SLIDE` (or `go SONG SLIDE`), and `group NAME in SONG`.
 
-The window's open item, picks and chosen song stay as they are. `--rev` is the playlist's `rev`
-from the `playlist` part (a page that names its open item by `uid` can leave it out): if the playlist changed since the page saw it, the command is refused
-("Sunday has changed since it was last looked at; look again and try once more.") rather than
-the wrong item shown. Items are named by their number in the playlist in front; to run from
-another playlist, put it in front first (`["playlist", "open", "NAME"]`, which the window shows
-too).
+The window's open item, picks and chosen song stay as they are. A numeric aim with `--rev`
+is a one-based place in the playlist in front. Use its `rev` from the `playlist` part. If the
+playlist changed since the page saw it, the command is refused ("Sunday has changed since it
+was last looked at; look again and try once more."). To run from another playlist, put it in
+front first (`["playlist", "open", "NAME"]`, which the window shows too).
 
 ## Words styled inside a box
 
@@ -603,11 +982,13 @@ objects, its theme, the version, the media behind it): when any of it changes, t
 
 ## Roles, and who you are
 
-The snapshot's `you` says this page's client number, its device's name and its **role**. The
-only role so far is `control`: everything above. The server refuses what a role doesn't allow
-before the app sees it (`crates/sp-app/src/remote/policy.rs`), so a view-only role (step 2) is
-one more arm there. Settings › Phone remote lists the pages connected (device, address,
-since), with Disconnect.
+The snapshot's `you` says this page's client number, its device's name and its **role**, which
+is its device's: `control` (everything above) for a page signed in with the password, and for a
+program paired with editing allowed; `buttons` for a program paired to run the show only
+([what Buttons may send](#what-buttons-may-send)). The server refuses what a role doesn't allow
+before the app sees it, and the app asks again before carrying it out
+(`crates/sp-app/src/remote/policy.rs`), so a view-only role (step 2) is one more arm there.
+Settings › Phone remote lists the pages connected (device, address, since), with Disconnect.
 
 ## Limits
 
@@ -617,7 +998,7 @@ since), with Disconnect.
 | TLS handshake | 10 s |
 | Request headers | 10 s, 16 KB, 64 headers; HTTP/1.1 only |
 | A connection (not a WebSocket) | 2 minutes |
-| Sign-in body | 4 KB |
+| Sign-in and pairing body | 4 KB |
 | Pages (WebSockets) | 16 at once; 4 from one device |
 | A message from a page | 64 KB (more closes the socket) |
 | Messages from a page (any kind) | 20 a second, 40 in a burst; past that a command is refused with its id, and every other message is left unanswered |
@@ -628,13 +1009,16 @@ since), with Disconnect.
 | Writing to a slow page | 10 s, then closed (it reconnects and catches up) |
 | Slide pictures | 2 drawn at once (more wait up to 10 s); 24 MB and 4,096 pictures kept; a version no theme has is drawn as the usual look |
 | Live preview | 10 a second at most, newest only |
-| Devices remembered | 50; one not seen for 180 days is let in no more, and is forgotten (with its pages closed) when Remote Control is switched on, when anyone signs in and every ten minutes |
+| Pairing | one open at a time; its code works once, for 2 minutes; five wrong codes close it |
+| Devices remembered | 50, pages and programs together; one not seen for 180 days is let in no more, and is forgotten (with its pages closed) when Remote Control is switched on, when anyone signs in and every ten minutes |
 
 ## The security model
 
 Who is who: the operator at the computer (trusted with everything); a person on the network
-with the password (trusted to run the show); anyone else on the network; and web pages in any
-browser on the network (trusted with nothing).
+with the password (trusted to run the show); a program paired at the computer, and anyone at
+its buttons (trusted with its role: to run the show, or with editing allowed as a page signed
+in is); anyone else on the network; and web pages in any browser on the network (trusted with
+nothing).
 
 | Threat | How it is met |
 |---|---|
@@ -642,14 +1026,19 @@ browser on the network (trusted with nothing).
 | Guessing the password | argon2id (19 MiB, two passes), checked one at a time off the server's thread; per-address waits that grow, a 15-minute shutout, and a cap for everyone together; an address that must wait isn't checked at all. Settings asks for at least 10 characters (a password saved before that was asked for, if one signs a device in, is noted as too short: Settings and `sp remote` say so and ask for a new one); and past ten wrong passwords lately from everywhere, every sign-in waits (1 s, doubling every five more, up to 2 minutes) |
 | The password or tokens leaking from the computer | The password is kept only as an argon2id hash with a random salt, tokens only as SHA-256, in `remote/settings.json` in a folder only the user may enter (0700, files 0600); neither is ever logged (the log has sign-ins by device and address, wrong passwords by address, and the commands pages sent). The data folder may be in Documents, which a Mac can sync: the hashes and the certificate's key go with it (see residual risks) |
 | A stolen or old device | Forget (or a new password) revokes at once, closing its open pages |
+| The password kept in a button panel's software (its settings, its exports) | Programs don't take it: they pair with a one-time code the operator opens at the computer (`sp remote pair`), and keep only a device token of their own, which Forget, Forget All or a new password revokes |
+| Someone on the network answering in the computer's place, to catch a pairing code or a token | The program pins the key: the person confirms the key fingerprint the app says (pasted in, or compared), and on every connection, before sending anything, the program checks the server's key against it (and, once paired, against the one it kept), closing the connection on any other. Never "accept any certificate" |
+| Someone on the network announcing a record in the computer's place ([finding the computer](#finding-the-computer)) | The record only lists the computer: a program still pins the key the person confirmed, never the record's `fp`. The app's own record carries nothing secret, and is announced only while Remote Control listens on the network, in a copy started with `SOFTPRESENTER_REMOTE_ANNOUNCE=1` |
+| Guessing a pairing code | Six random figures, open only once the operator opens it, for 2 minutes, once; five wrong codes from anywhere close it; wrong codes count with wrong passwords in the guard's waits, and an address that must wait isn't checked; a code opened before a new password or Forget All lets nobody in after |
+| A paired program, or anyone at its buttons, doing more than run the show | The Buttons role: of what Control may send, only what reads or changes what is on the screens, what plays or whether something is shown, by an allowlist where anything new is closed (a macro it runs does the steps the operator gave it); the role is chosen at the computer, never by the program |
 | Another site's page using a signed-in browser (cross-site requests, cross-site WebSocket) | SameSite=Strict, HttpOnly cookie; `Origin` checked on the WebSocket and every POST; sign-in needs JSON |
 | DNS rebinding | `Host` must be the address the connection came in on |
 | Someone on the internet, if the computer is reachable from it (a forwarded port) | Only local-network addresses are answered |
 | Reading or writing the computer's files through the page | No path from a request is ever served; commands that name files or folders are refused for pages by their words, and again where each would open a file, whatever words got there (a title or name is then all words; the disk is never looked at for a page); pictures are found by id |
 | Reaching the computer's own web services | Pages can't put web pages on slides; and no web page on a slide (a page's, or a song pack's) can redirect, post or frame its way to plain http on this computer, only one opened at such an address itself (a test's) |
 | Sending the screens to anyone on the network | Pages can't turn on NDI output |
-| The computer's folders and user name | Absolute paths in replies and state are cut to file names; VoxLive's key is shown to pages only as `vxk_…`; Canva's switch-off steps (which name home folder places) aren't sent |
-| Somebody guessing at the password | Wrong passwords in the last hour are shown in Settings, and from three on in the status line, in red |
+| The computer's folders and user name | Absolute paths in replies and state are cut to file names; VoxLive's key is shown to pages only as `vxk_…`, and its screens without their ids (`voxlive screens`: a screen's live display address may be made of its id); Canva's switch-off steps (which name home folder places) aren't sent |
+| Somebody guessing at the password | Wrong passwords in the last hour, counted with wrong pairing codes, are shown in Settings, and from three on in the status line, in red |
 | The log | Readable by the user only (it names devices and addresses) |
 | Keys, sign-ins, the menu bar (Quit, Install Command Line Tool), Remote Control's own settings | Closed to pages |
 | Script injection into the page | Strict CSP (no inline script, no eval), `textContent` only, no framing |
@@ -670,6 +1059,13 @@ together means a flood of wrong ones holds up everyone's sign-in for that minute
 visit trusts the certificate on the operator's word (the key fingerprint check is theirs to do);
 anyone with the password runs the show
 (as anyone at the computer can), including deleting songs (to the Trash) and changing screens;
+anyone on the network can close a pairing with five wrong codes (the operator opens another);
+anyone who can reach a paired program's buttons, or its own settings page, has that program's
+role;
+while Remote Control is on for the network, its announcement tells anyone on the network that
+SoftPresenter runs on this computer, its name, the port and the key's fingerprint (none of it
+secret: a connection shows the same), and the app's own responder reads the multicast DNS
+packets anyone there sends;
 the data folder (and so the password's hash, the device hashes and the certificate's key) may
 be synced by the Mac with the rest of Documents.
 
@@ -703,16 +1099,13 @@ from the request), answered with a job number; progress and the result come as n
 same importer, with the same limits, as a file dropped on the window (Bible files as the Bible
 importer reads untrusted files).
 
-**8. Undo for everything the page changes.** Every edit a page makes goes through the app's own
-Undo, app-wide (`["undo"]`, `["redo"]`, with what was undone in the reply): playlist items,
-songs and slides, renames, screens, settings, macro steps, and lastly the Edit page's objects.
-An `undo` part gives `{"can": true, "what": "…"}` and the same for redo.
-
-**9. Reliability, further.** A command may carry `"expect": VERSION`: refused if the state moved
-on since (for edits more than for Next).
+**8. Extend Undo.** Add history steps for renames, screens, settings, macro steps, and the Edit
+page's objects.
 
 **10. Roles.** A `view` role (state, pictures and the preview; only commands that read), signed
-in with a second password; later, roles per device (`devices[].role`), chosen in Settings.
+in with a second password. Each device already keeps its role (`sp remote --json`'s
+`devices[].role`), chosen for a program when its pairing is opened; choosing one in Settings is
+still to come.
 
 **11. Settings the page draws from.** A `settings` part: key mappings (the Mac's
 no-function-key rule included), groups with their colours and keys, transitions, Continuous,

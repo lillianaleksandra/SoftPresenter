@@ -191,7 +191,7 @@ const PSALMS_USFM: &str =
 
 #[test]
 fn usfm_books_in_a_zip_read_with_what_ebible_says_beside_them() {
-    let copr = "<!DOCTYPE html>\n<html lang=\"en\">\n<head><title>A Test Translation  </title></head>\n<body><a href='https://creativecommons.org/licenses/by-sa/4.0/'>CC</a></body></html>";
+    let copr = "<!DOCTYPE html>\n<html lang=\"en\">\n<head><title>A Test Transl&#x61;tion  </title></head>\n<body><a href='https://creativecommons.org/licenses/by-sa/4.0/'>CC</a></body></html>";
     let bytes = zipped(&[
         ("02-GENtest.usfm", GENESIS_USFM.as_bytes()),
         ("20-PSAtest.usfm", PSALMS_USFM.as_bytes()),
@@ -619,6 +619,9 @@ fn books_are_found_by_the_codes_and_names_files_use() {
         ("Песнь песней", Some("SOL")),
         ("От Иоанна", Some("JOH")),
         ("Від Івана", Some("JOH")),
+        ("1 Corintios", Some("1CO")),
+        ("Cantares", Some("SOL")),
+        ("Apocalipsis", Some("REV")),
         ("Judith", None),
         ("Jude", Some("JUD")),
     ] {

@@ -3,6 +3,7 @@
 //! kept in `audio.json`; the files stay where they are.
 
 mod deck;
+pub(crate) mod live;
 mod resample;
 mod ring;
 mod stream;
@@ -459,8 +460,14 @@ impl Player {
     /// Plays a track from its start, in place of what plays (which fades out over `fade`, or
     /// a moment so it doesn't click, once this one has its first frames). A track that can't
     /// be played leaves what plays as it was, and says so ([`Event::Failed`]); only a sound
-    /// output that can't be opened is an error here.
-    pub fn play_fading(&mut self, track: &Track, fade: Duration) -> Result<(), String> {
+    /// output that can't be opened is an error here. After the deck accepts the order,
+    /// `before_replacing` can read the previous request's outcome.
+    pub fn play_fading(
+        &mut self,
+        track: &Track,
+        fade: Duration,
+        before_replacing: impl FnOnce(&Self),
+    ) -> Result<(), String> {
         self.cancel_then();
         let shared = match self.start(track, Duration::ZERO, |stream| deck::Order::Play { stream, fade }) {
             Ok(shared) => shared,
@@ -469,6 +476,7 @@ impl Player {
                 return Err(problem);
             }
         };
+        before_replacing(self);
         if let Some(out) = &self.out {
             out.controls.set_paused(false);
         }
@@ -526,8 +534,8 @@ impl Player {
         self.gave_up = Some(after);
     }
 
-    /// Whether the track asked for has its first frames (`Some(Ok)`), can't be played
-    /// (`Some(Err)`), or is still opening (`None`).
+    /// Whether the deck has begun playing the track (`Some(Ok)`), it can't be played
+    /// (`Some(Err)`), or it hasn't started yet (`None`).
     pub fn outcome(&self, track: Uuid) -> Option<Result<(), String>> {
         let asked = self.asked.as_ref().filter(|asked| asked.track == track);
         let Some(asked) = asked else {
@@ -540,7 +548,15 @@ impl Player {
         if let Some(problem) = asked.stream.failed() {
             return Some(Err(problem));
         }
-        asked.stream.ready().then_some(Ok(()))
+        // Buffered frames can still be waiting for the sound callback. A reply sent now
+        // could let another play request replace `asked` before tick records it in `now`.
+        asked.stream.began.load(Ordering::Acquire).then_some(Ok(()))
+    }
+
+    /// Whether the track is the one asked for, still on its way to be heard: not yet heard, not
+    /// told it can't be played, and not put aside for another track or by Stop.
+    pub fn on_its_way(&self, track: Uuid) -> bool {
+        self.asked.as_ref().is_some_and(|asked| asked.track == track)
     }
 
     /// Pauses, or goes on from where it was paused.
@@ -1149,7 +1165,7 @@ mod tests {
         let track = Track::of(path.clone());
         let mut player = Player::default();
         player.set_volume(0.0);
-        player.play_fading(&track, Duration::ZERO).unwrap();
+        player.play_fading(&track, Duration::ZERO, |_| {}).unwrap();
         let events = tick_until(&mut player, |_, events| events.iter().any(|e| matches!(e, Event::Began { .. })));
         assert!(matches!(events.first(), Some(Event::Began { fresh: true, followed: false, .. })), "{events:?}");
         std::thread::sleep(Duration::from_millis(500));
@@ -1206,9 +1222,9 @@ mod tests {
         let (good, bad) = (Track::of(path.clone()), Track::of(broken.clone()));
         let mut player = Player::default();
         player.set_volume(0.0);
-        player.play_fading(&good, Duration::ZERO).unwrap();
+        player.play_fading(&good, Duration::ZERO, |_| {}).unwrap();
         let _ = tick_until(&mut player, |_, events| !events.is_empty());
-        player.play_fading(&bad, Duration::ZERO).unwrap();
+        player.play_fading(&bad, Duration::ZERO, |_| {}).unwrap();
         let events = tick_until(&mut player, |_, events| events.iter().any(|e| matches!(e, Event::Failed { .. })));
         assert!(events.iter().any(|e| matches!(e, Event::Failed { lined_up: false, .. })), "{events:?}");
         assert_eq!(player.playing().track, Some(good.id));
@@ -1247,6 +1263,26 @@ mod tests {
         player.refused = Some((track, "No sound output.".to_owned()));
         assert_eq!(player.outcome(track), Some(Err("No sound output.".to_owned())));
         assert_eq!(player.outcome(Uuid::new_v4()), None);
+    }
+
+    #[test]
+    fn a_play_outcome_waits_until_the_deck_has_started_the_track() {
+        let track = Uuid::new_v4();
+        let stream = Arc::new(stream::Shared::new(Duration::ZERO, 48_000));
+        let mut player = Player {
+            asked: Some(Asked { track, stream: stream.clone(), fresh: true, at: Instant::now() }),
+            ..Player::default()
+        };
+        assert_eq!(stream.ring.put(&[[0.0; 2]]), 1);
+        assert!(stream.ready());
+        assert_eq!(player.outcome(track), None, "the deck hasn't played the buffered frame");
+
+        stream.begin();
+        assert_eq!(player.outcome(track), Some(Ok(())));
+        let events = player.tick(|_| "Tone".to_owned());
+        assert!(matches!(events.as_slice(), [Event::Began { track: id, .. }] if *id == track));
+        assert!(player.asked.is_none());
+        assert_eq!(player.now.as_ref().map(|now| now.track), Some(track));
     }
 
     #[test]

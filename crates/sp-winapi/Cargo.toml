@@ -8,7 +8,9 @@ license.workspace = true
 # The few Windows calls the app can't make safely: finding a parent console to print to, asking
 # a monitor for the part of it the taskbar leaves free, asking Windows the names the monitors give
 # themselves, renaming a file into place written through to the disk, putting a folder on the
-# user's PATH, reading what an installed program noted of itself for every user, reading and
+# user's PATH, reading what an installed program noted of itself for every user, reading how the
+# user has Windows write the time (for the clock, without starting reg.exe) and the languages they
+# chose (without starting PowerShell), reading and
 # setting who may open the
 # control socket's folder, keeping keys in the user's Credential Manager, holding the named mutex
 # that keeps the app to one copy per data folder, letting the copy running come to the front
@@ -18,17 +20,36 @@ license.workspace = true
 # window the front again when one closes, hearing on the operator's window that Windows is
 # ending the session (a log-off, a restart, a shut-down), so the app saves first, and telling
 # Windows why the app keeps it waiting while it does, and asking Windows to keep the display on
-# while the screens are on (a power request). windows-sys is already in the build (winit and
-# others use it); this adds no crate.
+# while the screens are on (a power request), asking Windows never to slow the program down or
+# coarsen its timers while another program is in front, reading how fine Windows' timer is,
+# making it fine while the screens' thread waits a few milliseconds at a time, and reading when
+# this program began and the processor time it has used (for the command line's timing line),
+# and moving a file to the Recycle Bin through the Shell, which only the windows crate's COM
+# interfaces reach; and, for the app's updater, waiting for the app's process to end, asking
+# Windows whether a program of a new version carries an Authenticode signature it trusts, with
+# revocation checked, and whose (WinVerifyTrust, and the signer's certificates, names and key
+# usages from the state it checked), reading a program's version resource, and loading libraries
+# from System32 only. windows-sys is already in the build (winit and others use it), and so is windows (sp-video and sp-capture);
+# this adds no crate.
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Devices_Display",
+    "Wdk_System_SystemInformation",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
+    "Win32_Media",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",

@@ -22,9 +22,8 @@ pub struct Message {
     /// Where and how the message is drawn.
     #[serde(default)]
     pub look: Look,
-    /// The message words shown once are kept as (Words once… in the Messages tab, `sp message
-    /// show --text`), found by this and not by its name, which is given in the language set when
-    /// it is made and is the church's to change. A copy of it is an ordinary message.
+    /// The message kept by the Messages tab's typing field and by `sp message show --text`.
+    /// This mark finds it even if its name is changed. A copy of it is an ordinary message.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quick: bool,
 }
@@ -55,11 +54,6 @@ impl Message {
 /// The name a new message for words shown once is given, in the language set.
 fn quick_message_name() -> &'static str {
     crate::i18n::tg("tools.message.quick.name", "Quick message")
-}
-
-/// The name of the message words shown once are kept as: its own, or the one it will be given.
-pub fn quick_name(messages: &[Message]) -> String {
-    messages.iter().find(|message| message.quick).map_or_else(|| quick_message_name().to_owned(), |m| m.name.clone())
 }
 
 /// The place of the message words shown once are kept as, made (named in the language set) when
@@ -104,15 +98,16 @@ pub enum Look {
 }
 
 impl Look {
-    pub const ALL: [Look; 5] = [Look::BottomBand, Look::TopBand, Look::Centre, Look::LowerThird, Look::Caption];
+    #[cfg(test)]
+    const ALL: [Look; 5] = [Look::BottomBand, Look::TopBand, Look::Centre, Look::LowerThird, Look::Caption];
 
     pub fn name(self) -> &'static str {
         match self {
-            Look::BottomBand => t("tools.message.look.bottom", "Band at the Bottom"),
+            Look::BottomBand => t("dash.message.look.band", "Band"),
             Look::TopBand => t("tools.message.look.top", "Band at the Top"),
-            Look::Centre => t("tools.message.look.centre", "Box in the Middle"),
-            Look::LowerThird => t("tools.message.look.lower_third", "Lower Third"),
-            Look::Caption => t("tools.message.look.caption", "Caption, No Band"),
+            Look::Centre => t("dash.message.look.box", "Box"),
+            Look::LowerThird => t("dash.message.look.lower_third", "Lower third"),
+            Look::Caption => t("dash.message.look.caption", "Caption"),
         }
     }
 }
@@ -142,9 +137,16 @@ pub fn has_tokens(text: &str) -> bool {
     text.contains(CLOCK_TOKEN) || text.contains("{Timer:")
 }
 
-/// The words with each token replaced by its value now.
-pub fn fill_in(text: &str, timers: &[Timer], now: Instant, seconds_into_day: u32) -> String {
-    let mut out = text.replace(CLOCK_TOKEN, &chrono::Local::now().format("%-I:%M").to_string());
+/// The words with each token replaced by its value now: `{Clock}` the time of `clock`, on a
+/// 12-hour or 24-hour clock as the computer is set, as a linked clock on Automatic shows it.
+pub fn fill_in(
+    text: &str,
+    timers: &[Timer],
+    now: Instant,
+    seconds_into_day: u32,
+    clock: crate::clock::Reading,
+) -> String {
+    let mut out = text.replace(CLOCK_TOKEN, &clock.text(Some(sp_model::ClockFormat::AUTOMATIC)));
     for timer in timers {
         let token = timer_token(&timer.name);
         if out.contains(&token) {
@@ -253,9 +255,8 @@ mod tests {
         // Renamed, it is still the one, in any language; and its name is the one shown.
         messages[1].name = "Announcements".to_owned();
         assert_eq!(with_language(Language::English, || quick_message(&mut messages)), 1);
-        assert_eq!(quick_name(&messages), "Announcements");
-        // A copy of it is an ordinary message, and so is one pasted (made with the struct's
-        // own fields, as Paste does).
+        assert_eq!(messages[1].name, "Announcements");
+        // A copy of it is an ordinary message.
         let copy = messages[1].duplicate();
         assert!(!copy.quick);
         // Saved and read again, it keeps the mark.
@@ -270,7 +271,9 @@ mod tests {
             vec![Message::new("Quick message".to_owned()), Message { quick: true, ..Message::new("Mine".to_owned()) }];
         adopt_quick_message(&mut marked);
         assert!(!marked[0].quick);
-        assert_eq!(with_language(Language::English, || quick_name(&[])), "Quick message");
+        let mut empty = Vec::new();
+        let at = with_language(Language::English, || quick_message(&mut empty));
+        assert_eq!(empty[at].name, "Quick message");
     }
 
     #[test]
@@ -285,16 +288,25 @@ mod tests {
     }
 
     #[test]
+    fn the_clock_in_a_message_follows_the_computers_twelve_or_twenty_four_hours() {
+        let time = jiff::civil::time(15, 4, 5, 0);
+        let said = |twelve| fill_in("It is {Clock}", &[], Instant::now(), 0, crate::clock::Reading { time, twelve });
+        assert_eq!(said(false), "It is 15:04", "a computer on a 24-hour clock");
+        assert_eq!(said(true), "It is 3:04", "and on a 12-hour one");
+    }
+
+    #[test]
     fn tokens_are_filled_in_with_the_time_and_timers() {
         let now = Instant::now();
         let timer = Timer::new("Service".to_owned());
         let text = format!("Starts in {} · it is {CLOCK_TOKEN}", timer_token("Service"));
         assert!(has_tokens(&text));
-        let filled = fill_in(&text, &[timer], now, 0);
+        let clock = crate::clock::Reading::now(true);
+        let filled = fill_in(&text, &[timer], now, 0, clock);
         assert!(filled.starts_with("Starts in 00:05:00 · it is "), "{filled}");
         assert!(!filled.contains('{'));
         assert!(!has_tokens("Welcome"));
-        assert_eq!(fill_in("Welcome", &[], now, 0), "Welcome");
+        assert_eq!(fill_in("Welcome", &[], now, 0, clock), "Welcome");
         // A message is one box, in a band along the bottom unless its look says otherwise.
         let band = slide("Welcome", Look::default());
         assert_eq!(band.objects.len(), 1);

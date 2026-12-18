@@ -11,21 +11,15 @@ use crate::i18n::{t, tk};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     ExportSongs,
+    SongReport,
     ReloadSongs,
     Settings,
     InstallCommandLine,
     SetUp,
     Quit,
     NewSong,
-    /// Import Songs › Song Files…: song documents, ChordPro and lyric files, songbooks.
-    ImportSongs,
-    /// Import Songs › A Library Folder…: each folder in it becomes a library.
     ImportLibraryFolder,
-    /// Import Songs › A Song Bundle…: songs with the pictures and videos they show.
-    ImportBundle,
-    /// Import Songs › Words from Text…: text, rich-text and Word files, a song each.
-    ImportWords,
-    ImportSlides,
+    FreeSongbooks,
     NewSlide,
     CloseWindow,
     Undo,
@@ -106,7 +100,7 @@ pub enum Action {
     /// Each button's key written beside it, all the time, or never (the key list has the same
     /// switch, for computers without this menu bar).
     KeysOnButtons,
-    /// File › Import…: opens the import menu over the left column (songs by kind of file, slides).
+    /// File › Import…: chooses files to import.
     Import,
     /// Help › Keys…: the list of every key, as the top bar's ? opens it.
     KeysSheet,
@@ -173,20 +167,9 @@ pub enum Entry {
     Do(Action, &'static str, Option<Shortcut>),
     /// The same, with a tick beside it when it is on.
     Check(Action, &'static str, Option<Shortcut>),
-    /// A group of choices that opens beside it.
-    Sub(&'static str, &'static [Entry]),
     System(System),
     Line,
 }
-
-/// The choices of File › Import Songs, by kind of file; the import button over the left column
-/// offers the same.
-pub const IMPORT_SONGS: &[Entry] = &[
-    Do(Action::ImportLibraryFolder, "A Library Folder\u{2026}", None),
-    Do(Action::ImportBundle, "A Song Bundle\u{2026}", None),
-    Do(Action::ImportSongs, "Song Files\u{2026}", None),
-    Do(Action::ImportWords, "Words from Text\u{2026}", None),
-];
 
 use Entry::{Check, Do, Line};
 
@@ -216,13 +199,14 @@ pub const COMMANDS: &[(&str, &[Entry])] = &[
     (
         "File",
         &[
-            Do(Action::NewSong, "New Song", cmd('N')),
+            Do(Action::NewSong, "New Presentation\u{2026}", cmd('N')),
             Do(Action::NewSlide, "Add Slide", shift_cmd('N')),
-            Entry::Sub("Import Songs", IMPORT_SONGS),
-            Do(Action::ImportSlides, "Import Slides…", None),
             Do(Action::Import, "Import…", None),
+            Do(Action::ImportLibraryFolder, "Import Folder…", None),
+            Do(Action::FreeSongbooks, "Free Songbooks…", None),
             Line,
             Do(Action::ExportSongs, "Export Songs…", None),
+            Do(Action::SongReport, "Song Report…", None),
             Do(Action::ReloadSongs, "Reload Songs from Their Files", None),
             Line,
             Do(Action::CloseWindow, "Close Window", cmd('W')),
@@ -297,8 +281,8 @@ pub const COMMANDS: &[(&str, &[Entry])] = &[
             Do(Action::InsertText, "Text Box", None),
             Do(Action::InsertPicture, "Media…", shift_cmd('I')),
             Line,
-            Do(Action::InsertShape(0), "Rounded Rect", None),
-            Do(Action::InsertShape(1), "Rectangle", None),
+            Do(Action::InsertShape(0), "Rectangle", None),
+            Do(Action::InsertShape(1), "Rounded Rect", None),
             Do(Action::InsertShape(2), "Ellipse", None),
             Do(Action::InsertShape(3), "Triangle", None),
             Do(Action::InsertShape(4), "Right Triangle", None),
@@ -416,8 +400,11 @@ pub const MENUS: &[(&str, &[Entry])] = &[
     (
         "File",
         &[
-            Do(Action::NewSong, "New Song", cmd('N')),
+            Do(Action::NewSong, "New Presentation\u{2026}", cmd('N')),
             Do(Action::Import, "Import…", None),
+            Do(Action::ImportLibraryFolder, "Import Folder…", None),
+            Do(Action::FreeSongbooks, "Free Songbooks…", None),
+            Do(Action::SongReport, "Song Report…", None),
             Line,
             Do(Action::CloseWindow, "Close Window", cmd('W')),
         ],
@@ -458,6 +445,7 @@ pub const MENUS: &[(&str, &[Entry])] = &[
             Do(Action::Website, "SoftPresenter Help", None),
             Do(Action::WhatsNew, "What\u{2019}s New in SoftPresenter", None),
             Do(Action::KeysSheet, "Keys…", None),
+            Do(Action::SetUp, "Set Up SoftPresenter…", None),
             Line,
             Do(Action::ReportIssue, "Report an Issue…", None),
         ],
@@ -471,7 +459,6 @@ fn menu_items() -> Vec<(Action, Option<Shortcut>)> {
         for entry in entries {
             match entry {
                 Do(action, _, shortcut) | Check(action, _, shortcut) => into.push((*action, *shortcut)),
-                Entry::Sub(_, inside) => add(inside, into),
                 _ => {}
             }
         }
@@ -483,21 +470,9 @@ fn menu_items() -> Vec<(Action, Option<Shortcut>)> {
     every
 }
 
-/// Every line of the menus, with its menu, in menu order; a group's choices follow it.
+/// Every line of the menus, with its menu, in menu order.
 fn every_entry() -> Vec<(&'static str, &'static Entry)> {
-    fn add(menu: &'static str, entries: &'static [Entry], into: &mut Vec<(&'static str, &'static Entry)>) {
-        for entry in entries {
-            into.push((menu, entry));
-            if let Entry::Sub(_, inside) = entry {
-                add(menu, inside, into);
-            }
-        }
-    }
-    let mut every = Vec::new();
-    for (menu, entries) in COMMANDS {
-        add(menu, entries, &mut every);
-    }
-    every
+    COMMANDS.iter().flat_map(|(menu, entries)| entries.iter().map(|entry| (*menu, entry))).collect()
 }
 
 /// Every item that does something, with the words on it, in menu order.
@@ -562,9 +537,13 @@ fn item_words(action: Action) -> Option<Words> {
     Some(match action {
         A::CheckForUpdates => tk("menubar.app.check_updates", "Check for Updates…"),
         A::Settings => tk("menubar.app.settings", "Settings…"),
+        A::ConfigureScreens => tk("menubar.screens.configure", "Configure Screens…"),
         A::Quit => tk("menubar.app.quit", "Quit SoftPresenter"),
-        A::NewSong => tk("menubar.file.new_song", "New Song"),
+        A::NewSong => tk("menubar.file.new_song", "New Presentation\u{2026}"),
         A::Import => tk("menubar.file.import", "Import…"),
+        A::ImportLibraryFolder => tk("menubar.file.import_folder", "Import Folder…"),
+        A::FreeSongbooks => tk("menubar.file.free_songbooks", "Free Songbooks…"),
+        A::SongReport => tk("menubar.file.song_report", "Song Report…"),
         A::CloseWindow => tk("menubar.file.close_window", "Close Window"),
         A::Undo => tk("menubar.edit.undo", "Undo"),
         A::Redo => tk("menubar.edit.redo", "Redo"),
@@ -581,6 +560,7 @@ fn item_words(action: Action) -> Option<Words> {
         A::Website => tk("menubar.help.website", "SoftPresenter Help"),
         A::WhatsNew => tk("menubar.help.whats_new", "What\u{2019}s New in SoftPresenter"),
         A::KeysSheet => tk("menubar.help.keys", "Keys…"),
+        A::SetUp => tk("menubar.help.set_up", "Set Up SoftPresenter…"),
         A::ReportIssue => tk("menubar.help.report_issue", "Report an Issue…"),
         _ => return None,
     })
@@ -616,7 +596,6 @@ pub fn shortcuts() -> Vec<(&'static str, &'static str, String)> {
                     let text = if cfg!(target_os = "macos") { shortcut.text() } else { shortcut.words() };
                     into.push((menu, drawn(item_words(*action), label), text));
                 }
-                Entry::Sub(_, inside) => add(menu, inside, into),
                 _ => {}
             }
         }
@@ -638,6 +617,9 @@ pub fn id_of(action: Action) -> String {
 pub fn chosen(typed: &str) -> Option<Action> {
     // A typed ' is taken for the ’ the words are written with.
     let plain = |words: &str| words.trim_end_matches('…').replace('\u{2019}', "'");
+    if plain(typed).eq_ignore_ascii_case("New Song") {
+        return Some(Action::NewSong);
+    }
     labelled_items()
         .into_iter()
         .find(|(action, label)| {
@@ -889,16 +871,6 @@ mod mac {
                 built.checks.push((*action, item.clone(), Some(false)));
                 built.keep_words(Worded::Check(item.clone()), words);
                 Box::new(item)
-            }
-            Entry::Sub(title, entries) => {
-                let words = title_words(title);
-                let submenu = Submenu::new(drawn(words, title), true);
-                for entry in *entries {
-                    let inside = item(entry, built)?;
-                    submenu.append(inside.as_ref()).map_err(|e| format!("Could not build the menu bar: {e}"))?;
-                }
-                built.keep_words(Worded::Menu(submenu.clone()), words);
-                Box::new(submenu)
             }
             Entry::Line => Box::new(PredefinedMenuItem::separator()),
             Entry::System(system) => {
@@ -1153,20 +1125,13 @@ mod tests {
     }
 
     #[test]
-    fn import_songs_offers_each_kind_of_file() {
-        // The import menu over the left column (and `sp menu`) offers them by kind of file; the
-        // menu bar's File menu has the one Import… that opens it.
-        let words: Vec<&str> = IMPORT_SONGS
-            .iter()
-            .filter_map(|entry| if let Do(_, label, _) = entry { Some(*label) } else { None })
-            .collect();
+    fn file_menu_offers_one_file_import_and_a_folder_import() {
+        let imports: Vec<_> =
+            labelled_items().into_iter().filter(|(action, _)| id_of(*action).starts_with("Import")).collect();
         assert_eq!(
-            words,
-            ["A Library Folder\u{2026}", "A Song Bundle\u{2026}", "Song Files\u{2026}", "Words from Text\u{2026}"]
+            imports,
+            [(Action::Import, "Import…".to_owned()), (Action::ImportLibraryFolder, "Import Folder…".to_owned())]
         );
-        // Each is found by its id, as `sp menu` and the import button over the left column find it.
-        assert_eq!(action_of("ImportBundle"), Some(Action::ImportBundle));
-        assert_eq!(action_of("ImportWords"), Some(Action::ImportWords));
         assert_eq!(action_of("ImportLibraryFolder"), Some(Action::ImportLibraryFolder));
         assert_eq!(action_of("Import"), Some(Action::Import));
     }
@@ -1192,11 +1157,27 @@ mod tests {
         // Check for Updates comes straight after About, as on other Mac apps.
         let app = MENUS[0].1;
         assert_eq!(&app[..2], &[Entry::System(System::About), Do(Action::CheckForUpdates, "Check for Updates…", None)]);
-        assert_eq!(labels("File"), ["New Song", "Import\u{2026}", "Close Window"]);
+        assert_eq!(
+            labels("File"),
+            [
+                "New Presentation\u{2026}",
+                "Import\u{2026}",
+                "Import Folder…",
+                "Free Songbooks…",
+                "Song Report…",
+                "Close Window"
+            ]
+        );
         assert_eq!(labels("View"), ["Service", "Bible", "Edit"]);
         assert_eq!(
             labels("Help"),
-            ["SoftPresenter Help", "What\u{2019}s New in SoftPresenter", "Keys\u{2026}", "Report an Issue\u{2026}"]
+            [
+                "SoftPresenter Help",
+                "What\u{2019}s New in SoftPresenter",
+                "Keys\u{2026}",
+                "Set Up SoftPresenter\u{2026}",
+                "Report an Issue\u{2026}"
+            ]
         );
         // None of the View menu's Control keys (or anything else's) is left.
         assert!(menu_items().iter().filter_map(|(_, shortcut)| *shortcut).all(|shortcut| !shortcut.control));
@@ -1205,7 +1186,6 @@ mod tests {
             for entry in entries {
                 match entry {
                     Do(action, label, key) | Check(action, label, key) => into.push((*action, *label, *key)),
-                    Entry::Sub(_, inside) => walk(inside, into),
                     _ => {}
                 }
             }
@@ -1272,6 +1252,13 @@ mod tests {
     }
 
     #[test]
+    fn sp_menu_keeps_the_old_new_song_label_as_an_alias() {
+        for typed in ["New Song", "new song…", "NewSong", "New Presentation…"] {
+            assert_eq!(chosen(typed), Some(Action::NewSong), "{typed}");
+        }
+    }
+
+    #[test]
     fn the_help_menu_has_whats_new_which_opens_the_window_over_settings_about() {
         let help = MENUS.iter().find(|(title, _)| *title == "Help").expect("a Help menu").1;
         assert!(help.iter().any(|entry| matches!(entry, Do(Action::WhatsNew, _, None))), "Help lists What's New");
@@ -1288,9 +1275,7 @@ mod tests {
 
     #[test]
     fn no_menu_has_two_dividers_together_or_one_at_an_end() {
-        for (menu, entries) in
-            MENUS.iter().copied().chain(COMMANDS.iter().copied()).chain([("Import Songs", IMPORT_SONGS)])
-        {
+        for (menu, entries) in MENUS.iter().copied().chain(COMMANDS.iter().copied()) {
             assert!(!matches!(entries.first(), Some(Entry::Line)), "{menu} starts with a divider");
             assert!(!matches!(entries.last(), Some(Entry::Line)), "{menu} ends with a divider");
             for pair in entries.windows(2) {

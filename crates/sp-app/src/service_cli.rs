@@ -8,6 +8,22 @@ use crate::control::{Reply, find, numbered};
 use crate::i18n::tf;
 use crate::service::Item;
 
+/// Puts an item into a playlist (by its place among the playlists) at `slot` without opening it,
+/// as the window's drop between two rows does: in the playlist in front, the open item stays open
+/// where it now is, and everything that names an item by its place moves down past it
+/// ([`crate::home::HomeState::item_put_in`]).
+fn put_without_opening(state: &mut crate::home::HomeState, playlist: usize, slot: usize, item: Item) {
+    let front = playlist == state.services.front_at();
+    if front {
+        state.item_picks.check(&state.services);
+    }
+    if let Some(at) = state.services.place_in(playlist, slot, item)
+        && front
+    {
+        state.item_put_in(at);
+    }
+}
+
 /// The place of an item of a playlist, named by its number, its title, or its `uid` (from
 /// `playlist --json`), which names it exactly wherever it has been moved to.
 pub(crate) fn item_in(playlist: &crate::service::Service, typed: &str) -> Result<usize, String> {
@@ -25,6 +41,20 @@ fn split_at_word<'a>(words: &'a [String], keyword: &str) -> (&'a [String], Optio
     match words.iter().rposition(|w| w.eq_ignore_ascii_case(keyword)) {
         Some(at) if at + 1 < words.len() => (&words[..at], Some(words[at + 1..].join(" "))),
         _ => (words, None),
+    }
+}
+
+/// The destination in a chooser section, from a one-based place or up/down.
+fn chooser_destination(from: usize, count: usize, typed: &str) -> Result<usize, String> {
+    let to = match typed.to_ascii_lowercase().as_str() {
+        "up" => from,
+        "down" => from + 2,
+        _ => typed.parse().map_err(|_| format!("Give a place from 1 to {count}, up or down."))?,
+    };
+    if (1..=count).contains(&to) {
+        Ok(to - 1)
+    } else {
+        Err(format!("There is no place {to}; give a place from 1 to {count}."))
     }
 }
 
@@ -222,7 +252,7 @@ impl crate::App {
                 let names: Vec<String> = state.services.list.iter().map(|p| p.name.clone()).collect();
                 find("playlist", &names, typed)
             }
-            None => Ok(state.services.list.iter().position(|p| p.name == state.services.front().name).unwrap_or(0)),
+            None => Ok(state.services.front_at()),
         }
     }
 
@@ -254,9 +284,13 @@ impl crate::App {
             "move" => {
                 let (head, list) = split_at_word(words, "in");
                 let (item, to) = split_at_word(head, "to");
-                match to.and_then(|to| to.parse::<usize>().ok()) {
-                    Some(to) => self.playlist_move(&item.join(" "), to, list.as_deref()),
-                    None => Err("playlist move ITEM to N [in PLAYLIST]".to_owned()),
+                if let Some(to) = to {
+                    match to.parse::<usize>() {
+                        Ok(to) => self.playlist_move(&item.join(" "), to, list.as_deref()),
+                        Err(_) => Err("playlist move ITEM to N [in PLAYLIST]".to_owned()),
+                    }
+                } else {
+                    self.chooser_move(words, true)
                 }
             }
             // `playlist header|media|media-playlist|placeholder|passage NAME [at N] [in PLAYLIST]`
@@ -357,19 +391,16 @@ impl crate::App {
         let at = self.playlist_at(list)?;
         let which = self.playlist_item(at, item)?;
         let state = &mut self.running.as_mut().ok_or("The app isn't ready.")?.home_state;
-        let playlist = &mut state.services.list[at];
-        if !(1..=playlist.items.len()).contains(&to) {
-            return Err(format!("{} has {} items; there is no place {to}.", playlist.name, playlist.items.len()));
+        let playlist = &state.services.list[at];
+        let count = playlist.items.len();
+        if !(1..=count).contains(&to) {
+            return Err(format!("{} has {count} items; there is no place {to}.", playlist.name));
         }
-        let moving = playlist.items.remove(which);
-        let title = moving.title().to_owned();
-        playlist.items.insert(to - 1, moving);
-        let name = playlist.name.clone();
-        // In the playlist in front, the open item stays open wherever it now is.
-        if at == state.services.current {
-            state.services.chosen = state.services.chosen.map(|open| crate::service::moved_place(open, which, to - 1));
-        }
-        state.services.changed = true;
+        let (name, title) = (playlist.name.clone(), playlist.items[which].title().to_owned());
+        // In the playlist in front, the open item stays open wherever it now is, and the item on
+        // screen (a song it has twice: the copy) is still known as itself.
+        state.move_items_with(|services| services.move_to(at, which, to - 1));
+        crate::applog::event("playlist", &crate::service::moved_words(&[which], to - 1, count));
         Ok(Reply::done(format!("Moved {title} to place {to} in {name}.")))
     }
 
@@ -397,7 +428,7 @@ impl crate::App {
         };
         let list = self.playlist_at(list)?;
         let state = &mut self.running.as_mut().ok_or("The app isn't ready.")?.home_state;
-        let playlist = &mut state.services.list[list];
+        let playlist = &state.services.list[list];
         let place = at.unwrap_or(playlist.items.len() + 1);
         if !(1..=playlist.items.len() + 1).contains(&place) {
             return Err(format!(
@@ -407,16 +438,15 @@ impl crate::App {
                 playlist.items.len() + 1
             ));
         }
-        let title = item.title().to_owned();
-        playlist.items.insert(place - 1, item);
-        let name = playlist.name.clone();
-        state.services.changed = true;
+        let (title, name) = (item.title().to_owned(), playlist.name.clone());
+        put_without_opening(state, list, place - 1, item);
         Ok(Reply::done(format!("Put the {what} {title} at place {place} in {name}.")))
     }
 
     /// Puts a Bible passage into a playlist, at a place (or at the end), as `bible REF --add`
     /// keeps one (the Bible page's translations and options, named in the language typed), but
-    /// leaving the Bible page as it is. The same passage in the same translations goes in once.
+    /// leaving the Bible page as it is. One the playlist has already goes in again (read again
+    /// later in the service), and the reply says so.
     fn playlist_passage(&mut self, typed: &str, at: Option<usize>, list: Option<&str>) -> Result<Reply, String> {
         let typed = typed.trim();
         if typed.is_empty() {
@@ -431,21 +461,21 @@ impl crate::App {
         let item = Item::Passage(saved);
         let title = item.title().to_owned();
         let name = state.services.list[list].name.clone();
-        if let Some(was) = state.services.place_of(list, &item) {
-            return Ok(Reply::done(format!("{title} is already in {name} (item {}).", was + 1)));
+        let was = state.services.place_of(list, &item);
+        let count = state.services.list[list].items.len();
+        let place = at.unwrap_or(count + 1);
+        if !(1..=count + 1).contains(&place) {
+            return Err(format!("{name} has {count} items; a passage can go at 1 to {}.", count + 1));
         }
-        let playlist = &mut state.services.list[list];
-        let place = at.unwrap_or(playlist.items.len() + 1);
-        if !(1..=playlist.items.len() + 1).contains(&place) {
-            return Err(format!(
-                "{name} has {} items; a passage can go at 1 to {}.",
-                playlist.items.len(),
-                playlist.items.len() + 1
-            ));
-        }
-        playlist.items.insert(place - 1, item);
-        state.services.changed = true;
-        Ok(Reply::done(format!("Put {title} at place {place} in {name}.")))
+        put_without_opening(state, list, place - 1, item);
+        Ok(Reply::done(match was {
+            // Where the one there already is now, with this one put in.
+            Some(was) => {
+                let was = if was + 1 >= place { was + 2 } else { was + 1 };
+                format!("Put {title} at place {place} in {name}; it is at place {was} too.")
+            }
+            None => format!("Put {title} at place {place} in {name}."),
+        }))
     }
 
     /// Fills a placeholder with a song, or with a picture or video from the media bin (`media
@@ -480,10 +510,9 @@ impl crate::App {
         };
         let name = playlist.name.clone();
         let title = item.title().to_owned();
-        // A song it has elsewhere already isn't moved into the placeholder.
-        if let Some(was) = state.services.place_of(list, &item).filter(|was| *was != at) {
-            return Err(format!("{title} is already in {name} (item {}); a playlist has a song once.", was + 1));
-        }
+        // A song it has elsewhere already goes in all the same (sung again), and the one there
+        // stays where it is; the reply says where.
+        let was = state.services.place_of(list, &item).filter(|was| *was != at);
         // In the playlist in front it becomes the open item, as a drop on it does; in another,
         // the open item of the one in front stays.
         if list == shown {
@@ -491,7 +520,11 @@ impl crate::App {
         } else {
             state.services.fill_in(list, at, item);
         }
-        Ok(Reply::done(format!("Filled the placeholder {placeholder} in {name} with {title}.")))
+        let filled = format!("Filled the placeholder {placeholder} in {name} with {title}");
+        Ok(Reply::done(match was {
+            Some(was) => format!("{filled}; it is at place {} too.", was + 1),
+            None => format!("{filled}."),
+        }))
     }
 
     /// `library new|rename|delete|add|remove …`; `None` for a word that isn't one of them.
@@ -505,6 +538,7 @@ impl crate::App {
                 _ => Err("library rename OLD to NEW".to_owned()),
             },
             "delete" => self.library_delete(words),
+            "move" => self.chooser_move(words, false),
             "add" => match split_at_word(words, "to") {
                 (songs, Some(library)) if !songs.is_empty() => self.library_add(songs, &library),
                 _ => Err("library add SONG… to LIBRARY   (put a name with spaces in quotes)".to_owned()),
@@ -522,6 +556,28 @@ impl crate::App {
         let state = &self.running.as_ref().ok_or("The app isn't ready.")?.home_state;
         let names: Vec<String> = state.libraries.iter().map(|l| l.name.clone()).collect();
         find("library", &names, typed)
+    }
+
+    fn chooser_move(&mut self, words: &[String], playlist: bool) -> Result<Reply, String> {
+        let kind = if playlist { "playlist" } else { "library" };
+        let Some((place, name)) = words.split_last().filter(|(_, name)| !name.is_empty()) else {
+            return Err(format!("{kind} move NAME|NUMBER PLACE|up|down"));
+        };
+        let typed = name.join(" ");
+        let from = if playlist { self.playlist_at(Some(&typed))? } else { self.library_index(&typed)? };
+        let state = &mut self.running.as_mut().ok_or("The app isn't ready.")?.home_state;
+        let (name, count) = if playlist {
+            (state.services.list[from].name.clone(), state.services.list.len())
+        } else {
+            (state.libraries[from].name.clone(), state.libraries.len())
+        };
+        let to = chooser_destination(from, count, place)?;
+        if playlist {
+            state.move_playlist(from, to);
+        } else {
+            state.move_library(from, to);
+        }
+        Ok(Reply::done(format!("Moved the {kind} {name} to place {}.", to + 1)))
     }
 
     fn library_new(&mut self, name: &str) -> Result<Reply, String> {
@@ -559,7 +615,7 @@ impl crate::App {
         let state = &mut self.running.as_mut().ok_or("The app isn't ready.")?.home_state;
         let (id, title) = (state.libraries[at].id, state.libraries[at].name.clone());
         state.delete_library(id);
-        Ok(Reply::done(format!("Deleted the library {title}; its songs stay in All Songs.")))
+        Ok(Reply::done(format!("Deleted the library {title}; its presentations stay in All Presentations.")))
     }
 
     fn library_add(&mut self, songs: &[String], library: &str) -> Result<Reply, String> {
@@ -684,15 +740,15 @@ impl crate::App {
 
     fn song_theme(&mut self, song: &str, theme: &str) -> Result<Reply, String> {
         let at = self.find_song(song)?;
-        let (index, said) = if theme.eq_ignore_ascii_case("main") || theme.eq_ignore_ascii_case("none") {
+        let (id, said) = if theme.eq_ignore_ascii_case("main") || theme.eq_ignore_ascii_case("none") {
             (None, "the main theme".to_owned())
         } else {
             let names: Vec<String> = self.themes.iter().map(|t| t.name.clone()).collect();
             let index = find("theme", &names, theme)?;
-            (Some(index), format!("the theme {}", names[index]))
+            (Some(self.themes[index].id), format!("the theme {}", names[index]))
         };
         let title = self.show.presentations()[at].title.clone();
-        self.with_state(|state| state.song_theme_request = Some((at, index)));
+        self.with_state(|state| state.song_theme_request = Some((at, id)));
         self.handle_song_theme();
         Ok(Reply::done(format!("{title} now uses {said}.")))
     }
@@ -711,10 +767,11 @@ impl crate::App {
         let at = self.find_song(song)?;
         let presentation = self.show.presentations()[at].clone();
         if settings.is_empty() {
-            let theme = presentation
-                .theme
-                .and_then(|id| self.themes.iter().find(|t| t.id == id))
-                .map_or_else(|| "the main theme".to_owned(), |t| t.name.clone());
+            let theme = match presentation.theme {
+                Some(crate::theme_store::BLANK_THEME_ID) => "Blank",
+                Some(id) => self.themes.iter().find(|t| t.id == id).map_or("the main theme", |t| t.name.as_str()),
+                None => "the main theme",
+            };
             let c = &presentation.copyright;
             let lines = [
                 presentation.title.clone(),
@@ -765,8 +822,8 @@ impl crate::App {
         Ok(Reply::done(format!("{}: {}.", presentation.title, said.join(", "))))
     }
 
-    /// `slide add|delete|move|duplicate|group|label|enable|disable|notes|hotkey|transition|
-    /// template|media …`; `None` for a word that isn't one of them.
+    /// `slide add|delete|move|duplicate|group|label|enable|disable|notes|hotkey|go-next|
+    /// transition|template|media …`; `None` for a word that isn't one of them.
     pub(crate) fn ctl_slide_change(&mut self, args: &[String]) -> Option<Result<Reply, String>> {
         let word = args.get(1)?.to_lowercase();
         let words = args.get(2..).unwrap_or_default();
@@ -849,6 +906,23 @@ impl crate::App {
                 };
                 Ok(format!("hot key {}", slide.hot_key.map_or("none".to_owned(), |c| c.to_string())))
             }),
+            // As the slide's menu has it: on to the next slide by itself after so long (and, on
+            // the Announcements layer, how long the slide is shown).
+            "go-next" => self.slide_change_one(words, "slide go-next SONG N SECONDS|none", |slide, value| {
+                slide.advance = match value.parse::<f32>() {
+                    _ if value.eq_ignore_ascii_case("none") => None,
+                    Ok(seconds) if (1.0..=3600.0).contains(&seconds) => Some(seconds),
+                    _ => {
+                        return Err(format!(
+                            "Go to Next takes a number of seconds from 1 to 3600, or none, not {value}."
+                        ));
+                    }
+                };
+                Ok(match slide.advance {
+                    Some(seconds) => format!("goes to the next after {seconds} seconds"),
+                    None => "doesn't go to the next by itself".to_owned(),
+                })
+            }),
             "transition" => match words {
                 [song, number, kind @ ..] if !kind.is_empty() => match parse_transition(kind) {
                     Ok(transition) => self.slide_edit(&[song.clone(), number.clone()], move |song, index, _| {
@@ -868,6 +942,8 @@ impl crate::App {
             },
             "template" => self.slide_template(words),
             "media" => self.slide_media(words),
+            "macro" => self.slide_runs(words, true),
+            "timer" => self.slide_runs(words, false),
             "web" => self.slide_web(words),
             _ => return None,
         };
@@ -1060,16 +1136,81 @@ impl crate::App {
         })
     }
 
+    /// `slide macro SONG N MACRO|none` and `slide timer SONG N TIMER|none`: a macro the slide
+    /// runs, or a timer it starts, when it goes on screen, as dropping the macro's or the timer's
+    /// card on the slide does; one it has already stays as it is. `none` takes them all off (the
+    /// macros, or the timers' Start actions), and `MACRO off` (`TIMER off`) only that one.
+    fn slide_runs(&mut self, words: &[String], a_macro: bool) -> Result<Reply, String> {
+        let usage = if a_macro {
+            "slide macro SONG N MACRO|none   (MACRO off takes one off)"
+        } else {
+            "slide timer SONG N TIMER|none   (TIMER off takes one off)"
+        };
+        let [song, number, name @ ..] = words else { return Err(usage.to_owned()) };
+        if name.is_empty() {
+            return Err(usage.to_owned());
+        }
+        let (name, off) = match name {
+            [name @ .., last] if !name.is_empty() && last.eq_ignore_ascii_case("off") => (name, true),
+            name => (name, false),
+        };
+        let wanted = name.join(" ");
+        let state = &self.running.as_ref().ok_or("The app isn't ready.")?.home_state;
+        let one = if wanted.eq_ignore_ascii_case("none") {
+            None
+        } else if a_macro {
+            let names: Vec<String> = state.macros.iter().map(|made| made.name.clone()).collect();
+            let at = crate::control::find("macro", &names, &wanted)?;
+            Some((state.macros[at].id, names[at].clone()))
+        } else {
+            let names: Vec<String> = state.timers.iter().map(|timer| timer.name.clone()).collect();
+            let at = crate::control::find("timer", &names, &wanted)?;
+            Some((state.timers[at].id, names[at].clone()))
+        };
+        self.slide_edit(&[song.clone(), number.clone()], move |song, index, _| {
+            let (_, slide) = song.slide(index)?;
+            let mut changed = slide.clone();
+            let start = |action: &ShowAction| matches!(action, ShowAction::Timer { act: sp_model::TimerDo::Start, .. });
+            let said = match (&one, a_macro, off) {
+                (None, true, _) => {
+                    changed.macros.clear();
+                    "runs no macro".to_owned()
+                }
+                (None, false, _) => {
+                    changed.actions.retain(|action| !start(action));
+                    "starts no timer".to_owned()
+                }
+                (Some((id, name)), true, true) => {
+                    changed.macros.retain(|have| have != id);
+                    format!("no longer runs the macro {name}")
+                }
+                (Some((id, name)), false, true) => {
+                    changed.set_starts_timer(*id, false);
+                    format!("no longer starts the timer {name}")
+                }
+                (Some((id, name)), true, false) => match changed.add_macro(*id) {
+                    true => format!("runs the macro {name} when it goes on screen"),
+                    false => format!("runs the macro {name} already"),
+                },
+                (Some((id, name)), false, false) => match changed.set_starts_timer(*id, true) {
+                    true => format!("starts the timer {name} when it goes on screen"),
+                    false => format!("starts the timer {name} already"),
+                },
+            };
+            song.with_slide(index, changed).map(|song| (song, format!("slide {} {said}", index + 1)))
+        })
+    }
+
     /// `slide web SONG N URL|off`: the address of the slide's web page box (one filling the slide,
     /// behind its words, is made if it has none), or the box taken off.
     fn slide_web(&mut self, words: &[String]) -> Result<Reply, String> {
         let usage = "slide web SONG N URL|off   (an https:// address)";
         let [song, number, address] = words else { return Err(usage.to_owned()) };
         let off = address.eq_ignore_ascii_case("off") || address.eq_ignore_ascii_case("none");
-        let address = address.trim().to_owned();
-        let address = if !off && !address.contains("://") { format!("https://{address}") } else { address };
-        if !off && !sp_video::web::allowed(&address) {
-            return Err(format!("{address} isn't an address SoftPresenter shows: it must start with https://."));
+        let address = if off { String::new() } else { slide_web_address(address) };
+        let label = crate::slide_cli::costly_web_label(&address);
+        if !off && let Some(refused) = slide_web_refused(&address) {
+            return Err(refused);
         }
         self.slide_edit(&[song.clone(), number.clone()], move |song, index, _| {
             let (_, slide) = song.slide(index)?;
@@ -1079,29 +1220,51 @@ impl crate::App {
                 format!("slide {} has no web page", index + 1)
             } else {
                 show_web_page(&mut changed, &address);
-                format!("slide {} shows the web page {address}", index + 1)
+                match label {
+                    Some(label) => format!("slide {} shows {label}", index + 1),
+                    None => format!("slide {} shows the web page {address}", index + 1),
+                }
             };
             song.with_slide(index, changed).map(|song| (song, said))
         })
     }
 
-    /// `search WORDS`: songs whose title or words have them, as Command-F finds them.
+    /// `search WORDS`: songs whose title or words have them, as Command-F finds them (folded the
+    /// same way: case, ё and е, accents and punctuation make no difference).
     pub(crate) fn ctl_search(&self, typed: &str) -> Result<Reply, String> {
         let wanted = typed.trim().to_lowercase();
         if wanted.is_empty() {
             return Err("search WORDS".to_owned());
         }
-        let mut lines = Vec::new();
-        let mut data = Vec::new();
+        let folded = crate::catalog::fold_for_search(&wanted);
+        let holds = |text: &str| {
+            if folded.is_empty() {
+                text.to_lowercase().contains(&wanted)
+            } else {
+                crate::catalog::fold_for_search(text).contains(&folded)
+            }
+        };
+        // A number typed finds the songs of that number first, as the find box does: of the
+        // same number, the library in front's first.
+        let by_number = crate::home::NumberTyped::new(&wanted);
+        let state = self.running.as_ref().map(|running| &running.home_state);
+        let front: std::collections::HashSet<&str> = state
+            .and_then(|state| state.library_shown.and_then(|id| state.libraries.iter().find(|have| have.id == id)))
+            .map(|library| library.songs.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        let in_front =
+            |at: usize| state.and_then(|state| state.song_keys.get(at)).is_some_and(|key| front.contains(key.as_str()));
+        let mut found = Vec::new();
         for (number, (at, title)) in self.listed_songs().into_iter().enumerate() {
             let Some(song) = self.show.presentations().get(at) else { continue };
-            let in_title = title.to_lowercase().contains(&wanted);
+            let its_number = by_number.as_ref().is_some_and(|typed| typed.place(&title, false).is_some());
+            let in_title = its_number || holds(&title);
             let slides: Vec<usize> = song
                 .slides()
                 .enumerate()
                 .filter(|(_, (_, slide))| {
                     slide.objects.iter().any(|object| match &object.kind {
-                        ObjectKind::Text { text, .. } => text.to_lowercase().contains(&wanted),
+                        ObjectKind::Text { text, .. } => holds(text),
                         _ => false,
                     })
                 })
@@ -1110,6 +1273,15 @@ impl crate::App {
             if !in_title && slides.is_empty() {
                 continue;
             }
+            found.push((at, title, number + 1, song.id, in_title, slides));
+        }
+        if let Some(typed) = &by_number {
+            crate::home::NumberTyped::order(&mut found, |(at, title, ..)| typed.place(title, in_front(*at)));
+        }
+        let mut lines = Vec::new();
+        let mut data = Vec::new();
+        // Each song keeps its number in `sp songs`, whatever its place here.
+        for (_, title, number, id, in_title, slides) in found {
             let where_ = match slides.as_slice() {
                 [] => "the title".to_owned(),
                 [one] => format!("slide {one}"),
@@ -1117,7 +1289,7 @@ impl crate::App {
             };
             lines.push(format!("{} ({where_})", title));
             data.push(serde_json::json!({
-                "song": title, "number": number + 1, "id": song.id, "title": in_title, "slides": slides,
+                "song": title, "number": number, "id": id, "title": in_title, "slides": slides,
             }));
         }
         if lines.is_empty() {
@@ -1125,6 +1297,25 @@ impl crate::App {
         }
         Ok(Reply::with(numbered(&lines), serde_json::json!(data)))
     }
+}
+
+/// The address typed in `sp slide web`, with its scheme filled in when omitted.
+pub(crate) fn slide_web_address(address: &str) -> String {
+    let address = address.trim();
+    if address.contains("://") { address.to_owned() } else { format!("https://{address}") }
+}
+
+/// What `sp slide web` says of an address no web page box may show, and why; `None` for one it
+/// may. A VoxLive live display's address, or one with a name and password in it, is given by
+/// its host only.
+fn slide_web_refused(address: &str) -> Option<String> {
+    if sp_video::web::allowed(address) {
+        return None;
+    }
+    let named = sp_video::web::parts(address).is_some_and(|(_, authority, _)| authority.contains('@'));
+    let costly = crate::slide_cli::costly_web_label(address).is_some();
+    let shown = if costly || named { crate::web_host(address) } else { address };
+    Some(format!("{shown} isn't an address SoftPresenter shows: {}.", sp_video::web::why_refused(address)))
 }
 
 /// `sp slide web`'s change: the slide's web page box shows `address`, or a new one, over the
@@ -1147,6 +1338,32 @@ fn show_web_page(slide: &mut sp_model::Slide, address: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refused address says what is wrong with it, a VoxLive one with a user name in it too
+    /// (not "must start with https://"), and gives only the host of one that is paid or holds a
+    /// name.
+    #[test]
+    fn sp_slide_web_says_why_an_address_is_refused() {
+        let refused = |typed: &str| slide_web_refused(&slide_web_address(typed));
+        assert_eq!(
+            refused("https://name@voxlive.app/listen/grace/screen/abc2345").as_deref(),
+            Some("voxlive.app isn't an address SoftPresenter shows: it may not hold a user name or password.")
+        );
+        assert_eq!(
+            refused("http://voxlive.app/listen/grace/screen/abc2345").as_deref(),
+            Some("voxlive.app isn't an address SoftPresenter shows: it must start with https://.")
+        );
+        assert_eq!(
+            refused("https://user:secret@example.com/clock").as_deref(),
+            Some("example.com isn't an address SoftPresenter shows: it may not hold a user name or password.")
+        );
+        assert_eq!(
+            refused("http://example.com").as_deref(),
+            Some("http://example.com isn't an address SoftPresenter shows: it must start with https://.")
+        );
+        assert_eq!(refused("voxlive.app/listen/grace/screen/abc2345"), None);
+        assert_eq!(refused("example.com/clock"), None);
+    }
 
     /// A new web page box goes just under the words, over a picture behind them; a second
     /// address changes the box that is there.

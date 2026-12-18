@@ -49,8 +49,22 @@ give your Mac a code-signing identity of its own, once; the script uses one name
     rm key.pem cert.pem local.p12
 
 It signs only what you build on that Mac; it isn't trusted anywhere else and needs no Apple
-account. Never commit a key or certificate: `.gitignore` refuses the usual file types. Builds
-for others will be signed with a proper Developer ID when there are any.
+account. Never commit a key or certificate: `.gitignore` refuses the usual file types. The
+builds the project shares are signed with its Developer ID and notarized afterwards, on the
+maintainer's Mac (`scripts/macos-sign-notarize.sh`), then put in the disk image people download
+(`scripts/macos-dmg.sh`); you don't need one.
+
+### Windows builds
+
+`scripts/windows-package.sh` makes an unsigned zip, which is all you need to try a change on
+Windows. The Windows builds the project shares are signed afterwards on the maintainer's
+computer, with `scripts/windows-sign.sh` and the project's Microsoft Artifact Signing account;
+you don't need a certificate.
+
+`scripts/windows-installer.sh` builds the Windows installer from a zip, with NSIS
+(`brew install makensis` on a Mac, or the `nsis` package on Linux). The installer is for one
+user and needs no administrator; see the top of `packaging/windows/SoftPresenter.nsi` for what
+it does.
 
 ## Sending a change
 
@@ -62,6 +76,25 @@ for others will be signed with a proper Developer ID when there are any.
 5. Pull requests are squash-merged: the title becomes the commit's subject line, and your
    commits' messages, with their sign-offs, become its body. The maintainer may tidy that body
    when merging.
+
+## Keeping a fork up to date
+
+SoftPresenter changes often, so bring your fork up to the newest `master` before you start a
+change, and again before you send it:
+
+1. On GitHub, open your fork and press **Sync fork**. Or, on your computer:
+
+       git remote add upstream https://github.com/esraell/SoftPresenter.git   # only the first time
+       git fetch upstream
+       git switch master
+       git merge upstream/master
+       git push
+
+2. Then bring your branch up to it: `git switch <your-branch>` and `git rebase master`. Where git
+   stops on a conflict, keep what your change needs on top of the newer code, `git add` the file
+   and `git rebase --continue`.
+
+Stuck? Open an issue, tick "I'm working from a fork", and say what you changed.
 
 ## Commits
 

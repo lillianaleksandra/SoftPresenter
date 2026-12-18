@@ -349,6 +349,7 @@ const DOC = {
       { id: newId('it'), kind: 'song', song: 'gone', title: 'Old Hymn 41' },
     ] },
   ],
+  backdrop: null,      // the picture that stands where black is (approved 13 December): { id, name, bg, poster, fit, keep }
   media: [
     { id: 'm1', name: 'Graphite.png', bg: MEDIA_BG.graphite, scaling: 'Scale to Fill' },
     { id: 'm2', name: 'Grid.png', bg: MEDIA_BG.grid, scaling: 'Scale to Fill' },
@@ -436,7 +437,10 @@ const $ = id => document.getElementById(id);
 const BR = html`<br>`;
 const lines = s => html`${String(s == null ? '' : s).split('\n').map((l, n) => n ? [BR, l] : l)}`;
 const two = n => String(n).padStart(2, '0');
-const fmt = t => [Math.floor(t / 3600), Math.floor(t / 60) % 60, Math.floor(t % 60)].map(two).join(':');
+const fmt = t => {
+  const s = Math.abs(t);
+  return (t < 0 ? '-' : '') + [Math.floor(s / 3600), Math.floor(s / 60) % 60, Math.floor(s % 60)].map(two).join(':');
+};
 const mmss = t => `${Math.floor(t / 60)}:${two(Math.floor(t % 60))}`;
 const svg = (d, w = 1.4, s = 13) => html`<svg width="${s}" height="${s}" viewBox="0 0 13 13" fill="none" stroke="currentColor" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round"><path d="${d}"/></svg>`;
 // A label that swaps between two wordings keeps the width of the longer one, so nothing beside it moves when it changes.
@@ -503,6 +507,16 @@ function renderNote() {
   const el = $('note'); if (!el) return;
     const asks = openAsks(), unseen = NOTES.filter(n => !n.seen), bad = asks.length + unseen.filter(n => n.kind === 'trouble').length, info = unseen.length - unseen.filter(n => n.kind === 'trouble').length;
     el.className = 'note nb';
+    // In the dashboard look it is a key that says what it is, NOTICES, with a lamp, and it sits with the other keys at the right
+    // of the bar (the owner, 9 December: "hard to understand what that button is at first glance and its just in an awkwared
+    // stop"). The lamp is dark with nothing new, white with something new, orange with a number when something needs you.
+    if (state.tabLook) { const home = document.querySelector('.top-right'); if (home && el.parentNode !== home) home.insertBefore(el, $('outAudience'));
+      // The lamp's colour says what kind is waiting, the most pressing first: red, something went wrong; amber, a warning or a
+      // question that needs an answer; blue, an update is ready; white, something new to read. Dark: nothing new.
+      const has = k => unseen.some(n => n.kind === k), lvl = has('trouble') ? 'err' : asks.length || has('warn') ? 'warn' : has('update') ? 'upd' : unseen.length ? 'new' : '';
+      const n = asks.length + unseen.filter(x => x.kind === 'trouble' || x.kind === 'warn').length, say = { err: 'Something went wrong: click to see', warn: asks.length ? 'A question is waiting: click to answer it' : 'A warning: click to see', upd: 'An update is ready', new: 'New notices', '': 'Notices' }[lvl];
+      put(el, html`<button class="nbtn nkey ${lvl} ${state.notesOpen ? 'open' : ''}" data-a="notesOpen" aria-label="Notices${lvl ? ': ' + say : ''}" title="${say}"><i class="led"></i><span>Notices</span><b class="mono">${n ? (asks.length && n === asks.length ? '?' : n) : ''}</b></button>`); }      // the number's room is always kept, so the key never changes width
+    else
     put(el, html`<button class="nbtn ${bad ? 'warn' : info ? 'new' : ''} ${state.notesOpen ? 'open' : ''}" data-a="notesOpen" aria-label="Notices${bad ? `: ${bad} need${bad === 1 ? 's' : ''} you` : info ? ': new' : ''}" title="${asks.length ? 'A question is waiting: click to answer it' : bad ? 'Something went wrong: click to see' : info ? 'New notices' : 'Notices'}">${svg('M3 4.500h7M3 7h7M3 9.500h4.500', 1.3)}${bad ? html`<b>${asks.length && !unseen.some(n => n.kind === 'trouble') ? '?' : bad}</b>` : info ? html`<i class="nd"></i>` : ''}</button>`);
     renderNotesPanel();
 }
@@ -544,7 +558,9 @@ const songById = id => byId(DOC.songs, id);
 const mediaById = id => byId(DOC.media, id);
 const playlist = () => byId(DOC.playlists, state.src.id);
 const groupColour = name => { const g = DOC.groups.find(x => x.name === name) || DOC.groups.find(x => name.toLowerCase().startsWith(x.name.toLowerCase().split(' ')[0])); return g ? g.color : '#808080'; };
-const slideWords = (s, role) => (s.objects.find(o => o.role === (role || 'main')) || s.objects.find(o => o.kind === 'text' && !o.linked) || { text: '' }).text || '';
+const slideWords = (s, role) => !s ? '' : (s.objects.find(o => o.role === (role || 'main')) || s.objects.find(o => o.kind === 'text' && !o.linked) || { text: '' }).text || '';
+// How small a slide's words must be written to fit its box when they stand in for its picture: by the lines they will take
+const wordsFit = w => { const n = String(w).split('\n').reduce((n, l) => n + Math.max(1, Math.ceil(l.length / 26)), 0); return n > 9 ? 'sl-w3' : n > 5 ? 'sl-w2' : ''; };
 const allWords = s => s.objects.filter(o => o.kind === 'text').map(o => o.text).join('\n');
 
 /* ───────── actions: every control names one, so there is one click handler ───────── */
@@ -641,7 +657,7 @@ function fixState() {
   state.songPick = state.songPick.filter(songById); state.mediaPick = state.mediaPick.filter(mediaById);
   if (state.message && !byId(DOC.messages, state.message)) state.message = null;
   state.propsOn = state.propsOn.filter(id => byId(DOC.props, id));
-  if (state.ann && !(state.ann.song ? songById(state.ann.song) : annMedia())) state.ann = null;
+  if (state.ann && !state.ann.remote && !(state.ann.song ? songById(state.ann.song) : annMedia())) state.ann = null;
   const t = state.edit.target;
   if (t && t.type === 'slide' && !songById(t.songId)) state.edit.target = { type: 'slide', songId: DOC.songs[0].id, k: 0 };
   if (t && t.type === 'prop' && !byId(DOC.props, t.id)) state.edit.target = { type: 'prop', id: (DOC.props[0] || {}).id };
@@ -696,7 +712,7 @@ function linkedValue(o, ctx) {
   switch (o.linked) {
     case 'clock': return now.toLocaleTimeString('en-GB').slice(0, 5);
     case 'date': return now.toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' });
-    case 'timer': return tm ? `${tm.name}  ${fmt(tm.left)}` : '';
+    case 'timer': return tm ? fmt(tm.left) : '';      // the time only, never the timer's name, as the app draws it
     case 'title': return ctx.title || (ctx.song ? ctx.song.title : 'Song title');
     case 'group': return ctx.slide ? ctx.slide.group || '' : '';
     case 'label': return ctx.slide ? ctx.slide.label || '' : '';
@@ -879,7 +895,7 @@ function objHTML(o, ctx, ed) {
 // One slide as HTML: the theme's colour, the slide's own media, then its objects.
 function slideHTML(slide, ctx = {}, ed = false) {
   if (slide.pending && !ed) return html`<div class="bg" style="background:#111"></div><div class="sl-words">${slide.label || 'A page'}…</div>`;      // a PDF's page still being drawn
-  if (slide.img && !ed) return html`<div class="bg" style="background:#000"></div><div class="sl-words">${slideWords(slide)}</div><img class="sl-img" src="${slide.img}" alt="" draggable="false">`;      // the words show if the picture can't be had      // the app's own picture of it (Remote Control)
+  if (slide.img && !ed) return html`<div class="bg" style="background:#000"></div><div class="sl-words ${wordsFit(slideWords(slide))}">${slideWords(slide)}</div><img class="sl-img" src="${slide.img}" alt="" draggable="false">`;      // the words show if the picture can't be had      // the app's own picture of it (Remote Control)
   const r = resolved(slide, ctx), m = slide.media && !ctx.noMedia ? mediaById(slide.media) : null;
   return html`${ctx.noBg ? '' : html`<div class="bg" style="background:${r.picture ? (mediaById(r.picture) || {}).bg || r.bg : r.bg}"></div>`}${m ? html`<div class="bg" style="background:${m.bg}"></div>` : ''}${r.objects.map(o => objHTML(o, { ...ctx, slide }, ed))}`;
 }
@@ -953,12 +969,21 @@ const isLive = (key, s) => !!state.live && !!state.on && state.live.deck === key
 /* ───────── the show ───────── */
 Object.defineProperty(state, 'layers_slide', { get: () => !!state.on });
 const layerOn = k => ({ slide: !!state.on, media: !!state.mediaOn, props: state.propsOn.length > 0, messages: !!state.message, audio: state.audio.playing, announcements: !!state.ann })[k];
+/* The backdrop (approved 13 December; the owner: "a photo that alwyas stays up even when media or clearall is hit, so that
+   image is basicly the same as the "black" on the screen, its unphased by anything"). One picture under every layer, where
+   black is. It is not a layer: nothing clears it, no lamp lights for it, and "anything on screen" stays false with only it
+   up. It shows on an audience screen that shows media and is not see-through or a key (a keyed screen sends words over a
+   camera; a picture under them would cover it). ?backdrop=old draws the page without it. */
+const backdrop = () => state.bdOld ? null : DOC.backdrop || null;
+const bdShows = scr => !scr || (scr.kind === 'Audience' && !scr.keyOf && scr.bgMode !== 'clear' && (!scr.layers || scr.layers.includes('media')));
+const bdIs = m => !!backdrop() && !!m && backdrop().id === m.id;
+const bdStyle = b => b.poster ? `background:#000 url('${b.poster}') center/${b.fit === 'fit' ? 'contain' : 'cover'} no-repeat` : `background:${b.bg}`;
 const anythingOn = () => ['slide', 'media', 'props', 'messages', 'audio', 'announcements'].some(layerOn);
 const videoOn = () => { const m = state.mediaOn && mediaById(state.mediaOn); return m && m.video ? m : null; };
 // The announcements layer plays a song's slides in turn, or a picture or video from the media strip (as built, 24 November).
 // Clicking what plays there (or last played there) again plays it there again, never as media.
 const annMedia = () => state.ann && state.ann.media ? mediaById(state.ann.media) : null;
-const annName = () => { const a = state.ann, s = a && a.song && songById(a.song), m = annMedia(); return s ? s.title : m ? mediaLabel(m) : ''; };
+const annName = () => { if (state.ann && state.ann.remote) return state.ann.name || 'Announcements'; const a = state.ann, s = a && a.song && songById(a.song), m = annMedia(); return s ? s.title : m ? mediaLabel(m) : ''; };
 function playAnnMedia(id) { const m = mediaById(id); if (!m) return; state.ann = { media: id }; state.annLast = id; state.annOffSlides = false;
   state.annVideo = { pos: 0, playing: !!m.video, loop: !!m.loop, mute: false }; render(); }
 // The one video row under the preview acts on the media video, or else on a video announcement
@@ -1004,7 +1029,7 @@ A.goLiveSlide = () => { const l = state.live; if (!l) return; if (state.mode !==
 function followLive(sel = '.live') {
   const el = document.querySelector(`#slides ${sel}[data-a^="go"]`) || document.querySelector(`${sel}[data-a^="go"]`), how = 'auto';      // at once: an animated scroll can be cut short by the next key press and leave the slide out of view
   if (el && el.closest('#slides')) {
-    const box = $('slides'), r = el.getBoundingClientRect(), b = box.getBoundingClientRect(), top = 60, bottom = 44;
+    const box = $('slides'), r = el.getBoundingClientRect(), b = box.getBoundingClientRect(), top = 60, phone = document.body.classList.contains('ph2') && matchMedia('(max-width: 720px)').matches, bottom = phone ? Math.min(r.height + 56, (b.height - r.height) / 2) : 44;      // on a phone the slide after it shows too
     if (r.top < b.top + top) box.scrollTo({ top: box.scrollTop + r.top - b.top - top, behavior: how });
     else if (r.bottom > b.bottom - bottom) box.scrollTo({ top: box.scrollTop + r.bottom - b.bottom + bottom, behavior: how });
   } else if (el) el.scrollIntoView({ block: 'nearest', behavior: how });
@@ -1078,6 +1103,9 @@ function nextWhat() {
   if (cueHere() && !state.on) return '';
   if (state.on && !state.vox && state.build < buildSteps(state.on.slide).length) return '';
   const start = x => x.slides ? `${x.title}, slide 1` : x.kind === 'media' && x.media ? x.media.name : x.mp ? x.mp.name : '';
+  /* A picture or video on screen by itself (the owner, 10 December): no "Next:", since nothing is waiting behind it. Only a
+     media playlist, which moves on by its own timer, names what its timer brings. */
+  if (!state.on && state.mediaOn && !(!state.mediaPl && (mediaById(state.mediaOn) || {}).end === 'next')) { const mp = state.mediaPl && byId(DOC.mediaPlaylists, state.mediaPl.id), nm = mp && mp.items.length > 1 && mediaById(mp.items[(state.mediaPl.n + 1) % mp.items.length]); return nm ? mediaLabel(nm) : ''; }
   const aim = cueHere() ? null : aimed(1); if (aim) return start(aim);
   const d = state.live && deckByKey(state.live.deck);
   if (!d || !d.slides) { if (state.mode === 'bible') return ''; const s = decks().find(x => x.key === (state.src.type === 'lib' ? 'lib-' + state.openSong : state.openItem) && x.slides) || decks().find(x => x.slides && x.slides.length); return s ? start(s) : ''; }
@@ -1090,12 +1118,34 @@ function nextWhat() {
   for (let n = at + 1; n < all.length; n++) if (all[n].slides && all[n].seq.length && (all[n].kind === 'song' || all[n].kind === 'passage')) return start(all[n]);
   return 'Nothing — end of the playlist';
 }
+// What Next would put on, as a thing and not a line of words: for the phone's Next pad, which shows the slide's words. It follows
+// step() line for line, so the pad never names what Next will not show. null when it is not known here (on the remote page the
+// app decides what Next does, and until its status says what that is the pad says only "Next").
+function nextPeek() {
+  if (typeof REMOTE === 'object' && REMOTE.on) return null;
+  if (state.mode !== 'show' && state.mode !== 'bible') return null;
+  const at = (d, q) => { const sl = d.slides[d.seq[q]]; return sl ? { title: d.title || '', group: sl.group || sl.label || `Slide ${q + 1}`, words: slideWords(sl) } : null; };
+  const start = x => x.slides ? at(x, 0) : x.kind === 'media' && x.media ? { title: '', group: bareName(x.media.name), words: '' } : x.mp ? { title: '', group: x.mp.name, words: '' } : null;
+  if (cueHere() && !state.on) { const d = deckByKey(state.cue.deck); return d ? at(d, state.cue.q) : null; }
+  const aim = cueHere() ? null : aimed(1); if (aim) return start(aim);
+  const d = state.live && deckByKey(state.live.deck);
+  if (!d || !d.slides) { if (state.mode === 'bible') return null; const st = decks().find(x => x.key === (state.src.type === 'lib' ? 'lib-' + state.openSong : state.openItem) && x.slides) || decks().find(x => x.slides && x.slides.length); return st ? at(st, 0) : { end: true }; }
+  if (state.on && !state.vox && state.build < buildSteps(state.on.slide).length) return { build: true, title: d.title || '', group: state.on.group || '', words: '' };
+  const q = (state.live.q >= 0 ? state.live.q : d.seq.findIndex(i => i > state.live.s) - 1) + 1;
+  if (q >= 0 && q < d.seq.length) return at(d, q);
+  if (d.song && d.song.loop) return at(d, 0);
+  if (d.key.startsWith('bible') || (d === state.heldDeck && !decks().some(x => x.key === d.key)) || d.key === 'vox' || state.src.type !== 'pl' || !DOC.settings.continuous) return { end: true, item: true };
+  const all = decks(), n0 = all.findIndex(x => x.key === d.key);
+  for (let n = n0 + 1; n < all.length; n++) if (all[n].slides && all[n].seq.length && (all[n].kind === 'song' || all[n].kind === 'passage')) return start(all[n]);
+  return { end: true };
+}
 function clear(layer) {
   for (const k of layer === 'all' ? ['slide', 'media', 'props', 'messages', 'audio', 'announcements'] : [layer]) {
     if (k === 'slide') { if (state.on) state.lastOff = { ...state.on, hidden: false }; state.on = null; state.vox = null; state.advanceLeft = 0; }      // Show Again can bring it back
     if (k === 'media') { mediaActsLeave(state.mediaOn, null); state.mediaOn = null; state.mediaPl = null; }
     if (k === 'props') state.propsOn = [];
     if (k === 'messages') state.message = null;
+    if (layer === 'all') state.stageMsg = '';      // Clear All clears all: the message on the stage too (the owner, 9 December: "clear all should litterly clear all")
     if (k === 'audio') { state.audio.playing = false; if (typeof syncAudio === 'function') syncAudio(); }
     if (k === 'announcements') { state.ann = null; state.annOffSlides = false; }
   }
@@ -1104,7 +1154,7 @@ function clear(layer) {
 function showMedia(id, quiet) {
   const m = mediaById(id); if (!m) return;
   mediaActsLeave(state.mediaOn, m); if (state.mediaOn !== id) (m.starts || []).forEach(runStep);
-  state.mediaOn = id; if (!quiet) state.mediaPl = null;
+  state.mediaOn = id; if (!quiet) state.mediaPl = null; if (m.input) state.inputAt = Date.now();
   Object.assign(state.video, { pos: 0, playing: true, loop: !!m.loop });
   if (!quiet) render();
 }
@@ -1122,7 +1172,7 @@ function runStep(st) {
   if (st.do === 'message') { if (st.what === 'hide') state.message = null; else { const m = DOC.messages.find(x => x.name === st.name); if (m) showMessage(m.id, true); } }
   if (st.do === 'prop') { const p = DOC.props.find(x => x.name === st.name); if (p) { state.propsOn = state.propsOn.filter(x => x !== p.id); if (st.what === 'show') state.propsOn.push(p.id); } }
   if (st.do === 'media') showMedia(st.id, true);
-  if (st.do === 'ann') { const s = songById(st.id); if (s) { state.ann = { song: s.id, q: 0, left: s.slides[0].advance || 8 }; state.annOffSlides = false; } }
+  if (st.do === 'ann') { const s = songById(st.id); if (s && s.slides.length) { state.ann = { song: s.id, q: 0, left: s.slides[0].advance || 8 }; state.annOffSlides = false; } }
   if (st.do === 'version') versionUse(st.id && byId(DOC.versions, st.id) ? st.id : null, st.keep, true);
   if (st.do === 'song') { const d = decks().find(x => x.song && x.song.id === st.id); if (d) { state.openItem = d.key; } }
   if (st.do === 'ha' && haSt().on && !st.held) toast(stepText(st));      // the call goes off the window's thread; the show never waits for it
@@ -1152,6 +1202,7 @@ function screenHTML(scr, inner) {
   const theme = scr && scr.theme, on = state.on, m = !clear && state.mediaOn && mediaById(state.mediaOn);
   const h = [clear ? (inner ? '' : html`<div class="bg lv-clear"></div>`) : html`<div class="bg" style="background:${(scr && scr.colour) || '#000'}"></div>`];
   if (state.test !== 'off') return html`${h}<div class="bg lv-test ${state.test}"></div>`;
+  if (backdrop() && !clear && bdShows(scr)) h.push(html`<div class="bg lv-bd" style="${bdStyle(backdrop())}"></div>`);
   if (m && has('media') && !(m.url && m.video && !scr)) h.push(html`<div class="bg" style="background:${m.bg}"></div>`);
   if (on && has('slide')) {
     const song = on.songId ? songById(on.songId) : null, ctx = { song, kind: on.kind, raw: on.raw, bg: on.bg, theme: theme || on.theme, noBg: true, noMedia: true, version: state.version && state.version.id };
@@ -1195,7 +1246,7 @@ function dropFlash(id) { state.dropped = id; clearTimeout(dropFlash.t); dropFlas
 function scrollToDeck(id, smooth) {
   const box = $('slides'), mark = $('at-' + id); if (!mark) return false;
   const top = mark.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop;
-  box.scrollTo({ top, behavior: smooth === false || state.smooth === false ? 'auto' : 'smooth' });
+  box.scrollTo({ top, behavior: smooth === false || state.smooth === false || top < 1 || (typeof phApp === 'function' && phApp()) ? 'auto' : 'smooth' });      // WebKit does nothing for a smooth scroll to the very top; and a phone opens the page fresh, so there is nothing to glide from
   return true;
 }
 
@@ -1224,7 +1275,7 @@ function renderTop() {
   renderNote();      // a song changed outside waits in the notice slot for an answer
 }
 const BRAND = 'SoftPresenter';
-A.mode = ([m]) => { if (m !== state.mode) state.cue = null;
+A.mode = ([m]) => { if (m !== state.mode) { state.cue = null; state.bibleAt = null; if (state.bible) state.bible.optsOpen = null; }
   if (m === 'settings') m = state.mode === 'settings' ? 'show' : 'settings';
   if (m === 'edit') return enterEdit();
   if (m === 'themes') { state.sels = []; state.reflow = false; }
@@ -1320,17 +1371,28 @@ function renderShowLeft() {
   const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
   // One row of the chooser: a mark for what kind of thing it is, its name, what is in it, and a tick on the one that is open
   const src = (type, id, name, sub, menu = '') => { const on = state.src.type === type && state.src.id === id;
-    return html`<div class="sh-src ${type} ${on ? 'on' : ''}"><button class="rowbtn" data-a="src:${type},${id}"><span class="sh-mark">${type === 'pl' ? I.playlist : type === 'cat' ? I.catalog : I.library}</span><span class="t">${name}</span><span class="meta mono" title="${sub}">${sub.split(' ')[0]}</span>${on ? html`<span class="sh-open">${I.check}</span>` : ''}</button>${menu}</div>`; };
+    return html`<div class="sh-src ${type} ${on ? 'on' : ''}"><button class="rowbtn" data-a="src:${type},${id}"><span class="sh-mark">${type === 'pl' ? I.playlist : type === 'cat' ? I.catalog : I.library}</span><span class="t ${type === 'lib' && id === 'all' ? 'sh-allnm' : ''}">${name}</span><span class="meta mono" title="${sub}">${sub.split(' ')[0]}</span>${on ? html`<span class="sh-open">${I.check}</span>` : ''}</button>${menu}</div>`; };
   const panel = html`<div class="sh-panel ${state.srcMenu ? '' : 'closed'}">
-    <div class="sect-h"><span class="cap">Playlists</span><span class="sh-what">a service, in order</span><button class="iconbtn" data-a="newPlaylist" title="New playlist">${I.plus}</button></div>
-    ${DOC.playlists.map(p => src('pl', p.id, p.name, plural(p.items.filter(i => i.kind !== 'header').length, 'item'), dots('pl', p.id)))}
-    <div class="sect-h sh-second"><span class="cap">Song libraries</span><span class="sh-what">every song you keep</span><button class="iconbtn" data-a="newLibrary" title="New library">${I.plus}</button></div>
-    ${src('lib', 'all', 'All Songs', plural(DOC.songs.length, 'song'))}
+    <div class="sect-h"><span class="cap">Playlists</span><span class="sh-what">a service, in order</span><button class="iconbtn" data-a="newPlaylist" title="New playlist">${I.plus}<span class="ph-word">New</span></button></div>
+    ${DOC.playlists.map(p => src('pl', p.id, p.name, plural(Number.isInteger(p.count) ? p.count : p.items.filter(i => i.kind !== 'header').length, 'item'), dots('pl', p.id)))}
+    <div class="sect-h sh-second"><span class="cap">Song libraries</span><span class="sh-what">every song you keep</span><button class="iconbtn" data-a="newLibrary" title="New library">${I.plus}<span class="ph-word">New</span></button></div>
+    ${src('lib', 'all', 'All Songs', plural(Number.isInteger(DOC.songCount) ? DOC.songCount : DOC.songs.length, 'song'))}
     ${DOC.libraries.map(l => src('lib', l.id, l.name, plural(l.songs.length, 'song'), dots('lib', l.id)))}
-    ${catOn() ? html`<div class="sect-h sh-second"><span class="cap">Song catalog</span><span class="sh-what">free songs to find</span></div>${src('cat', 'wla', CATALOG.name, `${fmtN(catCount())} songs`)}` : ''}</div>`;
+    ${catOn() ? html`<div class="sect-h sh-second"><span class="cap">Song catalog</span><span class="sh-what">free songs to find</span></div>${src('cat', 'wla', CATALOG.name, `${fmtN(catCount())} songs`)}` : ''}
+    ${state.getOld ? '' : html`<div class="sect-h sh-second"><span class="cap">Add songs</span></div>
+    <div class="sh-get">${[['importFolder', 'Import Folder…', 'Folders become libraries', html`<path d="M1.75 12V4.4c0-.6.5-1.1 1.100-1.100h2.900l1.500 1.600h5.900c.6 0 1.100.5 1.100 1.100V12c0 .6-.5 1.100-1.100 1.100H2.850c-.6 0-1.100-.5-1.100-1.100z"/><path d="M8 7.200v3.600M6.300 9.200 8 10.900l1.700-1.700"/>`],
+      ['freeSongbooks', 'Free Songbooks…', 'Shared by churches', html`<path d="M4.200 2.250h7.600c.6 0 1.100.5 1.100 1.100v9.300c0 .6-.5 1.100-1.100 1.100H4.600c-.8 0-1.500-.7-1.500-1.500V3.350c0-.6.5-1.100 1.100-1.100zM5.700 2.250v11.500"/><path d="M9.300 5.700v3.800M7.700 8l1.600 1.600L10.900 8"/>`]].map(([a, t, sub, d]) =>
+      html`<button class="sh-getb" data-a="${a}"><span class="sh-mark"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${d}</svg></span><span class="sh-nm"><span class="t">${t}</span><span class="meta">${sub}</span></span></button>`)}</div>`}</div>`;
   let rows = '', add = '';
   if (state.src.type === 'pl') {
     let n = 0; const ic = { passage: I.book, media: I.film, mediaPlaylist: I.loop, placeholder: I.slot };
+    /* The list's kind pictures, drawn again (approved 10 December; the owner, 9 December: "i like the original better, but
+       on original i would update the icons beside the thing like the vidoe icon and loop icon and so on") */
+    if (state.listLook === 'i') { const g = b => html`<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${b}</svg>`, fr = html`<rect x="1.75" y="3.25" width="12.5" height="9.5" rx="2.2"/>`;
+      Object.assign(ic, { media: g(html`${fr}<path d="M6.7 5.9v4.2l3.5-2.1z" fill="currentColor" stroke-width="1"/>`), picture: g(html`${fr}<circle cx="5.3" cy="6.4" r="1"/><path d="M2.3 11.4l3.2-2.8 2.1 1.8 2.5-2.7 3.5 3.5"/>`),
+        mediaPlaylist: g(html`<path d="M2.6 7.4V6.5A2.5 2.5 0 0 1 5.1 4h7.3M10.6 2.2 12.5 4l-1.9 1.8M13.4 8.6v.9a2.5 2.5 0 0 1-2.5 2.5H3.6M5.4 13.8 3.5 12l1.9-1.8"/>`),
+        passage: g(html`<path d="M8 4.4C6.6 3.4 4.4 3.1 2 3.5v8.3c2.4-.4 4.6-.1 6 .9 1.400-1 3.600-1.300 6-.9V3.500c-2.400-.4-4.600-.1-6 .9zM8 4.400v8.300"/>`),
+        placeholder: g(html`<rect x="2.5" y="2.5" width="11" height="11" rx="2.4" stroke-dasharray="2.1 2.3"/><path d="M8 5.900v4.200M5.900 8h4.200"/>`) }); }
     rows = decks().map(d => {
       const pk = itemSel(), multi = pk.length > 1, rowCls = multi ? (pk.includes(d.key) ? (state.openItem === d.key ? 'on' : 'pickd') : state.openItem === d.key ? 'opn' : '') : state.openItem === d.key ? 'on' : '';
       if (d.kind === 'header') return hit(d.title) ? html`<button class="sh-hrow cap ${multi && pk.includes(d.key) ? 'pickd' : ''}" data-a="openItem:${d.key}" data-m="item:${d.key}" draggable="true" data-drag="item:${d.key}"><span class="hn">${d.title}</span><span class="sh-rowmore" data-a="menu:item,${d.key}" title="More">${I.more}</span></button>` : '';
@@ -1338,7 +1400,7 @@ function renderShowLeft() {
       const live = state.live && state.live.deck === d.key && !!state.on, ver = d.item && d.item.version && byId(DOC.versions, d.item.version);
       return html`<div class="item ${live ? 'live' : ''} ${state.dropped === d.key ? 'dropped' : ''} ${d.kind === 'missing' || (d.kind === 'media' && !d.media) ? 'gone' : ''}"><button class="rowbtn ${rowCls}" data-a="openItem:${d.key}" data-m="item:${d.key}" draggable="true" data-drag="item:${d.key}">
         <span class="num mono">${two(n)}${ver ? html`<i class="sh-vbadge ${verLive(d) ? 'on' : ''}" title="Shows with the ${ver.name} version">${I.theme}</i>` : ''}</span><span class="t"><span class="tt">${d.title}</span>${d.slot ? html`<i class="sh-slot">${d.slot}</i>` : ''}${d.kind === 'missing' ? html` <i class="sh-slot">missing</i>` : ''}</span>
-        ${ic[d.kind] ? html`<span class="ico">${ic[d.kind]}</span>` : ''}<span class="sh-rowmore" data-a="menu:item,${d.key}" title="More">${I.more}</span></button></div>`;
+        ${ic[d.kind] ? html`<span class="ico" title="${{ passage: 'A Bible passage', media: d.media && !d.media.video ? 'A picture' : 'A video', mediaPlaylist: 'A media playlist, played in turn', placeholder: 'An empty place' }[d.kind]}">${d.kind === 'media' && d.media && !d.media.video && ic.picture || ic[d.kind]}</span>` : ''}<span class="sh-rowmore" data-a="menu:item,${d.key}" title="More">${I.more}</span></button></div>`;
     });
     add = html`<button class="btn sh-add" data-a="menu:addItem">${I.plus} Add to playlist</button>`;
   } else if (state.src.type === 'lib') {
@@ -1348,7 +1410,7 @@ function renderShowLeft() {
     rows = listed.length ? listed.map(s =>
       html`<div class="item ${state.live && state.live.deck === 'lib-' + s.id && state.on ? 'live' : ''}"><button class="rowbtn ${state.openSong === s.id ? 'on' : ''} ${state.songPick.includes(s.id) ? 'pickd' : ''}" data-a="openSong:${s.id}" data-m="song:${s.id}" draggable="true" data-drag="song:${s.id}"><span class="ico">${I.song}</span><span class="t"><span class="tt">${s.title}</span>${state.changedOutside === s.id ? html`<i class="sh-slot sh-chg">changed</i>` : ''}${state.src.id === 'all' && inLib(s.id) ? html`<i class="sh-slot">${inLib(s.id)}</i>` : ''}</span><span class="meta mono">${s.slides.length || ''}</span><span class="sh-rowmore" data-a="menu:song,${s.id}" title="More">${I.more}</span></button></div>`)
       : html`<div class="sh-none">${f ? 'No songs match' : 'No songs here yet. Make one, import some, or drag songs onto this library’s name.'}</div>`;
-    add = html`<div class="sh-order"><span class="cap">Order</span>${seg([['listed', 'As listed'], ['az', 'A–Z'], ['slides', 'Longest']], order, 'songOrder')}</div><button class="btn sh-add" data-a="newSong">${I.plus} New song</button>`;
+    add = html`<div class="sh-order"><span class="cap">Order</span>${seg([['listed', 'As listed'], ['az', 'A–Z'], ['slides', 'Longest']], order, 'songOrder')}</div><button class="btn sh-add" data-a="newSong" title="New Presentation: from words, blank slides or files">${I.plus} New</button>`;
   } else if (state.src.type === 'cat') ({ rows, add } = catLeft(hit));
   else rows = html`<div class="sh-none">The church’s VoxLive screens, one slide each. Click one to put its live captions on the screens.</div>`;
   put('left', html`<div class="sect items"><div class="sect-h"><span class="cap">${state.src.type === 'pl' ? 'Playlist' : state.src.type === 'vox' ? 'Integration' : state.src.type === 'cat' ? 'Song catalog' : 'Library'}</span><button class="iconbtn" data-a="menu:importMenu" title="Import songs or slides">${svg('M6.500 2v6.500M4 6l2.500 2.500L9 6M2.500 10.500h8')}</button></div>
@@ -1400,6 +1462,12 @@ function fitTitles(root) {
 let refitting = 0;
 addEventListener('resize', () => { if (!refitting) refitting = requestAnimationFrame(() => { refitting = 0; if (state.mode === 'show') { fitTitles(document.getElementById('left')); sizeTail(); } }); });
 A.srcMenu = () => { state.srcMenu = !state.srcMenu; renderShowLeft(); };
+/* The chooser's last part (drawn 13 December; the owner: "at the very bottom there are two buttons "import folder" "free
+   songboooks", we need to make those buttons look good"). The app has them as two bare keys under the libraries: the one
+   way in the window to File › Import Folder… and File › Free Songbooks… on Windows and Linux. Here they are their own part,
+   "Add songs", as two keys in the chooser's own shape: a mark, the name, and a line saying what comes of it. */
+A.importFolder = () => { state.srcMenu = false; renderShowLeft(); toast('The computer asks for a folder; each folder in it becomes a library'); };
+A.freeSongbooks = () => { state.srcMenu = false; state.mode = 'settings'; state.setTab = 'integrations'; state.integ = 'wla'; render(); };
 A.songOrder = ([o]) => { state.songOrder = o; renderShowLeft(); };
 A.emptyAdd = ([what]) => { const it = M.addItem().find(x => x.t.startsWith({ song: 'A song', passage: 'A Bible', header: 'A header' }[what])); if (it) it.f(); };
 A.src = ([type, id]) => {
@@ -1419,13 +1487,13 @@ A.openItem = ([id, how], _el, ev) => {      // opening an item only brings it in
   if (ev && (ev.metaKey || ev.ctrlKey)) { const p = itemSel(); state.itemPick = p.includes(id) ? p.filter(x => x !== id) : [...p, id]; state.itemAnchor = id; return renderShowLeft(); }
   if (ev && ev.shiftKey) { state.itemPick = itemRange(state.itemAnchor || state.openItem || id, id); state.itemCursor = id; return renderShowLeft(); }
   state.itemPick = [id]; state.itemAnchor = state.itemCursor = id; state.mediaPick = [];
-  state.openItem = id; if (how === 'key') cueFirst(id); document.body.classList.remove('nav-open'); render();
+  state.openItem = id; if (how === 'key') cueFirst(id); document.body.classList.remove('nav-open'); if (state.phTab === 'playlist') phGo('slides'); render();
   scrollToDeck(id); const el = $('deck-' + id); if (el) { el.classList.add('opened'); setTimeout(() => el.classList.remove('opened'), 1400); }
 };
 A.openSong = ([id], el, ev) => {
   if (ev && (ev.metaKey || ev.ctrlKey)) { state.songPick.includes(id) ? state.songPick.splice(state.songPick.indexOf(id), 1) : state.songPick.push(id); return renderShowLeft(); }
   if (ev && ev.shiftKey) { const list = librarySongs().map(s => s.id), a = list.indexOf(state.openSong), b = list.indexOf(id); state.songPick = list.slice(Math.min(a, b), Math.max(a, b) + 1); return renderShowLeft(); }
-  state.songPick = []; state.openSong = id; deckCache = null; if (el === 'key') cueFirst('lib-' + id); render();
+  state.songPick = []; state.openSong = id; deckCache = null; if (el === 'key') cueFirst('lib-' + id); if (state.phTab === 'playlist' && typeof phGo === 'function') phGo('slides'); render();      // on the phone a library's song opens its slides, as a service's item does
 };
 A.newLibrary = () => ask('New library', 'Name', '', v => mutate(() => { const l = { id: newId('lib'), name: v, songs: [] }; DOC.libraries.push(l); state.src = { type: 'lib', id: l.id }; state.srcMenu = false; }), { placeholder: 'Christmas' });
 A.newPlaylist = () => ask('New playlist', 'Name', '', v => mutate(() => { const p = { id: newId('pl'), name: v, items: [] }; DOC.playlists.push(p); state.src = { type: 'pl', id: p.id }; state.srcMenu = false; state.openItem = null; }), { placeholder: 'Sunday Morning' });
@@ -1454,7 +1522,8 @@ A.pickSongRow = ([id]) => { const done = state.sheet.done; closeSheet(); done(id
 const addItem = it => mutate(() => { const items = playlist().items, at = items.findIndex(i => i.id === state.openItem); items.splice(at < 0 ? items.length : at + 1, 0, { id: newId('it'), ...it }); });
 M.addItem = () => [
   { t: 'A song…', f: () => pickSong('Add a song', id => addItem({ kind: 'song', song: id })) },
-  { t: 'A Bible passage…', f: () => { state.mode = 'bible'; render(); refuse('Look a passage up, then Add to playlist'); } },
+  /* not on the phone: it leads to the Bible page, which the phone does not have yet */
+  document.body.classList.contains('ph2') && matchMedia('(max-width: 720px)').matches ? null : { t: 'A Bible passage…', f: () => { state.mode = 'bible'; render(); refuse('Look a passage up, then Add to playlist'); } },
   { t: 'A header…', f: () => ask('New header', 'Name', '', v => addItem({ kind: 'header', name: v }), { placeholder: 'Worship' }) },
   { t: 'A placeholder…', f: () => ask('New placeholder', 'What it keeps a place for', '', v => addItem({ kind: 'placeholder', name: v, song: null }), { placeholder: 'Sermon slides' }) },
   { t: 'A picture or video', sub: DOC.media.map(m => ({ t: m.name + (playlist().items.some(x => x.media === m.id) ? ' · in this playlist' : ''), f: () => addItem({ kind: 'media', media: m.id }) })) },
@@ -1516,17 +1585,68 @@ function songText(s) {
   s.slides.forEach((sl, k) => { if (k > 0) out += '\n'; if (sl.group !== last) out += `[${sl.group}]\n`; last = sl.group; const tr = slideWords(sl, 'translation'); out += slideWords(sl) + '\n' + (sl.objects.some(o => o.role === 'translation') && tr ? `--\n${tr}\n` : ''); });
   return out;
 }
-A.newSong = () => openSheet({ title: 'New song', wide: true,
-  body: html`${field('Title', html`<input class="field" id="nsTitle" placeholder="Song title">`)}${field('Theme', html`<select class="sel" id="nsTheme">${options([['', 'The songs theme'], ...DOC.themes.map(t => [t.id, t.name])], '')}</select>`)}${field('Words', html`<textarea class="ui-ta" id="nsWords" placeholder="[Verse 1]&#10;First line&#10;Second line&#10;&#10;[Chorus]&#10;…"></textarea>`)}`,
-  note: '[Group] starts a group · a blank line starts a slide · -- starts the translation',
-  buttons: [{ t: 'Cancel' }, { t: 'Make the song', primary: true, f: () => {
-    const title = $('nsTitle').value.trim(); if (!title) return false;
-    const drafts = parseSongText($('nsWords').value), theme = $('nsTheme').value || null;
-    mutate(() => { const s = song(title, []); s.theme = theme; s.slides = drafts.length ? slidesFromDrafts(drafts) : [slide('Verse 1', '', '')]; DOC.songs.push(s);
+/* New Presentation, as the app's window (home/new_sheet.rs on int/dev35), in the dashboard's look. The owner, 11 December: "the app
+   updated the command n feature, it nolonger imports as song its now multiple, and were now going form the perspective of
+   presentation becuse song is not alwyas needed to be made". The app's parts, words and behaviour:
+   - 600 pt wide. Name, filled with a name nothing has ("New Presentation", "New Presentation 2") and selected.
+   - "Start with": three cards of one size, the one chosen ringed. Words / Blank slides / Files.
+   - Under them a part of one fixed height (284 pt), so the window never changes size:
+     Words: the words (seven rows), the line about the format, Theme; Author and CCLI song number only once there are words.
+     Blank slides: Theme, Template (a switch while there are four or fewer, a menu otherwise; none with one template), a line.
+     Files: Theme, two cards that each open the file window, a line. The name is then the file's unless one is typed; no Create.
+   - Theme: Blank, a line, Main Theme (where it starts), then the themes.
+   - Cancel and Create (96 pt), Create idle with no name. Enter in the name creates; Escape cancels. Command-N opens it.
+   The look: the dark module, headings' type for the title and labels, dark wells, the cards as keys with a lamp, Create in orange. */
+const NP_STARTS = [['words', 'Words', 'Type or paste them. They are split into slides and parts, as a song’s are', 'Start from words you type or paste.'],
+  ['blank', 'Blank slides', 'An empty slide to lay out yourself', 'Start with one empty slide.'],
+  ['files', 'Files', 'Pictures, a PDF or a presentation file: each one becomes a slide', 'Start from pictures, a PDF or a presentation file.']];
+const npTemplates = theme => { if (theme === 'blank') return [];      // the Blank theme has no templates to pick: an empty slide is an empty slide
+  const th = themeFor(null, theme || null); return (th ? th.templates : []).filter(t => t.for !== 'bible' && !t.version); };
+const npThemeRow = n => html`<label class="cap" for="npTheme${n}">Theme</label><select class="sel np-theme" id="npTheme${n}" title="The theme the new presentation is drawn with."><option value="blank">Blank</option><hr><option value="" selected>Main Theme</option>${DOC.themes.map(t => html`<option value="${t.id}">${t.name}</option>`)}</select>`;
+const npTemplateRow = () => { const p = state.newP, tp = npTemplates(p.theme), now = tp.some(t => t.id === p.template) ? p.template : tp[0] && tp[0].id;
+  return tp.length < 2 ? '' : html`<span class="cap">Template</span>${tp.length <= 4 ? html`<div class="seg np-seg">${tp.map(t => html`<button class="${t.id === now ? 'on' : ''}" data-a="npTemplate:${t.id}" title="The template the new presentation’s first slide is drawn with.">${t.name}</button>`)}</div>` : html`<select class="sel" id="npTpl">${tp.map(t => html`<option value="${t.id}" ${{ selected: t.id === now }}>${t.name}</option>`)}</select>`}`; };
+A.npTemplate = ([id]) => { state.newP.template = id; put('npTplRow', npTemplateRow()); };
+A.npStart = ([k]) => { const p = state.newP; p.start = k;
+  if (!p.themeSet) { p.theme = k === 'blank' ? 'blank' : ''; for (const o of document.querySelectorAll('#sheet .np-theme')) o.value = p.theme; put('npTplRow', npTemplateRow()); }      // until a theme is picked by hand: Blank for blank slides, Main Theme for words and files
+  for (const c of document.querySelectorAll('#sheet .np-card')) { const on = c.dataset.a === `npStart:${k}`; c.classList.toggle('on', on); c.setAttribute('aria-pressed', on); }
+  for (const e of document.querySelectorAll('#sheet [data-np]')) e.hidden = !e.dataset.np.split(' ').includes(k);
+  const create = $('npCreate'); if (create) { create.hidden = k === 'files'; create.disabled = !$('npName').value.trim(); } if (k !== 'files') $('npName').focus(); };
+A.npFiles = ([kind]) => { const p = state.newP, name = $('npFile').value.trim(); state.newFiles = { name: name || null, theme: p.theme || null }; closeSheet(); if (kind === 'pictures') A.importDo(['pictures']); else A.importPres(); };
+A.newSong = () => { const taken = n => DOC.songs.some(x => x.title === n); let title = 'New Presentation'; for (let n = 2; taken(title); n++) title = `New Presentation ${n}`;
+  const p = state.newP = { start: 'words', theme: '', template: null };
+  const make = () => {
+    const title = $('npName').value.trim(); if (!title || p.start === 'files') return false;
+    const words = p.start === 'words' ? $('npWords').value : '', drafts = parseSongText(words), blank = p.theme === 'blank', theme = blank ? (DOC.themes.find(t => t.builtIn) || {}).id || null : p.theme || null;
+    const tp = npTemplates(p.theme), tpl = tp.some(t => t.id === p.template) ? p.template : tp[0] ? tp[0].id : null;
+    mutate(() => { const s = song(title, []); s.theme = theme; if (blank) s.blankTheme = true;
+      if (p.start === 'blank') { s.slides = [slide('', '', '', { template: tpl, objects: [] })]; s.plain = true; }      // not a song: no words, no parts
+      else { s.slides = drafts.length ? slidesFromDrafts(drafts) : [slide('Verse 1', '', '')]; if (words.trim()) { s.info.author = $('npAuthor').value.trim(); s.info.ccli = $('npCcli').value.trim(); } }
+      DOC.songs.push(s);
       if (state.src.type === 'lib' && state.src.id !== 'all') byId(DOC.libraries, state.src.id).songs.push(s.id);
-      if (state.src.type === 'pl') { playlist().items.push({ id: newId('it'), kind: 'song', song: s.id }); state.openItem = playlist().items[playlist().items.length - 1].id; } else state.openSong = s.id; });
-    
-  } }] });
+      if (state.src.type === 'pl') { const items = playlist().items, at = state.openItem ? items.indexOf(byId(items, state.openItem)) : -1, it = { id: newId('it'), kind: 'song', song: s.id }; items.splice(at < 0 ? items.length : at + 1, 0, it); state.openItem = it.id; } else state.openSong = s.id; });      // into the playlist listed, right after its open item
+  };
+  openSheet({ title: 'New Presentation', cls: 'dk-sheet np-sheet',
+    body: html`<div class="np-rows"><label class="cap" for="npName">Name</label><span class="np-names"><input class="field" id="npName" data-np="words blank" value="${title}" title="The new presentation’s name."><input class="field" id="npFile" data-np="files" hidden placeholder="The file’s name, unless you type one here" title="A name for the presentation made from the files; without one it takes the file’s name."></span></div>
+      <span class="cap np-sw">Start with</span>
+      <div class="np-cards">${NP_STARTS.map(([k, t, line, hint]) => html`<button class="np-card ${k === 'words' ? 'on' : ''}" data-a="npStart:${k}" aria-pressed="${k === 'words'}" title="${hint}"><b><i class="lamp"></i>${t}</b><span>${line}</span></button>`)}</div>
+      <div class="np-under">
+        <div data-np="words"><textarea class="ui-ta" id="npWords" rows="7" title="The song’s words, if you have them: a blank line starts a new slide." placeholder="[Verse 1]&#10;The first slide's lines&#10;&#10;The next slide&#10;&#10;[Chorus]&#10;…"></textarea>
+          <p class="np-note">A line in square brackets starts a group; a blank line starts a new slide; -- before a line starts its translation.</p>
+          <div class="np-rows">${npThemeRow('W')}<label class="cap" for="npAuthor" data-nw hidden>Author</label><input class="field" id="npAuthor" data-nw hidden title="Who wrote the song, for its copyright line."><label class="cap" for="npCcli" data-nw hidden>CCLI song number</label><input class="field" id="npCcli" data-nw hidden inputmode="numeric" title="The song’s number in the CCLI catalogue, for its copyright line."></div></div>
+        <div data-np="blank" hidden><div class="np-rows">${npThemeRow('B')}</div><div class="np-rows" id="npTplRow">${npTemplateRow()}</div>
+          <p class="np-note">It starts with one slide. Add more, and what goes on them, in the Edit view.</p></div>
+        <div data-np="files" hidden><div class="np-rows">${npThemeRow('F')}</div>
+          <div class="np-cards two"><button class="np-card" data-a="npFiles:pictures" title="Choose pictures: together they become one presentation."><b>Pictures as slides</b><span>Pictures chosen together become one presentation, a slide each, in the order their names number them</span></button>
+            <button class="np-card" data-a="npFiles:presentation" title="Choose a presentation file or a PDF to make slides from."><b>A presentation</b><span>A .pptx, .ppsx, .key, .odp, .ppt or .pps file, or a PDF</span></button></div>
+          <p class="np-note">Either opens a window to choose the files in. A name typed above is used when one presentation is made.</p></div>
+      </div>`,
+    buttons: [{ t: 'Cancel' }, { t: 'Create', primary: true, f: make }] });
+  const sh = $('sheet'), t = $('npName'), create = [...sh.querySelectorAll('.ui-sf .btn')].pop(); create.id = 'npCreate'; create.title = 'Make the presentation and open its slides.'; t.select();
+  t.addEventListener('input', () => { create.disabled = !t.value.trim(); });
+  t.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing && t.value.trim()) { e.preventDefault(); create.click(); } });
+  $('npWords').addEventListener('input', () => { const has = !!$('npWords').value.trim(); for (const e of sh.querySelectorAll('[data-nw]')) e.hidden = !has; });
+  for (const th of sh.querySelectorAll('.np-theme')) th.addEventListener('change', () => { p.theme = th.value; p.themeSet = true; for (const o of sh.querySelectorAll('.np-theme')) o.value = th.value; put('npTplRow', npTemplateRow()); });      // one theme, whichever start shows it
+  for (const f of sh.querySelectorAll('input, select, textarea')) f.addEventListener('keydown', e => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeSheet(); } }); };      // Escape cancels from inside a field too, as in the app
 A.songInfo = ([id]) => { const s = songById(id), i = s.info; openSheet({ title: `${s.title} · details`,
   body: html`${catInfo(s)}${[['artist', 'Artist'], ['author', 'Author'], ['publisher', 'Publisher'], ['year', 'Year'], ['ccli', 'CCLI Song #']].map(([k, l]) => field(l, html`<input class="field" id="si-${k}" value="${i[k] == null ? '' : i[k]}">`))}<p class="ui-p sub" style="margin-top:10px">${copyrightLine(s) || 'The copyright line is built from these'}</p>`,
   buttons: [{ t: 'Cancel' }, { t: 'Save', primary: true, f: () => mutate(() => { for (const k of Object.keys(i)) i[k] = $('si-' + k).value.trim(); }) }] }); };
@@ -1553,7 +1673,7 @@ M.song = ([id, inPl, itemId]) => { const s = songById(id), pk = itemId && itemSe
   { t: 'Theme', sub: [{ t: 'The songs theme', on: !s.theme, f: () => mutate(() => { s.theme = null; }) }, ...DOC.themes.map(t => ({ t: t.name, on: s.theme === t.id, f: () => mutate(() => { s.theme = t.id; }) }))] },
   { t: 'Transition', sub: transitionSub(s.transition, v => mutate(() => { s.transition = v; })) },
   { t: 'Loop to First Slide', on: s.loop, f: () => mutate(() => { s.loop = !s.loop; }) },
-  { t: 'Play on Announcements Layer', f: () => { state.ann = { song: id, q: 0, left: s.slides[0].advance || 8 }; state.annOffSlides = false; render();  } },
+  { t: 'Play on Announcements Layer', dim: !s.slides.length, f: () => { if (!s.slides.length) return; state.ann = { song: id, q: 0, left: s.slides[0].advance || 8 }; state.annOffSlides = false; render();  } },
   { sep: true }, { t: 'Export…', f: () => exportSheet(s.title, [id]) },
   !inPl && { t: 'Delete…', f: () => confirmDo(`Delete “${s.title}”?`, 'It leaves every library. Playlists keep its place and show it as missing. This can’t be undone.', 'Delete', () => mutate(() => { DOC.songs.splice(DOC.songs.indexOf(s), 1); DOC.libraries.forEach(l => { l.songs = l.songs.filter(x => x !== id); }); if (state.openSong === id) state.openSong = (DOC.songs[0] || {}).id; })) }]; };
 
@@ -1642,11 +1762,11 @@ function slideTile(d, sl, s, at) {      // `at`, when the song has an arrangemen
   const first = at ? at.prev !== sl.group : s === 0 || d.slides[s - 1].group !== sl.group, name = [sl.group, sl.label].filter(Boolean).join(' · ');
   const picked = state.picked.deck === d.key && state.picked.set.includes(s);
   const badges = [sl.check ? html`<i class="sh-b chk" title="${sl.check}. Its menu has Mark as Checked">Check</i>` : '', sl.hotkey ? html`<i class="sh-b key">${sl.hotkey}</i>` : '', sl.advance ? html`<i class="sh-b">${sl.advance}s</i>` : '', sl.actions && sl.actions.length ? html`<i class="sh-b">${sl.actions.length} act</i>` : '', sl.transition ? html`<i class="sh-b">${sl.transition.kind}</i>` : ''];
-  const colour = sl.bible || sl.vox ? 'var(--c-bible)' : groupColour(sl.group), cued = isCued(d.key, q, s), cls = `${(q >= 0 ? !!state.live && !!state.on && state.live.deck === d.key && state.live.q === q : isLive(d.key, s)) ? 'live' : ''} ${cued ? 'cued' : ''} ${again ? 'again' : ''} ${at && at.out ? 'out' : ''} ${picked ? 'pickd' : ''} ${sl.enabled === false ? 'off' : ''} ${first || !d.song ? '' : 'cont'}`;
+  const colour = sl.bible || sl.vox ? 'var(--c-bible)' : groupColour(sl.group), cued = isCued(d.key, q, s), cls = `${(q >= 0 ? !!state.live && !!state.on && state.live.deck === d.key && state.live.q === q : isLive(d.key, s)) ? 'live' : ''} ${cued ? 'cued' : ''} ${again ? 'again' : ''} ${at && at.out ? 'out' : ''} ${picked ? 'pickd' : ''} ${sl.enabled === false ? 'off' : ''} ${first || !d.song ? '' : 'cont'} ${state.flash === sl.id ? 'sl-new' : ''}`;
   const drag = d.song && !again && !d.key.startsWith('cat-'), a = { 'data-a': again ? `goAt:${d.key},${q}` : `go:${d.key},${s}`, 'data-m': `slide:${d.key},${s}`, draggable: drag ? 'true' : null, 'data-drag': drag ? `slide:${d.key},${s}` : null }, v = DOC.settings.view;
   if (v === 'easy') return html`<button class="sh-easy ${cls}" style="--g:${colour}" ${a}><span class="n mono">${num}</span><i class="dot"></i><span class="w">${slideWords(sl).replace(/\n/g, ' / ')}</span><span class="g">${name}</span><span class="edit" data-a="menu:slide,${d.key},${s}" title="More">${I.more}</span></button>`;
   if (v === 'table') return html`<button class="sh-trow ${cls}" style="--g:${colour}" ${a}><span class="n mono">${num}</span><span class="g"><i class="dot"></i>${name}</span><span class="w">${slideWords(sl).replace(/\n/g, ' / ')}</span><span class="nt">${sl.notes || ''}</span></button>`;
-  return html`<button class="slide ${cls}" style="--g:${colour}" ${a}>${thumb(sl, d.ctx)}
+  return html`<button class="slide ${cls}" style="--g:${colour}" ${a}>${thumb(sl, d.ctx)}<span class="ph-words">${slideWords(sl)}</span>
     <div class="strip"><span class="n">${num}</span><i class="dot"></i><span class="lbl">${name}</span>${again ? html`<i class="sh-b" title="The same slide, sung again">again</i>` : ''}${badges}${d.song ? html`<span class="edit" data-a="editSlide:${d.key},${s}" title="Edit this slide">${I.pen}</span>` : ''}<span class="edit" data-a="menu:slide,${d.key},${s}" title="More">${I.more}</span></div></button>`;
 }
 function deckHTML(d) {
@@ -1680,9 +1800,47 @@ function deckHTML(d) {
   const askHere = s && state.changedOutside === s.id ? html`<div class="sh-ask"><i class="nk ask">?</i><span>This song was changed outside SoftPresenter. Read it again from its file, or keep SoftPresenter’s version?</span><button class="btn sm primary" data-a="outside:reload">Reload</button><button class="btn sm" data-a="outside:keep">Keep mine</button></div>` : '';
   return html`${at}<div class="grp-h" ${open} ${m}><b>${d.title}</b>${tools}<span class="sp"></span></div>${catHere ? catBar(d) : catLine(s)}${askHere}${chips}${body}`;
 }
+/* The media section's heading in the dashboard look (?media=1, a proposal, 9 December). Left: which media the strip shows, as
+   a chooser key, and beside it ⋯ for managing media playlists (new, rename, follow a folder, delete), so choosing and managing
+   are apart. Right: how media goes on screen, as the same row of keys the slides have (Cut, Dissolve, Fade) with the time
+   beside it; then Add and Hide, as words. */
+const urKeys = () => html`<button class="iconbtn ui-ur" data-a="undo" aria-label="Undo" ${undoStack.length ? { title: `Undo (${keyText('⌘Z')})` } : { disabled: true, title: 'Nothing to undo' }}>${I.undo}</button><button class="iconbtn ui-ur" data-a="redo" aria-label="Redo" ${redoStack.length ? { title: `Redo (${keyText('⇧⌘Z')})` } : { disabled: true, title: 'Nothing to redo' }}>${I.redo}</button>`;
+/* ?media=3 (the owner, 9 December: "i would simplify it even more, i dont like how theres two rows of stuff"): one row. The
+   slides' own row is gone; its keys sit at the right of the media heading (without the theme-version key: the owner, 11
+   December, "whats the point of having theme in the media bin?", "lets remove it"). Left: the chooser (which also holds playing the
+   playlist and its housekeeping, under a heading) and Hide, so the row is the same seven keys whatever is chosen. Add is the last tile of the strip. */
+const mediaHead3 = mv => html`<div class="media-h mh mh3">
+  <button class="mh-key mh-pick" data-a="menu:mediaSrc" title="${mv && mv.follow ? `Follows the folder ${mv.follow}. ` : ''}Choose which media the strip shows" aria-haspopup="menu"><span class="${mv ? 'rm-content' : ''}">${keepWidthOf(mv ? mv.name : 'All Media', ['All Media', ...DOC.mediaPlaylists.map(p => p.name)], 'capped')}</span>${I.chev}</button>
+  <button class="mh-key sh-mhide" data-a="mediaHide" title="${mediaHid() ? 'Show the media strip' : 'Hide the media strip'}">${keepWidthOf(mediaHid() ? 'Show' : 'Hide', ['Show', 'Hide'])}</button>
+  <span class="sp"></span>${urKeys()}
+  <button class="mh-key mh-pick" data-a="menu:transAll" aria-haspopup="menu" title="How slides and media go on screen"><span>Transitions</span>${I.chev}</button>
+  <button class="mh-key mh-pick" data-a="menu:slideView" aria-haspopup="menu" title="How the slides are drawn here"><span>View</span>${I.chev}</button></div>`;
+const mediaHead = (mv, mt) => state.mediaLook === 3 ? mediaHead3(mv) : html`<div class="media-h mh"><span class="cap">Media</span>
+  <button class="mh-key mh-pick" data-a="menu:mediaSrc" title="Choose which media the strip shows" aria-haspopup="menu"><span class="${mv ? 'rm-content' : ''}">${keepWidthOf(mv ? mv.name : 'All Media', ['All Media', ...DOC.mediaPlaylists.map(p => p.name)], 'capped')}</span>${I.chev}</button><button class="iconbtn mh-more" data-a="menu:mediaMng" aria-label="Media playlists: new, rename, delete" title="Media playlists: new, rename, delete">${I.more}</button>
+  ${mv ? html`<button class="mh-key" data-a="playMp:${mv.id}">${I.play} Play</button>${mv.follow ? html`<span class="pill">Follows ${mv.follow}</span>` : ''}` : ''}<span class="sp"></span>
+${state.mediaLook >= 2 ? '' : html`  <div class="seg mh-seg" role="group" aria-label="How media goes on screen" title="How media goes on screen">${['Cut', 'Dissolve', 'Fade'].map(k => html`<button class="${mt.kind === k ? 'on' : ''}" data-a="mediaKind:${k}">${k}</button>`)}</div><button class="mh-key mh-time" data-a="menu:mediaTime" aria-haspopup="menu" title="How long it takes" ${{ disabled: mt.kind === 'Cut' }}><span>${keepWidthOf(`${mt.kind === 'Cut' ? MEDIA_TIMES[1] : mt.time} s`, MEDIA_TIMES.map(t => `${t} s`))}</span>${I.chev}</button>`}
+  <button class="mh-key" data-a="addMedia" title="Add pictures or videos">${I.plus} Add</button><button class="mh-key sh-mhide" data-a="mediaHide" title="${mediaHid() ? 'Show the media strip' : 'Hide the media strip'}">${keepWidthOf(mediaHid() ? 'Show' : 'Hide', ['Show', 'Hide'])}</button></div>`;
+/* ?media=2 (the owner, 9 December: "the cut desolve and other buttons faders sliders in that row just adds a lot of things to
+   subcontiously track"): what is set once leaves the rows. One key, Transitions, holds how slides and how media go on screen and
+   what Next does at a song's end; one key, View, holds how the slides are drawn and how large. Neither key's words change. */
+M.transAll = () => { const st = DOC.settings, tr = st.transition, mt = DOC.mediaTransition, other = tr.kind !== 'Cut' && tr.kind !== 'Dissolve'; return [
+  { head: 'Slides go on with' }, { t: 'Cut', on: tr.kind === 'Cut', f: () => A.trans(['Cut']) }, { t: 'Dissolve', on: tr.kind === 'Dissolve', f: () => A.trans(['Dissolve']) }, { t: other ? `${tr.kind}, and Others…` : 'Another…', on: other, f: () => A.transSheet() },
+  { head: 'Media goes on with' }, ...[['Cut', 0], ['Dissolve', .4], ['Dissolve', 1], ['Fade', 1]].map(([kind, time]) => ({ t: kind === 'Cut' ? 'Cut' : `${kind}, ${time} s`, on: mt.kind === kind && mt.time === time, f: () => mutate(() => { DOC.mediaTransition = { kind, time }; }) })),
+  { head: 'At the end of a song, Next' }, { t: 'Goes On to the Next Song', on: st.continuous, f: () => { if (!st.continuous) A.continuous(); } }, { t: 'Stays on the Last Slide', on: !st.continuous, f: () => { if (st.continuous) A.continuous(); } }]; };
+M.slideView = () => { const st = DOC.settings, size = n => () => { st.size = n; render(); }; return [
+  { head: 'Show the slides as' }, ...[['grid', 'Pictures'], ['easy', 'Words Only'], ['table', 'A Table']].map(([k, t]) => ({ t, on: st.view === k, f: () => A.view([k]) })),
+  { head: 'Size' }, ...[['Small', 150], ['Medium', 210], ['Large', 280]].map(([t, n]) => ({ t, on: Math.abs(st.size - n) < 30, f: size(n) }))]; };
+const MEDIA_TIMES = [.2, .4, .5, 1, 2];
+A.mediaKind = ([kind]) => mutate(() => { const t = DOC.mediaTransition; DOC.mediaTransition = { kind, time: kind === 'Cut' ? 0 : t.time || .4 }; });
+M.mediaTime = () => MEDIA_TIMES.map(time => ({ t: `${time} s`, on: DOC.mediaTransition.time === time, f: () => mutate(() => { DOC.mediaTransition = { kind: DOC.mediaTransition.kind, time }; }) }));
+M.mediaMng = () => { const mv = state.mediaView && byId(DOC.mediaPlaylists, state.mediaView), all = M.mediaSrc(), pick = p => all.find(x => x && x.t && x.t.startsWith(p)); return [
+  pick('New Media Playlist'), { head: mv ? `“${mv.name}”` : 'Choose a media playlist to change it' },
+  mv ? { t: 'Rename', f: () => renameAt('[data-a="menu:mediaSrc"] span', mv.name, v => mutate(() => { mv.name = v; }), 'Rename') } : { t: 'Rename', dim: true, f: () => {} },
+  mv ? pick('Follow a Folder') || pick('Stop Following') : { t: 'Follow a Folder…', dim: true, f: () => {} },
+  mv ? pick('Delete') : { t: 'Delete', dim: true, f: () => {} }, pick('Add the Sample') && { sep: true }, pick('Add the Sample')]; };
 function renderShowCentre() {
   const st = DOC.settings, tr = st.transition, mv = state.mediaView && byId(DOC.mediaPlaylists, state.mediaView);
-  $('media').hidden = false; $('foot').hidden = false;
+  $('media').hidden = false; $('foot').hidden = state.mediaLook === 3;
   $('slides').className = 'slides';
   document.documentElement.style.setProperty('--tile', st.size + 'px');
   const ds = decks();
@@ -1691,19 +1849,31 @@ function renderShowCentre() {
         <div><button class="btn primary" data-a="emptyAdd:song">${I.plus} Add a song</button><button class="btn" data-a="emptyAdd:passage">Add a Bible passage</button><button class="btn" data-a="emptyAdd:header">Add a header</button><button class="btn" data-a="importSheet">Import…</button></div></div>`
     : html`<div class="sh-empty"><b>No song is open</b><span>${librarySongs().length ? 'Pick a song on the left to see its slides.' : 'This library has no songs yet.'}</span><div><button class="btn primary" data-a="newSong">${I.plus} New song</button><button class="btn" data-a="importSheet">Import…</button></div></div>`);
   sizeTail();
-  put('foot', html`<div class="seg"><button class="${tr.kind === 'Cut' ? 'on' : ''}" data-a="trans:Cut">Cut</button><button class="${tr.kind === 'Dissolve' ? 'on' : ''}" data-a="trans:Dissolve">Dissolve</button>
+  if (state.mediaLook === 3) put('foot', '');
+  else if (state.mediaLook === 2) put('foot', html`<button class="mh-key mh-pick" data-a="menu:transAll" aria-haspopup="menu" title="How slides and media go on screen"><span>Transitions</span>${I.chev}</button>
+    ${DOC.versions.length ? html`<button class="btn sh-vbtn ${state.version ? 'lit' : ''}" data-a="menu:version" title="Theme version: ${state.version ? `the ${versionName(state.version.id)} version is on` : 'the usual look'}" aria-label="Theme version">${I.theme}<i class="chev">▾</i></button>` : ''}<span class="sp"></span>
+    <button class="iconbtn ui-ur" data-a="undo" aria-label="Undo" ${undoStack.length ? { title: `Undo (${keyText('⌘Z')})` } : { disabled: true, title: 'Nothing to undo' }}>${I.undo}</button><button class="iconbtn ui-ur" data-a="redo" aria-label="Redo" ${redoStack.length ? { title: `Redo (${keyText('⇧⌘Z')})` } : { disabled: true, title: 'Nothing to redo' }}>${I.redo}</button>
+    <button class="mh-key mh-pick" data-a="menu:slideView" aria-haspopup="menu" title="How the slides are drawn here"><span>View</span>${I.chev}</button>`);
+  else put('foot', html`<div class="seg"><button class="${tr.kind === 'Cut' ? 'on' : ''}" data-a="trans:Cut">Cut</button><button class="${tr.kind === 'Dissolve' ? 'on' : ''}" data-a="trans:Dissolve">Dissolve</button>
       <button class="${tr.kind !== 'Cut' && tr.kind !== 'Dissolve' ? 'on' : ''}" data-a="transSheet" title="Every other transition">${keepWidthOf(tr.kind !== 'Cut' && tr.kind !== 'Dissolve' ? tr.kind : 'Advanced', ['Advanced', ...TRANSITIONS.filter(k => k !== 'Cut' && k !== 'Dissolve')], 'sh-trk')} ▾</button></div>
     <i class="sh-div"></i><button class="btn ${st.continuous ? 'onkey' : ''}" data-a="continuous" title="Next at the end of a song goes on to the next song">Continuous</button>
     ${DOC.versions.length ? html`<button class="btn sh-vbtn ${state.version ? 'lit' : ''}" data-a="menu:version" title="Theme version: ${state.version ? `the ${versionName(state.version.id)} version is on` : 'the usual look'}. Choose a version, such as ${DOC.versions[0].name}, for every screen whose theme has it" aria-label="Theme version">${I.theme}<i class="chev">▾</i></button>` : ''}
     <i class="sh-div sh-urdiv"></i><button class="iconbtn ui-ur" data-a="undo" aria-label="Undo" ${undoStack.length ? { title: `Undo (${keyText('⌘Z')})` } : { disabled: true, title: 'Nothing to undo' }}>${I.undo}</button><button class="iconbtn ui-ur" data-a="redo" aria-label="Redo" ${redoStack.length ? { title: `Redo (${keyText('⇧⌘Z')})` } : { disabled: true, title: 'Nothing to redo' }}>${I.redo}</button><span class="sp"></span>
     <div class="seg">${[['grid', I.grid, 'Grid'], ['easy', I.easy, 'Words only'], ['table', I.table, 'Table']].map(([k, ic, t]) => html`<button class="${st.view === k ? 'on' : ''}" data-a="view:${k}" title="${t}">${ic}</button>`)}</div>
     <input type="range" min="130" max="340" value="${st.size}" data-i="size" aria-label="Slide size">`);
+  renderMediaStrip();
+}
+// The media strip under the slides, and under the Bible page (which draws it too, so its Hide and Show work there).
+function renderMediaStrip() {
+  const st = DOC.settings, tr = st.transition, mv = state.mediaView && byId(DOC.mediaPlaylists, state.mediaView), ds = decks();
   const list = (mv ? mv.items.map(mediaById).filter(Boolean) : DOC.media).filter(m => !m.deck), mt = DOC.mediaTransition;
-  put('media', html`<div class="media-h"><span class="cap">Media</span><kbd class="kh">${keyText('⇧⌘M')} then 1–9</kbd><button class="pill" data-a="menu:mediaSrc">${keepWidthOf(mv ? mv.name : 'All Media', ['All Media', ...DOC.mediaPlaylists.map(p => p.name)], 'capped')} ▾</button>
+  put('media', html`${mediaRowsOn() && !mediaHid() ? html`<div class="media-grip" data-grip="media" title="Drag to give the media more rows, or fewer" aria-label="Drag to give the media more rows, or fewer"></div>` : ''}${state.mediaLook ? mediaHead(mv, mt) : html`<div class="media-h"><span class="cap">Media</span><kbd class="kh">${keyText('⇧⌘M')} then 1–9</kbd><button class="pill" data-a="menu:mediaSrc">${keepWidthOf(mv ? mv.name : 'All Media', ['All Media', ...DOC.mediaPlaylists.map(p => p.name)], 'capped')} ▾</button>
       ${mv ? html`<button class="btn sm" data-a="playMp:${mv.id}">${I.play} Play this playlist</button>${mv.follow ? html`<span class="pill">Follows ${mv.follow}</span>` : ''}` : ''}
-      <span class="sp"></span><button class="pill" data-a="menu:mediaTr">${keepWidthOf(mt.kind === 'Cut' ? 'Cut' : `${mt.kind} ${mt.time}s`, M.mediaTr().map(x => x.t))} ▾</button><button class="iconbtn" data-a="addMedia" title="Add pictures or videos">${I.plus}</button><button class="iconbtn sh-mhide ${state.mediaHidden ? 'up' : ''}" data-a="mediaHide" title="${state.mediaHidden ? 'Show the media strip' : 'Hide the media strip'}" aria-label="${state.mediaHidden ? 'Show the media strip' : 'Hide the media strip'}">${I.chev}</button></div>
-    <div class="bin" ${{ hidden: !!state.mediaHidden }}>${brokenFile('bin') ? brokenCard('The media bin couldn’t be read', 'Its file', 'Until SoftPresenter starts again, pictures and videos can’t be added to it, removed or changed.') : list.length ? list.map(m => html`<button class="clip ${state.mediaOn === m.id ? 'on' : ''} ${state.mediaPick.includes(m.id) ? 'pickd' : ''}" data-a="media:${m.id}" data-m="media:${m.id}" draggable="true" data-drag="media:${m.id}">
-      <div class="pic" style="background:${m.bg}">${m.poster ? html`<img class="sl-img" src="${m.poster}" alt="" draggable="false">` : ''}${m.video ? html`<span class="vlen">${lenText(m.length || 0)}</span>` : ''}${(m.starts || []).length + (m.ends || []).length ? html`<span class="sh-clipacts" aria-label="Does things when it starts or ends">${(m.starts || []).length + (m.ends || []).length}</span>` : ''}<span class="sh-clipmore" data-a="menu:media,${m.id}" title="More">${I.more}</span></div><div class="nm" title="${m.name}">${mediaLabel(m)}</div></button>`) : html`<button class="sh-binempty" data-a="addMedia">${I.plus} ${mv ? 'This media playlist is empty. Add pictures or videos' : 'Add pictures or videos to show behind the words'}</button>${!mv && samplesMissing().length ? html`<button class="sh-binempty sh-binsample" data-a="sampleBackgrounds">Or use the sample backgrounds</button>` : ''}`}</div>`);
+      <span class="sp"></span><button class="pill" data-a="menu:mediaTr">${keepWidthOf(mt.kind === 'Cut' ? 'Cut' : `${mt.kind} ${mt.time}s`, M.mediaTr().map(x => x.t))} ▾</button><button class="iconbtn" data-a="addMedia" title="Add pictures or videos">${I.plus}</button><button class="iconbtn sh-mhide ${mediaHid() ? 'up' : ''}" data-a="mediaHide" title="${mediaHid() ? 'Show the media strip' : 'Hide the media strip'}" aria-label="${mediaHid() ? 'Show the media strip' : 'Hide the media strip'}">${I.chev}</button></div>`}
+    <div class="bin ${mediaRowsOn() ? 'rows' : ''}" ${{ hidden: !!mediaHid(), style: mediaRowsOn() ? `--rows:${mediaRows()}` : null }}>${brokenFile('bin') ? brokenCard('The media bin couldn’t be read', 'Its file', 'Until SoftPresenter starts again, pictures and videos can’t be added to it, removed or changed.') : list.length ? list.map(m => { const mi = inputOf(m); return html`<button class="clip ${state.mediaOn === m.id ? 'on' : ''} ${state.mediaPick.includes(m.id) ? 'pickd' : ''} ${mi && !mi.live ? 'ndi-off' : ''}" ${mi ? { title: mi.live ? `${mi.plug}: ${mi.from}` : mi.gone ? `${mi.name}: ${mi.gone}. It shows as soon as it is back` : `${mi.from} has no signal now. It shows as soon as it has one` } : null} data-a="media:${m.id}" data-m="media:${m.id}" draggable="true" data-drag="media:${m.id}">
+      <div class="pic ${mi && mi.live ? 'ndi-mov ndi-mov' + mi.look % 3 : ''}" style="background:${m.bg}">${mi && mi.live ? html`<i class="ndi-fig"></i>` : ''}${m.poster ? html`<img class="sl-img" src="${m.poster}" alt="" draggable="false">` : ''}${bdIs(m) ? html`<span class="vlen bd-tag" title="The screens show this picture where they would be black">Backdrop</span>` : ''}${m.video ? state.mediaLook ? html`<span class="vlen mh-v" title="A video${(m.end || (m.loop ? 'loop' : '')) === 'loop' ? ' that plays again from its start' : ''}"><svg width="7" height="8" viewBox="0 0 7 8"><path d="M0 0v8l7-4z" fill="currentColor"/></svg>${m.length ? lenText(m.length) : ''}${(m.end || (m.loop ? 'loop' : '')) === 'loop' ? I.loop : ''}</span>` : html`<span class="vlen">${m.length ? lenText(m.length) : ''}</span>` : ''}${(m.starts || []).length + (m.ends || []).length ? html`<span class="sh-clipacts" aria-label="Does things when it starts or ends">${(m.starts || []).length + (m.ends || []).length}</span>` : ''}${mi ? html`<span class="vlen ndi-b">${mi.live ? html`<i></i>${mi.plug}${m.mute ? ' · muted' : ''}` : mi.gone ? (mi.kind === 'card' ? 'Not connected' : ndiState() === 'none' ? 'NDI not installed' : 'Not sending') : 'No signal'}</span>` : ''}<span class="sh-clipmore" data-a="menu:media,${m.id}" title="More">${I.more}</span></div><div class="nm" title="${m.name}">${mediaLabel(m)}</div></button>`; }).concat(!mv || state.mediaLook === 3 ? [html`<button class="clip sh-addtile" data-a="addMedia" title="Add pictures or videos from this computer" aria-label="Add pictures or videos"><div class="pic"><svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M9 3v12M3 9h12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></div><div class="nm">${state.ndiMedia ? 'Add Media' : 'Add'}</div></button>`,
+      state.ndiMedia ? html`<button class="clip sh-addtile" data-a="addInput" aria-haspopup="menu" title="Add a live video input: a camera or computer sending over NDI" aria-label="Add a video input"><div class="pic"><svg width="22" height="18" viewBox="0 0 22 18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="12" height="10" rx="2.2"/><path d="M14 8.1l5-2.700v7.200l-5-2.700"/></svg></div><div class="nm">Add Video Input</div></button>` : ''] : [])      /* the Add tile, as the app has it: after the last item of All Media, a picture's size; drawn quietly here, a thin plus in an empty frame with Add where a name goes */ : typeof phApp === 'function' && phApp() ? html`<p class="ph-empty">${mv ? 'This media playlist is empty' : 'No pictures or videos yet'}</p>`      /* a phone on the real page: it says so, and offers no Add */
+      : html`<button class="sh-binempty" data-a="addMedia">${I.plus} ${mv ? 'This media playlist is empty. Add pictures or videos' : 'Add pictures or videos to show behind the words'}</button>${!mv && samplesMissing().length ? html`<button class="sh-binempty sh-binsample" data-a="sampleBackgrounds">Or use the sample backgrounds</button>` : ''}`}</div>`);
 }
 A.trans = ([kind]) => mutate(() => { DOC.settings.transition = { kind, time: kind === 'Cut' ? 0 : .5, dir: 'Left' }; });
 A.transSheet = () => { const t = DOC.settings.transition; openSheet({ title: 'Transition for all slides',
@@ -1718,9 +1888,65 @@ A.media = ([id], el, ev) => { if (ev && (ev.metaKey || ev.ctrlKey || ev.shiftKey
   if (state.annLast === id) return playAnnMedia(id);      // what played on the announcements layer plays there again, every time
   showMedia(id); };
 A.playMp = ([id]) => playMediaPlaylist(id);
+/* Video inputs in the media strip (approved 11 December; built 10 and 11 December). The owner: "we need to make the ui better to be
+   albe to add ndi sources and the selecting of it needs to be better than it is rightnow"; "its not only ndi but also input
+   video via decklink and other input cards". In the app, Add NDI Source makes an empty item whose source is chosen afterwards
+   in the tile's menu. Here an input is any live picture coming in: over the network (NDI), or through a capture card or USB
+   device on this computer. Adding and choosing are one step, in one window, and a media item made from one has `input`: its id. */
+const CARD_INPUTS = [      /* the sample's capture inputs; the app lists what its cards report */
+  { id: 'card:decklink-duo2:1', kind: 'card', name: 'DeckLink 1', from: 'Duo 2 · Input 1', plug: 'SDI', fmt: '1080p59.94', live: true },
+  { id: 'card:decklink-duo2:2', kind: 'card', name: 'DeckLink 2', from: 'Duo 2 · Input 2', plug: 'SDI', fmt: '', live: false },
+  { id: 'card:usb:1', kind: 'card', name: 'USB Capture', from: 'USB Capture HDMI', plug: 'USB', fmt: '1080p60', live: true }];
+const NDI_BG = ['linear-gradient(160deg,#2b3a4a,#11161c 70%)', 'linear-gradient(200deg,#4a3a2b,#1c1611 70%)', 'linear-gradient(140deg,#2b4a3c,#111c17 70%)', 'linear-gradient(170deg,#3d2b4a,#16111c 70%)', 'linear-gradient(150deg,#4a2b33,#1c1114 70%)', 'linear-gradient(190deg,#2b424a,#11181c 70%)'];
+const ndiFound = () => ndiState() === 'found' && !state.ndiEmpty ? NDI_SOURCES.filter(n => !n.own && !(state.ndiLost || []).includes(n.id)) : [];
+const cardInputs = () => state.noCards ? [] : CARD_INPUTS;
+/* every input there is now, in one shape: { id, kind: 'ndi' | 'card', name, from, plug, fmt, live, look } */
+const videoInputs = () => [...ndiFound().map(n => ({ id: n.id, kind: 'ndi', name: n.name, from: n.host, plug: 'NDI', fmt: ['1080p59.94', '1080p29.97', '720p60'][NDI_SOURCES.indexOf(n) % 3], live: true })), ...cardInputs()].map(x => ({ ...x, look: inputLook(x.id) }));
+const inputLook = id => { const n = [...NDI_SOURCES.map(x => x.id), ...CARD_INPUTS.map(x => x.id)].indexOf(id); return Math.max(0, n) % NDI_BG.length; };
+/* a media item's input as it is now; an NDI one that left the network, or a card pulled out, is still named, with gone: why */
+const inputOf = m => { if (!m || !m.input) return null; const x = videoInputs().find(v => v.id === m.input); if (x) return x; const nd = !m.input.startsWith('card:'), was = nd ? ndiSource(m.input) : CARD_INPUTS.find(c => c.id === m.input);
+  return { id: m.input, kind: nd ? 'ndi' : 'card', name: was ? was.name : m.input, from: was ? was.host || was.from : '', plug: nd ? 'NDI' : was ? was.plug : '', fmt: '', live: false, look: inputLook(m.input), gone: nd ? (ndiState() === 'none' ? 'NDI isn’t installed on this computer' : 'It isn’t sending now') : 'Its card isn’t connected' }; };
+const inputUsed = id => DOC.media.some(m => m.input === id);
+const addInput = id => { const x = videoInputs().find(v => v.id === id); if (!x) return; const m = { id: newId('m'), name: x.name, input: id, bg: NDI_BG[x.look], scaling: 'Scale to Fill' };
+  mutate(() => { DOC.media.push(m); const mv = state.mediaView && byId(DOC.mediaPlaylists, state.mediaView); if (mv) mv.items.push(m.id); }); const t = document.querySelector(`.clip[data-a="media:${m.id}"]`); if (t) t.scrollIntoView({ block: 'nearest', inline: 'nearest' }); };
+const setInput = (m, id) => mutate(() => { const was = inputOf(m), x = videoInputs().find(v => v.id === id); if (!x) return; if (!was || m.name === was.name) m.name = x.name; m.input = id; m.bg = NDI_BG[x.look]; });
+/* Two Add tiles (the owner, 10 December: "i do like how instantly we can click on the add and it opens the search finder to
+   import video, so im thinking maybe two boxes, one add media other add video input"). Add Media opens the file picker at
+   once, as before. Add Video Input opens the window below; a click on an input makes its tile. */
 A.addMedia = () => pickFiles('image/*,video/*', addMediaFiles);
+/* The window that chooses a video input (the owner: "can we make the ndi select for dropdown better?", "ok i like the popup",
+   "can you preview the sources?", "can we polish the popup", "can we make the video input screen popup clenaer? i dont rly
+   like how we break up netwrok and capture cards"). One grid of every input there is, four across, however it comes in. A
+   card is its live picture (a moving stand-in here; the light stream in the app) with a lamp while it has a picture, its
+   name with a lamp beside it as the layer keys have (lit while it has a picture), and one line saying how it comes in and from where ("NDI · STREAM-PC", "SDI · DeckLink Duo 2, Input 1"). An input
+   already in the strip has a tick on its picture. One click uses it and closes the window. NDI not being installed is one
+   quiet line under the grid, with its key. With id, the same window changes that tile's input. */
+const inputSheet = id => { const m = id && mediaById(id), now = inputOf(m), st = ndiState(), all = videoInputs();
+  const card = x => { const on = !!m && m.input === x.id, used = !m && inputUsed(x.id); return html`<button class="ndi-card ${on ? 'on' : ''}" data-a="inputPick:${x.id}" title="${m ? `Show ${x.name} in this tile` : `Add ${x.name} to the media strip`}${x.fmt ? ` (${x.fmt})` : ''}${used ? '. It is already in the strip' : ''}">
+      <span class="ndi-pic ${x.live ? 'ndi-mov ndi-mov' + x.look % 3 : 'ndi-dark'}" style="background:${x.live ? NDI_BG[x.look] : '#0c0c0c'}">${x.live ? html`<i class="ndi-fig"></i>` : html`<i class="ndi-nosig">No signal</i>`}${on || used ? html`<i class="ndi-tick" title="${on ? 'This tile shows it' : 'Already in the strip'}">${I.check}</i>` : ''}</span>
+      <span class="ndi-nm"><i class="lamp ${x.live ? 'run' : ''}" title="${x.live ? 'It has a picture now' : 'No picture now'}"></i><b>${x.name}</b></span><span class="ndi-sub">${x.plug} · ${x.from.replace(' · ', ', ')}</span></button>`; };
+  openSheet({ key: 'inputPick', wide: true, cls: 'ndi-sheet', inputFor: id || null, title: m ? `Choose the input for “${m.name}”` : 'Add a video input',
+    body: html`${now && now.gone ? html`<div class="ndi-lost"><i class="nk ask">!</i><span><b>${now.name}</b>: ${now.gone.charAt(0).toLowerCase() + now.gone.slice(1)}. The tile shows it again as soon as it is back; or choose another.</span></div>` : ''}
+      ${all.length ? html`<div class="ndi-grid">${all.map(card)}</div>` : html`<div class="ndi-empty"><b>${st === 'looking' ? 'Looking for video inputs…' : 'No video inputs yet'}</b><span>A camera or computer sending over NDI, a capture card or a USB capture device shows here as soon as it is there.</span></div>`}
+      ${st === 'none' ? html`<div class="ndi-line"><span>NDI isn’t installed, so cameras and computers on the network don’t show here.</span><button class="btn sm" data-a="ndiIn:open">Install NDI…</button></div>` : ''}`,
+    note: all.length ? (st === 'looking' ? 'Still looking on the network…' : 'New inputs show here by themselves') : '', buttons: [{ t: 'Cancel' }] }); };
+A.addInput = () => inputSheet(null);
+A.inputPick = ([id]) => { const m = state.sheet && state.sheet.inputFor && mediaById(state.sheet.inputFor); closeSheet(); if (m) setInput(m, id); else addInput(id); };
 // The media strip folds away to its heading and back (it was View › Media Bin in the Mac menu); ⇧⌘M opens it again to number what is in it
-A.mediaHide = () => { state.mediaHidden = !state.mediaHidden; render(); };
+// The Bible view keeps its own word on the media strip, and starts with it put away: the page is for reading (the proposal of 11 December).
+const bibleOwnStrip = () => state.mode === 'bible' && !!state.bibleNew, mediaHid = () => bibleOwnStrip() ? !state.bible.mediaShown : !!state.mediaHidden;
+A.mediaHide = () => { if (bibleOwnStrip()) state.bible.mediaShown = !state.bible.mediaShown; else state.mediaHidden = !state.mediaHidden; render(); };
+// Media in rows (the owner, 28 November: "it should stack in rows instead of being one big row, one big row isnt rly optimal to
+// find things quickly"). Tiles keep their size and wrap; the section shows a row and a half unless changed (his: "so the media bar
+// dosent take up all the space for slides"), up to three and a half, and scrolls up and down for the rest. Its top edge drags to give it more rows or fewer, a row at a time; remembered on this
+// computer. ?mediarow=1 shows the one long row as it was.
+const MEDIA_ROW_H = 104;      // a tile (72) with its name, and the gap under it; the section shows its rows and half of the next (the owner: "1 and a half")
+const mediaRowsOn = () => state.mediaRowsOff !== true;
+const mediaRows = () => Math.max(1, Math.min(3, DOC.settings.mediaRows || 1));      // one row and a half unless changed; up to three and a half
+document.addEventListener('pointerdown', e => { const g = e.target.closest && e.target.closest('[data-grip="media"]'); if (!g) return; e.preventDefault(); const y0 = e.clientY, r0 = mediaRows(); g.setPointerCapture(e.pointerId); g.classList.add('on');
+  const move = ev => { const r = Math.max(1, Math.min(3, r0 + Math.round((y0 - ev.clientY) / MEDIA_ROW_H))); if (r !== mediaRows()) { DOC.settings.mediaRows = r; const b = document.querySelector('.bin.rows'); if (b) b.style.setProperty('--rows', r); } };
+  const up = () => { g.removeEventListener('pointermove', move); g.removeEventListener('pointerup', up); g.removeEventListener('pointercancel', up); g.classList.remove('on'); render(); };
+  g.addEventListener('pointermove', move); g.addEventListener('pointerup', up); g.addEventListener('pointercancel', up); });
 // The sample backgrounds that come with the app (CC0, drawn for it; design-requests/backgrounds): added to the media bin as any
 // picture is, and gathered in their own media playlist so they are easy to find and to remove together. One already in the
 // bin is not added twice; once all are in, the media playlist itself is how to reach them.
@@ -1747,14 +1973,22 @@ const mediaShown = () => { const L = mediaOrder(); return (L ? L.map(mediaById).
 M.media = ([id]) => { const m = mediaById(id), d = decks().find(x => x.key === state.openItem && x.song) || decks().find(x => x.song); return [
   { t: 'Show', f: () => showMedia(id) },
   { t: 'Play on Announcements Layer', f: () => playAnnMedia(id) },
+  m.input && { t: 'Change Input…', f: () => inputSheet(m.id) },
+  m.input && { t: 'Sound', on: !m.mute, f: () => mutate(() => { m.mute = !m.mute; }) },
+  m.input && { t: 'Rename…', f: () => ask('Rename', 'Name', m.name, v => mutate(() => { m.name = v; })) },
   { t: 'Scaling', sub: ['Scale to Fill', 'Scale to Fit', 'Stretch to Fill'].map(s => ({ t: s, on: m.scaling === s, f: () => mutate(() => { m.scaling = s; }) })) },
+  !m.video && !m.input && !state.bdOld && { t: bdIs(m) ? 'Stop Using as Backdrop' : 'Use as Backdrop', on: bdIs(m), f: () => bdIs(m) ? A.bdClear() : A.bdSet([m.id]) },
   m.video && { t: 'Loop', on: m.loop, f: () => mutate(() => { m.loop = !m.loop; }) },
+  m.video && state.vidLook === 'c' && { t: 'At the End', sub: VID_ENDS.map(([e, name, why]) => ({ t: `${name}: ${why.toLowerCase()}`, on: (m.end || (m.loop ? 'loop' : 'stop')) === e, f: () => mutate(() => { m.end = e; m.loop = e === 'loop'; if (state.mediaOn === m.id) state.video.loop = m.loop; }) })) },
+  m.video && state.vidLook === 'c' && state.mediaOn === m.id && { t: `Start Here Every Time (${mmss(state.video.pos)})`, f: () => A.vidMark(['in']) },
+  m.video && state.vidLook === 'c' && state.mediaOn === m.id && { t: `End Here Every Time (${mmss(state.video.pos)})`, f: () => A.vidMark(['out']) },
+  m.video && state.vidLook === 'c' && (m.in || m.out) && { t: `Play the Whole Video (now ${mmss(m.in || 0)} to ${mmss(m.out || m.length)})`, f: () => mutate(() => { m.in = 0; m.out = 0; }) },
   !(typeof REMOTE_MODE !== 'undefined' && REMOTE_MODE) && { t: `When It Starts and Ends…${(m.starts || []).length + (m.ends || []).length ? ` (${(m.starts || []).length + (m.ends || []).length})` : ''}`, f: () => mediaActsSheet(id) },
   state.src.type === 'pl' && { t: `Add to Playlist “${playlist().name}”`, f: () => addItem({ kind: 'media', media: id }) },
   d && { t: `Add to “${d.song.title}” as a Slide`, f: () => mutate(() => { d.song.slides.push(slide('', '', '', { media: id, label: m.name, objects: [] })); }) },
   { t: 'Media Playlists', sub: DOC.mediaPlaylists.map(p => ({ t: p.name, on: p.items.includes(id), f: () => mutate(() => { p.items.includes(id) ? p.items.splice(p.items.indexOf(id), 1) : p.items.push(id); }) })) },
   // by keyboard or menu, the same move as a drag: one place at a time, greyed at either end
-  ...(L => { const i = L.indexOf(id); return [{ sep: true }, { t: 'Move Left', dim: i <= 0, f: () => mutate(() => mediaMove(id, L[i - 1], false)) }, { t: 'Move Right', dim: i < 0 || i >= L.length - 1, f: () => mutate(() => mediaMove(id, L[i + 1], true)) }]; })(mediaShown()),
+  ...(L => { const i = L.indexOf(id); return [{ sep: true }, { t: mediaRowsOn() ? 'Move Earlier' : 'Move Left', dim: i <= 0, f: () => mutate(() => mediaMove(id, L[i - 1], false)) }, { t: mediaRowsOn() ? 'Move Later' : 'Move Right', dim: i < 0 || i >= L.length - 1, f: () => mutate(() => mediaMove(id, L[i + 1], true)) }]; })(mediaShown()),
   { sep: true }, state.mediaView ? (() => { const mp = byId(DOC.mediaPlaylists, state.mediaView), all = state.mediaPick.includes(id) ? state.mediaPick : [id]; return mp.follow ? { t: `Remove from “${mp.name}”`, dim: true, f: () => refuse('It follows a folder: what is in the folder is in it, by name') } : { t: all.length > 1 ? `Remove ${all.length} Items from “${mp.name}”` : `Remove from “${mp.name}”`, f: () => mutate(() => { mp.items = mp.items.filter(x => !all.includes(x)); state.mediaPick = []; }) }; })() : { t: 'Delete…', f: () => confirmDo(`Delete “${m.name}” from the media bin?`, 'The file stays where it is on the computer. This can’t be undone.', 'Delete', () => mutate(() => { DOC.media.splice(DOC.media.indexOf(m), 1); DOC.mediaPlaylists.forEach(p => { p.items = p.items.filter(x => x !== id); }); if (state.mediaOn === id) state.mediaOn = null; })) }]; };
 // When it starts / When it ends (automation slice 1, 26 November): a picture's or video's own lists of steps, run wherever it
 // plays (Media or Announcements layer) as the operator puts it live; "ends" is any way it leaves the screen. One sheet, opened
@@ -1778,6 +2012,17 @@ M.mediaSrc = () => { const mv = state.mediaView && byId(DOC.mediaPlaylists, stat
   mv && (mv.follow ? { t: 'Stop Following the Folder', f: () => mutate(() => { mv.follow = null; }) } : { t: 'Follow a Folder…', f: () => ask('Follow a folder', 'Folder', 'Announcements export', v => mutate(() => { mv.follow = v; }), { note: 'Pictures and videos put in it join the playlist as they appear' }) }),
   mv && { t: 'Rename…', f: () => ask('Rename', 'Name', mv.name, v => mutate(() => { mv.name = v; })) },
   mv && { t: 'Delete', f: () => mutate(() => { DOC.mediaPlaylists.splice(DOC.mediaPlaylists.indexOf(mv), 1); state.mediaView = null; }) }]; };
+/* In the proposal the chooser only chooses (and makes a new one), and a tile's menu is sorted under three headings: putting it
+   on screen, using it somewhere, and its own settings; a video's Loop becomes At the End, the same four choices as under the preview. */
+{ const src = M.mediaSrc, tile = M.media;
+  M.mediaSrc = () => { const all = src().filter(Boolean); if (!state.mediaLook || mediaMngAsk) return all; const cut = all.findIndex(x => x.sep), choose = [...all.slice(0, cut + 1), all.find(x => x.t && x.t.startsWith('New Media Playlist'))]; if (state.mediaLook !== 3) return choose; const mng = M.mediaMng().slice(1), play = all.find(x => x.t && x.t.startsWith('Play This Playlist')); return [...choose, ...(state.mediaView && byId(DOC.mediaPlaylists, state.mediaView) ? [mng[0], play, ...mng.slice(1)] : mng.filter(x => x && x.t && x.t.startsWith('Add the Sample')).flatMap(x => [{ sep: true }, x]))]; };
+  M.mediaMng = (f => () => { mediaMngAsk = true; try { return f(); } finally { mediaMngAsk = false; } })(M.mediaMng);
+  M.media = a => { const all = tile(a).filter(Boolean); if (!state.mediaLook) return all; const m = mediaById(a[0]), pick = p => all.find(x => x.t && x.t.startsWith(p)), last = all.map(x => !!x.sep).lastIndexOf(true);
+    return [{ head: 'Put it on screen' }, pick('Show'), pick('Play on Announcements'), { head: 'Use it in' }, pick('Add to Playlist'), pick('Add to “'), pick('Media Playlists'),
+      { head: m.video ? 'This video' : m.input ? 'This video input' : 'This picture' }, pick('Change Input'), pick('Sound'), pick('Rename'), pick('Scaling'), pick('Use as Backdrop') || pick('Stop Using as Backdrop'),
+      m.video && { t: 'At the End', sub: VID_ENDS.map(([e, name, why]) => ({ t: `${name}: ${why.toLowerCase()}`, on: (m.end || (m.loop ? 'loop' : 'stop')) === e, f: () => mutate(() => { m.end = e; m.loop = e === 'loop'; if (state.mediaOn === m.id) state.video.loop = m.loop; }) })) },
+      pick('When It Starts'), { sep: true }, pick('Move Earlier') || pick('Move Left'), pick('Move Later') || pick('Move Right'), ...all.slice(last)]; }; }
+let mediaMngAsk = false;
 M.mediaTr = () => [['Cut', 0], ['Dissolve', .4], ['Dissolve', 1], ['Fade', 1]].map(([kind, time]) => ({ t: kind === 'Cut' ? 'Cut' : `${kind} ${time}s`, on: DOC.mediaTransition.kind === kind && DOC.mediaTransition.time === time, f: () => mutate(() => { DOC.mediaTransition = { kind, time }; }) }));
 
 /* ───────── bringing songs in and sending them out (the file part is the app's; this shows what happens) ───────── */
@@ -1856,6 +2101,44 @@ function exportSheet(name, songIds) {
     buttons: [{ t: 'Cancel' }, { t: 'Export', primary: true, f: () => toast(`${name}.sppack was made${$('exVideos').checked ? '' : ' without its videos'}`) }] });
 }
 
+/* ───────── the backdrop (approved 13 December): set from a picture's menu, or in Settings › Screens ───────── */
+const bdPictures = () => DOC.media.filter(m => !m.video && !m.input && !m.deck);
+A.bdSet = ([id]) => { const m = mediaById(id), was = DOC.backdrop || {}; if (!m) return; closeSheet();
+  mutate(() => { DOC.backdrop = { id: m.id, name: m.name, bg: m.bg, poster: m.poster || '', fit: was.fit || 'fill', keep: was.keep ?? true }; }); toast(`${bareName(m.name)} is the backdrop: the screens show it where they were black`); };
+A.bdClear = () => { if (!DOC.backdrop) return; mutate(() => { DOC.backdrop = null; }); toast('No backdrop: the screens are black when nothing is showing'); };
+A.bdFit = ([v]) => mutate(() => { DOC.backdrop.fit = v; });
+A.bdKeep = () => mutate(() => { DOC.backdrop.keep = !DOC.backdrop.keep; });
+A.bdFile = () => pickFiles('image/*', files => { const f = files[0], was = DOC.backdrop || {}; if (!f) return; closeSheet();
+  mutate(() => { DOC.backdrop = { id: '', name: f.name, bg: '#000', poster: URL.createObjectURL(f), fit: was.fit || 'fill', keep: was.keep ?? true }; }); });
+/* The window lists every picture in SoftPresenter's media (never videos or inputs), all of them to begin with. With many, two
+   ways to get to one (the owner, 13 December: "dose it display all iamges in sp or bansed on playlists? and what happens hwen
+   theres a lot of media?"): the media playlists as a strip over the tiles, and a box to type part of a name. The tiles
+   scroll inside the window, which keeps its size. */
+const bdShown = () => { const pl = state.bdPl && byId(DOC.mediaPlaylists, state.bdPl); return bdPictures().filter(m => !pl || pl.items.includes(m.id)); };
+const bdTiles = () => { const list = bdShown(); return list.length ? list.map(m => html`<button class="bd-tile ${bdIs(m) ? 'on' : ''}" data-a="bdSet:${m.id}" data-n="${bareName(m.name).toLowerCase()}"><span class="pic" style="${bdStyle(m)}"></span><span class="nm">${bareName(m.name)}</span></button>`) : html`<p class="st-inote">${state.bdPl ? 'No pictures in this media playlist.' : 'No pictures in the media bin yet.'}</p>`; };
+A.bdPl = ([id]) => { state.bdPl = id || ''; put('bdTiles', bdTiles()); document.querySelectorAll('.bd-pls button').forEach(x => { const on = (x.dataset.a.split(':')[1] || '') === state.bdPl; x.classList.toggle('on', on); x.setAttribute('aria-checked', on); }); bdFind(($('bdFind') || {}).value || ''); };
+function bdFind(v) { const f = v.trim().toLowerCase(); let n = 0; document.querySelectorAll('#bdTiles .bd-tile').forEach(t => { const hit = !f || t.dataset.n.includes(f); t.hidden = !hit; if (hit) n++; }); const none = $('bdNone'); if (none) none.hidden = n > 0 || !document.querySelector('#bdTiles .bd-tile'); }
+A.bdChoose = () => { state.bdPl = ''; const pls = DOC.mediaPlaylists.filter(p => p.items.some(id => bdPictures().some(m => m.id === id)));
+  openSheet({ key: 'bd', title: 'Choose a Backdrop', wide: true, cls: 'dk-sheet bd-sheet',
+  body: html`<p class="bd-lead">One picture that stays up where the screens would be black. Slides, media and props go over it; Clear All comes back to it.</p>
+    <div class="bd-bar">${pls.length ? html`<div class="seg np-seg bo-seg bd-pls" role="radiogroup" aria-label="Which media">${[['', 'All Media'], ...pls.map(p => [p.id, p.name])].map(([v, t]) => html`<button class="${v === '' ? 'on' : ''}" role="radio" aria-checked="${v === ''}" data-a="bdPl:${v}">${t}</button>`)}</div>` : ''}<span class="sp"></span><input class="field bd-find" id="bdFind" data-i="bdFind" placeholder="Find a picture" aria-label="Find a picture by name"></div>
+    <div class="bd-tiles" id="bdTiles">${bdTiles()}</div><p class="st-inote" id="bdNone" hidden>No picture has that in its name.</p>`,
+  note: 'Pictures only', buttons: [{ t: 'From This Computer…', f: () => { A.bdFile(); return false; } }, { t: 'Cancel' }] }); };
+function backdropCard() { const b = backdrop(), aud = DOC.screens.filter(s => s.kind === 'Audience' && !s.keyOf), yes = aud.filter(bdShows), no = aud.filter(s => !bdShows(s));
+  const where = html`${yes.length ? `Shows on ${yes.map(s => s.name).join(', ')}.` : 'No audience screen shows it.'}${no.length ? ` Not on ${no.map(s => `${s.name} (${s.bgMode === 'clear' ? 'see-through' : 'no media layer'})`).join(', ')}.` : ''} Never on a stage screen.`;
+  /* In the dashboard's own parts (the owner, 13 December: "can we make those parts like the new ui? that way were making that
+     transition to new ui buttons and desing slowly"): raised keys with small capitals, a joined strip for the choice of one,
+     a lamp key for the on/off, small capital captions; no On/Off word key and no flat buttons. */
+  const strip = html`<div class="seg np-seg bo-seg" role="radiogroup" aria-label="Size">${[['fill', 'Fill the screen'], ['fit', 'Fit inside it']].map(([v, t]) => html`<button class="${b && b.fit === v ? 'on' : ''}" role="radio" aria-checked="${!!b && b.fit === v}" data-a="bdFit:${v}">${t}</button>`)}</div>`;
+  return html`<section class="bd-card bd2"><div class="bd-h"><span class="cap">Backdrop</span><span class="bd-sub">What the audience screens show when nothing is showing</span></div>
+    <div class="bd-row"><div class="bd-thumb ${b ? '' : 'none'}" style="${b ? bdStyle(b) : ''}">${b ? '' : html`<span>Black</span>`}</div>
+      <div class="bd-info">${b ? html`<b class="bd-name">${bareName(b.name)}</b><span class="bd-where">${where}</span>
+          <span class="bd-keys"><button class="bo-key plain" data-a="bdChoose"><b>Change…</b></button><button class="bo-key plain" data-a="bdClear"><b>Remove</b></button></span>`
+        : html`<b class="bd-name">No backdrop</b><span class="bd-where">The screens are black when nothing is showing. A backdrop is one picture that stands there instead.</span>
+          <span class="bd-keys"><button class="bo-key plain" data-a="bdChoose"><b>Choose a Picture…</b></button></span>`}</div></div>
+    ${b ? html`<div class="bd-opts"><span class="cap">Size</span>${strip}<span class="bd-note">${b.fit === 'fit' ? 'All of it, with black at the sides.' : 'No black; the edges may be cut.'}</span>
+      <span class="cap">After quitting</span><button class="bo-key ${b.keep ? 'on' : ''}" data-a="bdKeep" aria-pressed="${!!b.keep}"><i class="lamp"></i><b>Always stays up</b></button><span class="bd-note">${b.keep ? 'Still here the next time you open.' : 'Gone the next time you open.'}</span></div>` : ''}</section>`; }
+
 /* ═════════ live.js ═════════ */
 // The right column: what is on screen, the layers and their clears, and the live tools. It is the same in every mode.
 'use strict';
@@ -1902,102 +2185,329 @@ function syncVideo() {
   if (state.video.playing && el.paused) el.play().catch(() => {}); if (!state.video.playing && !el.paused) el.pause();
 }
 
+let mediaCountdownTimer;
+function paintMediaCountdown() {
+  clearTimeout(mediaCountdownTimer);
+  const readout = $('mediaCountdown');
+  if (!readout || typeof REMOTE === 'undefined') return;
+  const advanceAt = REMOTE.parts.media?.media_playlist?.advance_at;
+  const left = advanceAt == null ? 0 : advanceAt - serverNow();
+  const seconds = Math.ceil(left / 1000);
+  (readout.closest('.lv-line') || readout).hidden = seconds <= 0;
+  if (seconds <= 0) return;
+  readout.textContent = mmss(seconds);
+  mediaCountdownTimer = setTimeout(paintMediaCountdown, left - (seconds - 1) * 1000);
+}
 function renderRight() {
-  const on = anythingOn(), s = state.on, rv = rowVideo(), v = rv ? rv.v : state.video, vm = rv && rv.m, vk = rv ? rv.key : 'video', m = state.mediaOn && mediaById(state.mediaOn);
+  document.body.style.setProperty('--lamp', lampTime() + 's');      // before any key is switched, so this change runs at this pace
+  const on = anythingOn(), s = state.on, rv = rowVideo(), v = rv ? rv.v : state.video, vm = rv && rv.m, vk = rv ? rv.key : 'video', m = state.mediaOn && mediaById(state.mediaOn), ri = !vm && m && m.input ? { m, x: inputOf(m) } : null;      /* ri: a video input on screen (a camera over NDI, a capture card) */
   // In the Edit view the column is the inspector alone, from the top (the owner, 25 November: "Remove it entirely"; the app, e4713a6)
   document.querySelector('.right').classList.toggle('editing', state.mode === 'edit' || state.mode === 'themes');
   document.querySelector('.right').classList.toggle('inspnew', state.inspNew !== false);
   $('program').className = 'program' + (on ? ' on' : '');
   const mp = state.mediaPl && byId(DOC.mediaPlaylists, state.mediaPl.id);
+  const countdown = m && typeof REMOTE !== 'undefined' && REMOTE.on && REMOTE.parts.media?.media_playlist?.advance_at != null;      // a media playlist's item has a time to go (the app's)
+  const videoCountdown = countdown && vk === 'video' && vm;
   put('pgHead', html`<div class="pg-h"><i class="dot"></i>${seg(['Audience', 'Stage'], state.monitor, 'monitor')}${DOC.screens.length > 2 ? html`<button class="iconbtn lv-monpick ${monScreen() ? 'lit' : ''}" data-a="menu:monPick" title="Look at one screen" aria-label="Look at one screen"><span class="sc-chev">${I.chev}</span></button>` : ''}<span class="state">${on ? 'ON SCREEN' : 'CLEAR'}</span></div>`);
   renderMonitor();
-  put('pgFoot', html`<div class="readout" ${s ? { 'data-a': 'goLiveSlide', title: 'Go to the slide on screen', role: 'button', tabindex: '0' } : {}}><span class="big">${s ? two(s.n) : '--'}<small>/${s ? two(s.total) : '--'}</small></span>
-      <span class="txtline"><span class="l1">${s ? html`<b>${s.group || ''}</b> · ${s.title}` : state.ann && annName() ? html`<b>Announcements</b> · ${annName()}` : 'Nothing on screen'}</span><span class="l2">${[s && s.hidden ? 'Words hidden' : '', monScreen() ? 'Looking at ' + monScreen().name : '', s && buildSteps(s.slide).length ? `build ${state.build}/${buildSteps(s.slide).length}` : ''].filter(Boolean).join(' · ')}${state.advanceLeft ? html`${monScreen() || (s && buildSteps(s.slide).length) ? ' · ' : ''}next in <span id="lvAdv">${state.advanceLeft}</span>s` : ''}</span><span class="l3" id="lvNext">${(nx => nx ? `Next: ${nx}` : '')(nextWhat())}</span></span></div>
-    <div class="pg-ctx">${vm ? html`<div class="lv-vid"><button class="vk big" data-a="${vk}:play" title="${v.playing ? 'Pause' : 'Play'}" aria-label="${v.playing ? 'Pause' : 'Play'}">${v.playing ? I.pause : I.play}</button><button class="vk" data-a="${vk}:restart" title="Start over">${I.prev}</button><button class="vk" data-a="${vk}:fwd" title="Forward 10 seconds">${I.fwd}</button>
-        <span class="tm" id="vGone" hidden>${mmss(v.pos)}</span><input type="range" id="vSeek" data-i="vseek" min="0" max="${vm.length}" value="${v.pos}" aria-label="Place in the video"><span class="tm" id="vLeft">-${mmss(vm.length - v.pos)}</span>
-        <button class="vk ${v.loop ? 'act' : ''}" data-a="${vk}:loop" title="Loop">${I.loop}</button><button class="vk ${v.mute ? '' : 'act'}" data-a="${vk}:mute" title="Sound">${v.mute ? I.mute : I.sound}</button>${mp ? html`<button class="vk wide" data-a="clear:media" title="Stop the media playlist ${mp.name}">Stop</button>` : ''}</div>`
+  /* The readout while media is on screen by itself (approved 11 December; the owner: "how can we utilize the number
+     thing above and the naming space above that all? becuse it is empty while any media plays"). The big figure, which is the
+     slide's number when a slide is on, becomes the one number that matters for the media: a video's time left, a live input's
+     time on screen, a media playlist's place. Its line of words goes where a slide's "Next:" line goes, so the
+     words sit exactly where they do under a slide, and the figure has no word beside it (the owner: "it should alling like when
+     any slide is up", "the live text i think is unessisary"). A picture has no number. */
+  const ro = !state.ndiMedia || s || !m || (state.ann && annName()) ? null
+    : mp ? { big: html`${two(state.mediaPl.n + 1)}<small>/${two(mp.items.length)}</small>`, l2: `Media playlist${vm ? '' : ' · changes by itself'}` }
+    : vm ? { big: html`<span id="roBig">${mmss(Math.max(0, vidEndAt(vm) - v.pos))}</span>`, l2: `${mmss(vidEndAt(vm) - (vm.in || 0))} long · ${({ stop: 'then stops', clear: 'then clears', loop: 'loops', next: 'then the next item' })[vidEnd(vm, v)]}` }
+    : ri ? { big: ri.x.live ? html`<span id="roBig">${mmss(inputSecs())}</span>` : html`--`, l2: ri.x.live ? ri.x.fmt : ri.x.gone || 'Nothing is coming in' }
+    : { big: html`--<small>/--</small>`, l2: m.scaling || '' };
+  put('pgFoot', html`<div class="readout ${state.ndiMedia ? 'ro-fix' : ''}" ${s ? { 'data-a': 'goLiveSlide', title: 'Go to the slide on screen', role: 'button', tabindex: '0' } : {}}><span class="big">${ro ? ro.big : html`${s ? two(s.n) : '--'}<small>/${s ? two(s.total) : '--'}</small>`}</span>
+      <span class="txtline"><span class="l1">${s ? html`<b>${s.group || ''}</b> · ${s.title}` : state.ann && annName() ? html`<b>Announcements</b> · ${annName()}` : state.mediaOn && mediaById(state.mediaOn) ? html`<b>${mp ? mp.name : mediaById(state.mediaOn).video ? 'Video' : mediaById(state.mediaOn).input ? 'Video input' : 'Picture'}</b> · ${mediaLabel(mediaById(state.mediaOn))}` : backdrop() && state.monitor !== 'Stage' ? html`<b>Backdrop</b> · ${bareName(backdrop().name)}` : html`<span class="say" data-say>Nothing on screen</span>`}</span><span class="l2">${[s && s.hidden ? 'Words hidden' : '', monScreen() ? 'Looking at ' + monScreen().name : '', s && buildSteps(s.slide).length ? `build ${state.build}/${buildSteps(s.slide).length}` : ''].filter(Boolean).join(' · ')}${state.advanceLeft ? html`${monScreen() || (s && buildSteps(s.slide).length) ? ' · ' : ''}next in <span id="lvAdv">${state.advanceLeft}</span>s` : ''}</span><span class="l3" id="lvNext">${(nx => nx ? `Next: ${nx}` : ro ? ro.l2 : '')(nextWhat())}</span></span></div>
+    <div class="pg-ctx">${vm ? html`<div class="lv-vid"><button class="vk big" data-a="${vk}:play" title="${v.playing ? 'Pause' : 'Play'}" aria-label="${v.playing ? 'Pause' : 'Play'}">${v.playing ? I.pause : I.play}</button>${state.vidLook === 'a' ? '' : html`<button class="vk" data-a="${vk}:restart" title="Start over">${I.prev}</button>`}${state.vidLook === 'a' ? '' : html`<button class="vk" data-a="${vk}:fwd" title="Forward 10 seconds">${I.fwd}</button>`}
+        <span class="tm" id="vGone" hidden>${mmss(v.pos)}</span><input type="range" id="vSeek" data-i="vseek" min="0" max="${vm.length}" value="${v.pos}" style="--p:${vm.length ? v.pos / vm.length * 100 : 0}%;--in:${vm.length ? (vm.in || 0) / vm.length * 100 : 0}%;--out:${vm.length ? vidEndAt(vm) / vm.length * 100 : 100}%" aria-label="Place in the video"><span class="tm" id="vLeft" ${{ hidden: !!videoCountdown }}>-${mmss(Math.max(0, vidEndAt(vm) - v.pos))}</span>${videoCountdown ? html`<span class="tm" id="mediaCountdown" hidden></span>` : ''}
+        ${state.vidLook === 'a' ? '' : html`<button class="vk ${v.loop ? 'act' : ''}" data-a="${vk}:loop" title="Loop">${I.loop}</button>`}${state.vidLook === 'a' ? html`<button class="vk wide vd-snd ${v.mute ? '' : 'act'}" data-a="${vk}:mute" title="The video's sound, on or off"><i class="lamp ${v.mute ? '' : 'run'}"></i>Sound</button>` : html`<button class="vk ${v.mute ? '' : 'act'}" data-a="${vk}:mute" title="Sound">${v.mute ? I.mute : I.sound}</button>`}${mp ? html`<button class="vk wide" data-a="clear:media" title="Stop the media playlist ${mp.name}">Stop</button>` : ''}${state.vidLook === 'a' && state.vidMore !== 2 ? html`<button class="vk wide vd-more ${state.vidOpen ? 'act' : ''}" data-a="vidFold" title="More control of the video" aria-expanded="${!!state.vidOpen}">${state.vidMore === 1 ? 'Controls' : 'More'}<span class="sc-chev">${I.chev}</span></button>` : ''}</div>`
+      : ri ? html`<div class="lv-vid in-row"><span class="in-meter ${ri.x.live && !ri.m.mute ? 'on' : ''}" title="${ri.x.live ? (ri.m.mute ? 'Its sound is off' : 'How loud its sound is now') : ''}" aria-hidden="true"><i></i><i></i></span>
+          <button class="vk wide vd-snd ${ri.m.mute ? '' : 'act'}" data-a="inMute" title="This input’s sound, on or off"><i class="lamp ${ri.m.mute ? '' : 'run'}"></i>Sound</button></div>`
       : mp ? html`<div class="lv-line"><span>Playing <b>${mp.name}</b> · ${state.mediaPl.n + 1} of ${mp.items.length}</span><button class="vk wide" data-a="clear:media">Stop</button></div>`
       : state.test !== 'off' ? html`<div class="lv-line"><span>Test pattern: <b>${({ bars: 'Colour bars', grid: 'Grid', white: 'White' })[state.test]}</b></span><button class="vk wide" data-a="test:off">Off</button></div>`
-      : state.identify ? html`<div class="lv-line"><span>Identifying the screens: <b>the room sees it</b></span><button class="vk wide" data-a="identify" title="Take each screen’s name and colour off it">Stop</button></div>` : ''}</div>`);      // Identify can be stopped from anywhere
+      : typeof state.ndiMuted === 'boolean' ? html`<div class="lv-vid"><button class="vk wide vd-snd ${state.ndiMuted ? '' : 'act'}" data-a="video:mute" title="This input’s sound, on or off"><i class="lamp ${state.ndiMuted ? '' : 'run'}"></i>Sound</button>${mp ? html`<button class="vk wide" data-a="clear:media">Stop</button>` : ''}</div>`      /* a network source from the app: its sound key, as a video input's */
+      : state.identify ? html`<div class="lv-line"><span>Identifying the screens: <b>the room sees it</b></span><button class="vk wide" data-a="identify" title="Take each screen’s name and colour off it">Stop</button></div>` : ''}
+      ${countdown && !videoCountdown ? html`<div class="lv-line" hidden><span class="rm-content">${m.name}</span><span class="tm" id="mediaCountdown"></span></div>` : ''}</div>${rv && state.vidLook === 'a' && state.vidMore === 2 ? html`<button class="vd-handle ${state.vidOpen ? 'open' : ''}" data-a="vidFold" aria-expanded="${!!state.vidOpen}"><i class="lamp ${rv.v.playing ? 'run' : ''}"></i><b>Video</b>${state.mediaPl ? '' : html`<span class="vd-then">${({ stop: 'Then stops', clear: 'Then clears', loop: 'Loops', next: 'Then next' })[vidEnd(rv.m, rv.v)]}</span>`}<span>${state.vidOpen ? 'Hide' : 'Controls'}</span><span class="sc-chev">${I.chev}</span></button>` : ''}${ri && state.vidLook === 'a' ? html`<button class="vd-handle ${state.inOpen ? 'open' : ''}" data-a="inFold" aria-expanded="${!!state.inOpen}"><i class="lamp in-lamp ${ri.x.live ? 'run' : ''}"></i><b>${ri.x.live ? 'Live' : ri.x.gone ? 'Gone' : 'No signal'}</b><span class="vd-then">${ri.x.plug} · ${ri.x.from.replace(' · ', ', ')}</span><span>${state.inOpen ? 'Hide' : 'Stats'}</span><span class="sc-chev">${I.chev}</span></button>` : ''}${!rv && !ri && state.vidLook === 'a' && state.vidMore === 2 ? html`<div class="vd-room"></div>` : ''}${ri && state.vidLook === 'a' && state.inOpen ? inputDeep(ri) : ''}${rv && state.vidLook === 'a' && state.vidOpen ? vidDeep(rv, 'pre') : ''}`);      // Identify can be stopped from anywhere
+  paintMediaCountdown();
 
   // in the order the screens stack them, from the back (the app, 58a7d95); audio is heard, not seen, so it comes last
   { const e = $('lvNext'); if (e) e.title = e.scrollWidth > e.clientWidth ? e.textContent : ''; }      // the whole line on hover, only when it is cut
   const keys = [['media', 'Media'], ['slide', 'Slide'], ['announcements', 'Announce'], ['props', 'Props'], ['messages', 'Messages'], ['audio', 'Audio']];
-  put('layers', keys.map(([k, nm]) => html`<button class="layer ${layerOn(k) ? 'on' : ''}" data-a="clear:${k}" title="${layerOn(k) ? 'Clear it' : 'Nothing showing'}"><i class="led"></i><span class="nm">${nm}</span></button>`),
-    html`<button class="clearall ${on ? '' : 'idle'}" data-a="clear:all">Clear All</button>`);
+  // The keys are drawn once and then only switched (their classes), never drawn again: a key that is replaced cannot fade,
+  // spring back or keep the pointer's press, and these light and go dark gradually.
+  { const box = $('layers'), have = box.querySelectorAll('.layer');
+    if (have.length === keys.length && box.querySelector('.clearall')) { keys.forEach(([k], n) => { const b = have[n], lit = layerOn(k); b.classList.toggle('on', lit); const say = lit ? 'Clear it' : 'Nothing showing'; if (b.hasAttribute('title')) b.title = say; else b.dataset.hint = say; });
+      box.querySelector('.clearall').classList.toggle('idle', !(on || state.stageMsg)); }
+    else put('layers', keys.map(([k, nm]) => html`<button class="layer ${layerOn(k) ? 'on' : ''}" data-a="clear:${k}" title="${layerOn(k) ? 'Clear it' : 'Nothing showing'}"><i class="led"></i><span class="nm">${nm}</span></button>`),
+      html`<button class="clearall ${on || state.stageMsg ? '' : 'idle'}" data-a="clear:all">Clear All</button>`); }
   put('transport', html`<button class="tbtn" data-a="step:-1">${I.prev} Previous</button><button class="tbtn nextbtn" data-a="step:1">Next ${I.next}</button>`);
-  put('mobilebar', html`<button class="tbtn" data-a="step:-1">${I.prev} Prev</button><button class="tbtn clr ${on ? '' : 'idle'}" data-a="clear:all">Clear All</button><button class="tbtn nextbtn" data-a="step:1">Next ${I.next}</button>`);
+  put('mobilebar', html`<div class="ph-nav" role="tablist">${PH_TABS.map(([k, nm]) => html`<button role="tab" class="${phNavOf(state.phTab || PH_HOME) === k ? 'on' : ''}" aria-selected="${phNavOf(state.phTab || PH_HOME) === k}" data-a="phTab:${k}">${nm}</button>`)}</div><button class="tbtn" data-a="step:-1">${I.prev} Prev</button><button class="tbtn clr ${on ? '' : 'idle'}" data-a="clear:all">Clear All</button><button class="tbtn nextbtn" data-a="step:1">Next ${I.next}</button>`);
 
+  if (typeof phLiveDraw === 'function') phLiveDraw();
+  if (typeof phRemoteDraw === 'function') requestAnimationFrame(() => { try { phRemoteDraw(); } catch (e) { console.error(e); } });
   if (state.mode === 'edit' || state.mode === 'themes') return renderInspector();
-  const tabs = ['Timers', 'Messages', 'Props', 'Macros', 'Stage', 'Audio', ...(voxReady() ? ['VoxLive'] : [])];
+  if (state.vidLook === 'b') { if (rv && !state.vidTabWas) { state.vidTabWas = state.tab || 'Timers'; state.tab = 'Video'; } if (!rv && state.vidTabWas) { if (state.tab === 'Video') state.tab = state.vidTabWas; state.vidTabWas = null; } }      /* the Video tab opens by itself, and gives the tab back when the video is taken off */
+  const tabs = ['Timers', 'Messages', 'Props', 'Macros', 'Stage', 'Audio', ...(voxReady() ? ['VoxLive'] : []), ...(state.vidLook === 'b' && rv ? ['Video'] : [])];
   if (!tabs.includes(state.tab)) state.tab = 'Timers';
-  const dots = { Timers: DOC.timers.some(t => t.run), Messages: !!state.message, Props: state.propsOn.length > 0, Audio: state.audio.playing, VoxLive: !!state.vox };
-  $('tabs').className = 'tabs lv-tabs';
-  put('tabs', tabs.map((t, n) => html`<button class="${t === state.tab ? 'on' : ''}" data-a="tab:${t}" title="${t} (${keyText('⌥' + (n + 1))}, then 1 to 9 for what is in it)">${t}${dots[t] ? html`<i></i>` : ''}<kbd class="kh">${keyText('⌥' + (n + 1))}</kbd></button>`));
+  const dots = { Timers: DOC.timers.some(t => t.run), Messages: !!state.message || !!state.stageMsg, Props: state.propsOn.length > 0, Audio: state.audio.playing, VoxLive: !!state.vox, Video: !!(rv && rv.v.playing) };
+  // The tab row with a picture for each tab, and VoxLive's tab named for what it does (the owner, 9 December: "change it from
+  // voxlive into translation", "add some icons by each thing like timer"). Looks to choose from, ?tabs=a|b|c, and d (c with no pictures); without
+  // the flag the row is as it was. The tab's own name (tab:VoxLive) is unchanged, only what is written on it.
+  const look = state.tabLook, nm = t => look ? tabName(t) : t;
+  $('tabs').className = 'tabs lv-tabs' + (look ? ' tl tl-' + (look === 'd' ? 'c tl-noi' : look) : '') + (state.tabLit ? ' tl-lit tl-lit-' + state.tabLit : '') + (state.tabLit === 'c' ? ' tl-small' : '');
+  { const box = $('tabs'), have = [...box.querySelectorAll('button')];      // the same: switched, not drawn again, once they are the right keys
+    const drawn = `${look}/${state.tabLit}`;      // …and drawn in this look: the first drawing comes before the look is known
+    if (state.tabLit && box.dataset.look === drawn && have.length === tabs.length && have.every((b, n) => b.dataset.a === 'tab:' + tabs[n])) have.forEach((b, n) => { b.classList.toggle('on', tabs[n] === state.tab); const i = b.querySelector('i'); if (i) i.classList.toggle('lit', !!dots[tabs[n]]); });
+    else { put('tabs', tabs.map((t, n) => html`<button class="${t === state.tab ? 'on' : ''}" data-a="tab:${t}" title="${nm(t)} (${keyText('⌥' + (n + 1))}, then 1 to 9 for what is in it)">${look ? html`${look === 'd' ? '' : html`<span class="ti">${TAB_ICON[t]}</span>`}<span class="tn">${nm(t)}</span>` : t}${state.tabLit ? html`<i class="${dots[t] ? 'lit' : ''}"></i>` : dots[t] ? html`<i></i>` : ''}<kbd class="kh">${keyText('⌥' + (n + 1))}</kbd></button>`));; box.dataset.look = drawn; } }
+  keyFit();
+  if (state.keepCards) return;
   put('tabbody', TAB[state.tab]());
   fitAll($('tabbody'));
+  tabCut();
 }
 A.monitor = ([w]) => { state.monitor = w; state.monScreen = null; renderRight(); };
 M.monPick = () => { const pick = sc => ({ t: sc.name + (sc.disconnected ? ' · not connected' : !sc.on ? ' · off' : ''), on: state.monScreen === sc.id, f: () => { state.monScreen = sc.id; state.monitor = sc.kind === 'Stage' ? 'Stage' : 'Audience'; renderRight(); } });
   const au = DOC.screens.filter(s => s.kind !== 'Stage'), sg = stageScreens();
   return [{ head: 'Audience' }, { t: 'What the room sees', on: !state.monScreen && state.monitor === 'Audience', f: () => A.monitor(['Audience']) }, ...au.map(pick), { sep: true }, { head: 'Stage' }, ...(sg.length > 1 ? [{ t: 'The first stage screen', on: !state.monScreen && state.monitor === 'Stage', f: () => A.monitor(['Stage']) }] : []), ...sg.map(pick)]; };
-A.tab = ([t]) => { state.tab = t; renderRight(); };
+// The lamps that speak for the screens (the layer keys, Clear All, the lamp and the ring of the preview) change at the pace
+// of the transition in use, so the desk does what the screen does (the owner, 9 December): Cut, at once; a dissolve of
+// 0.4 s, over 0.4 s; of 1 s, over 1 s. Never slower than LAMP_MAX: past that a lamp half-lit for seconds would leave the
+// operator unsure whether a key press was taken. The words (ON SCREEN, CLEAR) change at once, whatever the transition.
+const LAMP_MAX = 2;
+const lampTime = () => { const t = (state.on && state.on.tr) || (state.lastOff && state.lastOff.tr) || DOC.settings.transition || {}; return !t.kind || t.kind === 'Cut' ? 0 : Math.max(0, Math.min(LAMP_MAX, +t.time || 0)); };
+// Names that do not fit their key (another language: "Temporizadores", "Сообщения"). The tab keys keep their four-and-three
+// while every name fits; when one does not, the keys take the width their words need and wrap as they fall (three and
+// four, say), never cutting a name. A layer key's name shrinks a little, to 8.5 pt at the least. Run after every drawing
+// and whenever the words change (the language tool swaps them after the drawing).
+const keyFit = () => { const tabs = $('tabs'); if (!tabs || !tabs.classList.contains('tl-small')) return;
+  const cut = () => [...tabs.querySelectorAll('button')].some(b => { const t = b.querySelector('.tn'), i = b.querySelector('i'); if (!t) return false; const r = document.createRange(); r.selectNodeContents(t); const a = r.getBoundingClientRect(), k = b.getBoundingClientRect(); return a.left < k.left + 3 || a.right > (i ? i.getBoundingClientRect().left - 2 : k.right - 3); });
+  tabs.classList.remove('tl-free'); if (cut()) tabs.classList.add('tl-free');
+  document.querySelectorAll('#layers .layer .nm').forEach(n => { n.style.fontSize = ''; let s = parseFloat(getComputedStyle(n).fontSize); while (n.scrollWidth > n.clientWidth + 0.5 && s > 8.5) { s -= 0.5; n.style.fontSize = s + 'px'; } }); };
+{ let due = 0; const later = () => { if (!due) due = requestAnimationFrame(() => { due = 0; keyFit(); }); }; addEventListener('resize', later);
+  addEventListener('DOMContentLoaded', () => { for (const id of ['tabs', 'layers']) { const e = $(id); if (e) new MutationObserver(later).observe(e, { childList: true, characterData: true, subtree: true }); } later(); }); }
+// Where the cards go on above or below what shows, the list says so: its heading stays put and the cards pass under it, and at
+// the foot they fade out over the last 26 pt rather than being sliced through. The classes say which ends have more.
+const tabCut = () => { const b = $('tabbody'); if (!b) return; if (!b.dataset.cut) { b.dataset.cut = '1'; b.addEventListener('scroll', tabCut, { passive: true }); addEventListener('resize', tabCut); }
+  b.classList.toggle('nohead', !(b.firstElementChild && b.firstElementChild.matches('.lv-h')));      // no heading to pass under: the top fades as the foot does
+  b.classList.toggle('more-above', b.scrollTop > 1); b.classList.toggle('more-below', b.scrollTop + b.clientHeight < b.scrollHeight - 1); };
+A.tab = ([t]) => { const order = ['Timers', 'Messages', 'Props', 'Macros', 'Stage', 'Audio', 'VoxLive', 'Video'], was = order.indexOf(state.tab), now = order.indexOf(t), same = t === state.tab;
+  state.tab = t; renderRight();
+  // how what is under the tabs changes (?page=fade|slide|rise, to choose from): started by the click alone, over in 0.15 s,
+  // and never in the way of the next click; not at all when the computer is set to reduce motion
+  const b = $('tabbody'); if (!state.pageAnim || same || !b || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  b.classList.remove('pg-fade', 'pg-slide', 'pg-rise'); b.style.setProperty('--from', (now > was ? 14 : -14) + 'px'); void b.offsetWidth; b.classList.add('pg-' + state.pageAnim); };
+const tabName = t => t === 'VoxLive' ? 'Translation' : t;
+const TAB_ICON = { Timers: svg('M6.500 3.300a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM6.500 5.300v2l1.400 1M5.200 1.500h2.600', 1.2), Messages: svg('M2 2.500h9v6.500H6.200L3.700 11.200V9H2z', 1.2), Props: I.layers,
+  Macros: svg('M7.300 1.500L3 7.300h3.200l-.600 4.200 4.400-5.800H6.800z', 1.2), Stage: I.monitor, Audio: I.note,
+  VoxLive: svg('M1.500 3.500h5M4 2v1.500M5.600 3.500c-.400 2-1.800 3.600-3.800 4.600M2.600 5.200c.600 1.200 1.700 2.200 3 2.800M6.800 11.500l2.300-5.500 2.300 5.500M7.600 9.800h3', 1.2) };
 A.clear = ([k]) => clear(k);
 A.step = ([d]) => step(+d);
 A.test = ([k]) => { state.test = k; render(); };
 A.toScreens = () => { state.mode = 'settings'; state.section = 'Screens'; render(); };      // where Option-Command-1, “Set up screens…” and the Screens menu now land
 A.annVideo = ([what]) => { const r = rowVideo(); if (r && r.key === 'annVideo') videoDo(r.v, r.m, what); renderRight(); };      // a video announcement's own player
-const videoDo = (v, m, what) => { if (what === 'play') { if (!v.playing && v.pos >= m.length) v.pos = 0; v.playing = !v.playing; }
-  if (what === 'restart') v.pos = 0; if (what === 'fwd') v.pos = Math.min(m.length, v.pos + 10); if (what === 'loop' || what === 'mute') v[what] = !v[what]; };
-A.video = ([what]) => { const v = state.video, m = videoOn(); if (!m) return;
-  if (what === 'play') { if (!v.playing && v.pos >= m.length) v.pos = 0; v.playing = !v.playing; }
-  if (what === 'restart') v.pos = 0; if (what === 'fwd') v.pos = Math.min(m.length, v.pos + 10);
-  if (what === 'loop' || what === 'mute') v[what] = !v[what];
-  syncVideo(); renderRight(); };
+let TAB_VIDEO;
+const vidEndAt = m => m.out || m.length;
+const videoDo = (v, m, what) => { const lo = m.in || 0, hi = vidEndAt(m), to = d => { v.pos = Math.max(lo, Math.min(hi, v.pos + d)); };
+  if (what === 'play') { if (!v.playing && v.pos >= hi) v.pos = lo; v.playing = !v.playing; }
+  if (what === 'restart') v.pos = lo; if (what === 'fwd') to(10); if (what === 'back10') to(-10); if (what === 'fwd1') to(1); if (what === 'back1') to(-1);
+  if (what === 'loop') { v.loop = !v.loop; m.end = v.loop ? 'loop' : 'stop'; } if (what === 'mute') v.mute = !v.mute; };
+A.video = ([what]) => { const v = state.video, m = videoOn(); if (!m) return; videoDo(v, m, what); syncVideo(); renderRight(); };
+
+// Deeper control of the playing video, three versions to choose from (?video=a|b|c; the owner, 9 December: "i will decide in
+// the web desing versions you make"). All three add: the time left turns amber in the last 30 s and orange in the last 10;
+// what happens at the end (Stop on the last picture, Clear the screen, Loop, go to the Next item); steps of 1 and 10 s both ways;
+// the video's volume; and where it starts and ends (set from the place it is at).
+//   a: more rows under the preview, only while a video plays (what is under them moves down)
+//   b: a Video tab that opens by itself while a video plays; the row under the preview stays as it is
+//   c: the row stays as it is; the settings are in the media's own menu
+const VID_ENDS = [['stop', 'Stop', 'Stay on the last picture'], ['clear', 'Clear', 'Take the video off the screen'], ['loop', 'Loop', 'Start again from the beginning'], ['next', 'Next', 'Go to the next item']];
+const vidEnd = (m, v) => m.end || (v.loop ? 'loop' : 'stop');
+A.vidEnd = ([e]) => { const r = rowVideo(); if (!r) return; mutate(() => { r.m.end = e; }); r.v.loop = e === 'loop'; syncVideo(); renderRight(); };
+A.vidFold = () => { state.vidOpen = !state.vidOpen; renderRight(); };      /* the operator folds the deeper rows away or out; it stays as left */
+A.vidMark = ([w]) => { const r = rowVideo(); if (!r) return; mutate(() => { const m = r.m, at = Math.round(r.v.pos); if (w === 'in') m.in = at >= vidEndAt(m) ? 0 : at; if (w === 'out') m.out = at <= (m.in || 0) ? 0 : at; if (w === 'none') { m.in = 0; m.out = 0; } }); renderRight(); };
+const vidDeep = (r, where) => { const { m, v, key } = r, end = state.mediaPl ? null : vidEnd(m, v), lvl = DOC.settings.sound.video.level, big = where === 'tab';
+  return html`<div class="vd vd-${where}">
+    ${!big && state.vidMore === 2 ? html`<div class="vd-row vd-file"><span class="cap">File</span><b title="${m.name}">${m.name}</b></div>` : html`<div class="vd-name"><i class="lamp ${v.playing ? 'run' : ''}"></i><b>${m.name}</b><span class="cap">${v.playing ? 'Playing' : v.pos >= vidEndAt(m) ? 'Ended' : 'Paused'}</span></div>`}
+    ${!big && state.vidMore === 2 ? html`<div class="vd-row vd-line"><span class="cap">Gone</span><b class="mono" id="vGoneD">${mmss(Math.max(0, v.pos - (m.in || 0)))}</b><span class="cap vd-r">Length</span><b class="mono">${mmss(vidEndAt(m) - (m.in || 0))}</b></div>` : html`<div class="vd-clock"><span class="vd-t"><small>Gone</small><b class="mono" id="vGoneD">${mmss(Math.max(0, v.pos - (m.in || 0)))}</b></span><span class="vd-t vd-main"><small>Left</small><b class="mono" id="vLeftD">-${mmss(vidEndAt(m) - v.pos)}</b></span><span class="vd-t"><small>Length</small><b class="mono">${mmss(vidEndAt(m) - (m.in || 0))}</b></span></div>`}
+    ${big ? html`<div class="vd-row vd-keys"><button class="vk wide" data-a="${key}:restart">Start over</button><button class="vk big wide" data-a="${key}:play">${v.playing ? I.pause : I.play}<span>${v.playing ? 'Pause' : 'Play'}</span></button><button class="vk wide ${v.mute ? '' : 'act'}" data-a="${key}:mute">Sound ${v.mute ? 'off' : 'on'}</button></div>` : ''}
+    ${end ? html`<div class="vd-row"><span class="cap">At the end</span><span class="vd-seg">${VID_ENDS.map(([e, name, why]) => html`<button class="vk wide ${end === e ? 'act' : ''}" data-a="vidEnd:${e}" title="${why}">${name}</button>`)}</span></div>` : ''}
+    <div class="vd-row vd-keys vd-steps"><span class="cap">Jump</span>${!big && state.vidMore === 2 ? html`<button class="vk wide vd-so" data-a="${key}:restart" title="Back to where the video starts">Start</button>` : ''}<button class="vk wide" data-a="${key}:back10">−10 s</button><button class="vk wide" data-a="${key}:back1">−1 s</button><button class="vk wide" data-a="${key}:fwd1">+1 s</button><button class="vk wide" data-a="${key}:fwd">+10 s</button></div>
+    <div class="vd-row">${big || state.vidMore === 2 ? html`<span class="cap">Volume</span>` : html`<button class="vk wide vd-snd ${v.mute ? '' : 'act'}" data-a="${key}:mute" title="The video's sound, on or off"><i class="lamp ${v.mute ? '' : 'run'}"></i>Sound</button>`}<input type="range" class="${v.mute ? 'off' : ''}" data-i="soundLevel" min="0" max="100" value="${lvl}" style="--p:${lvl}%" aria-label="The video's volume"><span class="mono vd-pct" id="soundPct">${lvl}%</span></div>
+    <div class="vd-row vd-trim"><span class="vd-pt"><small>Starts at</small><b class="mono">${mmss(m.in || 0)}</b></span><button class="vk wide" data-a="vidMark:in" title="Start the video from where it is now, every time">Start here</button><span class="vd-pt"><small>Ends at</small><b class="mono">${mmss(vidEndAt(m))}</b></span><button class="vk wide" data-a="vidMark:out" title="End the video where it is now, every time">End here</button>${m.in || m.out ? html`<button class="vk wide vd-x" data-a="vidMark:none" title="The whole video again" aria-label="The whole video again">${I.x || '×'}</button>` : ''}</div>
+  </div>`; };
+/* A video input on screen (the owner, 11 December: "can it display something in the video preview below section? ... for ndi
+   or video input i think it be better to have stats display so if needed they can click dropdown and see stats"). The same
+   two fixed rows a playing video has: a row with how loud its sound is, as wide as the row allows, and a SOUND key; and a handle that says LIVE with
+   the red lamp (the owner: "can we move the live into where the light and input is at? that way we save on space and give
+   more room for the audio bars") and opens what the app knows about the feed. Nothing to play, pause or seek: it is live. */
+const INPUT_FPS = f => +((f || '').split('p')[1] || 0), INPUT_SIZE = f => ({ 1080: '1920 × 1080', 720: '1280 × 720', 2160: '3840 × 2160' })[(f || '').split('p')[0]] || '';
+const inputSecs = () => Math.max(0, Math.floor((Date.now() - (state.inputAt || Date.now())) / 1000));
+const inputFrames = x => `${Math.round(inputSecs() * INPUT_FPS(x.fmt)).toLocaleString('en-US')} received · 0 dropped`;
+A.inFold = () => { state.inOpen = !state.inOpen; renderRight(); };
+A.inMute = () => { const m = state.mediaOn && mediaById(state.mediaOn); if (m) mutate(() => { m.mute = !m.mute; }); };
+const inputDeep = ({ m, x }) => { const lvl = DOC.settings.sound.video.level, row = (cap, val, id) => html`<div class="vd-row in-stat"><span class="cap">${cap}</span><b class="mono" ${id ? { id } : null}>${val}</b></div>`;
+  return html`<div class="vd vd-pre in-deep">
+    ${row('Source', x.kind === 'ndi' ? x.id : `${x.from.replace(' · ', ', ')} (${x.plug})`)}
+    ${row('Signal', x.live ? `${INPUT_SIZE(x.fmt)} · ${INPUT_FPS(x.fmt)} a second` : x.gone || 'No signal: nothing is plugged in, or the camera is off')}
+    ${x.live ? html`${row('On screen', mmss(inputSecs()), 'inTime')}${row('Pictures', inputFrames(x), 'inFrames')}
+      ${x.kind === 'ndi' ? row('Network', '38 ms behind · 92 Mbit a second') : row('Colour', '10-bit 4:2:2')}
+      ${row('Sound', '2 channels · 48 kHz')}` : ''}
+    <div class="vd-row"><span class="cap">Volume</span><input type="range" class="${m.mute ? 'off' : ''}" data-i="soundLevel" min="0" max="100" value="${lvl}" style="--p:${lvl}%" aria-label="This input’s volume"><span class="mono vd-pct" id="soundPct">${lvl}%</span></div>
+  </div>`; };
+TAB_VIDEO = () => { const r = rowVideo(); return html`<div class="lv-h"><span class="cap">Video</span></div>${r ? html`<div class="card vd-plate">${vidDeep(r, 'tab')}</div>` : html`<div class="empty">No video is playing.</div>`}`; };
 
 /* ───────── the tabs ───────── */
-const TAB = {};
+const TAB = {}; TAB.Video = () => TAB_VIDEO();
 const head = (label, action, extra = '') => html`<div class="lv-h"><span class="cap">${label}</span>${extra}<button class="iconbtn" data-a="${action}" title="New">${I.plus}</button></div>`;
 const more = (kind, id) => html`<button class="iconbtn lv-more" data-a="menu:${kind},${id}" aria-label="More">${I.more}</button>`;
 
-const timerSays = t => t.kind === 'down' ? `Counts down from ${fmt(t.start).replace(/^00:/, '')}` : t.kind === 'to' ? `Counts down to ${t.at}` : 'Counts up';
-TAB.Timers = () => html`${head('Timers', 'timerEdit')}${DOC.timers.map(t => html`<div class="card ${t.run ? 'run' : ''}"><div class="t" title="${timerSays(t)}"><b>${t.name}</b></div>
-  <span class="time mono" data-time="${t.id}">${fmt(t.left)}</span><button class="iconbtn" data-a="timer:reset,${t.id}" aria-label="Reset">${I.reset}</button><button class="iconbtn" data-a="timer:run,${t.id}" aria-label="Start or stop">${t.run ? I.pause : I.play}</button>${more('timer', t.id)}</div>`)}`;
-A.timer = ([what, id]) => { const t = byId(DOC.timers, id); if (what === 'run') t.run = !t.run; else { t.left = t.kind === 'down' ? t.start : t.kind === 'to' ? secondsTo(t.at) : 0; t.run = false; } renderRight(); };
+// The computer's clock decides how a time of day is shown and read: 24-hour (19:15) or 12-hour (7:15 PM). ?clock=12 or
+// ?clock=24 shows either on any computer. A time is kept as 24-hour HH:MM whichever way it is shown.
+const clock12 = () => { const c = new URLSearchParams(location.search).get('clock'); return c ? c === '12' : !!new Intl.DateTimeFormat(undefined, { hour: 'numeric' }).resolvedOptions().hour12; };
+const tmShow = at => { const [h, m] = String(at || '11:00').split(':').map(Number); return clock12() ? `${h % 12 || 12}:${two(m)} ${h < 12 ? 'AM' : 'PM'}` : `${two(h)}:${two(m)}`; };
+const timerSays = t => t.kind === 'down' ? `Counts down from ${fmt(t.start).replace(/^00:/, '')}` : t.kind === 'to' ? t.description || `Counts down to ${tmShow(t.at)}` : 'Counts up';
+// A click on a timer's card opens its settings under it, and a second click folds them away (the app, dev.33; the owner again,
+// 9 December: "clicking on the plate should bring the drop down to edit the timer"). The card's own keys (Reset, Start, ⋯)
+// do only their own thing. One timer open at a time. The rows are the app's own (live_tabs.rs, timer_settings): Name, Counts,
+// then Length, or Time, or From and Stops at, then Runs over. No Done key (the owner, 9 December: a click on the card folds them away). What is typed is kept as it is typed; there is no Save.
+const tmSecs = v => String(v).split(':').map(x => parseInt(x, 10) || 0).reduce((a, x) => a * 60 + x, 0);
+const timerHome = t => t.kind === 'down' ? t.start || 0 : t.kind === 'to' ? secondsTo(t.at || '11:00') : t.from || 0;
+// The heading and its + stay (the owner tried the tab without them, with an add card at the end, and put them back: "it looks better").
+TAB.Timers = () => html`${head('Timers', 'timerEdit')}${DOC.timers.map(t => { const open = state.timerOpen === t.id, set = k => `timerSet:${t.id},${k}`;
+  const row = (cap, inner, hint) => html`<label class="tm-row" title="${hint}"><span class="cap">${cap}</span>${inner}</label>`;
+  return html`<div class="card tm-card ${t.run ? 'run' : ''} ${open ? 'open' : ''} ${t.over ? 'over' : ''}" data-a="timerOpen:${t.id}" role="button" tabindex="0" aria-expanded="${open}"><div class="t" title="${timerSays(t)}"><b>${t.name}</b></div>
+  <span class="time mono" data-time="${t.id}">${fmt(t.left)}</span><button class="iconbtn" data-a="timer:reset,${t.id}" aria-label="Reset">${I.reset}</button><button class="iconbtn" data-a="timer:run,${t.id}" aria-label="Start or stop">${t.run ? I.pause : I.play}</button>${more('timer', t.id)}</div>${open ? html`<div class="tm-fold ${state.timerAnim === t.id ? 'unfold' : ''}">
+    ${row('Name', html`<input class="field" data-c="${set('name')}" value="${t.name}">`, 'This timer’s name, as messages and the stage use it.')}
+    <div class="tm-row" title="How this timer counts: down from a time, down to a time of day, or up."><span class="cap">Counts</span><button class="field tm-pick" data-a="menu:timerKind,${t.id}" aria-haspopup="menu"><span>${TIMER_KINDS.find(k => k[0] === t.kind)[1]}</span>${I.chev}</button></div>
+    ${t.kind === 'down' ? row('Length', html`<input class="field mono" data-c="${set('start')}" value="${fmt(t.start || 0)}" placeholder="00:05:00">`, 'How long it counts down for: hours, minutes and seconds.')
+      : t.kind === 'to' ? html`<div class="tm-row" title="The time of day it counts down to."><span class="cap">Time</span><span class="tm-time"><input class="field mono" data-c="${set('at')}" value="${tmShow(t.at)}" placeholder="${tmShow('11:00')}" aria-label="Time"><button class="tm-clock" data-a="timerClock:${t.id}" aria-label="Choose the time" aria-haspopup="dialog">${I.addLinked}</button></span></div>`
+      : html`${row('From', html`<input class="field mono" data-c="${set('from')}" value="${fmt(t.from || 0)}" placeholder="00:00:00">`, 'The time it starts counting up from.')}${row('Stops at', html`<input class="field mono" data-c="${set('end')}" value="${t.end == null ? '' : fmt(t.end)}" placeholder="Never">`, 'The time it stops at. Empty, it never stops.')}`}
+    <div class="tm-row tm-over" title="Go on counting past the end, so a running-over shows."><span class="tm-what"><b>Runs over</b><small>Counts on past the end</small></span><span class="tm-rock" role="group" aria-label="Runs over"><button class="${t.over ? '' : 'on'}" data-a="timerOver:${t.id},off" aria-pressed="${!t.over}">Off</button><button class="${t.over ? 'on' : ''}" data-a="timerOver:${t.id},on" aria-pressed="${!!t.over}"><i></i>On</button></span></div></div>` : ''}`; })}`;
+A.timerOpen = ([id]) => { const opening = state.timerOpen !== id; state.timerOpen = opening ? id : null; state.timerAnim = opening ? id : null; renderRight(); state.timerAnim = null; };
+A.timerOver = ([id, to]) => mutate(() => { const t = byId(DOC.timers, id); t.over = to ? to === 'on' : !t.over; });
+// A time of day, typed any sensible way (10:30, 1030, 10.30, 7 pm, 7:15pm), kept as 24-hour HH:MM; nonsense is not taken.
+const tmAt = v => { const m = /^\s*(\d{1,2})(?:[:.]?(\d{2}))?\s*([ap])?\.?m?\.?\s*$/i.exec(String(v)); if (!m) return null; let h = +m[1]; const mi = +(m[2] || 0);
+  if (m[3]) { if (h < 1 || h > 12) return null; h = h % 12 + (/p/i.test(m[3]) ? 12 : 0); } return h > 23 || mi > 59 ? null : `${two(h)}:${two(mi)}`; };
+// The time's own pad, in place of the system's time picker (the owner, 9 December: "that dropdown needs to be customized to
+// look good"): a small plate under the field with the hour and the minute each in a window, and a key above and below each
+// to step it (the minute by five). Every step is kept at once. A click elsewhere or Escape puts it away.
+const tmPadEl = () => document.getElementById('tmpad') || (() => { const e = document.createElement('div'); e.id = 'tmpad'; e.hidden = true; e.setAttribute('role', 'dialog'); e.setAttribute('aria-label', 'Time'); document.body.appendChild(e); return e; })();
+const tmPadDraw = () => { const e = tmPadEl(), t = byId(DOC.timers, state.timerPad); if (!t || state.timerOpen !== t.id || t.kind !== 'to') { state.timerPad = null; e.hidden = true; return; }
+  const [h, m] = (t.at || '11:00').split(':'), tw = clock12(), col = (part, v, what) => html`<span class="tp-col"><button class="tp-key" data-a="timerPad:${part},1" aria-label="${what} up">${I.chev}</button><span class="tp-num mono">${v}</span><button class="tp-key" data-a="timerPad:${part},-1" aria-label="${what} down">${I.chev}</button><span class="cap">${what}</span></span>`;
+  // on a 12-hour clock the hour reads 1 to 12, and AM and PM are two keys, the one in use held down
+  put(e, col('h', tw ? String(+h % 12 || 12) : h, 'Hour'), html`<span class="tp-sep mono">:</span>`, col('m', m, 'Minute'),
+    tw ? html`<span class="tp-ap" role="group" aria-label="AM or PM"><button class="${+h < 12 ? 'on' : ''}" data-a="timerPad:ap,am" aria-pressed="${+h < 12}">AM</button><button class="${+h >= 12 ? 'on' : ''}" data-a="timerPad:ap,pm" aria-pressed="${+h >= 12}">PM</button></span>` : '');
+  const f = document.querySelector('.tm-time'); if (!f) { state.timerPad = null; e.hidden = true; return; }
+  e.hidden = false; const r = f.getBoundingClientRect(), w = e.offsetWidth, ht = e.offsetHeight;
+  e.style.left = Math.max(8, Math.min(innerWidth - w - 8, r.right - w)) + 'px'; e.style.top = (r.bottom + 6 + ht > innerHeight - 8 ? r.top - ht - 6 : r.bottom + 6) + 'px'; };
+A.timerClock = ([id]) => { state.timerPad = state.timerPad === id ? null : id; tmPadDraw(); };
+A.timerPad = ([part, d]) => { const t = byId(DOC.timers, state.timerPad); if (!t) return; let [h, m] = (t.at || '11:00').split(':').map(Number);
+  if (part === 'ap') h = h % 12 + (d === 'pm' ? 12 : 0); else if (part === 'h') h = (h + +d + 24) % 24; else { m = +d > 0 ? Math.floor(m / 5) * 5 + 5 : Math.ceil(m / 5) * 5 - 5; if (m >= 60) { m = 0; h = (h + 1) % 24; } if (m < 0) { m = 55; h = (h + 23) % 24; } }
+  C.timerSet(`${two(h)}:${two(m)}`, [t.id, 'at']); tmPadDraw(); };
+document.addEventListener('mousedown', e => { if (state.timerPad && !e.target.closest('#tmpad, .tm-clock')) { state.timerPad = null; tmPadEl().hidden = true; } }, true);
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && state.timerPad) { state.timerPad = null; tmPadEl().hidden = true; } }, true);
+// Every choice in the column is made the same way as Counts: a field with a chevron that opens the app's own menu under it,
+// the one in use ticked. The system's drop-down is not used anywhere in the column (the owner, 9 December).
+const PICKS = {};
+const lvPick = (name, label, list, now) => { const opts = list.map(x => Array.isArray(x) ? x : [x, x]); PICKS[name] = { opts, now };
+  const cur = opts.find(o => String(o[0]) === String(now)) || opts[0]; return html`<button class="field tm-pick lv-pick" data-a="menu:lvPick,${name}" data-pick="${name}" data-v="${cur ? cur[0] : ''}" aria-label="${label}" aria-haspopup="menu"><span>${cur ? cur[1] : ''}</span>${I.chev}</button>`; };
+M.lvPick = ([name]) => PICKS[name].opts.map(([v, t]) => ({ t: String(t), on: String(v) === String(PICKS[name].now), f: () => { C[name](String(v)); renderRight(); } }));
+// Counts is the app's own menu, not the system's drop-down (the owner, 9 December): it opens under its field, ticks the kind in use.
+const TIMER_KINDS = [['down', 'Down from a length'], ['to', 'Down to a time of day'], ['up', 'Up']];
+M.timerKind = ([id]) => TIMER_KINDS.map(([v, name]) => ({ t: name, on: byId(DOC.timers, id).kind === v, f: () => C.timerSet(v, [id, 'kind']) }));
+C.timerSet = (v, [id, key]) => mutate(() => { const t = byId(DOC.timers, id); if (!t) return;
+  if (key === 'name') { if (v.trim()) t.name = v.trim(); return; }
+  if (key === 'kind') { if (t.kind === v) return; t.kind = v; if (v === 'down' && !t.start) t.start = 300; if (v === 'to' && !t.at) t.at = '11:00'; t.run = false; t.left = timerHome(t); return; }      // a new kind starts from its beginning, stopped, as the app resets it
+  if (key === 'at') t.at = tmAt(v) || t.at || '11:00'; else if (key === 'end') t.end = v.trim() ? tmSecs(v) : null; else t[key] = tmSecs(v);
+  if (!t.run && key !== 'end') t.left = timerHome(t); });
+// Start, Pause and Reset change their own card where it stands: the key that was pressed is still the same key when it comes
+// back up (so it springs back, and does not blink), its mark changes, and the card's lamp and readout light or go dark
+// gradually. The rest of the column is brought up to date around it; only the cards are not drawn again.
+A.timer = ([what, id], el) => { const t = byId(DOC.timers, id); if (what === 'run') t.run = !t.run; else { t.left = timerHome(t); t.run = false; }
+  const card = el && el.closest && el.closest('.tm-card'), go = card && card.querySelector('[data-a^="timer:run"]'), time = card && card.querySelector('.time');
+  if (!card || !go || !time) return renderRight();
+  card.classList.toggle('run', !!t.run); put(go, t.run ? I.pause : I.play); time.textContent = fmt(t.left);
+  state.keepCards = true; renderRight(); state.keepCards = false; };
 const secondsTo = at => { const [h, m] = at.split(':').map(Number), now = new Date(), then = new Date(now); then.setHours(h, m, 0, 0); return Math.max(0, Math.round((then - now) / 1000)); };
-A.timerEdit = ([id]) => { const t = id ? byId(DOC.timers, id) : { name: '', kind: 'down', start: 300, at: '10:30' };
-  openSheet({ title: id ? 'Timer' : 'New timer', body: html`${field('Name', html`<input class="field" id="tmName" value="${t.name}" placeholder="Sermon">`)}${
-      field('Kind', html`<select class="sel" id="tmKind">${options([['down', 'Count down'], ['to', 'Count down to a time of day'], ['up', 'Count up']], t.kind)}</select>`)}${
-      field('From (minutes:seconds)', html`<input class="field" id="tmStart" value="${mmss(t.start || 0)}">`)}${field('To a time of day', html`<input class="field" id="tmAt" type="time" value="${t.at || '10:30'}">`)}`,
-    buttons: [{ t: 'Cancel' }, { t: 'Save', primary: true, f: () => { const name = $('tmName').value.trim(); if (!name) return false;
-      mutate(() => { const [mm, ss] = $('tmStart').value.split(':').map(Number), kind = $('tmKind').value, start = (mm || 0) * 60 + (ss || 0), at = $('tmAt').value || '10:30';
-        const data = { name, kind, start, at, left: kind === 'down' ? start : kind === 'to' ? secondsTo(at) : 0, run: false };
-        if (id) Object.assign(t, data); else DOC.timers.push({ id: newId('tm'), ...data }); }); } }] }); };
-M.timer = ([id]) => [{ t: 'Edit…', f: () => A.timerEdit([id]) }, { t: 'Delete', f: () => mutate(() => { DOC.timers = DOC.timers.filter(t => t.id !== id); }) }];
+// + and ⋯ › Edit… open the same fold; the window that used to ask for a timer's name and length is gone (the owner, 9 December:
+// "that edit popup shoudnt exist, it should be the dropdown, that should be the edit"). A new timer is made at once, named
+// Timer, Timer 2, … as the app names it, counting down from five minutes, with its fold open and its name ready to type over.
+A.timerEdit = ([id]) => { if (id) return A.timerOpen([id]);
+  const taken = n => DOC.timers.some(t => t.name === n); let name = 'Timer'; for (let n = 2; taken(name); n++) name = `Timer ${n}`;
+  const t = { id: newId('tm'), name, kind: 'down', start: 300, left: 300, run: false };
+  mutate(() => { DOC.timers.push(t); }); state.timerOpen = t.id; state.timerAnim = t.id; renderRight(); state.timerAnim = null;
+  const f = document.querySelector('.tm-fold input'); if (f) { f.focus(); f.select(); } };
+// ⋯ on a card holds only what is done to the whole item and is not on the card or in its fold: Duplicate and Delete, plus at
+// most one thing that belongs nowhere else (the owner, 9 December: "some have too much things and it makes it complext").
+M.timer = ([id]) => { const t = byId(DOC.timers, id); return [{ t: 'Duplicate', f: () => mutate(() => { DOC.timers.push({ ...clone(t), id: newId('tm'), name: t.name + ' copy', run: false }); }) },
+  { t: 'Delete', f: () => mutate(() => { DOC.timers = DOC.timers.filter(t => t.id !== id); if (state.timerOpen === id) state.timerOpen = null; }) }]; };
 
-TAB.Messages = () => html`${head('Messages', 'messageEdit', html`<button class="btn sm" data-a="messageOnce">Words once…</button>`)}${DOC.messages.map(m => html`<div class="card ${state.message === m.id ? 'shown' : ''}"><div class="t"><b>${m.name}</b><span>${m.text}${m.leaves ? ` · leaves after ${m.leaves}s` : ''} · ${m.look}</span></div>
-  <button class="btn" data-a="message:${m.id}">${sw(state.message === m.id, 'Hide', 'Show')}</button>${more('message', m.id)}</div>`)}`;
+// Messages. First a plate to type a message and show it, there and then (the owner, 9 December: "dont we the operatiors just
+// want to type the message?"). Under it the saved ones, for the few that come back every week; a click on a saved card folds
+// its settings out below it, as a timer's do ("it should dropdown to edit the text, there should be no popup for edit").
+const MSG_LOOKS = ['Band', 'Box', 'Lower third'];
+const quickMsg = () => DOC.messages.find(m => m.quick);
+TAB.Messages = () => { const qm = quickMsg(), qOn = !!qm && state.message === qm.id, saved = DOC.messages.filter(m => !m.quick);
+  const row = (cap, inner, hint) => html`<label class="tm-row" title="${hint}"><span class="cap">${cap}</span>${inner}</label>`;
+  const card = m => { const open = state.msgOpen === m.id, set = k => `messageSet:${m.id},${k}`;
+    return html`<div class="card ${state.tabLook ? 'tm-card' : ''} ${state.message === m.id ? 'shown' : ''} ${open ? 'open' : ''}" ${state.tabLook ? { 'data-a': `messageOpen:${m.id}`, role: 'button', tabindex: '0', 'aria-expanded': String(open) } : {}}><div class="t"><b>${m.name}</b><span>${m.text}${m.leaves ? html` · <i class="say" data-say>${'leaves after ' + m.leaves + 's'}</i>` : ''} · <i class="say" data-say>${m.look}</i></span></div>
+  <button class="btn" data-a="message:${m.id}">${sw(state.message === m.id, 'Hide', 'Show')}</button>${more('message', m.id)}</div>${open ? html`<div class="tm-fold ${state.msgAnim === m.id ? 'unfold' : ''}">
+    ${row('Name', html`<input class="field" data-c="${set('name')}" value="${m.name}">`, 'This message’s name, in the list and in macros.')}
+    ${row('Words', html`<input class="field" data-c="${set('text')}" value="${m.text}">`, 'What the screens say. {clock} is the time; {timer:Name} is a timer.')}
+    <div class="tm-row" title="How the message is drawn on the screens."><span class="cap">Look</span><button class="field tm-pick" data-a="menu:messageLook,${m.id}" aria-haspopup="menu"><span>${m.look}</span>${I.chev}</button></div>
+    <div class="tm-row tm-over" title="Take the message off by itself after some seconds. Off, it stays until you hide it."><span class="tm-what"><b>Leaves by itself</b><small>${m.leaves ? 'After these seconds' : 'Stays until you hide it'}</small></span>${m.leaves ? html`<input class="field mono lv-secs" data-c="${set('leaves')}" value="${m.leaves}" aria-label="Seconds">` : ''}<span class="tm-rock" role="group" aria-label="Leaves by itself"><button class="${m.leaves ? '' : 'on'}" data-a="messageLeaves:${m.id},off" aria-pressed="${!m.leaves}">Off</button><button class="${m.leaves ? 'on' : ''}" data-a="messageLeaves:${m.id},on" aria-pressed="${!!m.leaves}"><i></i>On</button></span></div></div>` : ''}`; };
+  if (!state.tabLook) return html`${head('Messages', 'messageEdit')}${saved.map(card)}`;
+  // one plate, two places it can go: the screens, or the stage. Each keeps its own message, and both can be up together;
+  // the lamp on each of the two keys says which is up.
+  const st = state.msgTo === 'stage', on = st ? !!state.stageMsg : qOn, anyStage = stageScreens().length > 0;
+  return html`<div class="card lv-smsg ${on ? 'shown' : ''}"><div class="lv-smsg-h"><span class="cap">Message</span><span class="lv-smsg-on">${on ? (st ? 'On stage' : 'On screen') : ''}</span></div>
+      ${anyStage ? html`<div class="tm-rock lv-to" role="group" aria-label="Where the message goes"><button class="${st ? '' : 'on'} ${qOn ? 'lit' : ''}" data-a="msgTo:screens" aria-pressed="${!st}"><i></i>Screens</button><button class="${st ? 'on' : ''} ${state.stageMsg ? 'lit' : ''}" data-a="msgTo:stage" aria-pressed="${st}"><i></i>Stage</button></div>` : ''}
+      ${st ? html`<input class="field" id="stageMsg" placeholder="A note for the people on stage" value="${state.stageMsg || state.stageDraft || ''}" data-i="stageDraft" data-enter="stageMsg:show">` : html`<input class="field" id="quickMsg" placeholder="Type a message for the screens" value="${qOn ? qm.text : state.quickDraft || ''}" data-i="quickDraft" data-enter="messageQuick:show">`}
+      <div class="lv-smsg-k"><button class="btn" data-a="${st ? 'stageMsg' : 'messageQuick'}:show">${sw(on, 'Change it', 'Show')}</button><button class="btn" data-a="${st ? 'stageMsg' : 'messageQuick'}:clear" ${{ disabled: !on }}>Take off</button></div></div>
+    ${state.stageMsg && !st ? html`<div class="card tm-card shown lv-stage-up"><div class="t"><b data-say>On stage</b><span>${state.stageMsg}</span></div><button class="btn" data-a="stageMsg:clear">Take off</button></div>` : ''}
+    ${head('Saved', 'messageEdit')}${saved.map(card)}`; };
 A.message = ([id]) => { if (state.message === id) { state.message = null; render(); } else showMessage(id); };
-A.messageOnce = () => ask('Show words once', 'Words', '', v => { const m = { id: newId('msg'), name: 'Once', text: v, leaves: 15, look: 'Band', once: true }; DOC.messages.push(m); showMessage(m.id); }, { note: 'Leaves by itself after 15 seconds and is not kept' });
-A.messageEdit = ([id]) => { const m = id ? byId(DOC.messages, id) : { name: '', text: '', leaves: 0, look: 'Band' };
-  openSheet({ title: id ? 'Message' : 'New message', body: html`${field('Name', html`<input class="field" id="mgName" value="${m.name}">`)}${field('Words', html`<input class="field" id="mgText" value="${m.text}">`)}${
-      field('Leaves by itself after (seconds, 0 stays)', html`<input class="field" id="mgLeaves" type="number" min="0" value="${m.leaves}">`)}${field('Look', html`<select class="sel" id="mgLook">${options(['Band', 'Box', 'Lower third'], m.look)}</select>`)}`,
-    note: `{clock} is the time · {timer:${DOC.timers[0] ? DOC.timers[0].name : 'Name'}} is a timer`,
-    buttons: [{ t: 'Cancel' }, { t: 'Save', primary: true, f: () => { const name = $('mgName').value.trim(); if (!name) return false;
-      mutate(() => { const data = { name, text: $('mgText').value, leaves: +$('mgLeaves').value || 0, look: $('mgLook').value }; if (id) Object.assign(m, data); else DOC.messages.push({ id: newId('msg'), ...data }); }); } }] }); };
-M.message = ([id]) => { const m = byId(DOC.messages, id); return [{ t: 'Edit…', f: () => A.messageEdit([id]) },
-  { t: 'Duplicate', f: () => mutate(() => { DOC.messages.push({ ...clone(m), id: newId('msg'), name: m.name + ' copy' }); }) },
-  { t: 'Copy', f: () => { state.clip = { type: 'message', m: clone(m) }; toast('Message copied'); } }, { t: 'Paste', dim: !state.clip || state.clip.type !== 'message', f: () => mutate(() => { DOC.messages.push({ ...clone(state.clip.m), id: newId('msg') }); }) },
+// the typed message: shown as it stands in the field, kept only until the next one is typed
+A.messageQuick = ([what]) => { const f = $('quickMsg'), text = f ? f.value.trim() : ''; let m = quickMsg();
+  if (what === 'clear') { if (m && state.message === m.id) state.message = null; state.quickDraft = ''; return render(); }
+  if (!text) return; if (!m) { m = { id: newId('msg'), name: 'Typed message', text, leaves: 0, look: 'Band', quick: true }; DOC.messages.push(m); } else m.text = text;
+  state.quickDraft = ''; showMessage(m.id); };
+A.msgTo = ([to]) => { state.msgTo = to; renderRight(); const f = $(to === 'stage' ? 'stageMsg' : 'quickMsg'); if (f) f.focus(); };
+A.messageOpen = ([id]) => { const opening = state.msgOpen !== id; state.msgOpen = opening ? id : null; state.msgAnim = opening ? id : null; renderRight(); state.msgAnim = null; };
+C.messageSet = (v, [id, key]) => mutate(() => { const m = byId(DOC.messages, id); if (!m) return;
+  if (key === 'name') m.name = v.trim() || m.name; if (key === 'text') m.text = v; if (key === 'leaves') m.leaves = Math.max(1, Math.round(+v) || m.leaves || 15); });
+A.messageLeaves = ([id, to]) => mutate(() => { const m = byId(DOC.messages, id); m.leaves = to === 'on' ? m.leaves || 15 : 0; });
+M.messageLook = ([id]) => MSG_LOOKS.map(l => ({ t: l, on: byId(DOC.messages, id).look === l, f: () => mutate(() => { byId(DOC.messages, id).look = l; }) }));
+// + makes a message at once and opens its settings with the name ready to type over; with an id it opens that one's settings
+A.messageEdit = ([id]) => { if (id) return A.messageOpen([id]);
+  const taken = n => DOC.messages.some(m => m.name === n); let name = 'Message'; for (let n = 2; taken(name); n++) name = `Message ${n}`;
+  const m = { id: newId('msg'), name, text: '', leaves: 0, look: 'Band' }; mutate(() => { DOC.messages.push(m); }); state.msgOpen = m.id; state.msgAnim = m.id; renderRight(); state.msgAnim = null;
+  const f = document.querySelector('.tm-fold input'); if (f) { f.focus(); f.select(); } };
+M.message = ([id]) => { const m = byId(DOC.messages, id); return [{ t: 'Duplicate', f: () => mutate(() => { DOC.messages.push({ ...clone(m), id: newId('msg'), name: m.name + ' copy' }); }) },
   { t: 'Delete', f: () => mutate(() => { DOC.messages = DOC.messages.filter(x => x.id !== id); if (state.message === id) state.message = null; }) }]; };
 
-TAB.Props = () => html`${head('Props', 'propNew')}${DOC.props.map(p => html`<div class="card ${state.propsOn.includes(p.id) ? 'shown' : ''}"><div class="lv-pthumb thumb">${slideHTML({ objects: p.objects }, { raw: true })}</div><div class="t"><b>${p.name}</b><span>${p.clears ? `Clears itself after ${p.clears}s` : 'Stays until taken off'}</span></div>
-  <button class="btn" data-a="prop:${p.id}">${sw(state.propsOn.includes(p.id), 'Hide', 'Show')}</button>${more('prop', p.id)}</div>`)}`;
+TAB.Props = () => html`${head('Props', 'propNew')}${DOC.props.map(p => { const open = state.propOpen === p.id, on = state.propsOn.includes(p.id);
+  return html`<div class="card ${state.tabLook ? 'tm-card' : ''} ${on ? 'shown' : ''} ${open ? 'open' : ''}" ${state.tabLook ? { 'data-a': `propOpen:${p.id}`, role: 'button', tabindex: '0', 'aria-expanded': String(open) } : {}}><div class="lv-pthumb thumb">${slideHTML({ objects: p.objects }, { raw: true })}</div><div class="t"><b>${p.name}</b><span data-say>${p.clears ? `Clears itself after ${p.clears}s` : 'Stays until taken off'}</span></div>
+  <button class="btn" data-a="prop:${p.id}">${sw(on, 'Hide', 'Show')}</button>${more('prop', p.id)}</div>${open ? html`<div class="tm-fold ${state.propAnim === p.id ? 'unfold' : ''}">
+    <label class="tm-row" title="This prop’s name, in the list and in macros."><span class="cap">Name</span><input class="field" data-c="propSet:${p.id},name" value="${p.name}"></label>
+    <div class="tm-row" title="A prop is drawn like a slide, in the editor."><span class="cap">Design</span><button class="btn lv-foldkey" data-a="propEdit:${p.id}">Open in the editor</button></div>
+    <div class="tm-row" title="Make the prop from a picture in the media, without the editor."><span class="cap">Picture</span><button class="field tm-pick" data-a="menu:propPic,${p.id}" aria-haspopup="menu"><span>${(p.objects.length === 1 && p.objects[0].kind === 'image' && (byId(DOC.media, p.objects[0].media) || {}).name) || 'Made in the editor'}</span>${I.chev}</button></div>
+    <div class="tm-row tm-over" title="Take the prop off by itself after some seconds. Off, it stays until you hide it."><span class="tm-what"><b>Clears itself</b><small>${p.clears ? 'After these seconds' : 'Stays until you hide it'}</small></span>${p.clears ? html`<input class="field mono lv-secs" data-c="propSet:${p.id},clears" value="${p.clears}" aria-label="Seconds">` : ''}<span class="tm-rock" role="group" aria-label="Clears itself"><button class="${p.clears ? '' : 'on'}" data-a="propClears:${p.id},off" aria-pressed="${!p.clears}">Off</button><button class="${p.clears ? 'on' : ''}" data-a="propClears:${p.id},on" aria-pressed="${!!p.clears}"><i></i>On</button></span></div></div>` : ''}`; })}`;
+A.propOpen = ([id]) => { const opening = state.propOpen !== id; state.propOpen = opening ? id : null; state.propAnim = opening ? id : null; renderRight(); state.propAnim = null; };
+C.propSet = (v, [id, key]) => mutate(() => { const p = byId(DOC.props, id); if (!p) return; if (key === 'name') p.name = v.trim() || p.name; if (key === 'clears') p.clears = Math.max(1, Math.round(+v) || p.clears || 30); });
+A.propClears = ([id, to]) => mutate(() => { const p = byId(DOC.props, id); p.clears = to === 'on' ? p.clears || 30 : 0; });
+M.propPic = ([id]) => { const p = byId(DOC.props, id), pics = DOC.media.filter(m => !m.video && !m.deck); return pics.length ? pics.map(m => ({ t: m.name, on: p.objects.length === 1 && p.objects[0].media === m.id, f: () => mutate(() => { p.objects = [obj('image', m.name, { media: m.id, frame: { x: 1420, y: 60, w: 440, h: 248 } })]; }) })) : [{ t: 'No pictures yet', dim: true, f: () => {} }]; };
 A.prop = ([id]) => { const p = byId(DOC.props, id); state.propsOn.includes(id) ? state.propsOn.splice(state.propsOn.indexOf(id), 1) : state.propsOn.push(id); p.left = p.clears || 0; render(); };
-A.propNew = () => ask('New prop', 'Name', '', v => { mutate(() => { DOC.props.push({ id: newId('prop'), name: v, clears: 0, objects: [obj('text', 'Text', { text: v, frame: { x: 120, y: 860, w: 900, h: 140 }, style: { size: 60, align: 'left' } })] }); }); editOther('prop', DOC.props[DOC.props.length - 1].id); }, { placeholder: 'Lower third', note: 'It opens in the editor, where a prop is made like a slide' });
+A.propNew = () => { const name = freshName(DOC.props, 'Prop'), p = { id: newId('prop'), name, clears: 0, objects: [obj('text', 'Text', { text: name, frame: { x: 120, y: 860, w: 900, h: 140 }, style: { size: 60, align: 'left' } })] };
+  mutate(() => { DOC.props.push(p); }); state.propOpen = p.id; state.propAnim = p.id; renderRight(); state.propAnim = null; nameReady('.tm-fold input'); };
+A.propEdit = ([id]) => editOther('prop', id);
 M.prop = ([id]) => { const p = byId(DOC.props, id); return [{ t: 'Edit in the Editor', f: () => editOther('prop', id) },
-  { t: 'Use a Picture', sub: DOC.media.filter(m => !m.video && !m.deck).map(m => ({ t: m.name, f: () => mutate(() => { p.objects = [obj('image', m.name, { media: m.id, frame: { x: 1420, y: 60, w: 440, h: 248 } })]; }) })) },
-  { t: 'Clears Itself', sub: [0, 10, 30, 60].map(t => ({ t: t ? `After ${t} seconds` : 'Never', on: (p.clears || 0) === t, f: () => mutate(() => { p.clears = t; }) })) },
-  { t: 'Rename…', f: () => ask('Rename prop', 'Name', p.name, v => mutate(() => { p.name = v; })) },
+  { t: 'Duplicate', f: () => mutate(() => { DOC.props.push({ ...clone(p), id: newId('prop'), name: p.name + ' copy' }); }) },
   { t: 'Delete', f: () => mutate(() => { DOC.props = DOC.props.filter(x => x.id !== id); state.propsOn = state.propsOn.filter(x => x !== id); }) }]; };
 
 const macroChoices = () => [...['all', 'slide', 'media', 'props', 'messages', 'audio', 'announcements'].map(w => ({ do: 'clear', what: w })), ...DOC.messages.map(x => ({ do: 'message', what: 'show', name: x.name })), { do: 'message', what: 'hide' },
@@ -2009,14 +2519,18 @@ const brokenFile = k => !!(DOC.settings.broken && DOC.settings.broken[k]);
 const brokenCard = (title, file, line) => html`<div class="lv-broken"><b>${title}</b><span>${file} couldn’t be read, so it is left as it was: nothing in it is lost.</span><span>${line}</span><button class="btn sm" data-a="say:The file is shown in its folder">Show the File</button></div>`;
 A.macroBroken = () => refuse('Macros can’t be added until SoftPresenter starts again: its macros file couldn’t be read');
 TAB.Macros = () => brokenFile('macros') ? html`${head('Macros', 'macroBroken')}${brokenCard('Your macros couldn’t be read', 'macros.json', 'Until SoftPresenter starts again, macros can’t be run, added or changed here.')}` : html`${head('Macros', 'macroNew')}${DOC.macros.map(m => { const open = state.macroOpen === m.id, steps = m.appSteps ? m.appSteps.map(t => ({ text: t })) : m.steps.map(s => ({ text: stepText(s), gone: stepGone(s), why: stepWhy(s), unknown: s.do === 'unknown' }));
-  return html`<div class="lv-macro ${open ? 'open' : ''}" style="--c:${m.color}"><div class="lv-macro-h"><div class="t"><b>${m.name}</b><span>${steps.length} step${steps.length === 1 ? '' : 's'}${m.atStart ? ' · when SoftPresenter opens' : ''}</span></div>
-      <button class="btn lv-run" data-a="macro:${m.id}" title="Run this macro now">${I.play} Run</button><button class="iconbtn" data-a="macroOpen:${m.id}" title="Its steps" aria-label="Steps"><span class="sc-chev">${I.chev}</span></button>${more('macro', m.id)}</div>
-    ${!open ? '' : html`<div class="lv-steps"><div class="lv-atstart"><span><b>Run when SoftPresenter opens</b><span class="sub">Audience screens off here takes effect before any screen draws, so the audience screens never flash on</span></span>${onoff(m.atStart, `macroAtStart:${m.id}`)}</div>${steps.length ? steps.map((s, n) => m.appSteps ? html`<div class="lv-step"><span class="mono sub">${n + 1}</span><span class="t">${s.text}</span></div>` : html`<div class="lv-step" draggable="true" data-drag="step:${m.id},${n}"><span class="mono sub">${n + 1}</span>${s.unknown ? html`<span class="t lv-stept gone lv-stepnew"><span class="lv-steptx"><span>${s.text}</span><span class="lv-stepwhy">${s.why}</span></span></span>` : html`<button class="t lv-stept ${s.gone ? 'gone' : ''}" data-a="menu:stepPick,${m.id},${n}" data-m="stepPick:${m.id},${n}" title="Change what this step does · drag to move it"><span class="lv-steptx"><span>${s.text}</span>${s.why ? html`<span class="lv-stepwhy">${s.why}</span>` : ''}</span>${I.chev}</button>`}<button class="iconbtn" data-a="macroStepDel:${m.id},${n}" aria-label="Remove">${I.x}</button></div>`) : html`<p class="ui-p sub">No steps yet</p>`}
+  return html`<div class="lv-macro ${open ? 'open' : ''}" style="--c:${m.color}"><div class="lv-macro-h" ${state.tabLook ? { 'data-a': `macroOpen:${m.id}`, role: 'button', tabindex: '0', 'aria-expanded': String(open) } : {}}><div class="t"><b>${m.name}</b><span>${`${steps.length} step${steps.length === 1 ? '' : 's'}`}${m.atStart ? html` · <i class="say">when SoftPresenter opens</i>` : ''}</span></div>
+      <button class="btn lv-run" data-a="macro:${m.id}" title="Run this macro now">${I.play} Run</button>${state.tabLook ? '' : html`<button class="iconbtn" data-a="macroOpen:${m.id}" title="Its steps" aria-label="Steps"><span class="sc-chev">${I.chev}</span></button>`}${more('macro', m.id)}</div>
+    ${!open ? '' : html`<div class="lv-steps">${state.tabLook && !m.appSteps ? html`<div class="lv-macname"><input class="field" data-c="macroName:${m.id}" value="${m.name}" aria-label="Name" title="This macro’s name"><button class="lv-swatch" data-a="menu:macroColour,${m.id}" aria-label="Colour" title="This macro’s colour" aria-haspopup="menu"><i style="background:${m.color}"></i></button></div>` : ''}${state.tabLook ? '' : html`<div class="lv-atstart"><span><b>Run when SoftPresenter opens</b><span class="sub">Audience screens off here takes effect before any screen draws, so the audience screens never flash on</span></span>${state.tabLook ? html`<span class="tm-rock" role="group" aria-label="Run when SoftPresenter opens"><button class="${m.atStart ? '' : 'on'}" data-a="macroAtStart:${m.id},off" aria-pressed="${!m.atStart}">Off</button><button class="${m.atStart ? 'on' : ''}" data-a="macroAtStart:${m.id},on" aria-pressed="${!!m.atStart}"><i></i>On</button></span>` : onoff(m.atStart, `macroAtStart:${m.id}`)}</div>`}${steps.length ? steps.map((s, n) => m.appSteps ? html`<div class="lv-step"><span class="mono sub">${n + 1}</span><span class="t">${s.text}</span></div>` : html`<div class="lv-step" draggable="true" data-drag="step:${m.id},${n}"><span class="mono sub">${n + 1}</span>${s.unknown ? html`<span class="t lv-stept gone lv-stepnew"><span class="lv-steptx"><span>${s.text}</span><span class="lv-stepwhy">${s.why}</span></span></span>` : html`<button class="t lv-stept ${s.gone ? 'gone' : ''}" data-a="menu:stepPick,${m.id},${n}" data-m="stepPick:${m.id},${n}" title="Change what this step does · drag to move it"><span class="lv-steptx"><span>${s.text}</span>${s.why ? html`<span class="lv-stepwhy">${s.why}</span>` : ''}</span>${I.chev}</button>`}<button class="iconbtn" data-a="macroStepDel:${m.id},${n}" aria-label="Remove">${I.x}</button></div>`) : html`<p class="ui-p sub">No steps yet</p>`}
       ${m.appSteps ? html`<p class="ui-p sub">Steps are changed in the app</p>` : html`<button class="btn sm lv-stepadd" data-a="menu:stepAdd,${m.id}">${I.plus} Add a step</button>`}</div>`}</div>`; })}`;
 A.macro = ([id]) => { const m = byId(DOC.macros, id); m.steps.forEach(runStep); render();  };
-A.macroAtStart = ([id]) => mutate(() => { const m = byId(DOC.macros, id); m.atStart = !m.atStart; });      // any number can; they run in list order
+A.macroAtStart = ([id, to]) => mutate(() => { const m = byId(DOC.macros, id); m.atStart = to ? to === 'on' : !m.atStart; });      // any number can; they run in list order
 A.macroOpen = ([id]) => { state.macroOpen = state.macroOpen === id ? null : id; renderRight(); };
-A.macroNew = () => ask('New macro', 'Name', '', v => { mutate(() => { DOC.macros.push({ id: newId('mac'), name: v, color: SWATCHES[4], atStart: false, steps: [] }); state.macroOpen = DOC.macros[DOC.macros.length - 1].id; }); });
+// + makes the thing at once, with a name of its own, opens it and puts the name ready to type over. Nothing asks in a window
+// (the owner, 9 December: "the popups should be removed and transfered into a better way").
+const freshName = (list, base, key = 'name') => { let n = base; for (let k = 2; list.some(x => x[key] === n); k++) n = `${base} ${k}`; return n; };
+const nameReady = sel => { const f = document.querySelector(sel); if (f) { f.focus(); f.select(); } };
+A.macroNew = () => { const m = { id: newId('mac'), name: freshName(DOC.macros, 'Macro'), color: SWATCHES[4], atStart: false, steps: [] }; mutate(() => { DOC.macros.push(m); }); state.macroOpen = m.id; renderRight(); nameReady('.lv-macro.open .lv-macname input'); };
 const macroSheet = id => { state.tab = 'Macros'; state.macroOpen = id; renderRight(); };
 C.macroStepAdd = (v, [id]) => { if (v === '') return; const c = macroChoices()[+v]; mutate(() => { byId(DOC.macros, id).steps.push(c); }); };
 // Steps are changed after they are added (the step's own menu, the same choices as Add, in groups) and dragged to reorder
@@ -2046,26 +2560,31 @@ M.stepPick = ([mid, n]) => { const m = byId(DOC.macros, mid); return [{ head: 'C
 M.stepAdd = ([mid]) => [{ head: 'Add a step' }, ...stepMenu(c => mutate(() => { byId(DOC.macros, mid).steps.push(clone(c)); }))];
 A.macroStepDel = ([id, n]) => mutate(() => { byId(DOC.macros, id).steps.splice(+n, 1); });
 A.macroStepMove = ([id, n, by]) => mutate(() => { const st = byId(DOC.macros, id).steps, x = st.splice(+n, 1)[0]; st.splice(+n + +by, 0, x); });
-M.macro = ([id]) => { const m = byId(DOC.macros, id); return [{ t: 'Edit Steps…', f: () => macroSheet(id) }, { t: 'Colour', sub: SWATCHES.slice(2).map(c => ({ t: c, on: m.color === c, f: () => mutate(() => { m.color = c; }) })) },
-  { t: 'Run When SoftPresenter Opens', on: m.atStart, f: () => mutate(() => { m.atStart = !m.atStart; }) }, { t: 'Rename…', f: () => ask('Rename macro', 'Name', m.name, v => mutate(() => { m.name = v; })) },
+C.macroName = (v, [id]) => mutate(() => { const m = byId(DOC.macros, id); m.name = v.trim() || m.name; });
+// colours are shown and named, never given as codes (the owner, 9 December: "humans cant read hex codes")
+const COLOUR_NAMES = { '#ffffff': 'White', '#000000': 'Black', '#d2cec6': 'Grey', '#ff4a1a': 'Orange', '#ffc400': 'Yellow', '#34c56b': 'Green', '#4285f4': 'Blue', '#cc4eb4': 'Pink' };
+M.macroColour = ([id]) => { const m = byId(DOC.macros, id); return SWATCHES.slice(2).map(c => ({ t: html`<span class="mi-col"><i style="background:${c}"></i>${COLOUR_NAMES[c] || 'Colour'}</span>`, on: m.color === c, f: () => mutate(() => { m.color = c; }) })); };
+M.macro = ([id]) => { const m = byId(DOC.macros, id); return [{ t: 'Run When SoftPresenter Opens', on: m.atStart, f: () => mutate(() => { m.atStart = !m.atStart; }) },
+  { t: 'Duplicate', f: () => mutate(() => { DOC.macros.push({ ...clone(m), id: newId('mac'), name: m.name + ' copy', atStart: false }); }) },
   { t: 'Delete', f: () => mutate(() => { DOC.macros = DOC.macros.filter(x => x.id !== id); }) }]; };
 
 // Stage: what the stage sees, then every layout as a tile to click (one click switches), then the message for the people on stage.
 TAB.Stage = () => { const all = stageScreens();
   if (!all.length) return html`<div class="lv-h"><span class="cap">Stage</span></div><p class="ui-p sub">No stage screens yet.</p><button class="btn" data-a="toScreens">Set up screens…</button>`;
   const sel = stageSel(), targets = sel === 'all' ? all : all.filter(s => s.id === sel), shown = targets[0], live = state.stage && shown.on, same = targets.every(s => s.layout === shown.layout);
-  return html`${all.length > 1 ? html`<div class="lv-h"><span class="cap">Which stage screen</span><select class="sel sm" data-c="stageSel" aria-label="Which stage screen">${options([['all', 'All stage screens'], ...all.map(s => [s.id, s.name])], sel)}</select></div>` : ''}
+  // The Stage tab chooses what the stage sees, nothing else. A message for the stage is typed in the Messages tab (the owner, 9 December).
+  return html`${all.length > 1 ? html`<div class="lv-h"><span class="cap">${state.tabLook ? 'Stage' : 'Which stage screen'}</span>${lvPick('stageSel', 'Which stage screen', [['all', 'All stage screens'], ...all.map(s => [s.id, s.name])], sel)}</div>` : ''}
     ${live ? '' : html`<div class="lv-stoff">${state.stage ? 'This stage screen is switched off' : 'The stage screens are off'} · the layout still changes, ready for when it is on</div>`}
-    <div class="lv-h lv-layh"><span class="cap">${all.length > 1 ? 'Layout' : shown.name + ' · layout'}</span><button class="btn sm" data-a="editLayouts">Edit layouts…</button></div>
-    <div class="lv-lays lv-stage">${DOC.stageLayouts.map(lay => { const on = same && shown.layout === lay.id; return html`<button class="lv-lay ${on ? 'on' : ''}" data-a="stageLay:${lay.id}" title="Switch the stage to ${lay.name}"><span class="thumb">${stageHTML(lay.id)}</span><span class="nm">${on ? I.check : ''}${lay.name}</span></button>`; })}</div>
-    <span class="cap" style="margin-top:6px">Stage message${state.stageMsg ? ' · showing' : ''}</span><input class="field" id="stageMsg" placeholder="A note for the people on stage" value="${state.stageMsg}">
-    <div style="display:flex;gap:6px"><button class="btn ${state.stageMsg ? '' : 'primary'}" data-a="stageMsg:show">${sw(state.stageMsg, 'Change it', 'Show on stage')}</button><button class="btn" data-a="stageMsg:clear" ${{ disabled: !state.stageMsg }}>Clear</button></div>`; };
+    <div class="lv-h lv-layh"><span class="cap">${all.length > 1 ? 'Layout' : state.tabLook ? 'Stage' : shown.name + ' · layout'}</span><button class="btn sm" data-a="editLayouts">Edit layouts…</button></div>
+    <div class="lv-lays lv-stage">${DOC.stageLayouts.map(lay => { const on = same && shown.layout === lay.id; return html`<button class="lv-lay ${on ? 'on' : ''}" data-a="stageLay:${lay.id}" title="Switch the stage to ${lay.name}"><span class="thumb">${stageHTML(lay.id)}</span><span class="nm">${state.tabLook ? html`<i class="lamp"></i>` : on ? I.check : ''}<span>${lay.name}</span></span></button>`; })}</div>
+    ${state.tabLook ? '' : html`<span class="cap" style="margin-top:6px">Stage message${state.stageMsg ? ' · showing' : ''}</span><input class="field" id="stageMsg" placeholder="A note for the people on stage" value="${state.stageMsg}">
+    <div style="display:flex;gap:6px"><button class="btn ${state.stageMsg ? '' : 'primary'}" data-a="stageMsg:show">${sw(state.stageMsg, 'Change it', 'Show on stage')}</button><button class="btn" data-a="stageMsg:clear" ${{ disabled: !state.stageMsg }}>Clear</button></div>`}`; };
 // which stage screens the layout tiles act on: the one chosen, or all of them (the usual case) when nothing is chosen
 const stageSel = () => { const all = stageScreens(); return state.stageSel && all.some(s => s.id === state.stageSel) ? state.stageSel : all.length > 1 ? 'all' : (all[0] || {}).id; };
 A.stageLay = ([id]) => mutate(() => { const all = stageScreens(), sel = stageSel(); (sel === 'all' ? all : all.filter(s => s.id === sel)).forEach(s => { s.layout = id; });  });
 C.stageSel = v => { state.stageSel = v === 'all' ? null : v; render(); };
 C.stageLayout = (v, [id]) => mutate(() => { byId(DOC.screens, id).layout = v; });
-A.stageMsg = ([what]) => { state.stageMsg = what === 'show' ? $('stageMsg').value : ''; render(); toast(state.stageMsg ? 'The stage sees the message' : 'Stage message cleared'); };
+A.stageMsg = ([what]) => { state.stageMsg = what === 'show' ? $('stageMsg').value : ''; state.stageDraft = ''; render(); toast(state.stageMsg ? 'The stage sees the message' : 'Stage message cleared'); };
 A.editLayouts = () => editOther('layout', DOC.stageLayouts[0].id);
 
 const audioPl = () => byId(DOC.audio, state.audio.pl) || DOC.audio[0];
@@ -2078,11 +2597,13 @@ TAB.Audio = () => { const a = state.audio, pl = audioPl(), tr = pl && pl.tracks[
         <button class="vk wide" data-a="audio:fwd" title="Forward 15 seconds">+15</button><button class="vk" data-a="audio:next" title="Next track">${I.next}</button></div>
       <div class="lv-vol"><button class="iconbtn ${a.muted ? 'lit' : ''}" data-a="audio:mute" title="${a.muted ? 'Sound back on' : 'Mute'}" aria-label="Mute">${a.muted ? I.mute : I.sound}</button><input type="range" min="0" max="100" value="${a.volume}" data-i="volume" aria-label="Volume" style="--p:${a.volume}%"><span class="tm mono" id="aVol">${a.muted ? 'Muted' : a.volume + '%'}</span></div>
       <div class="lv-opts"><button class="btn sm ${a.through ? 'onkey' : ''}" data-a="audio:through" title="When a track ends, go on to the next">Play through</button><button class="btn sm ${a.shuffle ? 'onkey' : ''}" data-a="audio:shuffle" title="Play the tracks in a random order">Shuffle</button><button class="btn sm ${a.loop ? 'onkey' : ''}" data-a="audio:loop" title="Keep playing until stopped: after the last track, start again from the first (with Play through off, play this track again)">Loop</button></div>
-      <div class="lv-opts"><span class="cap">Crossfade</span><select class="sel sm" data-c="crossfade" aria-label="Crossfade" title="How long one track fades into the next">${options([0, 1, 3, 5, 10].map(n => [n, n ? `${n} s` : 'Off']), a.crossfade)}</select></div></div>`;
+      <div class="lv-opts"><span class="cap">Crossfade</span>${lvPick('crossfade', 'Crossfade', [0, 1, 3, 5, 10].map(n => [n, n ? `${n} s` : 'Off']), a.crossfade)}</div></div>`;
   const list = pl ? html`<div class="lv-h lv-listh"><span class="cap">${pl.tracks.length} track${pl.tracks.length === 1 ? '' : 's'}${total ? html` · ${mmss(total)}` : ''}</span><button class="btn sm" data-a="audio:add">${I.plus} Add tracks</button></div>${
-      pl.tracks.length ? pl.tracks.map((t, n) => html`<div class="lv-track ${n === a.track ? 'cur' : ''} ${n === a.track && a.playing ? 'on' : ''}" draggable="true" data-drag="track:${pl.id},${n}" data-m="track:${n}"><button class="lv-tplay" data-a="audio:track,${n}" title="Play this track"><span class="mono n">${n === a.track && a.playing ? I.play : two(n + 1)}</span><span class="t">${t.name}</span><span class="mono len">${t.length ? mmss(t.length) : ''}</span></button>${more('track', n)}</div>`)
+      pl.tracks.length ? pl.tracks.map((t, n) => html`<div class="lv-track ${n === a.track ? 'cur' : ''} ${n === a.track && a.playing ? 'on' : ''}" draggable="true" data-drag="track:${pl.id},${n}" data-m="track:${n}"><button class="lv-tplay" data-a="audio:track,${n}" title="Play this track"><span class="mono n">${n === a.track && a.playing ? I.play : two(n + 1)}</span>${state.audioName === String(n) ? '' : html`<span class="t">${t.name}</span><span class="mono len">${t.length ? mmss(t.length) : ''}</span>`}</button>${state.audioName === String(n) ? html`<input class="field lv-namein lv-trackname" id="audioName" data-c="audioName" value="${t.name}" aria-label="Track name"><span class="mono len lv-renlen">${t.length ? mmss(t.length) : ''}</span>` : ''}${more('track', n)}</div>`)
         : html`<div class="sh-none">No tracks yet. Add music files from this computer.</div>`}` : '';
-  return html`${head('Audio', 'audioNew', html`<select class="sel sm" data-c="audioPl" aria-label="Audio playlist">${options(DOC.audio.map(p => [p.id, p.name]), pl && pl.id)}</select>${pl ? more('audioPl', pl.id) : ''}`)}${player}${list}`; };
+  // the heading is the name and + only, as on every tab (the owner, 9 December); which playlist plays is chosen in its own row above the tracks
+  const which = html`${state.audioName === 'pl' && pl ? html`<input class="field lv-namein" id="audioName" data-c="audioName" value="${pl.name}" aria-label="Playlist name">` : lvPick('audioPl', 'Audio playlist', DOC.audio.map(p => [p.id, p.name]), pl && pl.id)}${pl ? more('audioPl', pl.id) : ''}`;
+  return state.tabLook ? html`${head('Audio', 'audioNew')}${player}<div class="lv-h lv-plrow"><span class="cap">Playlist</span>${which}</div>${list}` : html`${head('Audio', 'audioNew', which)}${player}${list}`; };
 // A track has ended (the app, 9bc1cc6). Play through goes on to the next and stops after the last; with Loop it starts
 // again from the first (shuffled: a fresh order each pass, never the same track twice across the wrap). Loop with Play
 // through off plays this track again.
@@ -2102,19 +2623,21 @@ A.audio = ([what, n]) => { const a = state.audio, pl = audioPl(); if (!pl) retur
 // a track's own menu, and the playlist's
 function trackMove(pl, from, to) { const a = state.audio, cur = pl.tracks[a.track], t = pl.tracks.splice(from, 1)[0]; pl.tracks.splice(to, 0, t); a.track = Math.max(0, pl.tracks.indexOf(cur)); }
 M.track = ([n]) => { const pl = audioPl(), a = state.audio; n = +n; return [
-  { t: 'Play', f: () => A.audio(['track', n]) }, { sep: true },
-  { t: 'Move Up', dim: n === 0, f: () => mutate(() => trackMove(pl, n, n - 1)) }, { t: 'Move Down', dim: n === pl.tracks.length - 1, f: () => mutate(() => trackMove(pl, n, n + 1)) },
-  { t: 'Rename…', f: () => ask('Rename track', 'Name', pl.tracks[n].name, v => mutate(() => { pl.tracks[n].name = v; })) },
+  { t: 'Rename', f: () => A.audioRename([String(n)]) },
   { t: 'Remove', f: () => mutate(() => { const cur = pl.tracks[a.track]; pl.tracks.splice(n, 1); if (n === a.track) { a.playing = false; a.pos = 0; a.track = Math.min(n, Math.max(0, pl.tracks.length - 1)); } else a.track = pl.tracks.indexOf(cur); syncAudio(); }) }]; };
 M.audioPl = ([id]) => { const pl = byId(DOC.audio, id); return [
-  { t: 'Rename…', f: () => ask('Rename audio playlist', 'Name', pl.name, v => mutate(() => { pl.name = v; })) },
-  { t: 'New Audio Playlist…', f: () => A.audioNew() },
+  { t: 'Rename', f: () => A.audioRename(['pl']) },
   { t: 'Delete…', dim: DOC.audio.length === 1, f: () => undoable(`Delete “${pl.name}”?`, 'Its tracks leave the list; the files stay on the computer.', 'Delete', () => mutate(() => { DOC.audio.splice(DOC.audio.indexOf(pl), 1); Object.assign(state.audio, { pl: DOC.audio[0].id, track: 0, pos: 0, playing: false }); syncAudio(); })) }]; };
-A.audioNew = () => { const p = { id: newId('au'), name: 'New Audio Playlist', tracks: [] }; mutate(() => { DOC.audio.push(p); state.audio.pl = p.id; state.audio.track = 0; }); ask('Name the audio playlist', 'Name', p.name, v => mutate(() => { p.name = v; })); };      // made with its default name, the name ready to type
+A.audioNew = () => { const p = { id: newId('au'), name: freshName(DOC.audio, 'Playlist'), tracks: [] }; mutate(() => { DOC.audio.push(p); state.audio.pl = p.id; state.audio.track = 0; }); state.audioName = 'pl'; renderRight(); nameReady('#audioName'); };
+// A playlist's or a track's name is typed where it stands: ⋯ › Rename turns the name into a field; Enter or leaving it keeps it, Escape leaves it as it was
+A.audioRename = ([what]) => { state.audioName = what; renderRight(); nameReady('#audioName'); };
+C.audioName = v => { const what = state.audioName; state.audioName = null; const pl = audioPl(), name = v.trim(); if (!what || !name) return renderRight();
+  mutate(() => { if (what === 'pl') pl.name = name; else if (pl.tracks[+what]) pl.tracks[+what].name = name; }); };
+document.addEventListener('keydown', e => { if (e.target.id !== 'audioName') return; if (e.key === 'Enter') { e.preventDefault(); e.target.blur(); } if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); state.audioName = null; renderRight(); } }, true);
 C.audioPl = v => { Object.assign(state.audio, { pl: v, track: 0, pos: 0, playing: false }); render(); };
 C.crossfade = v => { state.audio.crossfade = +v; };
 
-TAB.VoxLive = () => html`<div class="lv-h"><span class="cap">VoxLive screens</span></div>${DOC.voxlive.screens.map(v => html`<div class="card ${state.vox === v.id ? 'shown' : ''}"><div class="t"><b>${v.name}</b><span>${v.lang} · ${v.mode}</span></div>
+TAB.VoxLive = () => html`<div class="lv-h"><span class="cap">${state.tabLook ? 'Translation' : 'VoxLive screens'}</span>${state.tabLook ? html`<span class="lv-by">from VoxLive</span>` : ''}</div>${DOC.voxlive.screens.map(v => html`<div class="card ${state.vox === v.id ? 'shown' : ''}"><div class="t"><b>${v.name}</b><span>${v.lang} · ${v.mode}</span></div>
   <button class="btn" data-a="vox:${v.id}">${sw(state.vox === v.id, 'On screen', 'Show')}</button></div>`)}<p class="ui-p sub">Live captions take the place of the slide. Click a verse or a slide to bring it back.</p>`;
 A.vox = ([id]) => { if (state.vox === id) return clear('slide'); const n = DOC.voxlive.screens.findIndex(v => v.id === id); go('vox', n); };
 
@@ -2192,14 +2715,15 @@ function renderBibleLeft() {
     return;
   }
   const lang = readLang(), ru = lang === 'ru', lists = DOC.settings.bibleBooks === 'lists';
-  const pick = html`<span class="sp"></span>${seg([['keypad', I.grid], ['lists', I.list]], lists ? 'lists' : 'keypad', 'bibleBooks')}`;
-  if (lists) {       // the app's scrolling lists, restyled: book, chapter and verse side by side, each scrolling on its own
-    const row = (cls, a, text, on, has = true, title = '') => html`<button class="bl-row ${cls} ${on ? 'on' : ''} ${has ? 'has' : ''}" data-a="${a}" ${{ title: title || null }}>${String(text)}</button>`;
-    const bl = BOOKS.map((x, n) => [n === 0 ? html`<span class="bl-h">Old Testament</span>` : n === 39 ? html`<span class="bl-h">New Testament</span>` : '', row('', `bibleBook:${x.code}`, ru ? RU_FULL[n] : x.name, x.name === r.book, !!BIBLE_DATA.text.kjv[x.name])]);
-    const cl = Array.from({ length: book.chapters }, (_, n) => n + 1).map(c => row('num', `bibleChapter:${c}`, ru && r.book === 'Psalm' ? c - 1 || c : c, c === r.chapter, hasText(r.book, c)));
-    const vl = chapterVerses(r.book, r.chapter).map(v => row('num', `bibleVerse:${v}`, v, v >= r.from && v <= r.to, true, 'Shift-click another to take the passage between them'));
-    put('left', tabs, html`<div class="sect-h bl-head"><span class="bl-hbook"><span class="cap">Book</span>${pick}</span><span class="cap">Ch</span><span class="cap">Verse</span></div><div class="bi-lists"><div class="bl-col bl-books">${bl}</div><div class="bl-col">${cl}</div><div class="bl-col">${vl}</div></div>`);
-    for (const col of document.querySelectorAll('.bl-col')) { const on = col.querySelector('.on'); if (on) col.scrollTop = on.offsetTop - col.clientHeight / 2 + on.offsetHeight / 2; }      // each list shows its chosen row
+  const pick = html`<span class="sp"></span>${seg(state.bibleNew ? [['keypad', 'Keys'], ['lists', 'Lists']] : [['keypad', I.grid], ['lists', I.list]], lists ? 'lists' : 'keypad', 'bibleBooks')}`;
+  if (lists) {       // the app's scrolling lists (bible_page.rs `lists`): book, chapter and verse side by side, each scrolling on its own
+    const row = (cls, a, text, on, has = true, title = '') => html`<button class="bkl-row ${cls} ${on ? 'on' : ''} ${has ? 'has' : ''}" data-a="${a}" ${{ title: title || null }}>${String(text)}</button>`;
+    const bl = BOOKS.map((x, n) => { const name = ru ? RU_FULL[n] : x.name; return [n === 0 ? html`<span class="bkl-h">Old Testament</span>` : n === 39 ? html`<span class="bkl-h new">New Testament</span>` : '', row('', `bibleBook:${x.code}`, name, x.name === r.book, !!BIBLE_DATA.text.kjv[x.name], name)]; });
+    const cl = Array.from({ length: book.chapters }, (_, n) => n + 1).map(c => row('num', `bibleChapter:${c}`, ru && r.book === 'Psalm' ? c - 1 || c : c, c === r.chapter, true, 'Open this chapter.'));
+    const vl = chapterVerses(r.book, r.chapter).map(v => row('num', `bibleVerse:${v}`, v, v >= r.from && v <= r.to, true, 'Click to pick. Double-click to put it on screen. Shift-click another for a passage.'));
+    put('left', tabs, html`<div class="sect bkl"><div class="sect-h"><span class="cap">Book</span>${pick}</div>
+      <div class="bkl-lists"><div class="bkl-col bkl-books">${bl}</div><div class="bkl-nums"><span class="bkl-h">Ch</span><div class="bkl-col">${cl}</div></div><div class="bkl-nums"><span class="bkl-h">Verse</span><div class="bkl-col">${vl}</div></div></div></div>`);
+    for (const col of document.querySelectorAll('.bkl-col')) { const on = col.querySelector('.on'); if (on) col.scrollTop = Math.round((on.offsetTop - col.clientHeight / 2 + on.offsetHeight / 2) / 29) * 29; }      // each list opens on its chosen row, a whole row at its top
     return;
   }
   const books = BOOKS.map((x, n) => html`${n === 39 ? html`<i class="gap"></i>` : ''}<button class="bk ${BIBLE_DATA.text.kjv[x.name] ? 'has' : ''} ${x.name === r.book ? 'on' : ''}" data-a="bibleBook:${x.code}" title="${ru ? RU_FULL[n] : x.name}">${ru ? RU_SHORT[n] : x.code[0] + x.code.slice(1).toLowerCase()}</button>`);
@@ -2213,14 +2737,15 @@ A.bibleSide = ([s]) => { B().side = s; renderBibleLeft(); };
 A.bibleLists = () => { B().lists = !B().lists; render(); };
 A.bibleBook = ([code]) => { const b = BOOKS.find(x => x.code === code), r = parseRef(b.name); return r && !r.missing ? lookUp(r) : refuse(`This sample only has ${BIBLE_SAMPLE}`); };
 A.bibleChapter = ([c]) => { const r = parseRef(`${B().ref.book} ${c}`); return r && !r.missing ? lookUp(r) : refuse(`This sample only has ${BIBLE_SAMPLE}`); };
-A.bibleVerse = ([v], el, ev) => { const r = B().ref; v = +v; lookUp(ev && ev.shiftKey ? { ...r, from: Math.min(r.from, v), to: Math.max(r.from, v) } : { ...r, from: v, to: v }); };
+A.bibleVerse = ([v], el, ev) => { const r = B().ref; v = +v; lookUp(ev && ev.shiftKey ? { ...r, from: Math.min(r.from, v), to: Math.max(r.from, v) } : { ...r, from: v, to: v });
+  if (ev && ev.detail === 2 && !ev.shiftKey && state.cue && state.cue.deck === 'bible') A.go(['bible', String(state.cue.s)]); };      // the second click of a double-click puts the verse on screen, as in the app
 A.bibleHist = ([n]) => lookUp(B().history[+n].ref);
 A.bibleHistClear = () => { B().history = []; renderBibleLeft(); };
 
 /* ───────── middle ───────── */
 function renderBibleCentre() {
   const b = B(), r = b.ref, rows = b.rows;
-  $('media').hidden = false; $('foot').hidden = true;
+  $('media').hidden = false; $('foot').hidden = true; if (state.bibleNew) renderMediaStrip();
   $('slides').className = 'reader';
   const short = id => id === 'none' ? 'None' : (allBibles().find(x => x.id === id) || { short: '?' }).short;
   const table = b.fold ? html`<div class="bi-tr"><span class="cap">Translations</span>${rows.map(x => html`<span class="pill" title="Verse in ${x.verse}, reference in ${x.ref}">${short(x.bible)}</span>`)}<button class="btn sm" data-a="bibleFold">Change</button></div>`
@@ -2230,6 +2755,7 @@ function renderBibleCentre() {
         <button class="iconbtn" data-a="bibleRowDel:${n}" title="Take this translation off" ${{ disabled: rows.length === 1 }}>${I.x}</button></div>`)}
       <div class="bi-rowf">${rows.length < 4 ? html`<button class="btn sm" data-a="bibleRowAdd">${I.plus} Another translation</button>` : html`<span class="sub">Four is the most</span>`}<button class="btn sm" data-a="biblesSheet">Manage Bibles…</button><span class="sp"></span><button class="btn sm primary" data-a="bibleFold">Done</button></div></div>`;
   const pl = state.src.type === 'pl' ? playlist() : DOC.playlists[0];
+  if (state.bibleNew && b.optsOpen && boInPlace()) { put('slides', bibleNewHead(pl), boPage()); fitAll($('boBody')); if (b.optsOpen === 'layout') blWire($('boBody')); return; }
   if (state.bibleNew) { put('slides', bibleNewHead(pl), html`<div id="bBody"></div>`); return renderBibleBody(); }
   put('slides', html`<div class="reader-h bi-head"><div class="bi-look"><input class="field" id="bRef" data-i="bref" placeholder="John 3:16-18 · Пс 22 · or words to search" value="${refTitle(r, bibleIn(readLang()))}" autocomplete="off" spellcheck="false"><div class="bi-hint" id="bHint" hidden></div></div>
       ${b.lists ? '' : html`<button class="btn" data-a="bibleLists" title="Bring the book, chapter and verse lists back">Books</button>`}<button class="btn sq" data-a="bibleGrow:-1" title="A verse longer at the start">‹</button><button class="btn sq" data-a="bibleGrow:1" title="A verse longer at the end">›</button>
@@ -2238,7 +2764,9 @@ function renderBibleCentre() {
     ${table}<div id="bBody"></div>`);
   renderBibleBody();
 }
-function renderBibleBody(search) { drawBibleBody(search); const b = $('bBody'); if (b) fitAll(b); }
+function renderBibleBody(search) { drawBibleBody(search); const b = $('bBody'); if (b) fitAll(b);
+  // the page and the slides open on the passage: on first sight, and when Page and Slides are switched (it opened at the chapter's top)
+  const r = B().ref, key = `${B().view}|${r.book}|${r.chapter}|${r.from}|${state.mode}`; if (b && !search && state.bibleAt !== key) { state.bibleAt = key; requestAnimationFrame(() => { const el = b.querySelector('.cued') || b.querySelector('.inrange'); if (el) el.scrollIntoView({ block: 'center' }); }); } }
 function drawBibleBody(search) {
   const b = B(), r = b.ref, d = bibleDeck(), lang = readLang(), avail = b.rows.filter(x => x.bible !== 'none' && BIBLE_DATA.text[x.bible]).sort((x, y) => (bibleLang(y.bible) === lang) - (bibleLang(x.bible) === lang)), first = avail[0], second = avail[1];      // the language read first
   const body = $('bBody'); if (!body) return;
@@ -2264,7 +2792,7 @@ function drawBibleBody(search) {
 }
 A.bibleOpen = ([book, ch, from, to]) => { const vs = chapterVerses(book, +ch); lookUp({ book, chapter: +ch, from: +from, to: Math.min(+to, vs[vs.length - 1]) }); };
 A.bibleFold = () => { B().fold = !B().fold; render(); };
-A.bibleView = ([v]) => { B().view = v; render(); };
+A.bibleView = ([v]) => { B().view = v; B().optsOpen = null; render(); };
 A.bibleGrow = ([d]) => { const r = B().ref, vs = chapterVerses(r.book, r.chapter); if (+d < 0 && r.from > vs[0]) r.from--; if (+d > 0 && r.to < vs[vs.length - 1]) r.to++; render(); };
 C.bibleRow = (v, [n, prop]) => { B().rows[+n][prop] = v; render(); };
 A.bibleRowAdd = () => { const used = B().rows.map(r => r.bible), next = ['web', 'bsb', 'kjv', 'syn'].find(x => !used.includes(x)) || 'none'; B().rows.push({ bible: next, verse: 'verse2', ref: 'none' }); render(); };
@@ -2281,6 +2809,8 @@ M.bibleAdd = () => { const front = state.src.type === 'pl' ? playlist() : DOC.pl
 // The field follows what is typed a moment after typing stops; nothing goes on screen until a verse is clicked.
 let brefTimer;
 function typedRef(text) {
+  { const pg = document.querySelector('#slides .bo-page');      // typing leaves Slide Options at once, the field and what was typed kept (the owner, 11 December: "so if they need to lockin realquick they can")
+    if (pg) { B().optsOpen = null; state.bibleAt = null; const d = document.createElement('div'); d.id = 'bBody'; pg.replaceWith(d); const k = document.querySelector('.bn-moreb'); if (k) { k.classList.remove('onkey'); k.setAttribute('aria-pressed', 'false'); } renderBibleBody(); } }
   clearTimeout(brefTimer); noteTyped(text);
   const hint = $('bHint'), hints = bookHints(text), ref = parseRef(text);
   B().hint = hints;
@@ -2300,6 +2830,43 @@ A.bibleHint = ([n]) => { const h = B().hint[+n], f = $('bRef'); f.value = h.name
    A choice that can't apply is greyed and says why. One click on a verse always shows it. */
 const BN_PLACE = ['On top', 'Below', 'Third', 'Fourth'];
 const bnBox = n => ({ verse: n ? 'verse2' : 'verse1', ref: n ? 'ref2' : 'ref1' });
+/* Slide Options as one window (the owner, 11 December: "maybe make it a popup? or something easier to navigate and quickly
+   do what you need"). It was a menu with three more menus inside it. Now every choice is a key in plain sight, one click
+   each, and the slides beside them change as a key is pressed. Nothing to confirm: Done only closes it. */
+const BO_REF = [['every', 'Each verse', 'Each slide names its own verses: John 3:16, then John 3:17'], ['passage-every', 'Whole passage', 'Each slide names the whole passage: John 3:16-18'], ['last', 'Last slide', 'Only the last slide names the passage'], ['none', 'None', 'No reference on the slides']];
+function boBody(page) { if (B().opts.per !== 'verse') A.boSet(['per', 'verse']);      // a slide is one verse here: the whole passage on one slide is no longer offered (the owner, 11 December)
+  const b = B(), o = b.opts, r = b.ref, per = o.per === 'verse', none = o.refAt === 'none', sl = passageSlides(r), ctx = { kind: 'bible', theme: o.theme }, use = langsInUse(), set = DOC.settings.bibleLang || 'auto';
+  const key = (on, act, t, hint, off) => html`<button class="bo-key ${on ? 'on' : ''}" data-a="${act}" aria-pressed="${!!on}" ${{ disabled: !!off, title: hint || null }}><i class="lamp"></i><b>${t}</b></button>`;
+  // Two kinds of control, drawn apart (the owner, 11 December: a choice and an on/off key "look identical with slightly different
+  // functions"). One of several: a joined strip, the chosen part raised, as Page | Slides is. On or off: a key of its own with a lamp.
+  const strip = (list, now, act, label) => html`<div class="seg np-seg bo-seg" role="radiogroup" aria-label="${label}">${list.map(([v, t, h, off]) => html`<button class="${now === v ? 'on' : ''}" role="radio" aria-checked="${now === v}" data-a="${act}${v}" ${{ disabled: !!off, title: h || null }}>${t}</button>`)}</div>`;
+  return html`<div class="bo-grid"><div class="bo-rows">
+      <span class="cap">Reference</span>${strip(BO_REF, o.refAt, 'boSet:refAt,', 'Reference')}
+      <span class="cap">Also show</span><div class="bo-keys two">${key(!!o.numbers, 'boFlip:numbers', 'Verse numbers', 'Put each verse’s number before its words')}${key(!!o.name && !none, 'boFlip:name', 'Bible’s name', none ? 'It follows the reference, which isn’t shown' : 'Put the Bible’s short name after the reference: John 3:16 KJV', none)}</div>
+      <span class="cap">Theme</span><div class="bo-line"><select class="sel" data-c="boTheme" aria-label="Theme">${options(DOC.themes.map(t => [t.id, t.id === DOC.mainTheme ? `${t.name} (the main theme)` : t.name]), bnTheme().id)}</select><button class="bo-key plain" data-a="bnBoxes:back" title="Which of the theme’s layouts draws the slides, and which Bible goes in each box"><b>Layout…</b></button></div>
+      <i class="bo-rule"></i><i class="bo-rule"></i>
+      <span class="cap">Read the page in</span>${strip([['auto', 'Auto', `Follows what you type and the Bibles in use: ${LANG_NAMES[readLang()]} now`], ...['en', 'ru', 'uk'].map(l => [l, LANG_CODES[l], use.includes(l) ? LANG_NAMES[l] : `${LANG_NAMES[l]}: no Bible in use`, !use.includes(l)])], set, 'boLang:', 'Read the page in')}
+    </div>
+    ${page ? html`<div class="bo-all"><span class="cap">${refTitle(r)} · ${sl.length} ${sl.length === 1 ? 'slide' : 'slides'}, as they will show</span><div class="bo-slides">${sl.map(x => thumb(x, ctx))}</div></div>`
+      : html`<div class="bo-prev"><span class="cap">${sl.length > 1 ? 'First slide' : 'The slide'}</span>${thumb(sl[0], ctx)}${sl.length > 1 ? html`<span class="cap">Last of ${sl.length}</span>${thumb(sl[sl.length - 1], ctx)}` : ''}<span class="bo-ref">${refTitle(r)}</span></div>`}</div>`; }
+const boAgain = () => { bnAgain(); if (state.sheet && $('boBody')) { put('boBody', boBody()); fitAll($('boBody')); } };
+/* In place of the popup (the owner, 11 December: "would it be better insted of the popup it would take over the slide/passages
+   screen and use that to display and do the editing?"; a popup blocks the verses just the same). Slide Options and Theme and
+   Layout draw where the page and the slides are, under the same top line, with every slide of the passage beside the keys.
+   ?opts=popup keeps the windows, to compare. */
+const boInPlace = () => !!state.bibleNew && !state.boPopup;
+A.boClose = () => { B().optsOpen = null; state.bibleAt = null; render(); };
+function boPage() { const lay = B().optsOpen === 'layout';
+  return html`<div class="bo-page ${lay ? 'bo-lay' : ''}"><div class="bo-ph"><b>${lay ? 'Theme and Layout' : 'Slide Options'}</b><span class="sp"></span>${lay ? html`<button class="bo-key plain" data-a="bnEditTheme" title="Change the boxes themselves: their place, size, font and colour"><b>Edit This Layout…</b></button><button class="bo-key plain bo-done" data-a="bnOptions:open"><b>Back</b></button>`
+      : html`<button class="bo-key plain bo-done" data-a="boClose" title="Back to the passage"><b>Done</b></button>`}</div>
+    <div id="boBody">${lay ? blBody() : boBody(true)}</div></div>`; }
+A.bnOptions = ([open] = []) => { if (boInPlace()) { const b = B(); b.optsOpen = b.optsOpen === 'options' && !open ? null : 'options'; state.bibleAt = null; return render(); }
+  openSheet({ key: 'bo', title: 'Slide Options', wide: true, cls: 'dk-sheet bo-sheet', body: html`<div id="boBody">${boBody()}</div>`,
+  buttons: [{ t: 'Done', primary: true }] }); };
+A.boSet = ([k, v]) => { B().opts[k] = v; boAgain(); };
+A.boFlip = ([k]) => { B().opts[k] = !B().opts[k]; boAgain(); };
+A.boLang = ([l]) => { DOC.settings.bibleLang = l; render(); if (state.sheet && $('boBody')) put('boBody', boBody()); };
+C.boTheme = v => { const o = B().opts; o.theme = v === DOC.mainTheme ? null : v; o.tpl = null; bnPlace(); boAgain(); };
 function bibleNewHead(pl) {
   // Two calm lines (the owner, 26 November: no "how it shows", "its honestly a mess up there"). The first is for finding and
   // adding: the reference, a verse more at either end, Page or Slides, Add. The second is how it shows, with no box round it
@@ -2311,13 +2878,13 @@ function bibleNewHead(pl) {
   return html`<div class="bn-top"><div class="reader-h bi-head bn-head"><div class="bi-look"><input class="field" id="bRef" data-i="bref" placeholder="John 3:16-18 · Пс 22 · or words to search" value="${refTitle(r, bibleIn(readLang()))}" autocomplete="off" spellcheck="false"><div class="bi-hint" id="bHint" hidden></div></div>
       ${b.lists ? '' : html`<button class="btn" data-a="bibleLists" title="Bring the book, chapter and verse lists back">Books</button>`}
       ${seg([['page', 'Page'], ['slides', 'Slides']], b.view, 'bibleView')}<span class="sp"></span>
-      <button class="btn bn-moreb" data-a="menu:bnMore" title="What each slide shows, the reference, verse numbers, the theme and layout, the page’s language, get Bibles">Slide Options<i class="chev">▾</i></button>
-      <button class="btn primary bn-addb" data-a="bibleAdd:${pl.id}" data-m="bibleAdd" title="Add ${refTitle(r)} to “${pl.name}”, to show again as it looks now. Right-click for another playlist">${I.plus} Add to Playlist</button></div></div>`;
+      <button class="btn bn-moreb ${b.optsOpen ? 'onkey' : ''}" data-a="bnOptions" aria-pressed="${!!b.optsOpen}" title="What each slide shows, the reference, verse numbers, the theme and layout, the page’s language, get Bibles">Slide Options</button>
+      <button class="btn bn-addb" data-a="bibleAdd:${pl.id}" data-m="bibleAdd" title="Add ${refTitle(r)} to “${pl.name}”, to show again as it looks now. Right-click for another playlist">${I.plus} Add to Playlist</button></div></div>`;
 }
 // The Bibles on the slides, beside the passage's title (where the page already named them): the first is on top. A click on
 // one chooses another or takes it off; ⇄ trades the two; + shows one more.
 function bnBibs() { const rows = B().rows, bib = id => allBibles().find(q => q.id === id) || { short: 'None', name: 'None' };
-  return html`<span class="bn-bibs">${rows.map((x, n) => html`${n === 1 ? html`<button class="bn-swap" data-a="bnSwap" title="Swap: ${bib(rows[1].bible).short} goes on top" aria-label="Swap the two Bibles">⇄</button>` : ''}<button class="bn-pick" data-a="menu:bnBible,${n}" title="${BN_PLACE[n]}: ${bib(x.bible).name}. Click to choose another, or take it off" aria-label="The Bible ${BN_PLACE[n].toLowerCase()}"><b>${bib(x.bible).short}</b><i class="chev">▾</i></button>`)}${rows.length < 4 ? html`<button class="bn-swap" data-a="bnAdd" title="Show another translation with ${rows.length > 1 ? 'them' : 'it'}" aria-label="Another Bible">${I.plus}</button>` : ''}</span>`; }
+  return html`<span class="bn-bibs">${rows.map((x, n) => html`${n === 1 ? html`<button class="bn-swap" data-a="bnSwap" title="Swap: ${bib(rows[1].bible).short} goes on top" aria-label="Swap the two Bibles">⇄ Swap</button>` : ''}<button class="bn-pick" data-a="menu:bnBible,${n}" title="${BN_PLACE[n]}: ${bib(x.bible).name}. Click to choose another, or take it off" aria-label="The Bible ${BN_PLACE[n].toLowerCase()}"><b>${bib(x.bible).short}</b><i class="chev">▾</i></button>`)}${rows.length < 4 ? html`<button class="bn-swap bn-addbib" data-a="menu:bnAdd" aria-haspopup="menu" title="Show another Bible beside ${rows.length > 1 ? 'these' : 'this one'}, or get more Bibles for this computer" aria-label="Add a Bible">${I.plus} Add Bible</button>` : html`<button class="bn-swap bn-addbib" data-a="biblesSheet" title="Download more Bibles for this computer">Get Bibles…</button>`}</span>`; }
 // The reference's menu: where it goes, and whether the Bible's name follows it
 M.bnRef = () => { const o = B().opts, per = o.per === 'verse', none = o.refAt === 'none';
   return [{ head: 'The reference' }, ...(per ? [['every', 'On every slide'], ['passage-every', 'The whole passage’s, on every slide'], ['last', 'The whole passage’s, on the last slide'], ['none', 'Not shown']] : [['every', 'Shown'], ['none', 'Not shown']])
@@ -2336,10 +2903,16 @@ C.bnOpt = (v, [k]) => { B().opts[k] = v; bnAgain(); };
 M.bnBible = ([n]) => { const rows = B().rows, me = rows[+n];
   return [{ head: `The Bible ${BN_PLACE[+n].toLowerCase()}` }, ...allBibles().map(q => { const at = rows.findIndex(y => y.bible === q.id);
     return { t: `${q.short} · ${q.name}${at >= 0 && at !== +n ? ` (now ${BN_PLACE[at].toLowerCase()}: they swap)` : ''}`, on: q.id === me.bible, f: () => { if (at >= 0 && at !== +n) rows[at].bible = me.bible; me.bible = q.id; bnAgain(); } }; }),
-    { sep: true }, rows.length > 1 && { t: `Take ${(allBibles().find(q => q.id === me.bible) || {}).short || 'It'} Off`, f: () => { rows.splice(+n, 1); bnAgain(); } }, { t: 'Get Bibles…', f: () => A.biblesSheet() }]; };
+    { sep: true }, rows.length > 1 && { t: `Take ${(allBibles().find(q => q.id === me.bible) || {}).short || 'It'} Off`, f: () => { rows.splice(+n, 1); bnAgain(); } }, { t: 'Get More Bibles…', f: () => A.biblesSheet() }]; };
 A.bnSwap = () => { const r = B().rows; [r[0].bible, r[1].bible] = [r[1].bible, r[0].bible]; bnAgain(); };
-A.bnAdd = () => { const rows = B().rows, used = rows.map(r => r.bible), next = ['web', 'bsb', 'kjv', 'syn'].find(x => !used.includes(x)) || allBibles().map(q => q.id).find(x => !used.includes(x)); if (!next) return refuse('Every Bible on this computer is in use. Get Bibles… has more');
-  rows.push({ bible: next, ...bnBox(rows.length) }); bnAgain(); };      // a Bible added shows at once: it has its boxes
+/* Add Bible answers both things "add a Bible" can mean (the owner, 11 December: "how would people know that pressing on slide
+   options you can add bibles?"): the Bibles on this computer not shown yet, one click to show one, and under them the way to
+   get more. Getting Bibles is no longer inside Slide Options. */
+M.bnAdd = () => { const rows = B().rows, used = rows.map(r => r.bible), free = allBibles().filter(q => !used.includes(q.id));
+  return [{ head: 'Show another Bible' }, ...(free.length ? free.map(q => ({ t: `${q.short} · ${q.name}`, f: () => A.bnAdd([q.id]) })) : [{ t: 'Every Bible on this computer is shown', dim: true, f: () => {} }]),
+    { sep: true }, { head: 'More Bibles' }, { t: 'Get More Bibles…', f: () => A.biblesSheet() }]; };
+A.bnAdd = ([id]) => { const rows = B().rows; if (rows.length >= 4 || rows.some(r => r.bible === id)) return;
+  rows.push({ bible: id, ...bnBox(rows.length) }); bnAgain(); };      // a Bible added shows at once: it has its boxes
 // One click on a verse always shows it: in a whole passage, a verse outside it becomes the passage
 A.bnShow = ([v]) => { const r = B().ref; lookUp({ ...r, from: +v, to: +v }); go('bible', 0); };
 // Theme and Layout (the owner, 26 November: "a popup with the themes, the theme selected for it and linking bible verse and
@@ -2363,26 +2936,32 @@ function bnPlace() { const boxes = bnBoxesOf(bnTpl()), free = new Set(boxes.map(
   B().rows.forEach(r => { for (const part of ['verse', 'ref']) {      // one Bible whole before the next: its verse, then its reference
     const mine = [...free].filter(k => String(k).startsWith(part)), any = [...free].filter(k => !named(k)).map(k => boxes.find(o => o.role === k)).sort((x, y) => (part === 'verse' ? -1 : 1) * (bnArea(x) - bnArea(y))).map(o => o.role);
     const pick = free.has(r[part]) && (String(r[part]).startsWith(part) || !named(r[part])) ? r[part] : mine[0] || any[0] || 'none'; r[part] = pick; free.delete(pick); } }); }
-A.bnBoxes = () => { const th = bnTheme(), own = bnTpls(th), others = th.templates.filter(t => !t.version && !own.includes(t)), tpl = byId(th.templates, B().opts.tpl) || own[0] || th.templates[0], boxes = bnBoxesOf(tpl), parts = bnParts(), rows = B().rows;
+A.bnBoxes = ([back] = []) => { if (back === 'back') state.blBack = true; else if (!state.sheet || state.sheet.key !== 'bnboxes') state.blBack = false;
+  const th = bnTheme(), own = bnTpls(th), others = th.templates.filter(t => !t.version && !own.includes(t)), tpl = byId(th.templates, B().opts.tpl) || own[0] || th.templates[0], boxes = bnBoxesOf(tpl), parts = bnParts(), rows = B().rows;
   const at = role => parts.find(p => rows[p.n][p.part] === role), left = parts.filter(p => !boxes.some(x => x.role === rows[p.n][p.part]));
   const pos = x => { const f = x.frame || { x: 0, y: 0, w: 1920, h: 1080 }; return `left:${f.x / 19.2}%;top:${f.y / 10.8}%;width:${f.w / 19.2}%;height:${f.h / 10.8}%`; };
   const mini = t => html`<span class="bl-mini" style="background:${th.bg || '#000'}">${t.objects.map(x => html`<i class="${x.kind === 'text' ? 'tx' : 'sh'}" style="${pos(x)}"></i>`)}</span>`;
   const tplKey = t => html`<button class="bl-item bl-tpl ${t === tpl ? 'on' : ''}" role="radio" aria-checked="${t === tpl ? 'true' : 'false'}" data-a="bnTpl:${t.id}">${mini(t)}<b>${t.name}</b></button>`;
-  openSheet({ key: 'bnboxes', title: 'Bible slides: theme and layout', wide: true, cls: 'bl', body: html`<div class="bl-grid">
-    <div class="bl-col bl-pick"><span class="cap">1 · Theme</span><div class="bl-list" role="radiogroup" aria-label="Theme">${DOC.themes.map(t => html`<button class="bl-item ${t === th ? 'on' : ''}" role="radio" aria-checked="${t === th ? 'true' : 'false'}" data-a="bnTheme:${t.id}"><i class="led ${t === th ? 'on' : ''}"></i><b>${t.name}</b>${t.id === DOC.mainTheme ? html`<span class="ed-tag">Main</span>` : ''}</button>`)}</div>
-      <span class="cap bl-c2">2 · Layout</span><div class="bl-list" role="radiogroup" aria-label="Layout">${own.map(tplKey)}${own.length ? '' : html`<p class="bl-none">${th.name} has no layout made for the Bible. Any of its layouts can be used:</p>`}
+  const bodyOf = () => html`<div class="bl-grid">
+    <div class="bl-col bl-pick"><span class="cap">Theme</span><div class="bl-list" role="radiogroup" aria-label="Theme">${DOC.themes.map(t => html`<button class="bl-item ${t === th ? 'on' : ''}" role="radio" aria-checked="${t === th ? 'true' : 'false'}" data-a="bnTheme:${t.id}"><b>${t.name}</b>${t.id === DOC.mainTheme ? html`<span class="ed-tag">Main</span>` : ''}</button>`)}</div>
+      <span class="cap bl-c2">Layout</span><div class="bl-list" role="radiogroup" aria-label="Layout">${own.map(tplKey)}${own.length ? '' : html`<p class="bl-none">${th.name} has no layout made for the Bible. Any of its layouts can be used:</p>`}
         ${others.length ? html`${own.length ? html`<span class="bl-sub">Its other layouts</span>` : ''}${others.map(tplKey)}` : ''}</div></div>
-    <div class="bl-col"><span class="cap">3 · What goes in each box</span>
+    <div class="bl-col"><span class="cap">What goes in each box</span>
       <div class="bl-canvas" style="background:${th.bg || '#000'}">${tpl.objects.map(x => x.kind !== 'text' ? html`<i class="bl-shape" style="${pos(x)};background:${x.fill || '#333'};opacity:${x.opacity == null ? 1 : x.opacity}"></i>` : '')}
         ${boxes.map((x, i) => { const now = at(x.role); return html`<span class="bl-box ${now ? 'has' : ''}" style="${pos(x)}" data-box="${i}"><i class="bl-n">${i + 1}</i><span class="bl-in">${now ? now.t : ''}</span></span>`; })}</div>
       <div class="bl-rows">${boxes.length ? boxes.map((x, i) => { const now = at(x.role); return html`<label class="bl-row" data-box="${i}"><i class="bl-n">${i + 1}</i><b>${x.name}</b><select class="sel" data-c="bnBox:${x.role}" aria-label="What goes in ${x.name}">${options([...parts.map(p => [`${p.n},${p.part}`, p.t]), ['', 'Nothing']], now ? `${now.n},${now.part}` : '')}</select></label>`; }) : html`<p class="bl-none">This layout has no box for words. Choose another, or add one in Edit › Themes.</p>`}</div>
-      <p class="bl-say ${left.length ? 'warn' : ''}">${left.length ? `Not on the slide: ${left.map(p => p.t).join(', ')}. This layout has ${boxes.length} ${boxes.length === 1 ? 'box' : 'boxes'} for words.` : boxes.length ? 'Everything has a box.' : ''}</p></div></div>`,
-    note: html`<button class="btn sm" data-a="bnEditTheme" title="Change the boxes themselves: their place, size, font and colour">Edit This Layout…</button>`, buttons: [{ t: 'Done', primary: true }] });
-  // pointing at a line lights its box, and the other way about
-  const sh = $('sheet'); sh.querySelectorAll('[data-box]').forEach(e => { const on = v => sh.querySelectorAll(`[data-box="${e.dataset.box}"]`).forEach(x => x.classList.toggle('hot', v)); e.addEventListener('pointerenter', () => on(true)); e.addEventListener('pointerleave', () => on(false)); e.addEventListener('focusin', () => on(true)); e.addEventListener('focusout', () => on(false)); }); };
+      <p class="bl-say ${left.length ? 'warn' : ''}">${left.length ? `Not on the slide: ${left.map(p => p.t).join(', ')}. This layout has ${boxes.length} ${boxes.length === 1 ? 'box' : 'boxes'} for words.` : boxes.length ? 'Everything has a box.' : ''}</p></div></div>`;
+  if (back === 'body') return bodyOf();
+  if (boInPlace() && state.mode === 'bible') { B().optsOpen = 'layout'; return render(); }
+  openSheet({ key: 'bnboxes', title: 'Theme and Layout', wide: true, cls: 'bl dk-sheet bl2', body: bodyOf(),
+    buttons: [{ t: 'Edit This Layout…', f: () => { A.bnEditTheme(); return false; } }, state.blBack ? { t: 'Back', primary: true, f: () => { A.bnOptions(); return false; } } : { t: 'Done', primary: true }] });
+  blWire($('sheet')); };
+const blBody = () => A.bnBoxes(['body']);
+// pointing at a line lights its box, and the other way about
+function blWire(sh) { if (sh) sh.querySelectorAll('[data-box]').forEach(e => { const on = v => sh.querySelectorAll(`[data-box="${e.dataset.box}"]`).forEach(x => x.classList.toggle('hot', v)); e.addEventListener('pointerenter', () => on(true)); e.addEventListener('pointerleave', () => on(false)); e.addEventListener('focusin', () => on(true)); e.addEventListener('focusout', () => on(false)); }); }
 A.bnTheme = ([id]) => { const o = B().opts; o.theme = id === DOC.mainTheme ? null : id; o.tpl = null; bnPlace(); bnAgain(); A.bnBoxes(); };
 A.bnTpl = ([id]) => { B().opts.tpl = id; bnPlace(); bnAgain(); A.bnBoxes(); };
-A.bnEditTheme = () => { closeSheet(); toast(`${bnTheme().name} › ${bnTpl().name} opens in Edit › Themes`); };
+A.bnEditTheme = () => { if (state.sheet) closeSheet(); toast(`${bnTheme().name} › ${bnTpl().name} opens in Edit › Themes`); };
 // A box takes a Bible's verse or reference; what the box had goes where that came from (or off the slide)
 C.bnBox = (v, [role]) => { const rows = B().rows, was = bnParts().find(p => rows[p.n][p.part] === role);
   if (v) { const [n, part] = v.split(','), old = rows[+n][part]; rows[+n][part] = role; if (was && !(was.n === +n && was.part === part)) rows[was.n][was.part] = bnBoxesOf(bnTpl()).some(x => x.role === old) ? old : 'none'; }
@@ -2757,9 +3336,9 @@ function renderEditCentre() {
   }
   const z = state.zoom, width = z === 'Fit' ? 'min(100%, calc((100vh - 342px) * 16 / 9))' : (1920 * +z / 100) + 'px';
   put('slides', html`${bar(html`${t.type === 'slide' ? html`<button class="btn" data-a="edWords" title="The song's words as text">Words</button>` : ''}<button class="iconbtn ui-ur" data-a="undo" aria-label="Undo" title="Undo (${keyText('⌘Z')})">${I.undo}</button><button class="iconbtn ui-ur" data-a="redo" aria-label="Redo" title="Redo (${keyText('⇧⌘Z')})">${I.redo}</button><i class="rule"></i>
-      <select class="sel" data-c="edZoom" aria-label="Zoom">${options(['Fit', '25', '50', '75', '100', '150', '200'].map(x => [x, x === 'Fit' ? 'Fit' : x + '%']), z)}</select><button class="btn ${state.gridOn ? 'onkey' : ''}" data-a="edGrid" title="A grid that boxes snap to">Grid</button>
+      <select class="sel" data-c="edZoom" aria-label="Zoom">${options(['Fit', '25', '50', '75', '100', '150', '200'].map(x => [x, x === 'Fit' ? 'Fit' : x + '%']), z)}</select><button class="btn ${state.gridOn ? 'onkey' : ''}" data-a="edGrid" title="A grid that boxes snap to">Grid</button><button class="btn sq ed-bd" data-a="menu:edBackdrop" aria-label="Backdrop" title="Backdrop: what shows behind the slide while you edit. It never goes on the screens."><i class="bd-sw bd-${edBackdrop()}" ${{ style: edBackdrop() === 'media' ? 'background:' + edBackdropMedia() : null }}></i></button>
       ${t.type === 'slide' ? html`<i class="rule"></i><button class="btn ${state.liveEdit ? 'onkey' : ''}" data-a="edLive" title="Send changes to the screens as they are made">Live edit</button>` : ''}`)}
-    <div class="ed-stage ${z === 'Fit' ? '' : 'zoomed'}"><div class="ed-frame" style="width:${width}">${edAddRow()}<div class="thumb canvas" id="canvas">${slideHTML(t.holder, t.ctx, true)}
+    <div class="ed-stage ${z === 'Fit' ? '' : 'zoomed'}"><div class="ed-frame" style="width:${width}">${edAddRow()}<div class="thumb canvas bd-${edBackdrop()}" id="canvas" ${{ style: edBackdrop() === 'media' ? '--bd-media:' + edBackdropMedia() : null }}>${slideHTML(t.holder, t.ctx, true)}
       ${state.gridOn ? html`<i class="ed-grid"></i>` : ''}<i class="ed-safe"></i>${edRulers(t)}<i class="guide v"></i><i class="guide h"></i></div></div></div>
     <div class="ed-hint sub"><b class="ed-keys">Here the keyboard edits. Space and the arrows don’t run the show; click a slide or Clear All for that.</b>Click to pick · Shift-click picks more · drag to move · handles resize · click a picked text box again to type</div>
     ${stale ? html`<div class="stale"><span>The screen still shows the old version</span><button class="btn primary" data-a="edPush">Update screen</button></div>` : ''}`);
@@ -2773,6 +3352,13 @@ function edRulers(t) {
 }
 C.edZoom = v => { state.zoom = v; render(); };
 A.edGrid = () => { state.gridOn = !state.gridOn; render(); };
+// The editor's backdrop (the owner, 28 November: on the black slide "you cant really see" a shadow being tried; "what do you think
+// the bg should be? … or should it be checkered?"). A view of the editor only: what stands in for the slide's own background
+// while editing. It never changes the slide, the theme or the screens, and is remembered on this computer.
+const ED_BACKDROPS = [['check', 'Checkered'], ['slide', 'As on Screen'], ['light', 'Light'], ['media', 'The Media on Screen']];
+const edBackdropMedia = () => { const m = state.mediaOn ? mediaById(state.mediaOn) : null; return m ? m.bg : null; };
+const edBackdrop = () => { const b = DOC.settings.edBackdrop || 'check'; return b === 'media' && !edBackdropMedia() ? 'check' : b; };      // checkered unless chosen otherwise (the owner: "checkered should be defualt")
+M.edBackdrop = () => ED_BACKDROPS.map(([k, t]) => ({ t, on: edBackdrop() === k, dim: k === 'media' && !edBackdropMedia(), f: () => { if (k === 'media' && !edBackdropMedia()) return refuse('No media is on screen'); DOC.settings.edBackdrop = k; render(); } }));
 A.edWords = () => { state.reflow = true; state.sels = []; render(); };
 A.edLive = () => { state.liveEdit = !state.liveEdit; if (state.liveEdit && edIsLive(edTarget())) putUp(); render(); };
 A.edPush = () => { putUp(); render(); };
@@ -3019,6 +3605,28 @@ function renderInspector() {
       row('Goes off', sel('build.out', ['None', 'Dissolve', 'Fly Out', 'Zoom'], b.out)),
       o.kind === 'text' ? row('Text', html`<button class="btn ${b.byPara ? 'onkey' : ''}" data-a="edToggle:build.byPara">By paragraph</button>`) : '',
       html`<div class="hint">Next sets a slide’s click builds going in order before it moves on; Previous takes them back. They play in the preview on the right when the slide goes up.</div>`];
+    // The Animation tab, redrawn to the Text tab's pattern (28 November; ?animold=1 shows the rows above). The app's tab kept
+    // every row in place and greyed more than half of them for a box with no builds. Here a box has two rows, how it comes on
+    // and how it goes off, each with one line saying what will happen; the rest opens from ⋯ as a small panel over the rows.
+    if (state.animNew !== false) { const open = n => state.ipop === n, isText = o.kind === 'text', B = { secs: 0.5, outSecs: 0.5, outDelay: 0, to: 'Left', ...b }, inOn = B.in !== 'None', outOn = B.out !== 'None';
+      const more = (n, title, on) => html`<button class="btn sq imore ${open(n) ? 'onkey' : ''}" data-a="ipop:${n}" aria-expanded="${open(n)}" ${{ disabled: !on, title: on ? title : 'Choose an effect first' }}>⋯</button>`;
+      const pop = (n, title, rows) => open(n) ? html`<div class="ipop" role="group" aria-label="${title}"><div class="ipop-h"><span class="cap">${title}</span><button class="iconbtn" data-a="ipop:${n}" aria-label="Close">${I.x}</button></div>${rows}</div>` : '';
+      const prow = (label, ctl) => html`<div class="irow"><span class="cap">${label}</span><div class="ctl">${ctl}</div></div>`;
+      const rowp = (label, ctl, p) => html`<div class="irow ${p ? 'haspop' : ''}"><span class="cap">${label}</span><div class="ctl">${ctl}</div>${p || ''}</div>`;
+      const says = t => html`<div class="irow isay"><span class="cap"></span><div class="ctl sub">${t}</div></div>`, secs = n => `${n} second${+n === 1 ? '' : 's'}`;
+      const inSays = !inOn ? 'Shows with the slide, at once.' : `${B.when === 'With the slide' ? 'With the slide' : 'On a click of Next'}${isText && B.byPara ? ', a paragraph at a time' : ''}, over ${secs(B.secs)}${+B.delay ? `, after ${secs(B.delay)}` : ''}.`;
+      const outSays = !outOn ? 'Stays until the slide changes.' : `When Next is clicked, over ${secs(B.outSecs)}${+B.outDelay ? `, after ${secs(B.outDelay)}` : ''}.`;
+      const eff = edEff(t), nameOf = x => (x.kind === 'text' ? String(x.text || '').split('\n')[0] : x.name) || x.name || 'A box', built = x => ({ in: 'None', when: 'With the slide', out: 'None', ...(x.build || {}) });
+      const order = [...eff.filter(x => built(x).in !== 'None' && built(x).when !== 'With the slide').map(x => `${nameOf(x)}: ${built(x).in}`), ...eff.filter(x => built(x).out !== 'None').map(x => `${nameOf(x)}: ${built(x).out}`)];
+      body = [rowp('Comes on', [sel('build.in', ['None', 'Dissolve', 'Fly In', 'Zoom'], B.in), more('animin', 'Comes on: when, how long, and from where', inOn)],
+          pop('animin', 'Comes on', [B.in === 'Fly In' ? prow('From', sel('build.from', ['Left', 'Right', 'Top', 'Bottom'], B.from)) : '', prow('Starts', sel('build.when', ['With the slide', 'On a click of Next'], B.when)),
+            prow('Lasts', [num('build.secs', B.secs, { min: '0', max: '10', step: '0.1' }), html`<span class="sub">seconds</span>`]), prow('Delay', [num('build.delay', B.delay, { min: '0', max: '30', step: '0.5' }), html`<span class="sub">seconds</span>`]),
+            isText ? prow('Text', [html`<button class="btn ${B.byPara ? 'onkey' : ''}" data-a="edToggle:build.byPara">By paragraph</button>`]) : '',
+            isText && B.byPara ? html`<p class="ipop-say sub">${B.when === 'With the slide' ? 'Each paragraph follows the last after its time in seconds.' : 'Each click shows the next paragraph.'}</p>` : ''])), says(inSays),
+        rowp('Goes off', [sel('build.out', ['None', 'Dissolve', 'Fly Out', 'Zoom'], B.out), more('animout', 'Goes off: how long, and to where', outOn)],
+          pop('animout', 'Goes off', [B.out === 'Fly Out' ? prow('To', sel('build.to', ['Left', 'Right', 'Top', 'Bottom'], B.to)) : '', prow('Lasts', [num('build.outSecs', B.outSecs, { min: '0', max: '10', step: '0.1' }), html`<span class="sub">seconds</span>`]),
+            prow('Delay', [num('build.outDelay', B.outDelay, { min: '0', max: '30', step: '0.5' }), html`<span class="sub">seconds</span>`]), html`<p class="ipop-say sub">It leaves when Next is clicked.</p>`])), says(outSays),
+        html`<div class="iorder"><span class="cap">Click order</span>${order.length ? html`<ol>${order.map(x => html`<li>${x}</li>`)}</ol>` : html`<p class="sub">No builds wait for a click. Next goes straight to the next slide.</p>`}</div>`]; }
   }
   // Slide notes live in one place, the foot of this column, whatever is picked (the owner, 27 November: 4A)
   put('tabbody', html`<div class="insp">${body}</div>${t.type === 'slide' ? html`<div class="insp-foot"><button class="btn quiet" data-a="edNotes" title="For the operator and the stage screen">Slide Notes</button></div>` : ''}`);
@@ -3249,7 +3857,7 @@ function renderSettingsLeft() {
   put('left', html`<div class="sect"><div class="sect-h"><span class="cap">Settings</span></div>
     ${GROUPS.map(([g, xs]) => html`<div class="st-navg"><span class="cap">${g}</span>${xs.map(x => { const sa = secState(x);
       return html`<button class="rowbtn ${x === state.section ? 'on' : ''}" data-a="section:${x}"><span class="st-ni" aria-hidden="true">${ST_ICON[x] || ''}</span><span class="t">${x}</span>${sa ? html`${sa[1] ? html`<i class="led lit"></i>` : ''}<span class="st-rd mono">${sa[0]}</span>` : ''}</button>`; })}</div>`)}
-    <button class="btn sh-add" data-a="setup" style="margin-top:14px">Set up SoftPresenter…</button></div>`);
+    <button class="btn sh-add" data-a="report" style="margin-top:14px">Report or Request…</button></div>`);
 }
 A.section = ([s]) => { state.section = SEC_WAS[s] || s; state.integ = null; render(); };
 // why: a reason the row does nothing now; the row is greyed and the reason takes the note's place
@@ -3442,7 +4050,7 @@ function renderSettings() {
       ${stLine('Carry on to the next item', onoff(st.continuous, 'continuous'), 'Next at the end of a song opens the one after it')}`, html`<span class="sub">A song or a slide can have its own</span>`),
     card('In your window', 'How your windows are laid out for you. The room never sees this', html`
       ${stLine('Slides are shown as', seg([['grid', 'Grid'], ['easy', 'Words only'], ['table', 'Table']], st.view, 'view'))}
-      ${stLine('Interface size', seg([['auto', 'Automatic'], ['100', '100%'], ['125', '125%'], ['150', '150%'], ['175', '175%']], st.uiSize || 'auto', 'uiSize'), uiSizeLine(st.uiSize || 'auto'))}`)]; }
+      ${stLine('Interface size', seg([['auto', 'Automatic'], ['80', '80%'], ['90', '90%'], ['100', '100%'], ['125', '125%'], ['150', '150%'], ['175', '175%']], st.uiSize || 'auto', 'uiSize'), uiSizeLine(st.uiSize || 'auto'))}`)]; }
   if (sec === 'Language') { const cur = st.uiLang || 'auto', auto = UI_LANG_OWN[(navigator.language || 'en').slice(0, 2)] || 'English';
     // The app's own words (designed 23 November). Each language is named in itself; the remote page follows this choice.
     body = card('Language', 'The words of SoftPresenter itself: buttons, menus and messages. Changes at once', html`
@@ -3569,7 +4177,8 @@ function renderSettings() {
     // Help, problems and licences in a card of their own (26 November), so everything about updating fits above them at 1100 × 700
     card('Help and licences', 'The guide, reporting a problem, the licences', html`
       ${stLine('Help', html`<button class="btn" data-a="say:The guide opens in the browser">Open the guide</button>`, 'How to set up the screens, run a service and more, on the web')}
-      ${stLine('Something wrong?', html`<button class="btn" data-a="say:A new issue opens on GitHub, with the version filled in">Report an issue…</button>`, 'Opens a new issue on GitHub, with the version filled in')}
+      ${stLine('Something wrong, or an idea?', html`<button class="btn" data-a="report">Report or Request…</button>`, 'Tell us what isn’t working or what you’d like, with this computer’s details if you choose')}
+      ${stLine('First-time setup', html`<button class="btn" data-a="setup">Set up SoftPresenter…</button>`, 'Go through the setup again; your answers are filled in. Also in the Help menu')}
       ${stLine('Licences', html`<button class="btn" data-a="say:The licences open">Licences…</button>`, 'SoftPresenter’s and those of the parts it carries')}`),
     (r => card('Anonymous reports', 'How the app runs, never what you show', html`
       ${stLine('Send anonymous reports', onoff(r.on, 'reportsOn'), `SoftPresenter ${r.on ? 'sends' : 'can send'} anonymous reports of how it runs and what goes wrong: the kind of computer, speeds, crashes. Never your songs, Bible text, file names or anything about you.`)}
@@ -3578,8 +4187,8 @@ function renderSettings() {
       ${reportsSee()}`))(reportsSet())]; }
   if (sec === 'Phone remote') { const r = rmSet(), on = !!st.remote, addr = `https://${r.name}:${r.port}`, pairs = r.fingerprint.split(':'), changing = !r.password || state.rmChange;
     body = [card('Remote Control', '', html`
-      ${stLine('Turn on Remote Control', onoff(on, 'rmOn'), 'Run the show from another computer, a tablet or a phone on the church’s network: open the address below in its browser and sign in with the password. Each device is remembered until you forget it here.', r.password || on ? '' : 'Set a password first')}
-      ${on ? stLine('Open', html`<span class="st-key mono st-rmaddr">${r.local ? `https://localhost:${r.port}` : addr}</span><button class="btn" data-a="say:Address copied">Copy</button>`, r.local ? 'Only this computer can open it. Phones, tablets and other computers can’t.' : `By address: https://${r.ip}:${r.port}. The browser warns again if the computer’s address changes; the name above doesn’t.`) : ''}
+      ${stLine('Turn on Remote Control', onoff(on, 'rmOn'), r.local ? 'Run the show from a program on this computer, such as the Stream Deck app. Phones, tablets and other computers can’t connect while Who can connect is This Computer Only.' : 'Run the show from another computer, a tablet or a phone on the church’s network: open the address below in its browser and sign in with the password. Each device is remembered until you forget it here.', r.password || on ? '' : 'Set a password first')}
+      ${on ? stLine('Open', html`<span class="st-key mono st-rmaddr">${r.local ? `https://127.0.0.1:${r.port}` : addr}</span><button class="btn" data-a="say:Address copied">Copy</button>`, r.local ? 'Only this computer can open it. Phones, tablets and other computers can’t.' : `By address: https://${r.ip}:${r.port}. The browser warns again if the computer’s address changes; the name above doesn’t.`) : ''}
       ${stLine('Who can connect', html`<button class="btn ${r.local ? '' : 'onkey'}" data-a="rmLocal:0">The Network</button><button class="btn ${r.local ? 'onkey' : ''}" data-a="rmLocal:1">This Computer Only</button>`, r.local ? 'Only programs on this computer, such as the Stream Deck app. For a church whose only remote is a Stream Deck plugged into this computer.' : 'Any phone, tablet or computer on the church’s network, with the password or a pairing code.')}
       <details class="st-fold st-rmmore"><summary>Port and certificate</summary>
         ${stLine('Port', html`<input class="field st-rmport" id="rmPort" value="${r.port}" inputmode="numeric" aria-label="Port"><button class="btn" data-a="rmPort">Use</button>`, 'A port is a number from 1024 to 65535.')}
@@ -3629,7 +4238,7 @@ A.mirrorName = () => { const v = ($('mirrorName') || {}).value || ''; if (!v.tri
 // the computer's language first, named in that language, then English, Español, Русский, Українська, each written in itself.
 // Integrations: one entry per service; a new service is a new entry. `soon`: shown greyed until it works.
 const INTEGRATIONS = [{ id: 'wla', name: 'Worship Leader App', what: 'Free songbooks, one for each language' }, { id: 'vox', name: 'VoxLive', what: 'Live translation captions on a screen' },
-  { id: 'canva', name: 'Canva Sync', what: 'The announcements video, fresh from your Canva presentation' }, { id: 'timely', name: 'TimelyChurch', what: 'Service plans and set lists from your church planner', get soon() { return !timelySt().offered; } },
+  { id: 'canva', name: 'Canva Sync', what: 'The announcements video, fresh from your Canva presentation' }, { id: 'timely', name: 'TimelyChurch', what: 'Service plans and set lists from your church planner' },
   { id: 'ndi', name: 'NDI', mark: 'NDI', what: 'Send a screen over the network, and bring a camera into a slide' },
   { id: 'ha', name: 'Home Assistant', mark: 'HA', what: 'The church’s lights and the rest of its building, from a step' }];
 // The service pages (redrawn 26 November from the app's integrations.rs and songbooks.rs; the owner: "when clicking into the
@@ -3638,9 +4247,22 @@ const INTEGRATIONS = [{ id: 'wla', name: 'Worship Leader App', what: 'Free songb
 // Every sentence is the app's own integrations.* line; each hover tip there is a visible line here.
 const canvaSt = () => DOC.settings.canvaSync || (DOC.settings.canvaSync = { hint: 'OC-AZq3', redirect: 'http://127.0.0.1:47812/canva', design: 'https://www.canva.com/design/DAG4kR7xQ2s/view',
   pages: 7, divider: 4, updated: 'Sunday 30 November, 8:12 AM', file: 'Announcements 2026-11-30 0812.mp4', syncing: null, oldScript: false, refused: null });
-const timelySt = () => DOC.settings.timely || (DOC.settings.timely = { offered: false, on: false, church: 'Grace Fellowship', checked: 3, waiting: 1, trouble: false,
+// TimelyChurch's sample state, as the app's card stands (timelychurch/view.rs). `on`: connected. Not connected: `pairing`
+// (a code is being exchanged), `wait` (TimelyChurch asked to wait before another code: the time it said), `said` (why the
+// last Connect didn't connect), `gone` (disconnected in TimelyChurch). Connected: `trouble` (out of reach), `paused` (why
+// TimelyChurch turned the requests down for now), `unread` (the kept connection couldn't be read: 'locked', read again
+// by itself; 'denied', a Mac's question answered Deny; 'asked', only Check Now reads it again), `reading` (being read
+// again), and a service's `held` (its playlist waits until its song is off screen).
+const timelySt = () => DOC.settings.timely || (DOC.settings.timely = { on: false, church: 'Grace Fellowship', checked: '2:07 PM', waiting: 1, trouble: false, paused: '', unread: '', reading: false,
+  pairing: false, wait: '', said: '', gone: false,
   services: [{ name: 'Sunday Morning', when: 'Sunday 30 November', songs: 5, row: 'in_step' }, { name: 'Prayer Meeting', when: 'Wednesday 3 December', songs: 3, row: 'changed' },
-    { name: 'Sunday Morning', when: 'Sunday 7 December', songs: 6, row: 'newer' }] });
+    { name: 'Sunday Evening', when: 'Sunday 7 December', songs: 6, row: 'newer' }] });
+const TIMELY_CODE = [8, 12];      // how many characters a pairing code has; one that isn't is never sent
+const timelyFits = c => { const n = [...String(c || '').trim()].length; return n >= TIMELY_CODE[0] && n <= TIMELY_CODE[1]; };
+const TIMELY_WAIT = at => `TimelyChurch asked SoftPresenter to wait before another pairing code is tried. Try again after ${at}.`;
+const TIMELY_UNREAD = { locked: ['The connection kept on this computer couldn’t be read: The Keychain could not be read: User interaction is not allowed.', 'SoftPresenter reads it again by itself in a while, when nothing is on screen. Check Now reads it again at once. Disconnect forgets the connection on this computer'],
+  denied: ['macOS asked whether SoftPresenter may use the TimelyChurch connection kept in the Keychain, and the answer was Deny.', 'Check Now has macOS ask again: choose Always Allow there, and the services come in as before. Disconnect forgets the connection on this computer'],
+  asked: ['The connection kept on this computer couldn’t be read: the keyring is locked.', 'Check Now reads it again, and so does the next start. Disconnect forgets the connection on this computer'] };
 // Devices: coming, one card each, so a church sees its gear is planned for (spec 2026-11-26, slices 3–6)
 const DEVICES = [{ id: 'midi', name: 'MIDI', mark: 'MI', what: 'Cues in and out, and playback rigs', soon: true }, { id: 'deck', name: 'Stream Deck and Companion', mark: 'SD', what: 'Buttons your volunteers already use' },
   { id: 'osc', name: 'OSC', mark: 'OSC', what: 'Lighting desks, mixers and show control', soon: true }, { id: 'dmx', name: 'Lighting', mark: 'DMX', what: 'DMX over Art-Net and sACN', soon: true }];
@@ -3720,7 +4342,8 @@ C.fsPick = (v, [id]) => { fsState().picked[id] = !!v; render(); };
 A.fsImport = () => { const f = fsState(), sel = f.rows.filter(r => f.picked[r.id] && !r.why && fsNew(r)); if (!sel.length) return;
   Object.assign(f, { phase: 'importing', pct: 0, total: sel.reduce((n, r) => n + fsNew(r), 0), skipped: sel.reduce((n, r) => n + r.here, 0), done: sel }); render();
   const tick = () => { f.pct = Math.min(100, f.pct + 20); if (f.pct >= 100) { f.phase = 'done'; toast(`${fmtN(f.total)} songs came in from ${sel.length} ${sel.length === 1 ? 'songbook' : 'songbooks and libraries'}`); } render(); if (f.phase === 'importing') setTimeout(tick, 300); }; setTimeout(tick, 300); };
-const TIMELY_ROW = { in_step: 'Up to date', changed: 'Changed here', newer: 'Changed here; newer in TimelyChurch', removed: 'Removed in TimelyChurch' };
+const TIMELY_ROW = { in_step: 'Up to date', changed: 'Changed here', newer: 'Changed here; newer in TimelyChurch', removed: 'Removed in TimelyChurch', held: 'Waiting for its song' };
+const integSaid = t => t ? html`<p class="st-isaid">${t}</p>` : '';      // something said calmly: nothing to take care of, only to know
 const integLead = t => html`<p class="st-ilead">${t}</p>`;
 const integWarn = t => t ? html`<p class="st-iwarn">${t}</p>` : '';
 // NDI's own card (the owner, 28 November: "have it download ndi but then also do a check for updates for ndi", "have it
@@ -3843,24 +4466,42 @@ A.deckEdit = () => { const p = deckP(); if (p.phase !== 'code') return; p.edit =
 // contact them if so"). What is typed stays until it is sent, however the window is left. No contact details: asked who would write back, he said
 // "nobody writes back, it just shows in an update", so none are collected.
 const ASK_WHY = { network: 'there is no internet connection', server: 'the server didn’t answer' }; let askT = 0;
-const askSt = () => state.integAsk || (state.integAsk = { phase: 'form', app: '', what: '', how: '', why: null });
+// Report a Problem or Ask for Something (the owner, 28 November: "for non technical people i think in the app settings, we should
+// remove or hide the 'setup softpresenter' and instead put a 'report/request feature' button … a popup will show and they can
+// fill it out to what they need, also with that it will grab log of their machine and whatnot so we know to what system they
+// mean"). It grows from Request an Integration: one window, three kinds, the same three fields under each kind's own words, so
+// choosing a kind moves nothing. Nobody writes back; no name, no email.
+const ASK_KINDS = { problem: { t: 'Something Isn’t Working', a: 'What isn’t working, in a few words', b: 'What happens, and what should happen instead?', c: 'What were you doing just before?', ph: 'For example: the video froze on the second song' },
+  idea: { t: 'An Idea', a: 'The idea, in a few words', b: 'What should SoftPresenter do?', c: 'How would your church use it?', ph: 'For example: a countdown that starts by itself at 9:55' },
+  connect: { t: 'Connect an App or Device', a: 'App, service or device', b: 'What should it do in SoftPresenter?', c: 'How does your church use it?', ph: 'For example: bring this week’s set list in as a playlist' } };
+const askSt = () => state.integAsk || (state.integAsk = { phase: 'form', kind: 'problem', app: '', what: '', how: '', incl: true, see: false, why: null });
 const askRead = () => { const a = askSt(); for (const k of ['app', 'what', 'how']) { const el = $('ask-' + k); if (el) a[k] = el.value; } return a; };
-function askSheet() { const a = askSt(), ph = a.phase, busy = ph === 'sending', os = APPLE ? 'macOS' : WINDOWS ? 'Windows' : 'Linux', off = { disabled: busy };
-  const form = html`<label class="ra-f"><span>App, service or device</span><input class="field" id="ask-app" value="${a.app}" placeholder="Its name" maxlength="80" ${off}></label>
-      <label class="ra-f"><span>What should it do in SoftPresenter?</span><textarea class="field ra-t" id="ask-what" rows="3" placeholder="For example: bring this week’s set list in as a playlist" maxlength="600" ${off}>${a.what}</textarea></label>
-      <label class="ra-f"><span>How does your church use it? <i>Optional</i></span><textarea class="field ra-t" id="ask-how" rows="2" maxlength="600" ${off}>${a.how}</textarea></label>
-      <p class="ra-note">Only this is sent: what you typed, SoftPresenter ${APP_VERSION} and ${os}. No name, no email, no logs, no songs. Nobody writes back: if it’s built, What’s new says so.</p>
+function askSheet() { const a = askSt(), ph = a.phase, busy = ph === 'sending', os = APPLE ? 'macOS' : WINDOWS ? 'Windows' : 'Linux', off = { disabled: busy }, K = ASK_KINDS[a.kind] || ASK_KINDS.problem;
+  const kinds = html`<div class="seg ra-kinds" role="radiogroup" aria-label="What it is">${Object.entries(ASK_KINDS).map(([k, v]) => html`<button class="${a.kind === k ? 'on' : ''}" role="radio" aria-checked="${a.kind === k ? 'true' : 'false'}" data-a="askKind:${k}" ${off}>${v.t}</button>`)}</div>`;
+  const fields = html`<label class="ra-f"><span>${K.a}</span><input class="field" id="ask-app" value="${a.app}" maxlength="80" ${off}></label>
+      <label class="ra-f"><span>${K.b}</span><textarea class="field ra-t" id="ask-what" rows="3" placeholder="${K.ph}" maxlength="600" ${off}>${a.what}</textarea></label>
+      <label class="ra-f"><span>${K.c} <i>Optional</i></span><textarea class="field ra-t" id="ask-how" rows="2" maxlength="600" ${off}>${a.how}</textarea></label>`;
+  // what goes with it, shown whole in the fields' place (the same height), so the window keeps its size
+  const sent = html`<p class="ra-note">This is all that goes with what you typed. It is cleaned as the anonymous reports are: no song words, no Bible text, no file names.</p><pre class="mono ra-sent" tabindex="0">${`Version: ${APP_VERSION} (a1b2c3d, development)\nSystem: ${os} 15.1, arm64\nProcessor: Apple M2, 8 cores\nMemory: 16 GB\nGraphics: Apple M2, Metal\nDisplays: 1920 × 1080 at 2×, 60 Hz (main); 1920 × 1080 at 1×, 60 Hz\nScreens: 2, 2 on (a display; NDI)\nNDI: yes · DeckLink: no · FFmpeg: yes\nLanguage: English\nRunning for: 2 h 14 min\n\nThe log’s last lines that pass the cleaning (19):\nshow  slide 3 went on screen\nvideo  opened in 0.4 s\nvideo  dropped 3 frames\nshow  cleared all\n…`}</pre>`;
+  const form = html`${kinds}${a.see ? sent : fields}
+      <div class="ra-incl"><label class="ra-tick"><input type="checkbox" id="ask-incl" data-c="askIncl" ${{ checked: a.incl, disabled: busy }}><span>Include this computer’s details and its recent log</span></label><button class="btn sm" data-a="askSee" ${{ disabled: busy || !a.incl }}>${keepWidth(a.see ? 1 : 0, ['See What’s Sent', 'Back to the Form'])}</button></div>
+      <p class="ra-note">${a.incl ? 'They tell us which system you mean.' : `Only what you typed is sent, with SoftPresenter ${APP_VERSION} and ${os}.`} No name, no email. Nobody writes back: fixes and new things show in What’s new.</p>
       <p class="ra-say ${ph === 'failed' ? 'care' : ''}" aria-live="polite">${busy ? 'Sending…' : ph === 'failed' ? `It couldn’t be sent: ${ASK_WHY[a.why] || ASK_WHY.network}. What you typed is kept.` : ''}</p>`;
-  const body = ph === 'sent' ? html`<div class="ni-done"><span class="ni-tick" aria-hidden="true">${I.check}</span><p class="ni-lead">Sent. Thank you.</p><p class="ni-sub">We read every request. If it’s built, What’s new will say so.</p></div>
-      <ul class="ni-next"><li><b>What happens next</b><span>Requests are weighed together: the more churches ask for one, the sooner it comes.</span></li></ul>` : form;
+  const body = ph === 'sent' ? html`<div class="ni-done"><span class="ni-tick" aria-hidden="true">${I.check}</span><p class="ni-lead">Sent. Thank you.</p><p class="ni-sub">We read every one. ${a.kind === 'problem' ? 'When it’s fixed, What’s new will say so.' : 'If it’s built, What’s new will say so.'}</p></div>
+      <ul class="ni-next"><li><b>What happens next</b><span>${a.kind === 'problem' ? 'Problems that stop a service come first.' : 'Requests are weighed together: the more churches ask for one, the sooner it comes.'}</span></li></ul>` : form;
   const send = { t: ph === 'failed' ? 'Try Again' : 'Send', primary: true, keep: true, f: () => { askGo(); return false; } };
   const buttons = ph === 'sent' ? [{ t: 'Done', primary: true }] : busy ? [] : [{ t: 'Open an Issue on GitHub ↗', f: () => { askRead(); toast('GitHub opens in your browser, with a new issue'); return false; }, keep: true }, { t: 'Cancel', f: () => { askRead(); } }, send];
-  openSheet({ key: 'integAsk', title: 'Request an Integration', cls: 'ni ra', body: html`<div class="ra-body" data-ra="${ph}">${body}</div>`, buttons, shut: () => { clearTimeout(askT); const x = state.integAsk; if (x && (x.phase === 'sent')) state.integAsk = null; else if (x) { askRead(); if (x.phase === 'sending') x.phase = 'form'; } } }); }
-const askGo = () => { const a = askRead(); if (!a.app.trim() || !a.what.trim()) return refuse('Say which app or device, and what it should do');
+  openSheet({ key: 'integAsk', title: 'Report a Problem or Ask for Something', cls: 'ni ra', body: html`<div class="ra-body" data-ra="${ph}" data-kind="${a.kind}">${body}</div>`, buttons, shut: () => { clearTimeout(askT); const x = state.integAsk; if (x && (x.phase === 'sent')) state.integAsk = null; else if (x) { askRead(); x.see = false; if (x.phase === 'sending') x.phase = 'form'; } } }); }
+const askGo = () => { const a = askRead(); if (a.see) { a.see = false; askSheet(); } if (!a.app.trim() || !a.what.trim()) return refuse(a.kind === 'connect' ? 'Say which app or device, and what it should do' : 'Say what it is in a few words, and a little more below');
   a.phase = 'sending'; askSheet(); clearTimeout(askT); askT = setTimeout(() => { if (!state.integAsk || a.phase !== 'sending') return;
     if (state.integAskFail) { a.phase = 'failed'; a.why = state.integAskFail; state.integAskFail = null; } else a.phase = 'sent';
     if (state.sheet && state.sheet.key === 'integAsk') askSheet(); }, 1100); };
-A.integAsk = () => { const a = askSt(); if (a.phase === 'sent') state.integAsk = null; askSheet(); };
+A.askKind = ([k]) => { const a = askRead(); if (a.phase !== 'form' && a.phase !== 'failed') return; a.kind = k; askSheet(); };
+A.askSee = () => { const a = askRead(); a.see = !a.see; askSheet(); };
+C.askIncl = v => { const a = askRead(); a.incl = !!($('ask-incl') || {}).checked; if (!a.incl) a.see = false; askSheet(); };
+// the Integrations card opens it at Connect an App or Device; Settings' key opens it at Something Isn't Working
+A.integAsk = () => { const a = askSt(); if (a.phase === 'sent') state.integAsk = null; askSt().kind = 'connect'; askSheet(); };
+A.report = () => { const a = askSt(); if (a.phase === 'sent') state.integAsk = null; if (!askSt().app && !askSt().what) askSt().kind = 'problem'; askSheet(); };
 function integPage(it, card) {
   if (it.id === 'deck') { const r = rmSet(), on = !!DOC.settings.remote, devs = deckDevs();
     return [integLead('Run the show from the buttons your volunteers already use. The buttons are set up in Companion or the Stream Deck app; here you only pair them.'),
@@ -3936,16 +4577,34 @@ function integPage(it, card) {
   }
   const t = timelySt();
   const about = integLead('Your church’s upcoming setlists and service plans in TimelyChurch become playlists here, and their songs join the library with their translations, kept up to date during the week. A song or playlist you change here is never overwritten: TimelyChurch’s newer version is only offered. SoftPresenter tells TimelyChurch which songs were shown in each service, for your church’s song use report.');
-  if (!t.on) return [about, card('Connect to TimelyChurch', 'With a pairing code', html`
-      <p class="st-inote">In TimelyChurch, an administrator opens Setlists › Song Sync and makes a pairing code. Type your church’s TimelyChurch address and the code here. The connection is kept in this computer’s secure store and used only with your church’s TimelyChurch.</p>
-      ${stLine('Address', html`<input class="field" id="timelyAddr" placeholder="https://yourchurch.timelychurch.com" aria-label="Address">`)}
-      ${stLine('Pairing code', html`<input class="field" id="timelyCode" aria-label="Pairing code">`)}
-      <div class="st-rmacts"><button class="btn primary" data-a="timelyConnect">Connect</button></div>`)];
+  // Not connected. One place for what there is to say, over everything else: a wait before another code calmly (there is
+  // nothing to do but wait), the rest in amber. How long a code is stands under the field's name before anything is
+  // typed, and Connect is greyed until what is typed is that long (and through a wait), so a slip is put right in the
+  // field and never sent.
+  if (!t.on && !t.unread) { const typed = ($('timelyCode') || {}).value || '', ready = timelyFits(typed) && !t.pairing && !t.wait;
+    return [about, card('Connect to TimelyChurch', 'With a pairing code', html`
+      ${t.wait ? integSaid(TIMELY_WAIT(t.wait)) : integWarn(t.gone ? 'This computer was disconnected from TimelyChurch.' : t.said)}
+      <p class="st-inote">In TimelyChurch, an administrator opens Worship › Setlists › Devices and makes a pairing code in the Presentation apps card. Type the code here. The connection is kept in this computer’s secure store and used only with TimelyChurch.</p>
+      ${stLine('Pairing code', html`<input class="field" id="timelyCode" data-i="timelyCode" value="${typed}" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Pairing code">`, `${TIMELY_CODE[0]} to ${TIMELY_CODE[1]} characters. It works once, within 15 minutes of being made`)}
+      <div class="st-rmacts">${t.pairing ? html`<span class="st-rmlead">Connecting…</span>` : ''}<button class="btn primary" id="timelyGo" data-a="timelyConnect" ${{ disabled: !ready }}>Connect</button></div>`)]; }
+  // The connection is kept, but the computer's store for secrets wouldn't give it: why, that it is kept, what reads it
+  // again. Amber, with Check Now lit, only where it waits for the person; read again by itself, it is said calmly.
+  if (t.unread) { const [why, hint] = TIMELY_UNREAD[t.unread], waits = t.unread !== 'locked';
+    return [about, card('Connection', 'Not read yet', html`
+      ${waits ? integWarn(why) : integSaid(why)}
+      ${stLine(t.reading ? 'Reading it again…' : 'The connection is kept', html`<button class="btn ${waits ? 'primary' : ''}" data-a="timelyRead" ${{ disabled: t.reading }}>Check Now</button><button class="btn" data-a="timelyDisconnect">Disconnect</button>`, hint)}`)]; }
+  // Connected. A playlist TimelyChurch changed while its song is on screen says only that it waits, calmly, and one
+  // line under the rows says what for. Paused, the row names the church without "Connected to" and says under it that
+  // the connection is kept and what asks again, in place of the usual line about the keys.
+  const held = t.services.some(sv => sv.held), when = `last checked ${t.checked}`;
   return [about,
-    card('Upcoming services', t.services.length ? `${t.services.length} in TimelyChurch` : '', t.services.length ? t.services.map(sv => stLine(sv.name, html`<span class="st-trow ${sv.row}">${TIMELY_ROW[sv.row]}</span>`, `${sv.when} · ${sv.songs} ${sv.songs === 1 ? 'song' : 'songs'}`))
+    card('Upcoming services', t.services.length ? `${t.services.length} in TimelyChurch` : '', t.services.length ? html`${t.services.map(sv => { const row = sv.held ? 'held' : sv.row; return stLine(sv.name, html`<span class="st-trow ${row}">${TIMELY_ROW[row]}</span>`, `${sv.when} · ${sv.songs} ${sv.songs === 1 ? 'song' : 'songs'}`); })}
+        ${held ? html`<p class="st-inote">TimelyChurch changed a playlist whose song is on screen. It is brought up to date as soon as that song is off screen.</p>` : ''}`
       : html`<p class="st-inote">No upcoming services in TimelyChurch.</p>`),
-    card('Connection', t.trouble ? 'Can’t reach it' : 'Connected', html`
-      ${stLine(`Connected to ${t.church} · last checked ${t.checked} min ago`, html`<button class="btn" data-a="say:Asking TimelyChurch for changes">Check Now</button><button class="btn" data-a="timelyDisconnect">Disconnect</button>`, 'Check Now asks TimelyChurch for changes now (it is asked every few minutes anyway). Disconnect forgets the connection on this computer; the songs and playlists it made stay')}
+    card('Connection', t.paused ? 'Paused' : t.trouble ? 'Can’t reach it' : 'Connected', html`
+      ${integWarn(t.paused || (t.trouble ? 'TimelyChurch can’t be reached. SoftPresenter keeps trying. Check this computer’s internet connection.' : ''))}
+      ${stLine(t.paused ? `${t.church} · ${when}` : `Connected to ${t.church} · ${when}`, html`<button class="btn" data-a="say:Asking TimelyChurch for changes">Check Now</button><button class="btn" data-a="timelyDisconnect">Disconnect</button>`,
+        t.paused ? 'The connection is kept. SoftPresenter asks TimelyChurch again by itself, about every 15 minutes, and carries on as soon as it answers. Check Now asks at once.' : 'Check Now asks TimelyChurch for changes now (it is asked every few minutes anyway). Disconnect forgets the connection on this computer; the songs and playlists it made stay')}
       ${t.waiting ? html`<p class="st-inote">${t.waiting === 1 ? '1 song shown is waiting to be told to TimelyChurch.' : `${t.waiting} songs shown are waiting to be told to TimelyChurch.`}</p>` : ''}`)];
 }
 A.haConnect = () => { const a = (($('haAddr') || {}).value || '').trim(), t = (($('haToken') || {}).value || '').trim(), h = haSt();
@@ -3962,15 +4621,20 @@ A.canvaSync = () => { const c = canvaSt(); if (!c.divider) return refuse('No div
 A.canvaRead = () => { const c = canvaSt(); c.pages = c.pages || 7; render(); };
 A.canvaDivider = ([n]) => mutate(() => { canvaSt().divider = +n; });
 A.canvaDisconnect = () => confirmDo('Disconnect Canva Sync?', 'The sign-in is forgotten on this computer; it stays in Canva until you take it back there.', 'Disconnect', () => mutate(() => { DOC.settings.canva = false; }));
-A.timelyConnect = () => { const a = ($('timelyAddr') || {}).value || '', c = ($('timelyCode') || {}).value || ''; if (!a.trim() || !c.trim()) return refuse('Type the address and the pairing code'); mutate(() => { timelySt().on = true; }); };
-A.timelyDisconnect = () => confirmDo('Disconnect TimelyChurch?', 'This computer stops following TimelyChurch and forgets its connection. The songs and playlists it made stay as they are.', 'Disconnect', () => mutate(() => { timelySt().on = false; }));
-const integState = x => { if (x.soon) return { tone: 'soon', text: x.id === 'timely' ? 'Coming soon' : 'Coming' };
+A.timelyConnect = () => { const t = timelySt(), c = ($('timelyCode') || {}).value || ''; if (!timelyFits(c) || t.pairing || t.wait) return;      // greyed: never sent
+  Object.assign(t, { pairing: true, said: '', gone: false }); $('timelyCode').value = ''; render();      // the code isn't kept once it is sent
+  setTimeout(() => { t.pairing = false; mutate(() => { t.on = true; }); toast(`Connected to TimelyChurch: ${t.church}. Its upcoming services come in as playlists.`); }, 900); };
+A.timelyRead = () => { const t = timelySt(); t.reading = true; render(); setTimeout(() => { Object.assign(t, { reading: false, unread: '', on: true }); render(); }, 900); };
+A.timelyDisconnect = () => confirmDo('Disconnect TimelyChurch?', 'This computer stops following TimelyChurch and forgets its connection. The songs and playlists it made stay as they are.', 'Disconnect', () => mutate(() => { Object.assign(timelySt(), { on: false, unread: '', paused: '', trouble: false, reading: false }); }));
+const integState = x => { if (x.soon) return { tone: 'soon', text: 'Coming' };
   if (x.id === 'ndi') { const n = ndiUp(); return ndiState() === 'none' ? { tone: 'off', text: 'Not installed' } : n.phase === 'newer' ? { tone: 'warn', text: 'Update may be out' } : { tone: 'on', text: `Installed · ${n.v}` }; }
   if (x.id === 'deck') { const n = deckDevs().length; return !n ? { tone: 'off', text: 'Not paired' } : !DOC.settings.remote ? { tone: 'warn', text: 'Remote Control is off' } : { tone: 'on', text: `${n} paired` }; }
   if (x.id === 'ha') { const h = haSt(); return !h.on ? { tone: 'off', text: 'Not connected' } : h.unreachable ? { tone: 'warn', text: 'Can’t reach it' } : { tone: 'on', text: 'Connected' }; }
   if (x.id === 'wla') { const n = Object.keys(catHave()).length; return Object.keys(catState().dl).length ? { tone: 'off', text: 'Downloading…' } : n ? { tone: 'on', text: `${n} songbook${n === 1 ? '' : 's'}` } : { tone: 'off', text: 'Not downloaded' }; }      // the app's state_words
   if (x.id === 'vox') return DOC.voxlive.connected ? { tone: 'on', text: `Connected · ${DOC.voxlive.screens.length} screens` } : { tone: 'off', text: 'Not connected' };
-  if (x.id === 'timely') return timelySt().on ? (timelySt().trouble ? { tone: 'warn', text: 'Can’t reach it' } : { tone: 'on', text: 'Connected' }) : { tone: 'off', text: 'Not connected' };
+  if (x.id === 'timely') { const t = timelySt();      // the app's timelychurch_state
+    return t.unread ? { tone: t.unread === 'locked' ? 'off' : 'warn', text: 'Not read yet' } : t.on ? (t.paused ? { tone: 'warn', text: 'Paused' } : t.trouble ? { tone: 'warn', text: 'Can’t reach it' } : { tone: 'on', text: 'Connected' })
+      : t.pairing ? { tone: 'off', text: 'Connecting…' } : t.gone ? { tone: 'bad', text: 'Disconnected' } : { tone: 'off', text: 'Not connected' }; }
   return DOC.settings.canva ? (canvaSt().divider ? { tone: 'on', text: 'Connected' } : { tone: 'on', text: 'Connected: choose the design' }) : { tone: 'off', text: 'Not connected' }; };
 // A service's logo: its own mark when logos.js has one (each used under that company's terms), else its initials
 const integLogo = (x, size = '') => html`<span class="st-logo ${size}" aria-hidden="true">${typeof LOGOS === 'object' && LOGOS[x.id] ? LOGOS[x.id] : x.mark || x.name.split(/\s+/).map(w => w[0]).join('').slice(0, 2)}</span>`;
@@ -4047,7 +4711,7 @@ A.rmPort = () => { const v = (($('rmPort') || {}).value || '').trim(), n = +v;
 A.rmDrop = ([id]) => mutate(() => { const r = rmSet(); r.pages = r.pages.filter(g => String(g.id) !== id); });
 A.rmForget = ([id]) => mutate(() => { const r = rmSet(), d = r.devices.find(x => x.id === id); r.devices = r.devices.filter(x => x.id !== id); if (d) r.pages = r.pages.filter(g => g.name !== d.name); });
 A.rmLocal = ([v]) => { const r = rmSet(), to = v === '1'; if (!!r.local === to) return; const go = () => mutate(() => { r.local = to; if (to) r.pages = []; });
-  if (to && DOC.settings.remote && r.pages.length) return confirmDo('Listen on this computer only?', `${r.pages.length === 1 ? 'The page connected now is' : `The ${r.pages.length} pages connected now are`} disconnected, and a Companion on another computer can’t connect until this is set back.`, 'This Computer Only', go); go(); };
+  if (to && DOC.settings.remote && r.pages.length) return confirmDo('Listen on this computer only?', `${r.pages.length === 1 ? 'The device connected now is' : `The ${r.pages.length} devices connected now are`} disconnected, and a Companion on another computer can’t connect until this is set back.`, 'This Computer Only', go); go(); };
 A.rmForgetAll = () => mutate(() => { const r = rmSet(); r.devices = []; r.pages = []; });
 A.rmNewCert = () => toast('A new certificate and key: devices see a new fingerprint and a warning again.');
 
@@ -4247,12 +4911,10 @@ const KEY_DO = [['Clear', [['clearAll', 'Clear All'], ['hideWords', 'Hide the Wo
   ['Slides', [['showSelected', 'Show Selected'], ['showAgain', 'Show Again'], ['next', 'Next Slide'], ['previous', 'Previous Slide'], ['first', 'First Slide'], ['last', 'Last Slide']]],
   ['Playlist and views', [['addToPlaylist', 'Add to Playlist'], ['removeFromPlaylist', 'Remove from Playlist'], ['goBible', 'Go to Bible'], ['goService', 'Go to Service']]], [null, [['nothing', 'Nothing']]]];
 const keyDoName = a => KEY_DO.flatMap(([, xs]) => xs).find(([x]) => x === a)?.[1] || a;
-// The two styles. SoftProjector's are its 2.x keys: Esc hides the words and leaves the background, F2 and F3 add to and take out
-// of the playlist, F4 shows again, F5 shows what is chosen, F6 and F7 switch to the Bible and the songs. F1 (its Help) and F8 (its
-// Announcements, which SoftPresenter has no tab for) do nothing, so no familiar key clears more than SoftProjector's would.
+// The two layouts mirror the defaults in the app.
 const KEY_STYLES = {
   softpresenter: clone(DOC.settings.keyDoes),
-  softprojector: { ...clone(DOC.settings.keyDoes), Escape: 'hideWords', F1: 'clearAll', F2: 'addToPlaylist', F3: 'removeFromPlaylist', F4: 'showAgain', F5: 'showSelected', F6: 'goBible', F7: 'goService', F8: 'nothing', Period: 'hideWords' } };
+  softprojector: { ...clone(DOC.settings.keyDoes), Escape: 'clearSlide', F1: 'clearAll', F2: 'addToPlaylist', F3: 'removeFromPlaylist', F4: 'showAgain', F5: 'showSelected', F6: 'goBible', F7: 'goService', F8: 'nothing', Period: 'clearSlide' } };
 const keyStyle = () => KEY_STYLES[DOC.settings.keyStyle] ? DOC.settings.keyStyle : 'softpresenter';
 // The keys every layout lists, in this order, the same rows in both layouts so switching moves nothing: the F keys only off a
 // Mac, where they are the system's (brightness, sound, Mission Control); Page Down and Page Up are a clicker's forward and back,
@@ -4275,12 +4937,19 @@ const keyLayoutName = () => keyStyle() === 'softprojector' ? 'SoftProjector' : '
 const keyAddedNote = k => { if (!/^[a-z0-9]$/.test(k)) return 'Added'; const g = DOC.groups.find(x => x.key === k.toUpperCase());
   return g ? `Added · no longer jumps to ${g.name}` : 'Added · in Bible it still types'; };
 // What each style is, in a line that has its place whichever is chosen
+// How a slide goes on screen by the mouse (the owner, 28 November: "double-click as the default if they select 'Coming from
+// SoftProjector'; if not, then one click"). It follows the key layout until chosen here; then it is the operator's own.
+// Double: a click on another item's slide only picks it (grey outline; Enter or a double-click shows it); within the item
+// already on screen, one click shows. Not acted out in the prototype: its slides still go on with one click.
+const clickMode = () => DOC.settings.clickMode || (keyStyle() === 'softprojector' ? 'double' : 'one');
+A.clickMode = ([v]) => mutate(() => { DOC.settings.clickMode = v; });
 const keyStyleLine = () => keyStyle() === 'softprojector'
-  ? (APPLE ? 'As in SoftProjector, Esc hides the words and leaves the background up.' : 'As in SoftProjector: Esc hides the words, F5 shows, F2 adds to the playlist; F1 clears all.')
+  ? (APPLE ? 'Esc and the full stop clear the slide.' : 'Esc and the full stop clear the slide. F5 shows, F2 adds to the playlist, and F1 clears all.')
   : (APPLE ? 'Esc clears everything; the layer keys under the preview clear one layer each.' : 'Esc and F1 clear everything; F2 to F6 clear one layer each.');
 const keyTable = () => { const K = DOC.settings.keyDoes, none = ['next', 'previous', 'first', 'last'].filter(a => !keysDoing(a).length).map(keyDoName);
   return html`<div class="st-kt" role="table" aria-label="What each key does">
     <div class="st-kt-style"><span class="cap">Key layout</span><div class="seg st-kt-seg" role="radiogroup" aria-label="Key layout">${[['softpresenter', 'Standard'], ['softprojector', 'Like SoftProjector']].map(([v, n]) => html`<button class="${keyStyle() === v ? 'on' : ''}" role="radio" aria-checked="${keyStyle() === v ? 'true' : 'false'}" data-a="keyStyle:${v}">${n}</button>`)}</div><span class="st-kt-sline">${keyStyleLine()}</span></div>
+    <div class="st-kt-style"><span class="cap">Show a slide with</span><div class="seg st-kt-seg" role="radiogroup" aria-label="Show a slide with">${[['one', 'One Click'], ['double', 'A Double-Click']].map(([v, n]) => html`<button class="${clickMode() === v ? 'on' : ''}" role="radio" aria-checked="${clickMode() === v ? 'true' : 'false'}" data-a="clickMode:${v}">${n}</button>`)}</div><span class="st-kt-sline">${clickMode() === 'double' ? 'As in SoftProjector. Within the item already on screen, one click still shows.' : 'A click on any slide puts it on screen.'}</span></div>
     <div class="st-kt-r st-kt-h" role="row"><span class="cap" role="columnheader">Key</span><span class="cap" role="columnheader">Does</span><span class="st-kt-say" role="status">${state.keySay || ''}</span></div>
     ${keyRows().map(k => { const base = keyBase().includes(k), was = base && K[k] !== keyDefault(k);
       return html`<div class="st-kt-r ${was ? 'was' : ''} ${base ? '' : 'added'} ${state.keyFlash === k ? 'flash' : ''}" role="row" data-key="${k === ' ' ? 'Space' : k}"><span role="cell"><span class="st-key mono">${keyText(keyLabel(k))}</span></span>
@@ -4420,7 +5089,7 @@ function scrCardsHTML(top) {
     <div class="sc1-meta"><div class="sc1-t"><i class="sc-chip" style="background:${x.tint}"></i><b>${x.name}</b><span class="sp"></span>${onoff(x.on, `scrOn:${x.id}`)}</div>
       <span class="sc-st ${s.tone}"><i></i><span>${s.t}</span></span><span class="sc1-what">${purposeName(purposeOf(x))}${purposeDiff(x).length ? html` <i class="sc-chg" title="Fine-tune has changed it: ${purposeDiff(x).join(', ')}">changed</i>` : ''} · ${destName(x)}</span>${DOC.settings.scrDetails ? html`<span class="sc1-tech">${scrTech(x).map(l => html`<span>${l}</span>`)}</span>` : ''}${s.fix ? html`<button class="btn sm sc-fix" data-a="${s.fix[1]}">${s.fix[0].startsWith('Take it') ? 'Take it' : s.fix[0]}</button>` : ''}</div></div>`; };
   return html`${top}<div class="sc1-allsw"><span class="sub">All audience screens</span>${onoff(state.audience, 'out:audience')}<span class="sub">All stage screens</span>${onoff(state.stage, 'out:stage')}<span class="sp"></span><span class="sub" title="A technical line on every card: the output in full, its format and keyer, see-through or key, theme, layers, edges">Details</span>${onoff(DOC.settings.scrDetails, 'scrDetails')}</div>
-    <div class="sc1-grid">${order().map(card)}<button class="sc1-add" data-a="scrAddAsk"><span>${I.plus}</span><b>Add a screen</b><span class="sub">Choose what it is for and where it goes</span></button></div>`;
+    <div class="sc1-grid">${order().map(card)}<button class="sc1-add" data-a="scrAddAsk"><span>${I.plus}</span><b>Add a screen</b><span class="sub">Choose what it is for and where it goes</span></button></div>${state.bdOld ? '' : backdropCard()}`;
 }
 A.scrFine = (_, el, ev) => { if (ev) ev.preventDefault(); state.scrFine = !state.scrFine; render(); };
 A.scrAddAsk = () => A.scrAdd(['Audience']);      // what it is for (stage included) is the setup's first question
@@ -4437,6 +5106,7 @@ const endLookBody = th => { const em = endMarkOf(th), eg = DOC.songs.find(s => s
       <div class="em-row"><span class="cap">Size</span><div class="em-size"><button class="btn sq" data-a="endLookSize:${th.id},-10" title="Smaller" ${em.size <= 40 ? 'disabled' : ''}>A−</button><span class="em-pct">${em.size}%</span><button class="btn sq" data-a="endLookSize:${th.id},10" title="Bigger" ${em.size >= 160 ? 'disabled' : ''}>A+</button><span class="sub">of the words’ size</span></div></div>
       <div class="em-row"><span class="cap">Colour</span><div class="em-col">${pick(!em.color, `endLookSet:${th.id},color,`, 'Same as the words')}${SWATCHES.map(c => html`<button class="swt ${em.color === c ? 'on' : ''}" style="background:${c}" data-a="endLookSet:${th.id},color,${c}" title="${c}"></button>`)}</div></div>
       <div class="em-row"><span class="cap">Place</span><div class="em-chips">${pick(em.at === 'under', `endLookSet:${th.id},at,under`, 'Under the last line')}${pick(em.at === 'bottom', `endLookSet:${th.id},at,bottom`, 'Bottom of the screen')}</div></div>
+      <div class="em-row ${em.at === 'bottom' ? 'dim' : ''}" ${{ title: em.at === 'bottom' ? 'At the bottom of the screen there is one mark' : null }}><span class="cap">Under</span><div class="em-chips">${pick((em.under || 'each') === 'each', `endLookSet:${th.id},under,each`, 'Each language')}${pick(em.under === 'last', `endLookSet:${th.id},under,last`, 'The last words only')}</div></div>
       <p class="em-note">${DOC.settings.endMark ? 'On a full last slide the mark moves down, as far as the screen allows. If there is still no room, the words are made a little smaller for it, or the mark is.' : 'The mark is switched off in Settings › Slides. Its look is kept for when it is on.'}</p>
     </div></div>`; };
 A.endLook = ([id] = []) => { const th = themeFor(null, id); openSheet({ key: 'endLook', title: `The end of a song · ${th.name}`, wide: true, cls: 'em-sheet', body: endLookBody(th), buttons: [{ t: 'Done', primary: true }] }); };
@@ -4620,7 +5290,7 @@ function suBody(n) {
       <p class="su-lead">${u.again ? 'Your answers are filled in. Change what you like; nothing else changes.' : 'A minute to get ready for Sunday: your languages, your songs, your Bibles and the screens. Everything can be changed later, in Settings.'}</p>
       <div class="su-ui"><span class="cap">Language of SoftPresenter</span>${uiLangMenu()}</div>
       <div class="su-ui su-from"><span class="cap">Coming from SoftProjector?</span><div class="seg su-yn" role="radiogroup" aria-label="Coming from SoftProjector?">${[['yes', 'Yes', true], ['no', 'No', false]].map(([v, n, b]) => html`<button class="${u.sp === b ? 'on' : ''}" role="radio" aria-checked="${u.sp === b ? 'true' : 'false'}" data-a="suFrom:${v}">${n}</button>`)}</div></div>
-      <p class="su-small su-from-line">${APPLE ? 'Yes keeps SoftProjector’s Esc, which hides the words and leaves the background up, and its * * * under a song’s last slide.' : 'Yes keeps SoftProjector’s keys (Esc hides the words, F5 shows, F2 adds to the playlist) and its * * * under a song’s last slide.'} Both can be changed in Settings › Keys and Settings › Slides.</p>
+      <p class="su-small su-from-line">${APPLE ? 'Yes selects the Like SoftProjector key layout (Esc clears the slide), a double-click to show a slide, and * * * under a song’s last slide.' : 'Yes selects the Like SoftProjector key layout (Esc clears the slide, F5 shows, F2 adds to the playlist), a double-click to show a slide, and * * * under a song’s last slide.'} All can be changed in Settings › Keys and Settings › Slides.</p>
       ${isPrerelease() ? html`<div class="su-pre"><b>This is a pre-release (${APP_VERSION})</b><span>Things may still change: the core of how SoftPresenter works and looks will stay, and bugs will be fixed in the versions that come next. Check for updates (Settings › About) tells you when one is out.</span></div>` : ''}</div>`;
   // Languages: which the church shows, and in what order, beside a slide that shows it
   if (n === 1) {
@@ -4713,7 +5383,7 @@ function suBody(n) {
       ${item(0, 'Reports', r.startsOff ? 'Off until turned on; they help us fix problems. Never your songs, Bible text, file names or anything about you.' : 'Anonymous: speeds and crashes. Never your songs, Bible text, file names or anything about you.', false, repKey, !r.on)}
     </div><figure class="su-prev"><div class="su-prev-pic">${prev}</div><figcaption class="su-small">How songs will look. Change the look in Edit › Themes.</figcaption></figure></div>
     ${suFolds()}
-    ${u.again ? '' : html`<p class="su-tips"><b>Click a slide</b> to put it on screen, <b>Space</b> for the next, <b>Esc</b> to ${spWill(u).style === 'softprojector' ? 'hide the words' : 'clear'}. Later, in Settings: <b>Remote Control</b>, to run the slides from a phone.</p>`}`;      // the first-timer's tips; run again from Settings, the sheet leaves them out
+    ${u.again ? '' : html`<p class="su-tips"><b>Click a slide</b> to put it on screen, <b>Space</b> for the next, <b>Esc</b> to ${spWill(u).style === 'softprojector' ? 'clear the slide' : 'clear'}. Later, in Settings: <b>Phone remote</b>, to run the slides from a phone. Click <b>?</b> at the top right for Quick Help.</p>`}`;      // the first-timer's tips; run again from Settings, the sheet leaves them out
 }
 // Ready's two folds side by side, one line, and the open one's words across the whole width under them: what the computer will
 // ask (none on Linux), and what the reports send. One open at a time; a fold's key keeps its size open or closed.
@@ -4865,7 +5535,16 @@ function dropFor(el, e = {}) {      // what dropping here would do, or null
   if (k === 'track' && over && over.kind === 'track' && over.args[0] === dragging.args[0] && over.el !== dragging.el) return { el: over.el, what: 'moveTrack', to: +over.args[1], after: farHalf(over.el, e) };
   if (k === 'song' && src) { const [type, id] = src.dataset.a.slice(4).split(','); if (type === 'pl' || (type === 'lib' && id !== 'all')) return { el: src, what: 'songTo', type, id }; }
   if (k === 'media') {
-    if (over && over.kind === 'slide' && deckByKey(over.args[0]).song) return { el: over.el, what: 'mediaOnSlide', key: over.args[0], s: +over.args[1] };
+    // Onto a song (the owner, 11 December: "i should be able to drag any media in media bin into a slide/song and it should add it as
+    // a slide or should be able to place it anywyere in the song"). Near a slide's edge it goes in as a slide of its own, there: a
+    // line shows the place, as when a slide is moved. On a slide's middle it goes behind that slide's words, as before. In the
+    // room after the last slide it becomes the last slide.
+    if (over && over.kind === 'slide' && deckByKey(over.args[0]).song) { const r = over.el.getBoundingClientRect(), across = over.el.classList.contains('slide'), f = across ? (e.clientX - r.left) / r.width : (e.clientY - r.top) / r.height;
+      return f < .3 || f > .7 ? { el: over.el, what: 'mediaSlideAt', key: over.args[0], s: +over.args[1], after: f > .5, across } : { el: over.el, what: 'mediaOnSlide', key: over.args[0], s: +over.args[1] }; }
+    { const room = !over && el.closest('#slides .grid, #slides .sh-list, #slides .sh-tbl'), tiles = room ? [...room.querySelectorAll('[data-drag^="slide:"]')] : []; let best = null, bd = Infinity;      // between two slides, or past the last: the nearest slide and the side of it the pointer is on decide
+      for (const c of tiles) { const r = c.getBoundingClientRect(), dist = Math.hypot((e.clientX || 0) - (r.left + r.width / 2), ((e.clientY || 0) - (r.top + r.height / 2)) * (c.classList.contains('slide') ? 3 : 1)); if (dist < bd) { bd = dist; best = c; } }
+      const bo = best && dragOf(best);
+      if (bo && deckByKey(bo.args[0]).song) { const across = best.classList.contains('slide'); return { el: best, what: 'mediaSlideAt', key: bo.args[0], s: +bo.args[1], after: farHalf(best, e, across), across }; } }
     if (over && over.kind === 'item') return { el: over.el, what: 'mediaAfterItem', to: over.args[0] };
     if (slot) return { el: slot, what: 'mediaInSlot', id: slot.dataset.a.split(':')[1] };
     if (bar) { const d = deckByKey(bar.id.slice(5)); if (d && d.song) return { el: bar, what: 'mediaAsSlide', key: d.key }; }
@@ -4920,6 +5599,8 @@ document.addEventListener('drop', e => {
       else { const l = byId(DOC.libraries, t.id); ids.forEach(id => { if (!l.songs.includes(id)) l.songs.push(id); }); toast(ids.length > 1 ? `Added ${ids.length} songs to ${l.name}.` : `Added ${songById(ids[0]).title} to ${l.name}.`); }
       state.songPick = []; }
     if (t.what === 'mediaOnSlide') targets(t.key, t.s).forEach(i => { deckByKey(t.key).song.slides[i].media = d.args[0]; });
+    if (t.what === 'mediaSlideAt') { const m = mediaById(d.args[0]), sl = deckByKey(t.key).song.slides, by = sl[t.s], ns = slide(by.group, '', '', { media: m.id, label: mediaLabel(m), objects: [] });      // it joins the group of the slide it lands beside, so an arrangement sings it there
+      sl.splice(t.s + (t.after ? 1 : 0), 0, ns); state.picked = { deck: null, set: [] }; state.flash = ns.id; setTimeout(() => { if (state.flash === ns.id) { state.flash = null; render(); } }, 1400); }
     if (t.what === 'mediaAfterItem') { const items = playlist().items; items.splice(items.indexOf(byId(items, t.to)) + 1, 0, { id: newId('it'), kind: 'media', media: d.args[0] }); }
     if (t.what === 'mediaInSlot') { const it = byId(playlist().items, t.id); it.kind = 'media'; it.media = d.args[0]; delete it.song; }
     if (t.what === 'mediaAsSlide') { const m = mediaById(d.args[0]); deckByKey(t.key).song.slides.push(slide('', '', '', { media: m.id, label: m.name, objects: [] })); }
@@ -5040,10 +5721,17 @@ function addAudioFiles(files) {
 const REMOTE_WORDS = {
  "de": {
   "exact": {
+   "+1 s": "+1 s",
+   "+10 s": "+10 s",
+   "−1 s": "−1 s",
+   "−10 s": "−10 s",
+   "1 song": "1 Lied",
    "A Bible passage…": "Bibelstelle…",
    "A header…": "Überschrift…",
    "A Library Folder…": "Bibliotheksordner…",
    "A media playlist": "Medienliste",
+   "A note for the people on stage": "Eine Notiz für die Leute auf der Bühne",
+   "A picture": "Ein Bild",
    "A picture or video": "Bild oder Video",
    "A placeholder…": "Platzhalter…",
    "A playlist is the running order of a service: songs, Bible passages, pictures and videos, in the order they come.": "Ein Ablauf ist das Programm eines Gottesdienstes: Lieder, Bibelstellen, Bilder und Videos in der Reihenfolge, in der sie drankommen.",
@@ -5052,18 +5740,28 @@ const REMOTE_WORDS = {
    "A small tag beside each button with its key. Also in Settings › Keys.": "Ein kleines Schild neben jeder Schaltfläche mit ihrer Taste. Auch unter Einstellungen › Tasten.",
    "A Song Bundle…": "Liedbündel…",
    "A song…": "Lied…",
+   "A Table": "Tabelle",
+   "A video": "Ein Video",
+   "A video that plays again from its start": "Ein Video, das wieder von vorn beginnt",
    "A–Z": "A–Z",
    "Actions": "Aktionen",
    "Add a Bible passage": "Bibelstelle hinzufügen",
    "Add a header": "Überschrift hinzufügen",
+   "Add a live video input: a camera or computer sending over NDI": "Eine Live-Quelle hinzufügen: eine Kamera oder einen Computer, der über NDI sendet",
    "Add a song": "Lied hinzufügen",
    "Add a track to this playlist": "Füge dieser Liste einen Track hinzu",
+   "Add a video input": "Videoeingang hinzufügen",
+   "Add Media": "+ Medien",
    "Add pictures or videos": "Bilder oder Videos hinzufügen",
+   "Add pictures or videos from this computer": "Bilder oder Videos von diesem Computer hinzufügen",
    "Add pictures or videos to show behind the words": "Füge Bilder oder Videos hinzu, die hinter dem Text gezeigt werden",
    "Add Slide": "Folie hinzufügen",
+   "Add songs": "Lieder hinzufügen",
    "Add the Sample Backgrounds": "Beispielhintergründe hinzufügen",
    "Add to playlist": "Zum Ablauf hinzufügen",
    "Add to Playlist": "Zu einem Ablauf hinzufügen",
+   "Add tracks": "Tracks hinzufügen",
+   "Add Video Input": "+ Videoeingang",
    "Adding music is done at the computer for now.": "Musik wird vorerst am Computer hinzugefügt.",
    "Adding pictures and videos from here comes with the next step. Add them at the computer for now.": "Bilder und Videos von hier aus hinzufügen kommt mit dem nächsten Schritt. Füge sie vorerst am Computer hinzu.",
    "Advanced": {
@@ -5076,41 +5774,81 @@ const REMOTE_WORDS = {
     "else": "Mehr"
    },
    "All Media": "Alle Medien",
+   "All slides": "Alle Folien",
+   "All Songs": "Alle Lieder",
+   "Also on screen:": "Außerdem live:",
+   "An empty place": "Ein Platzhalter",
    "Announce": "Ankündigungen",
+   "Another…": "Anderer …",
    "Arrangement": "Arrangement: die Teile des Lieds in anderer Reihenfolge spielen",
+   "Artist": "Interpret",
    "As listed": "Original",
+   "At the end": "Am ende",
+   "At the end of a song, Next": "Am Liedende: „Weiter“",
    "Audience": "Saal",
    "Audience screens on or off (⇧⌘1)": "Bildschirme im Saal ein- oder ausschalten (⇧⌘1)",
    "Audience screens, stage screens, on or off": "Bildschirme im Saal, Bildschirme auf der Bühne ein- oder ausschalten",
    "Audio": "Audio",
    "Audio playlist": "Audioliste",
+   "Author": "Autor",
    "Back 15 seconds": "15 Sekunden zurück",
+   "Back to Screen": "Zurück zum Bildschirm",
+   "Back to Service": "Zurück zum Ablauf",
+   "Back to where the video starts": "Zurück an den Beginn des Videos",
    "Bible": "Bibel",
    "Bible, too (Bold while editing a slide)": "Auch Bibel (beim Bearbeiten einer Folie: Fett)",
+   "Bibles": "Bibeln",
    "Blinds": "Jalousie",
+   "Built in": "Mitgeliefert",
+   "Built-in": "Standard",
    "Cancel": "Abbrechen",
+   "CCLI Song #": "CCLI-Liednummer",
+   "Change it": "Ändern",
    "Changing songs, playlists and settings is done at the computer for now. Running the show works from here.": "Lieder, Abläufe und Einstellungen werden vorerst am Computer geändert. Den Gottesdienst kannst du von hier aus fahren.",
    "Changing things": "Ändern",
    "Checkerboard": "Schachbrett",
    "Choose": "Wählen",
    "Choose a library or playlist (⌘P)": "Ablauf oder Bibliothek wählen (⌘P)",
    "Choose a song…": "Lied wählen…",
+   "Choose which media the strip shows": "Wähle, welche Medien die Leiste zeigt",
    "Choosing from the menu bar is done at the computer, not from the remote page.": "Punkte in der Menüleiste wählst du am Computer, nicht über die Fernsteuerung.",
    "Choosing the stage layouts": "Die Auswahl der Bühnenlayouts",
-   "CLEAR": "LEER",
+   "Chorus": "Refrain",
+   "Clear": {
+    "in": [
+     [
+      ".vd",
+      "Aus"
+     ]
+    ],
+    "else": "Ausblenden"
+   },
+   "CLEAR": {
+    "in": [
+     [
+      ".video-points",
+      "AUSBLENDEN"
+     ]
+    ],
+    "else": "LEER"
+   },
    "Clear All": "Alles ausblenden",
    "Clear everything": "Alles ausblenden",
+   "Clear from the screen": "Vom Bildschirm nehmen",
    "Clear it": "Ausblenden",
    "Clear the slide, media, props, audio or messages: the layer keys under the preview": "Folie, Medien, Grafiken, Audio oder Nachrichten ausblenden: die Ebenentasten unter der Vorschau",
    "Clearing": "Ausblenden",
    "Click to show it": "Zum Zeigen klicken",
    "Clock": "Uhr",
    "Close": "Schließen",
+   "Colour bars": "Farbbalken",
    "comes to the remote page with the next step. Use the computer for now.": "kommt mit dem nächsten Schritt auf die Fernsteuerungsseite. Nutze vorerst den Computer.",
    "Connect": "Verbinden",
+   "Connect Again": "Wieder verbinden",
    "Connected": "Verbunden",
    "Connecting…": "Wird verbunden…",
    "Continuous": "Durchgehend",
+   "Controls": "Steuerung",
    "Copy": "Kopieren",
    "Copy Style": "Stil kopieren",
    "Copy, cut, paste the picked slides (objects in Edit)": "Ausgewählte Folien kopieren, ausschneiden, einfügen (im Editor: Objekte)",
@@ -5140,11 +5878,12 @@ const REMOTE_WORDS = {
    "Details": "Details: Autor, Verlag und CCLI-Nummer des Lieds",
    "Disable": "Folie deaktivieren",
    "Disconnected at the computer: click to connect again": "Am Computer getrennt: Klick, um wieder zu verbinden",
+   "Disconnected at the computer.": "Am Computer getrennt.",
    "Dissolve": "Blende",
    "Done": "Fertig",
    "Door": "Tür",
-   "Drag it into a playlist": "Zieh es in einen Ablauf",
    "Drag it into a playlist or a library": "Zieh es in einen Ablauf oder eine Bibliothek",
+   "Drag to give the media more rows, or fewer": "Ziehen, um den Medien mehr oder weniger Reihen zu geben",
    "Duplicate": "Duplizieren",
    "Edit": {
     "in": [
@@ -5157,12 +5896,25 @@ const REMOTE_WORDS = {
    },
    "Edit this slide": "Diese Folie bearbeiten",
    "Edit Words": "Text bearbeiten",
-   "Every key (press ?)": "Alle Tasten (drücke ?)",
+   "End here": "Bis hier",
+   "End the video where it is now, every time": "Das Video jedes Mal an der jetzigen Stelle enden lassen",
+   "Ends at": "Endet",
+   "English": "Englisch",
    "Every other transition": "Alle anderen Übergänge und wie lange sie dauern",
    "every song you keep": "alle deine Lieder",
+   "Exporting is done at the computer for now.": "Exportiert wird vorerst am Computer.",
    "Fade": "Verblassen",
    "Fade Black": "Über Schwarz",
    "Fade White": "Über Weiß",
+   "File": {
+    "in": [
+     [
+      ".vd",
+      "Datei"
+     ]
+    ],
+    "else": "Datei"
+   },
    "Fill with Song…": "Mit Lied füllen…",
    "Filter": "Filtern",
    "Find a song, a line or a verse": "Lied, Zeile oder Vers suchen",
@@ -5170,30 +5922,55 @@ const REMOTE_WORDS = {
    "First slide of the song, or verse in Bible": "Erste Folie des Lieds, oder erster Vers in der Bibel",
    "Flip": "Umdrehen",
    "Fly In": "Einfliegen",
+   "Folders become libraries": "Aus Ordnern werden Bibliotheken",
    "Forward 15 seconds": "15 Sekunden vor",
+   "Free songbooks are added at the computer for now.": "Kostenlose Liederbücher werden vorerst am Computer hinzugefügt.",
+   "Free Songbooks…": "Kostenlose Liederbücher…",
    "Go to Next": "Automatisch weiter",
+   "Go to the next item": "Zum nächsten Eintrag gehen",
    "Go to the slide on screen": "Zur Folie gehen, die gerade live ist",
+   "Goes On to the Next Song": "Geht zum nächsten Lied",
    "Going places": "Gehe zu",
+   "Gone": {
+    "in": [
+     [
+      ".vd",
+      "Gespielt"
+     ]
+    ],
+    "else": "Entfernt"
+   },
    "Grid": "Raster",
    "Group": "Teil",
    "Hide": "Ausblenden",
    "Hide the media strip": "Medienleiste verbergen",
    "Hot Key…": "Tastenkürzel…",
-   "How long one track fades into the next": "Wie lange ein Track in den nächsten überblendet",
+   "How slides and media go on screen": "Wie Folien und Medien auf dem Bildschirm erscheinen",
+   "How the slides are drawn here": "Wie die Folien hier aussehen",
+   "Import Folder…": "Ordner importieren…",
    "Import Songs": "Lieder importieren",
-   "Import songs or slides": "Lieder oder Folien importieren",
    "Import…": "Importieren…",
+   "Importing a folder of songs is done at the computer for now.": "Ein Ordner mit Liedern wird vorerst am Computer importiert.",
    "In Edit: a new text box, duplicate, pick everything": "Im Editor: neues Textfeld, duplizieren, alles auswählen",
    "In Edit: nudge the picked object (Shift for one pixel)": "Im Editor: ausgewähltes Objekt verschieben (mit Umschalt um ein Pixel)",
+   "Install": "Installieren",
+   "Install from File…": "Aus Datei installieren…",
    "Iris": "Iris",
    "is empty": "ist leer",
+   "Jump": "Springen",
    "Jump to a group (C for the chorus), or a slide’s own hot key": "Zu einem Liedteil springen (C für den Refrain) oder zur eigenen Schnelltaste einer Folie",
    "Keep playing until stopped: after the last track, start again from the first (with Play through off, play this track again)": "Weiterspielen, bis gestoppt wird: nach dem letzten Track wieder mit dem ersten beginnen (ist „Nacheinander“ aus, diesen Track wiederholen)",
    "Keys": "Tasten",
    "Label": "Bezeichnung",
+   "Languages": "Sprachen",
+   "Large": "Groß",
    "Last slide of the song, or verse in Bible": "Letzte Folie des Lieds, oder letzter Vers in der Bibel",
+   "Layout": "Layout",
+   "Length": "Dauer",
    "Library": "Bibliothek",
+   "List": "Liste",
    "Longest": "Längste",
+   "Look a passage up, then Add to playlist": "Such eine Stelle, dann „Zum Ablauf hinzufügen“",
    "Looking up the Bible comes to the remote page with the next step. Use the Bible page at the computer for now.": "Das Nachschlagen in der Bibel kommt mit dem nächsten Schritt auf die Fernsteuerungsseite. Nutze vorerst die Bibel-Ansicht am Computer.",
    "Loop": {
     "in": [
@@ -5204,37 +5981,64 @@ const REMOTE_WORDS = {
     ],
     "else": "Schleife"
    },
+   "Loops": {
+    "in": [
+     [
+      ".vd, .vd-handle",
+      "Läuft in Schleife"
+     ]
+    ],
+    "else": "Schleife"
+   },
+   "Lower third": "Bauchbinde",
    "Macros": "Makros",
+   "Main": "Hauptdesign",
    "Media": "Medien",
+   "Media goes on with": "Übergang für Medien",
    "Media Playlists": "Medienlisten",
+   "Medium": "Mittel",
    "Menus and windows": "Menüs und Fenster",
+   "Message": "Nachricht",
    "Messages": "Nachrichten",
    "More": "Mehr",
    "Move": "Auswahl bewegen",
    "Move Down": "Nach unten",
+   "Move Earlier": "Früher",
    "Move In": "Hereinfahren",
+   "Move Later": "Später",
    "Move Up": "Nach oben",
    "Mute": "Stummschalten",
    "New": "Neuer Timer",
    "New library": "Neue Bibliothek",
    "New Media Playlist…": "Neue Medienliste…",
    "New playlist": "Neuer Ablauf",
+   "New Presentation: from words, blank slides or files": "Neue Präsentation: aus Text, leeren Folien oder Dateien",
    "New song": "Neues Lied",
    "Next": "Weiter",
    "Next at the end of a song goes on to the next song": "„Weiter“ am Ende eines Lieds geht zum nächsten Lied",
    "Next slide": "Nächste Folie",
    "Next track": "Nächster Track",
+   "No macros yet": "Noch keine Makros",
+   "No media is on screen": "Keine Medien auf den Bildschirmen",
+   "No pictures or videos yet": "Noch keine Bilder oder Videos",
+   "No props yet": "Noch keine Grafiken",
    "No song is open": "Kein Lied geöffnet",
    "No songs here yet. Make one, import some, or drag songs onto this library’s name.": "Hier sind noch keine Lieder. Erstelle eins, importiere welche oder ziehe Lieder auf den Namen dieser Bibliothek.",
+   "No timers yet": "Noch keine Timer",
    "No tracks yet. Add music files from this computer.": "Noch keine Tracks. Füge Musikdateien von diesem Computer hinzu.",
+   "Not connected to SoftPresenter. Trying again…": "Keine Verbindung zu SoftPresenter. Neuer Versuch …",
    "Notes": "Notizen",
+   "Nothing": "Nichts",
    "Nothing found": "Nichts gefunden",
+   "Nothing on screen": "Nichts live",
    "Nothing showing": "Nichts aktiv",
    "Nothing to play": "Nichts zum abspielen",
    "Nothing to redo": "Nichts zu wiederholen",
    "Nothing to tell you. Trouble, questions, and what happens out of sight (added to another playlist, a file read or written) come here.": "Nichts zu melden. Hier erscheinen Probleme, Fragen und was außer Sicht geschieht (etwas zu einem anderen Ablauf hinzugefügt, eine Datei gelesen oder geschrieben).",
    "Nothing to undo": "Nichts zu widerrufen",
    "Notices": "Meldungen",
+   "Notices: A question is waiting: click to answer it": "Meldungen: Eine Frage wartet. Klick, um zu antworten",
+   "Notices: Something went wrong: click to see": "Meldungen: Etwas ist schiefgegangen. Klick, um es zu sehen",
    "Off": {
     "in": [
      [
@@ -5249,22 +6053,27 @@ const REMOTE_WORDS = {
     "else": "Aus"
    },
    "ON": "EIN",
+   "On screen": "Live",
    "ON SCREEN": "LIVE",
+   "One language": "Eine Sprache",
    "Open": "Öffnen",
    "Open a group of choices; go back": "Untermenü öffnen; zurück",
    "Open Timers, Messages, Props, Macros, Stage, Audio, VoxLive": "Timer, Nachrichten, Grafiken, Makros, Bühne, Audio, VoxLive öffnen",
    "Or use the sample backgrounds": "Oder Beispielhintergründe",
    "Order": "Ordnen",
+   "Other languages": "Andere Sprachen",
    "Password": "Passwort",
    "Paste": "Einfügen",
    "Paste Style": "Stil einfügen",
    "Pause": "Pause",
    "Pick several in the left column: grow the pick, or pick them all": "Mehrere in der linken Spalte auswählen: die Auswahl erweitern oder alle auswählen",
    "Picture": "Bild",
+   "Pictures": "Bilder",
    "Placeholder": "Platzhalter",
    "Play": "Abspielen",
    "Play on Announcements Layer": "Auf der Ankündigungsebene abspielen",
    "Play the tracks in a random order": "Die Tracks in zufälliger Reihenfolge abspielen",
+   "Play this track": "Diesen Track abspielen",
    "Play through": "Nacheinander",
    "Playing": "Läuft",
    "Playlist": "Ablauf",
@@ -5274,70 +6083,125 @@ const REMOTE_WORDS = {
    "Prev": "Zurück",
    "Previous": "Zurück",
    "Previous slide": "Vorherige Folie",
+   "Previous track": "Vorheriger Track",
    "Props": "Grafiken",
+   "Public domain": "Gemeinfrei",
+   "Publisher": "Verlag",
    "Push": "Schieben",
+   "Put it on screen": "Auf dem Bildschirm zeigen",
+   "Quick Help": "Schnellhilfe",
+   "Quick Help: switch it on, then point at anything to see what it does. For every key, press ?": "Schnellhilfe: Schalte sie ein und zeige dann auf etwas, um zu sehen, was es tut. Für alle Tasten drücke ?",
    "Ready": "Bereit",
    "Reconnecting…": "Verbindung wird wiederhergestellt …",
    "Redo": "Wiederholen",
+   "Remote": "Fernbedienung",
    "Remote Control": "Fernsteuerung",
    "Remove from Playlist": "Aus dem Ablauf entfernen",
    "Rename": "Umbenennen",
+   "Reorder or Remove…": "Umordnen oder entfernen…",
    "Reset": "Zurücksetzen",
    "Reveal": "Aufdecken",
    "Running the slides": "Folien steuern",
    "s": "s",
+   "Save": "Sichern",
+   "Saved": "Gespeicherte",
    "Scaling": "Skalierung",
+   "Screen": "Bildschirm",
+   "Screens": "Bildschirme",
    "Service": "Ablauf",
    "Service (⌥S)": "Ablauf (⌥S)",
    "Service, Bible (ready for a reference), Edit (in the app ⌘1 ⌘2 ⌘3; a browser keeps those)": "Ablauf, Bibel (bereit für eine Bibelstelle), Editor (in der App ⌘1 ⌘2 ⌘3; ein Browser behält diese für sich)",
    "Settings": "Einstellungen",
    "Settings are changed at the computer.": "Einstellungen werden am Computer geändert.",
+   "Shared by churches": "Von Gemeinden geteilt",
    "Show": "Zeigen",
-   "Show a message": "Eine Nachricht zeigen",
    "Show keys on buttons": "Tasten an Schaltflächen anzeigen",
    "Show that picture or video": "Dieses Bild oder Video zeigen",
+   "Show the slides as": "Folien anzeigen als",
    "Shuffle": "Zufällig",
    "Sign In": "Anmelden",
+   "Sign Out": "Abmelden",
+   "Sign out of this device?": "Dieses Gerät abmelden?",
    "Sign Out of This Device…": "Von diesem Gerät abmelden …",
    "Signing in…": "Anmeldung läuft …",
+   "Size": "Größe",
    "Slide": "Folie",
    "Slide size": "Foliengröße",
+   "Slides": "Folien",
+   "Slides go on with": "Übergang für Folien",
    "Slides…": "Folien…",
+   "Small": "Klein",
+   "SoftPresenter forgets this device. Signing in again needs the password.": "SoftPresenter vergisst dieses Gerät. Für die nächste Anmeldung brauchst du das Passwort.",
    "SoftPresenter Remote Control": "SoftPresenter Fernsteuerung",
    "Something went wrong: click to see": "Etwas ist schiefgegangen: Klicke, um es anzusehen",
    "Song": "Lied",
    "Song Files…": "Lieddateien…",
-   "Song libraries": "Liedbibliotheken",
+   "Sound": "Ton",
    "Split": "Teilen",
    "Stage": "Bühne",
    "Stage screens on or off (⇧⌘2)": "Bildschirme auf der Bühne ein- oder ausschalten (⇧⌘2)",
+   "Start": "Starten",
+   "Start again from the beginning": "Wieder von vorn beginnen",
+   "Start here": "Ab hier",
+   "Start or stop": "Starten oder anhalten",
    "Start that timer, show that message or prop, run that macro, switch the stage to that layout, play that track": "Diesen Timer starten, diese Nachricht oder Grafik zeigen, dieses Makro ausführen, die Bühne auf dieses Layout umschalten, diesen Track abspielen",
+   "Start the video from where it is now, every time": "Das Video jedes Mal ab der jetzigen Stelle starten",
+   "Starts at": "Beginnt",
+   "Stay on the last picture": "Auf dem letzten Bild bleiben",
+   "Stays on the Last Slide": "Bleibt auf der letzten Folie",
+   "Stop": "Stopp",
    "Swap": "Tauschen",
    "Table": "Tabelle",
+   "Take off": "Ausblenden",
+   "Take the video off the screen": "Das Video vom Bildschirm nehmen",
    "Template": "Vorlage",
-   "The car with the lights on, please": "Das Auto mit eingeschaltetem Licht, bitte",
+   "Test pattern:": "Testbild:",
+   "The backdrop is set at the computer for now: Settings › Screens.": "Das Grundbild wird vorerst am Computer gewählt: Einstellungen › Bildschirme.",
    "The computer didn't answer.": "Der Computer hat nicht geantwortet.",
    "The item above or below, picked at its first slide; in Bible, the verse before or after": "Eintrag darüber oder darunter; in der Bibel den Vers davor oder danach auswählen",
    "The keys listed in Settings › Keys do what it says there. Any other key can be added.": "Die Tasten unter Einstellungen › Tasten tun, was dort steht. Jede andere Taste lässt sich hinzufügen.",
    "The live tools": "Live-Werkzeuge",
    "The menu for the slide on screen": "Das Menü der Folie, die gerade live ist",
    "The picked slide or verse goes on screen (after a search, or ↑ ↓)": "Die ausgewählte Folie oder der ausgewählte Vers geht auf die Bildschirme (nach einer Suche oder ↑ ↓)",
+   "The sample backgrounds are added at the computer for now: the media bin’s list, Add the Sample Backgrounds.": "Die Beispielhintergründe werden vorerst am Computer hinzugefügt: in der Liste der Mediathek, „Beispielhintergründe hinzufügen“.",
+   "The video's sound, on or off": "Der Ton des Videos, an oder aus",
+   "The video's volume": "Die Lautstärke des Videos",
+   "The volume videos play at is set at the computer for now.": "Die Lautstärke der Videos wird vorerst am Computer eingestellt.",
+   "The whole video again": "Wieder das ganze Video",
+   "Theme": "Design",
    "then 1–9": "dann 1 … 9",
+   "Then clears": "Wird dann ausgeblendet",
    "This device is remembered once it signs in, until it is forgotten in Settings › Phone remote on the computer.": "Dieses Gerät wird nach der Anmeldung gemerkt, bis es am Computer unter Einstellungen › Fernbedienung vergessen wird.",
+   "This Device…": "Dieses Gerät…",
+   "This input’s sound, on or off": "Ton dieses Eingangs ein- oder ausschalten",
    "This library has no songs yet.": "Diese Bibliothek hat noch keine Lieder.",
    "This list": "Diese Liste (unten: „Tasten an Schaltflächen anzeigen“)",
-   "This sample only has": "Dieses Beispiel hat nur",
+   "This picture": "Dieses Bild",
    "Timers": "Timer",
    "track": "Track",
    "Transition": "Übergang",
+   "Transitions": "Übergänge",
+   "Translation": "Übersetzung",
+   "Two languages": "Zwei Sprachen",
+   "Type a message for the screens": "Tippe eine Nachricht für die Bildschirme",
+   "Type the message first.": "Schreib zuerst die Nachricht.",
    "Typing in a box: bold, italic, underlined, for the words selected (or the whole box)": "Beim Tippen in einem Feld: fett, kursiv, unterstrichen, für den markierten Text (oder das ganze Feld)",
    "Undo": "Widerrufen",
    "Undo, redo": "Widerrufen, wiederholen",
+   "Use as Backdrop": "Als Grundbild verwenden",
+   "Use it in": "Verwenden in",
+   "Verse 1": "Strophe 1",
+   "Verse 2": "Strophe 2",
+   "Video": "Video",
+   "Video inputs are added at the computer for now.": "Videoeingänge werden vorerst am Computer hinzugefügt.",
+   "View": "Ansicht",
    "Volume": "Lautstärke",
-   "VoxLive": "VoxLive",
    "Waiting for SoftPresenter": "Warten auf SoftPresenter",
    "Waiting for SoftPresenter to answer. Try again in a moment.": "SoftPresenter hat noch nicht geantwortet. Versuch es gleich noch einmal.",
    "When a track ends, go on to the next": "Wenn ein Track endet, zum nächsten gehen",
+   "Where in the track": "Stelle im Track",
+   "Where the message goes": "Wohin die Nachricht geht",
+   "White": "Weiß",
    "Wipe": "Wischen",
    "With nothing on screen, move the pick; Space or Page Down or Enter puts it on": "Ist nichts auf den Bildschirmen, bewegst du die Auswahl; Leertaste, Bild ab oder Enter zeigt sie",
    "Words": {
@@ -5350,12 +6214,75 @@ const REMOTE_WORDS = {
     "else": "Text"
    },
    "Words from Text…": "Liedtexte aus Textdateien…",
-   "Words once…": "Schnellnachricht…",
    "Words only": "Nur Text",
+   "Words Only": "Nur Text",
+   "Year": "Jahr",
+   "Your languages": "Deine Sprachen",
    "Zoom In": "Hineinzoomen",
    "Letting a phone, iPad or Mac show its screen is decided at the computer, not from the remote page.": "Ob ein Handy, iPad oder Mac seinen Bildschirm zeigen darf, entscheidest du am Computer, nicht über die Fernsteuerung.",
    "There is no track to play. Add music at the computer.": "Es gibt keinen Track zum Abspielen. Füge am Computer Musik hinzu.",
-   "Not connected to SoftPresenter.": "Keine Verbindung zu SoftPresenter."
+   "Not connected to SoftPresenter.": "Keine Verbindung zu SoftPresenter.",
+   "Find a song, a line of its words, or a Bible verse. Press / to start typing.": "Finde ein Lied, eine Textzeile oder einen Bibelvers. Drück /, um zu tippen.",
+   "Open this item. Its slides show in the middle; nothing changes on screen.": "Diesen Eintrag öffnen. Seine Folien erscheinen in der Mitte; auf den Bildschirmen ändert sich nichts.",
+   "More to do with this.": "Weitere Aktionen dazu.",
+   "Type to show only the items whose names have these letters.": "Tippe, um nur die Einträge anzuzeigen, deren Namen diese Buchstaben enthalten.",
+   "Put this slide on screen.": "Diese Folie auf die Bildschirme bringen.",
+   "Show this picture or video on the media layer, behind the words.": "Dieses Bild oder Video auf der Medienebene zeigen, hinter dem Text.",
+   "Choose what goes in this empty place in the playlist.": "Wähle, was an diesen leeren Platz im Ablauf kommt.",
+   "Change slides at once, with no fade.": "Folien wechseln sofort, ohne Blende.",
+   "Fade from one slide to the next.": "Von einer Folie zur nächsten überblenden.",
+   "How large the slides are drawn here.": "Wie groß die Folien hier gezeichnet werden.",
+   "Which screens this preview shows: the audience’s or the stage’s.": "Welche Bildschirme diese Vorschau zeigt: die im Saal oder die auf der Bühne.",
+   "Take everything off the screens.": "Alles von den Bildschirmen nehmen.",
+   "Put this timer back to its full time.": "Diesen Timer auf seine volle Zeit zurücksetzen.",
+   "Type words to show once, without keeping them as a message.": "Text eintippen, um ihn einmal zu zeigen, ohne ihn als Nachricht zu speichern.",
+   "Show this message on the screens, or take it off.": "Diese Nachricht auf den Bildschirmen zeigen oder wieder wegnehmen.",
+   "Choose which audio playlist plays.": "Wähle, welche Audioliste spielt.",
+   "Move to another place in the track.": "Zu einer anderen Stelle im Track springen.",
+   "How loud the music plays.": "Wie laut die Musik spielt.",
+   "How long one track fades into the next": "Wie lange ein Track in den nächsten überblendet",
+   "Add music to this audio playlist.": "Musik zu dieser Audioliste hinzufügen.",
+   "Show or hide the playlist.": "Den Ablauf anzeigen oder verbergen.",
+   "Go back to the slide before.": "Zurück zur vorherigen Folie.",
+   "Go on to the next slide.": "Weiter zur nächsten Folie.",
+   "At the End": "Am Ende",
+   "Band": "Balken",
+   "What the audience sees": "Was das Publikum sieht",
+   "1 item": "1 Eintrag",
+   "No slide on screen": "Keine Folie live",
+   "words hidden": "Text ausgeblendet",
+   "more of this slide": "mehr von dieser Folie",
+   "The end of this item": "Ende dieses Eintrags",
+   "The end of the service": "Ende des Ablaufs",
+   "New Media Playlist": "Neue Medienliste",
+   "This media playlist is empty. Add pictures or videos": "Diese Medienliste ist leer. Bilder oder Videos hinzufügen",
+   "New notices": "Neue Meldungen",
+   "Notices: New notices": "Meldungen: neue Meldungen",
+   "This media playlist is empty": "Diese Medienliste ist leer",
+   "1 step": "1 Schritt",
+   "when SoftPresenter opens": "beim Öffnen von SoftPresenter",
+   "Run": "Ausführen",
+   "Stays until taken off": "Bis zum Entfernen",
+   "Play This Playlist": "Diese Liste abspielen",
+   "Muted": "Stumm",
+   "Sound back on": "Ton wieder ein",
+   "Run this macro now": "Dieses Makro jetzt ausführen",
+   "On stage": "Auf der Bühne",
+   "AT THE END": "AM ENDE",
+   "STARTS AT": "BEGINNT BEI",
+   "ENDS AT": "ENDET BEI",
+   "STOP": "STOPP",
+   "LOOP": "SCHLEIFE",
+   "NEXT": "WEITER",
+   "Drag it into a playlist": "Zieh es in einen Ablauf",
+   "Import songs or slides": "Lieder oder Folien importieren",
+   "Show a message": "Eine Nachricht zeigen",
+   "Song libraries": "Liedbibliotheken",
+   "The car with the lights on, please": "Das Auto mit eingeschaltetem Licht, bitte",
+   "This sample only has": "Dieses Beispiel hat nur",
+   "Unmute": "Ton einschalten",
+   "VoxLive": "VoxLive",
+   "Words once…": "Schnellnachricht…"
   },
   "patterns": [
    {
@@ -5364,9 +6291,34 @@ const REMOTE_WORDS = {
     "key": "page.tool_tab.hint"
    },
    {
+    "re": "^(\\d+:\\d\\d(?::\\d\\d)?) long · loops$",
+    "to": "{1} lang · Schleife",
+    "key": "page.media.long_loops"
+   },
+   {
     "re": "^Running SoftPresenter as (.+)$",
     "to": "SoftPresenter wird gesteuert als {1}",
     "key": "page.conn.as"
+   },
+   {
+    "re": "^leaves after (\\d+(?:\\.\\d+)?)s$",
+    "to": "verschwindet nach {1} s",
+    "key": "page.message.leaves_after"
+   },
+   {
+    "re": "^Clears itself after (\\d+)s$",
+    "to": "Verschwindet nach {1} s",
+    "key": "page.prop.clears_after"
+   },
+   {
+    "re": "^(\\d+:\\d\\d(?::\\d\\d)?) long$",
+    "to": "{1} lang",
+    "key": "page.media.long"
+   },
+   {
+    "re": "^Add to “(.+)” as a Slide$",
+    "to": "Zu „{1}“ als Folie hinzufügen",
+    "key": "page.media.add_as_slide"
    },
    {
     "re": "^Notices: (\\d+) need you$",
@@ -5374,9 +6326,19 @@ const REMOTE_WORDS = {
     "key": "page.notices.many"
    },
    {
+    "re": "^(.+), (\\d+(?:\\.\\d+)?) s$",
+    "to": "{1t}, {2} s",
+    "key": "page.transition.comma_time"
+   },
+   {
     "re": "^Counts down from (.+?)$",
     "to": "Countdown ab {1}",
     "key": "tools.timer.down_from"
+   },
+   {
+    "re": "^Add to Playlist “(.+)”$",
+    "to": "Zum Ablauf „{1}“ hinzufügen",
+    "key": "page.media.add_to_playlist"
    },
    {
     "re": "^(.+) (\\d+(?:\\.\\d+)?)s$",
@@ -5389,6 +6351,11 @@ const REMOTE_WORDS = {
     "key": "page.notices.one"
    },
    {
+    "re": "^CCLI Licence # (.+)$",
+    "to": "CCLI-Lizenz Nr. {1}",
+    "key": "page.song.ccli"
+   },
+   {
     "re": "^(\\d+(?:\\.\\d+)?) s$",
     "to": "{1} s",
     "key": "common.seconds_unit"
@@ -5397,6 +6364,16 @@ const REMOTE_WORDS = {
     "re": "^(\\d+(?:\\.\\d+)?)s$",
     "to": "{1} s",
     "key": "common.seconds_unit"
+   },
+   {
+    "re": "^(.+?) libraries$",
+    "to": "{1} Bibliotheken",
+    "key": "setup.ready.libraries"
+   },
+   {
+    "re": "^(.+) · details$",
+    "to": "{1} · Details",
+    "key": "page.song.details"
    },
    {
     "re": "^Bible · (.+)$",
@@ -5412,6 +6389,11 @@ const REMOTE_WORDS = {
     "re": "^(.+?) tracks$",
     "to": "{1} Tracks",
     "key": "tools.audio.tracks"
+   },
+   {
+    "re": "^(.+?) slides$",
+    "to": "{1} Folien",
+    "key": "edit.slides.dragged"
    },
    {
     "re": "^Song · (.+)$",
@@ -5437,6 +6419,21 @@ const REMOTE_WORDS = {
     "re": "^Start (.+?)$",
     "to": "Starten: {1}",
     "key": "tools.steps.timer_start"
+   },
+   {
+    "re": "^(\\d+) steps$",
+    "to": "{1} Schritte",
+    "key": "page.macro.steps"
+   },
+   {
+    "re": "^(.+?) verse$",
+    "to": "{1} Vers",
+    "key": "biblepage.found.verses"
+   },
+   {
+    "re": "^(.+?) video$",
+    "to": "{1} Video",
+    "key": "notices.pack.videos_plain"
    }
   ],
   "keys": {
@@ -5452,10 +6449,17 @@ const REMOTE_WORDS = {
  },
  "es": {
   "exact": {
+   "+1 s": "+1 s",
+   "+10 s": "+10 s",
+   "−1 s": "−1 s",
+   "−10 s": "−10 s",
+   "1 song": "1 canción",
    "A Bible passage…": "Un pasaje de la Biblia…",
    "A header…": "Un encabezado…",
    "A Library Folder…": "Una carpeta de biblioteca…",
    "A media playlist": "Una lista multimedia",
+   "A note for the people on stage": "Una nota para los que están en el escenario",
+   "A picture": "Una imagen",
    "A picture or video": "Una imagen o un vídeo",
    "A placeholder…": "Un hueco…",
    "A playlist is the running order of a service: songs, Bible passages, pictures and videos, in the order they come.": "Una lista es el orden de un culto: canciones, pasajes de la Biblia, imágenes y vídeos, en el orden en que van.",
@@ -5464,18 +6468,28 @@ const REMOTE_WORDS = {
    "A small tag beside each button with its key. Also in Settings › Keys.": "Una etiqueta pequeña junto a cada botón con su tecla. También en Ajustes › Teclas.",
    "A Song Bundle…": "Un paquete de canciones…",
    "A song…": "Una canción…",
+   "A Table": "Tabla",
+   "A video": "Un vídeo",
+   "A video that plays again from its start": "Un vídeo que vuelve a empezar al terminar",
    "A–Z": "A–Z",
    "Actions": "Acciones",
    "Add a Bible passage": "Añadir un pasaje de la Biblia",
    "Add a header": "Añadir un encabezado",
+   "Add a live video input: a camera or computer sending over NDI": "Añade una entrada de vídeo en directo: una cámara o un ordenador que envía por NDI",
    "Add a song": "Añadir una canción",
    "Add a track to this playlist": "Añade una pista a esta lista",
+   "Add a video input": "Añadir una entrada de vídeo",
+   "Add Media": "+ Multimedia",
    "Add pictures or videos": "Añadir imágenes o vídeos",
+   "Add pictures or videos from this computer": "Añade imágenes o vídeos de este ordenador",
    "Add pictures or videos to show behind the words": "Añade imágenes o vídeos para mostrarlos detrás de la letra",
    "Add Slide": "Añadir diapositiva",
+   "Add songs": "Añadir canciones",
    "Add the Sample Backgrounds": "Añadir los fondos de ejemplo",
    "Add to playlist": "Añadir a la lista",
    "Add to Playlist": "Añadir a una lista",
+   "Add tracks": "Añadir pistas",
+   "Add Video Input": "Añadir entrada",
    "Adding music is done at the computer for now.": "Por ahora, la música se añade en el ordenador.",
    "Adding pictures and videos from here comes with the next step. Add them at the computer for now.": "Añadir imágenes y vídeos desde aquí llegará en el próximo paso. Por ahora, añádelos en el ordenador.",
    "Advanced": {
@@ -5488,41 +6502,81 @@ const REMOTE_WORDS = {
     "else": "Más"
    },
    "All Media": "Todo",
+   "All slides": "Todas las diapositivas",
+   "All Songs": "Todas las canciones",
+   "Also on screen:": "También en pantalla:",
+   "An empty place": "Un hueco",
    "Announce": "Anuncios",
+   "Another…": "Otra…",
    "Arrangement": "Arreglo: reproducir los grupos de la canción en otro orden",
+   "Artist": "Artista",
    "As listed": "Como está",
+   "At the end": "Al final",
+   "At the end of a song, Next": "Al final de una canción, “Siguiente”",
    "Audience": "Público",
    "Audience screens on or off (⇧⌘1)": "Pantallas del público: encender o apagar (⇧⌘1)",
    "Audience screens, stage screens, on or off": "Pantallas del público y del escenario, encender o apagar",
    "Audio": "Audio",
    "Audio playlist": "lista de audio",
+   "Author": "Autor",
    "Back 15 seconds": "Retroceder 15 segundos",
+   "Back to Screen": "Volver a Pantalla",
+   "Back to Service": "Volver al culto",
+   "Back to where the video starts": "Volver a donde empieza el vídeo",
    "Bible": "Biblia",
    "Bible, too (Bold while editing a slide)": "También Biblia (Negrita al editar una diapositiva)",
+   "Bibles": "Biblias",
    "Blinds": "Persianas",
+   "Built in": "Incluida",
+   "Built-in": "Incluido",
    "Cancel": "Cancelar",
+   "CCLI Song #": "N.º CCLI de la canción",
+   "Change it": "Cambiarlo",
    "Changing songs, playlists and settings is done at the computer for now. Running the show works from here.": "Por ahora, las canciones, las listas y los ajustes se cambian en el ordenador. Llevar la presentación sí se puede desde aquí.",
    "Changing things": "Cambios",
    "Checkerboard": "Tablero",
    "Choose": "Elegir",
    "Choose a library or playlist (⌘P)": "Elegir una lista o una biblioteca (⌘P)",
    "Choose a song…": "Elegir una canción…",
+   "Choose which media the strip shows": "Elige qué multimedia muestra la tira",
    "Choosing from the menu bar is done at the computer, not from the remote page.": "Elegir en la barra de menús se hace en el ordenador, no desde la página remota.",
    "Choosing the stage layouts": "Elegir los diseños del escenario",
-   "CLEAR": "DESPEJADA",
+   "Chorus": "Coro",
+   "Clear": {
+    "in": [
+     [
+      ".vd",
+      "Quitar"
+     ]
+    ],
+    "else": "Quitar"
+   },
+   "CLEAR": {
+    "in": [
+     [
+      ".video-points",
+      "QUITAR"
+     ]
+    ],
+    "else": "DESPEJADA"
+   },
    "Clear All": "Borrar todo",
    "Clear everything": "Borrar todo",
+   "Clear from the screen": "Quitar de la pantalla",
    "Clear it": "Quitarlo",
    "Clear the slide, media, props, audio or messages: the layer keys under the preview": "Quitar la diapositiva, lo multimedia, los gráficos, el audio o los mensajes: las teclas de capa bajo la vista previa",
    "Clearing": "Borrar",
    "Click to show it": "Haz clic para mostrarlo",
    "Clock": "Reloj",
    "Close": "Cerrar",
+   "Colour bars": "Barras de color",
    "comes to the remote page with the next step. Use the computer for now.": "llegará a esta página en el próximo paso. Por ahora, usa el ordenador.",
    "Connect": "Conectar",
+   "Connect Again": "Volver a conectar",
    "Connected": "Conectado",
    "Connecting…": "Conectando…",
    "Continuous": "Continuo",
+   "Controls": "Controles",
    "Copy": "Copiar",
    "Copy Style": "Copiar estilo",
    "Copy, cut, paste the picked slides (objects in Edit)": "Copiar, cortar y pegar las diapositivas elegidas (objetos en Editar)",
@@ -5552,11 +6606,12 @@ const REMOTE_WORDS = {
    "Details": "Detalles: el autor, el editor y el número CCLI de la canción",
    "Disable": "Desactivar diapositiva",
    "Disconnected at the computer: click to connect again": "Desconectado desde el ordenador: haz clic para volver a conectar",
+   "Disconnected at the computer.": "Desconectado desde el ordenador.",
    "Dissolve": "Fundido",
    "Done": "Hecho",
    "Door": "Puerta",
-   "Drag it into a playlist": "Arrástralo a una lista",
    "Drag it into a playlist or a library": "Arrástralo a una lista o a una biblioteca",
+   "Drag to give the media more rows, or fewer": "Arrastra para dar más filas a los medios, o menos",
    "Duplicate": "Duplicar",
    "Edit": {
     "in": [
@@ -5569,12 +6624,25 @@ const REMOTE_WORDS = {
    },
    "Edit this slide": "Editar esta diapositiva",
    "Edit Words": "Editar letra",
-   "Every key (press ?)": "Todas las teclas (pulsa ?)",
+   "End here": "Hasta aquí",
+   "End the video where it is now, every time": "Terminar el vídeo donde está ahora, siempre",
+   "Ends at": "Termina",
+   "English": "inglés",
    "Every other transition": "Todas las demás transiciones, y lo que tardan",
    "every song you keep": "todas tus canciones",
+   "Exporting is done at the computer for now.": "Por ahora, se exporta en el ordenador.",
    "Fade": "Desvanecer",
    "Fade Black": "Desvanecer a negro",
    "Fade White": "Desvanecer a blanco",
+   "File": {
+    "in": [
+     [
+      ".vd",
+      "Archivo"
+     ]
+    ],
+    "else": "Archivo"
+   },
    "Fill with Song…": "Rellenar con una canción…",
    "Filter": "Filtrar",
    "Find a song, a line or a verse": "Buscar una canción, una línea o un versículo",
@@ -5582,30 +6650,55 @@ const REMOTE_WORDS = {
    "First slide of the song, or verse in Bible": "Primera diapositiva de la canción, o primer versículo en Biblia",
    "Flip": "Girar",
    "Fly In": "Entrar volando",
+   "Folders become libraries": "Las carpetas se convierten en bibliotecas",
    "Forward 15 seconds": "Adelantar 15 segundos",
+   "Free songbooks are added at the computer for now.": "Por ahora, los cancioneros gratis se añaden en el ordenador.",
+   "Free Songbooks…": "Cancioneros gratis…",
    "Go to Next": "Pasar a la siguiente",
+   "Go to the next item": "Pasar al siguiente elemento",
    "Go to the slide on screen": "Ir a la diapositiva que está en pantalla",
+   "Goes On to the Next Song": "Pasa a la siguiente canción",
    "Going places": "Ir a sitios",
+   "Gone": {
+    "in": [
+     [
+      ".vd",
+      "Tiempo"
+     ]
+    ],
+    "else": "Ya no existe"
+   },
    "Grid": "Cuadrícula",
    "Group": "Grupo",
    "Hide": "Ocultar",
    "Hide the media strip": "Ocultar la tira multimedia",
    "Hot Key…": "Tecla rápida…",
-   "How long one track fades into the next": "Cuánto tarda una pista en fundirse con la siguiente",
+   "How slides and media go on screen": "Cómo aparecen en pantalla las diapositivas y el contenido multimedia",
+   "How the slides are drawn here": "Cómo se muestran aquí las diapositivas",
+   "Import Folder…": "Importar carpeta…",
    "Import Songs": "Importar canciones",
-   "Import songs or slides": "Importar canciones o diapositivas",
    "Import…": "Importar…",
+   "Importing a folder of songs is done at the computer for now.": "Por ahora, una carpeta de canciones se importa en el ordenador.",
    "In Edit: a new text box, duplicate, pick everything": "En Editar: un cuadro de texto nuevo, duplicar, elegirlo todo",
    "In Edit: nudge the picked object (Shift for one pixel)": "En Editar: mover el objeto elegido (con Mayús, un píxel)",
+   "Install": "Instalar",
+   "Install from File…": "Instalar desde archivo…",
    "Iris": "Iris",
    "is empty": "está vacía",
+   "Jump": "Saltar",
    "Jump to a group (C for the chorus), or a slide’s own hot key": "Saltar a un grupo (C para el coro), o a la tecla propia de una diapositiva",
    "Keep playing until stopped: after the last track, start again from the first (with Play through off, play this track again)": "Seguir sonando hasta que lo pares: tras la última pista, volver a empezar por la primera (con Continuo apagado, repetir esta pista)",
    "Keys": "Teclas",
    "Label": "Etiqueta",
+   "Languages": "Idiomas",
+   "Large": "Grande",
    "Last slide of the song, or verse in Bible": "Última diapositiva de la canción, o último versículo en Biblia",
+   "Layout": "Diseño",
+   "Length": "Duración",
    "Library": "Biblioteca",
+   "List": "Lista",
    "Longest": "Más largas",
+   "Look a passage up, then Add to playlist": "Busca un pasaje y luego pulsa Añadir a la lista",
    "Looking up the Bible comes to the remote page with the next step. Use the Bible page at the computer for now.": "Buscar en la Biblia llegará a esta página en el próximo paso. Por ahora, usa la página de la Biblia en el ordenador.",
    "Loop": {
     "in": [
@@ -5616,37 +6709,64 @@ const REMOTE_WORDS = {
     ],
     "else": "En bucle"
    },
+   "Loops": {
+    "in": [
+     [
+      ".vd, .vd-handle",
+      "En bucle"
+     ]
+    ],
+    "else": "En bucle"
+   },
+   "Lower third": "Tercio inferior",
    "Macros": "Macros",
+   "Main": "Principal",
    "Media": "Multimedia",
+   "Media goes on with": "Transición multimedia",
    "Media Playlists": "Listas multimedia",
+   "Medium": "Mediano",
    "Menus and windows": "Menús y ventanas",
+   "Message": "Mensaje",
    "Messages": "Mensajes",
    "More": "Más",
    "Move": "Moverse",
    "Move Down": "Bajar",
+   "Move Earlier": "Mover antes",
    "Move In": "Entrar",
+   "Move Later": "Mover después",
    "Move Up": "Subir",
    "Mute": "Silenciar",
    "New": "Temporizador nuevo",
    "New library": "Biblioteca nueva",
    "New Media Playlist…": "Lista multimedia nueva…",
    "New playlist": "Lista nueva",
+   "New Presentation: from words, blank slides or files": "Presentación nueva: a partir de un texto, de diapositivas en blanco o de archivos",
    "New song": "Canción nueva",
    "Next": "Siguiente",
    "Next at the end of a song goes on to the next song": "Al final de una canción, Siguiente pasa a la siguiente canción",
    "Next slide": "Diapositiva siguiente",
    "Next track": "Pista siguiente",
+   "No macros yet": "Aún no hay macros",
+   "No media is on screen": "No hay ningún medio en pantalla",
+   "No pictures or videos yet": "Aún no hay imágenes ni vídeos",
+   "No props yet": "Aún no hay gráficos",
    "No song is open": "No hay ninguna canción abierta",
    "No songs here yet. Make one, import some, or drag songs onto this library’s name.": "Aún no hay canciones aquí. Crea una, importa algunas o arrastra canciones sobre el nombre de esta biblioteca.",
+   "No timers yet": "Aún no hay temporizadores",
    "No tracks yet. Add music files from this computer.": "Aún no hay pistas. Añade archivos de música de este ordenador.",
+   "Not connected to SoftPresenter. Trying again…": "No hay conexión con SoftPresenter. Reintentando…",
    "Notes": "Notas",
+   "Nothing": "Nada",
    "Nothing found": "No se encontró nada",
+   "Nothing on screen": "Nada en pantalla",
    "Nothing showing": "No se muestra nada",
    "Nothing to play": "Nada que reproducir",
    "Nothing to redo": "Nada que rehacer",
    "Nothing to tell you. Trouble, questions, and what happens out of sight (added to another playlist, a file read or written) come here.": "Nada que contarte. Aquí llegan los problemas, las preguntas y lo que pasa fuera de la vista (algo añadido a otra lista, un archivo leído o guardado).",
    "Nothing to undo": "Nada que deshacer",
    "Notices": "Avisos",
+   "Notices: A question is waiting: click to answer it": "Avisos: hay una pregunta esperando; haz clic para responder",
+   "Notices: Something went wrong: click to see": "Avisos: algo ha fallado; haz clic para verlo",
    "Off": {
     "in": [
      [
@@ -5661,22 +6781,27 @@ const REMOTE_WORDS = {
     "else": "No"
    },
    "ON": "SÍ",
+   "On screen": "En pantalla",
    "ON SCREEN": "EN PANTALLA",
+   "One language": "Un idioma",
    "Open": "Abrir",
    "Open a group of choices; go back": "Abrir un grupo de opciones; volver",
    "Open Timers, Messages, Props, Macros, Stage, Audio, VoxLive": "Abrir Temporizadores, Mensajes, Gráficos, Macros, Escenario, Audio, VoxLive",
    "Or use the sample backgrounds": "O usa los fondos de ejemplo",
    "Order": "Orden",
+   "Other languages": "Otros idiomas",
    "Password": "Contraseña",
    "Paste": "Pegar",
    "Paste Style": "Pegar estilo",
    "Pause": "Pausa",
    "Pick several in the left column: grow the pick, or pick them all": "Elegir varios en la columna izquierda: ampliar la selección o elegirlos todos",
    "Picture": "Imagen",
+   "Pictures": "Imágenes",
    "Placeholder": "Hueco",
    "Play": "Reproducir",
    "Play on Announcements Layer": "Reproducir en la capa de anuncios",
    "Play the tracks in a random order": "Reproducir las pistas en orden aleatorio",
+   "Play this track": "Reproducir esta pista",
    "Play through": "Continuo",
    "Playing": "Sonando",
    "Playlist": "Lista",
@@ -5688,69 +6813,123 @@ const REMOTE_WORDS = {
    "Previous slide": "Diapositiva anterior",
    "Previous track": "Pista anterior",
    "Props": "Gráficos",
+   "Public domain": "Dominio público",
+   "Publisher": "Editorial",
    "Push": "Empujar",
+   "Put it on screen": "Mostrar en pantalla",
+   "Quick Help": "Ayuda rápida",
+   "Quick Help: switch it on, then point at anything to see what it does. For every key, press ?": "Ayuda rápida: actívala y señala cualquier cosa para ver qué hace. Para ver todas las teclas, pulsa ?",
    "Ready": "Listo",
    "Reconnecting…": "Reconectando…",
    "Redo": "Rehacer",
+   "Remote": "Control",
    "Remote Control": "Control remoto",
    "Remove from Playlist": "Quitar de la lista",
    "Rename": "Renombrar",
+   "Reorder or Remove…": "Reordenar o quitar…",
    "Reset": "Reiniciar",
    "Reveal": "Revelar",
    "Running the slides": "Las diapositivas",
    "s": "s",
+   "Save": "Guardar",
+   "Saved": "Guardados",
    "Scaling": "Tamaño",
+   "Screen": "Pantalla",
+   "Screens": "Pantallas",
    "Service": "Culto",
    "Service (⌥S)": "Culto (⌥S)",
    "Service, Bible (ready for a reference), Edit (in the app ⌘1 ⌘2 ⌘3; a browser keeps those)": "Culto, Biblia (lista para una referencia), Editar (en el programa ⌘1 ⌘2 ⌘3; un navegador se los queda)",
    "Settings": "Ajustes",
    "Settings are changed at the computer.": "Los ajustes se cambian en el ordenador.",
+   "Shared by churches": "Compartidos por iglesias",
    "Show": "Mostrar",
-   "Show a message": "Mostrar un mensaje",
    "Show keys on buttons": "Teclas en los botones",
    "Show that picture or video": "Mostrar esa imagen o ese vídeo",
+   "Show the slides as": "Mostrar las diapositivas como",
    "Shuffle": "Aleatorio",
    "Sign In": "Iniciar sesión",
+   "Sign Out": "Cerrar sesión",
+   "Sign out of this device?": "¿Cerrar la sesión en este dispositivo?",
    "Sign Out of This Device…": "Cerrar sesión en este dispositivo…",
    "Signing in…": "Iniciando sesión…",
+   "Size": "Tamaño",
    "Slide": "Diapositiva",
    "Slide size": "Tamaño de las diapositivas",
+   "Slides": "Diapositivas",
+   "Slides go on with": "Transición de diapositivas",
    "Slides…": "Diapositivas…",
+   "Small": "Pequeño",
+   "SoftPresenter forgets this device. Signing in again needs the password.": "SoftPresenter olvida este dispositivo. Para volver a entrar hará falta la contraseña.",
    "SoftPresenter Remote Control": "Control remoto de SoftPresenter",
    "Something went wrong: click to see": "Algo ha fallado: haz clic para verlo",
    "Song": "Canción",
    "Song Files…": "Archivos de canciones…",
-   "Song libraries": "Bibliotecas de canciones",
+   "Sound": "Sonido",
    "Split": "Dividir",
    "Stage": "Escenario",
    "Stage screens on or off (⇧⌘2)": "Pantallas del escenario: encender o apagar (⇧⌘2)",
+   "Start": "Iniciar",
+   "Start again from the beginning": "Volver a empezar desde el principio",
+   "Start here": "Desde aquí",
+   "Start or stop": "Iniciar o parar",
    "Start that timer, show that message or prop, run that macro, switch the stage to that layout, play that track": "Iniciar ese temporizador, mostrar ese mensaje o gráfico, ejecutar esa macro, poner el escenario en ese diseño, reproducir esa pista",
+   "Start the video from where it is now, every time": "Empezar el vídeo desde donde está ahora, siempre",
+   "Starts at": "Empieza",
+   "Stay on the last picture": "Quedarse en la última imagen",
+   "Stays on the Last Slide": "Se queda en la última diapositiva",
+   "Stop": "Parar",
    "Swap": "Intercambiar",
    "Table": "Tabla",
+   "Take off": "Quitar",
+   "Take the video off the screen": "Quitar el vídeo de la pantalla",
    "Template": "Plantilla",
-   "The car with the lights on, please": "El coche con las luces encendidas, por favor",
+   "Test pattern:": "Patrón de prueba:",
+   "The backdrop is set at the computer for now: Settings › Screens.": "Por ahora, el telón de fondo se elige en el ordenador: Ajustes › Pantallas.",
    "The computer didn't answer.": "El ordenador no respondió.",
    "The item above or below, picked at its first slide; in Bible, the verse before or after": "El elemento de arriba o de abajo; en Biblia, elegir el versículo anterior o siguiente",
    "The keys listed in Settings › Keys do what it says there. Any other key can be added.": "Las teclas de la lista de Ajustes › Teclas hacen lo que allí se indica. Se puede añadir cualquier otra tecla.",
    "The live tools": "Las herramientas en vivo",
    "The menu for the slide on screen": "El menú de la diapositiva que está en pantalla",
    "The picked slide or verse goes on screen (after a search, or ↑ ↓)": "La diapositiva o el versículo marcado pasa a pantalla (después de una búsqueda, o con ↑ ↓)",
+   "The sample backgrounds are added at the computer for now: the media bin’s list, Add the Sample Backgrounds.": "Por ahora, los fondos de ejemplo se añaden en el ordenador: en la lista de la mediateca, Añadir los fondos de ejemplo.",
+   "The video's sound, on or off": "El sonido del vídeo, activado o desactivado",
+   "The video's volume": "El volumen del vídeo",
+   "The volume videos play at is set at the computer for now.": "Por ahora, el volumen de los vídeos se ajusta en el ordenador.",
+   "The whole video again": "El vídeo entero otra vez",
+   "Theme": "Tema",
    "then 1–9": "luego 1 … 9",
+   "Then clears": "Luego se quita",
    "This device is remembered once it signs in, until it is forgotten in Settings › Phone remote on the computer.": "Este dispositivo se recuerda en cuanto inicia sesión, hasta que lo olvides en Ajustes › Mando del móvil en el ordenador.",
+   "This Device…": "Este dispositivo…",
+   "This input’s sound, on or off": "Activa o desactiva el sonido de esta entrada",
    "This library has no songs yet.": "Esta biblioteca aún no tiene canciones.",
    "This list": "Esta lista (al pie tiene Teclas en los botones)",
-   "This sample only has": "Esta muestra solo tiene",
+   "This picture": "Esta imagen",
    "Timers": "Temporizadores",
    "track": "Pista",
    "Transition": "Transición",
+   "Transitions": "Transiciones",
+   "Translation": "Traducción",
+   "Two languages": "Dos idiomas",
+   "Type a message for the screens": "Escribe un mensaje para las pantallas",
+   "Type the message first.": "Escribe primero el mensaje.",
    "Typing in a box: bold, italic, underlined, for the words selected (or the whole box)": "Al escribir en un cuadro: negrita, cursiva, subrayado, para el texto elegido (o todo el cuadro)",
    "Undo": "Deshacer",
    "Undo, redo": "Deshacer, rehacer",
+   "Use as Backdrop": "Usar como telón de fondo",
+   "Use it in": "Usar en",
+   "Verse 1": "Estrofa 1",
+   "Verse 2": "Estrofa 2",
+   "Video": "Vídeo",
+   "Video inputs are added at the computer for now.": "Por ahora, las entradas de vídeo se añaden en el ordenador.",
+   "View": "Vista",
    "Volume": "Volumen",
-   "VoxLive": "VoxLive",
    "Waiting for SoftPresenter": "Esperando a SoftPresenter",
    "Waiting for SoftPresenter to answer. Try again in a moment.": "Esperando la respuesta de SoftPresenter. Vuelve a intentarlo en un momento.",
    "When a track ends, go on to the next": "Al terminar una pista, pasar a la siguiente",
+   "Where in the track": "Posición en la pista",
+   "Where the message goes": "Adónde va el mensaje",
+   "White": "Blanco",
    "Wipe": "Barrido",
    "With nothing on screen, move the pick; Space or Page Down or Enter puts it on": "Sin nada en pantalla, mueve la marca; Espacio, Av Pág o Intro la pone en pantalla",
    "Words": {
@@ -5763,12 +6942,75 @@ const REMOTE_WORDS = {
     "else": "Letra"
    },
    "Words from Text…": "Letra desde texto…",
-   "Words once…": "Texto una vez…",
    "Words only": "Solo letra",
+   "Words Only": "Solo letra",
+   "Year": "Año",
+   "Your languages": "Tus idiomas",
    "Zoom In": "Acercar",
    "Letting a phone, iPad or Mac show its screen is decided at the computer, not from the remote page.": "Dejar que un teléfono, iPad o Mac muestre su pantalla se decide en el ordenador, no desde la página remota.",
    "There is no track to play. Add music at the computer.": "No hay ninguna pista para reproducir. Añade música en el ordenador.",
-   "Not connected to SoftPresenter.": "No hay conexión con SoftPresenter."
+   "Not connected to SoftPresenter.": "No hay conexión con SoftPresenter.",
+   "Find a song, a line of its words, or a Bible verse. Press / to start typing.": "Busca una canción, una línea de su letra o un versículo. Pulsa / para empezar a escribir.",
+   "Open this item. Its slides show in the middle; nothing changes on screen.": "Abrir este elemento. Sus diapositivas aparecen en el centro; en pantalla no cambia nada.",
+   "More to do with this.": "Más acciones para esto.",
+   "Type to show only the items whose names have these letters.": "Escribe para ver solo los elementos cuyo nombre contiene estas letras.",
+   "Put this slide on screen.": "Poner esta diapositiva en pantalla.",
+   "Show this picture or video on the media layer, behind the words.": "Mostrar esta imagen o este vídeo en la capa multimedia, detrás de la letra.",
+   "Choose what goes in this empty place in the playlist.": "Elige qué va en este lugar vacío de la lista.",
+   "Change slides at once, with no fade.": "Cambia de diapositiva al instante, sin fundido.",
+   "Fade from one slide to the next.": "Funde una diapositiva con la siguiente.",
+   "How large the slides are drawn here.": "El tamaño con que se dibujan aquí las diapositivas.",
+   "Which screens this preview shows: the audience’s or the stage’s.": "Qué pantallas muestra esta vista previa: las del público o las del escenario.",
+   "Take everything off the screens.": "Quita todo de las pantallas.",
+   "Put this timer back to its full time.": "Devuelve este temporizador a su tiempo completo.",
+   "Type words to show once, without keeping them as a message.": "Escribe un texto para mostrarlo una vez, sin guardarlo como mensaje.",
+   "Show this message on the screens, or take it off.": "Muestra este mensaje en las pantallas, o quítalo.",
+   "Choose which audio playlist plays.": "Elige qué lista de audio suena.",
+   "Move to another place in the track.": "Ve a otro punto de la pista.",
+   "How loud the music plays.": "El volumen de la música.",
+   "How long one track fades into the next": "Cuánto tarda una pista en fundirse con la siguiente",
+   "Add music to this audio playlist.": "Añade música a esta lista de audio.",
+   "Show or hide the playlist.": "Muestra u oculta la lista.",
+   "Go back to the slide before.": "Vuelve a la diapositiva anterior.",
+   "Go on to the next slide.": "Pasa a la siguiente diapositiva.",
+   "At the End": "Al terminar",
+   "Band": "Franja",
+   "What the audience sees": "Lo que ve el público",
+   "1 item": "1 elemento",
+   "No slide on screen": "Ninguna diapositiva en pantalla",
+   "words hidden": "texto oculto",
+   "more of this slide": "más de esta diapositiva",
+   "The end of this item": "Fin de este elemento",
+   "The end of the service": "Fin del culto",
+   "New Media Playlist": "Lista multimedia nueva",
+   "This media playlist is empty. Add pictures or videos": "Esta lista multimedia está vacía. Añade imágenes o vídeos",
+   "New notices": "Avisos nuevos",
+   "Notices: New notices": "Avisos: avisos nuevos",
+   "This media playlist is empty": "Esta lista multimedia está vacía",
+   "1 step": "1 paso",
+   "when SoftPresenter opens": "al abrir SoftPresenter",
+   "Run": "Ejecutar",
+   "Stays until taken off": "Hasta que se quite",
+   "Play This Playlist": "Reproducir esta lista",
+   "Muted": "Silenciado",
+   "Sound back on": "Volver a activar el sonido",
+   "Run this macro now": "Ejecutar esta macro ahora",
+   "On stage": "En el escenario",
+   "AT THE END": "AL FINAL",
+   "STARTS AT": "EMPIEZA EN",
+   "ENDS AT": "TERMINA EN",
+   "STOP": "PARAR",
+   "LOOP": "EN BUCLE",
+   "NEXT": "SIGUIENTE",
+   "Drag it into a playlist": "Arrástralo a una lista",
+   "Import songs or slides": "Importar canciones o diapositivas",
+   "Show a message": "Mostrar un mensaje",
+   "Song libraries": "Bibliotecas de canciones",
+   "The car with the lights on, please": "El coche con las luces encendidas, por favor",
+   "This sample only has": "Esta muestra solo tiene",
+   "Unmute": "Activar sonido",
+   "VoxLive": "VoxLive",
+   "Words once…": "Texto una vez…"
   },
   "patterns": [
    {
@@ -5777,9 +7019,34 @@ const REMOTE_WORDS = {
     "key": "page.tool_tab.hint"
    },
    {
+    "re": "^(\\d+:\\d\\d(?::\\d\\d)?) long · loops$",
+    "to": "{1} de duración · en bucle",
+    "key": "page.media.long_loops"
+   },
+   {
     "re": "^Running SoftPresenter as (.+)$",
     "to": "Usando SoftPresenter como {1}",
     "key": "page.conn.as"
+   },
+   {
+    "re": "^leaves after (\\d+(?:\\.\\d+)?)s$",
+    "to": "se quita a los {1} s",
+    "key": "page.message.leaves_after"
+   },
+   {
+    "re": "^Clears itself after (\\d+)s$",
+    "to": "Se quita solo a los {1} s",
+    "key": "page.prop.clears_after"
+   },
+   {
+    "re": "^(\\d+:\\d\\d(?::\\d\\d)?) long$",
+    "to": "{1} de duración",
+    "key": "page.media.long"
+   },
+   {
+    "re": "^Add to “(.+)” as a Slide$",
+    "to": "Añadir a “{1}” como diapositiva",
+    "key": "page.media.add_as_slide"
    },
    {
     "re": "^Notices: (\\d+) need you$",
@@ -5787,9 +7054,19 @@ const REMOTE_WORDS = {
     "key": "page.notices.many"
    },
    {
+    "re": "^(.+), (\\d+(?:\\.\\d+)?) s$",
+    "to": "{1t}, {2} s",
+    "key": "page.transition.comma_time"
+   },
+   {
     "re": "^Counts down from (.+?)$",
     "to": "Cuenta atrás desde {1}",
     "key": "tools.timer.down_from"
+   },
+   {
+    "re": "^Add to Playlist “(.+)”$",
+    "to": "Añadir a la lista “{1}”",
+    "key": "page.media.add_to_playlist"
    },
    {
     "re": "^(.+) (\\d+(?:\\.\\d+)?)s$",
@@ -5802,6 +7079,11 @@ const REMOTE_WORDS = {
     "key": "page.notices.one"
    },
    {
+    "re": "^CCLI Licence # (.+)$",
+    "to": "Licencia CCLI n.º {1}",
+    "key": "page.song.ccli"
+   },
+   {
     "re": "^(\\d+(?:\\.\\d+)?) s$",
     "to": "{1} s",
     "key": "common.seconds_unit"
@@ -5810,6 +7092,16 @@ const REMOTE_WORDS = {
     "re": "^(\\d+(?:\\.\\d+)?)s$",
     "to": "{1} s",
     "key": "common.seconds_unit"
+   },
+   {
+    "re": "^(.+?) libraries$",
+    "to": "{1} bibliotecas",
+    "key": "setup.ready.libraries"
+   },
+   {
+    "re": "^(.+) · details$",
+    "to": "{1} · detalles",
+    "key": "page.song.details"
    },
    {
     "re": "^Bible · (.+)$",
@@ -5825,6 +7117,11 @@ const REMOTE_WORDS = {
     "re": "^(.+?) tracks$",
     "to": "{1} pistas",
     "key": "tools.audio.tracks"
+   },
+   {
+    "re": "^(.+?) slides$",
+    "to": "{1} diapositivas",
+    "key": "edit.slides.dragged"
    },
    {
     "re": "^Song · (.+)$",
@@ -5850,6 +7147,21 @@ const REMOTE_WORDS = {
     "re": "^Start (.+?)$",
     "to": "Iniciar {1}",
     "key": "tools.steps.timer_start"
+   },
+   {
+    "re": "^(\\d+) steps$",
+    "to": "{1} pasos",
+    "key": "page.macro.steps"
+   },
+   {
+    "re": "^(.+?) verse$",
+    "to": "{1} versículo",
+    "key": "biblepage.found.verses"
+   },
+   {
+    "re": "^(.+?) video$",
+    "to": "{1} vídeo",
+    "key": "notices.pack.videos_plain"
    }
   ],
   "keys": {
@@ -5865,10 +7177,17 @@ const REMOTE_WORDS = {
  },
  "ru": {
   "exact": {
+   "+1 s": "+1 С",
+   "+10 s": "+10 С",
+   "−1 s": "−1 С",
+   "−10 s": "−10 С",
+   "1 song": "1 песня",
    "A Bible passage…": "Отрывок из Библии…",
    "A header…": "Заголовок…",
    "A Library Folder…": "Папка библиотеки…",
    "A media playlist": "Медиасписок",
+   "A note for the people on stage": "Заметка для тех, кто на сцене",
+   "A picture": "Картинка",
    "A picture or video": "Картинка или видео",
    "A placeholder…": "Пустое место…",
    "A playlist is the running order of a service: songs, Bible passages, pictures and videos, in the order they come.": "Список — это порядок служения: песни, отрывки из Библии, картинки и видео, в том порядке, в каком они идут.",
@@ -5877,18 +7196,28 @@ const REMOTE_WORDS = {
    "A small tag beside each button with its key. Also in Settings › Keys.": "Маленькая метка с клавишей возле каждой кнопки. Также в разделе Настройки › Клавиши.",
    "A Song Bundle…": "Пакет песен…",
    "A song…": "Песня…",
+   "A Table": "Таблица",
+   "A video": "Видео",
+   "A video that plays again from its start": "Видео, которое играет снова с начала",
    "A–Z": "А–Я",
    "Actions": "Действия",
    "Add a Bible passage": "Добавить отрывок из Библии",
    "Add a header": "Добавить заголовок",
+   "Add a live video input: a camera or computer sending over NDI": "Добавить видеовход для прямого показа: камеру или компьютер, передающий по NDI",
    "Add a song": "Добавить песню",
    "Add a track to this playlist": "Добавьте трек в этот список",
+   "Add a video input": "Добавить видеовход",
+   "Add Media": "Добавить медиа",
    "Add pictures or videos": "Добавить картинки или видео",
+   "Add pictures or videos from this computer": "Добавить картинки или видео с этого компьютера",
    "Add pictures or videos to show behind the words": "Добавьте картинки или видео, чтобы показывать их за словами",
    "Add Slide": "Добавить слайд",
+   "Add songs": "Добавить песни",
    "Add the Sample Backgrounds": "Добавить образцы фонов",
    "Add to playlist": "Добавить в список",
    "Add to Playlist": "Добавить в список",
+   "Add tracks": "Добавить треки",
+   "Add Video Input": "Добавить вход",
    "Adding music is done at the computer for now.": "Музыка пока добавляется за компьютером.",
    "Adding pictures and videos from here comes with the next step. Add them at the computer for now.": "Добавлять картинки и видео отсюда можно будет на следующем этапе. Пока добавляйте их за компьютером.",
    "Advanced": {
@@ -5901,41 +7230,81 @@ const REMOTE_WORDS = {
     "else": "Другие"
    },
    "All Media": "Все медиа",
+   "All slides": "Все слайды",
+   "All Songs": "Все песни",
+   "Also on screen:": "Также на экране:",
+   "An empty place": "Пустое место",
    "Announce": "Объявления",
+   "Another…": "Другой…",
    "Arrangement": "Порядок исполнения: петь части песни в другом порядке",
+   "Artist": "Исполнитель",
    "As listed": "Как в библиотеке",
+   "At the end": "В КОНЦЕ",
+   "At the end of a song, Next": "В конце песни кнопка «Далее»",
    "Audience": "Зал",
    "Audience screens on or off (⇧⌘1)": "Экраны для зала: включить или выключить (⇧⌘1)",
    "Audience screens, stage screens, on or off": "Экраны для зала, экраны для сцены: вкл. или выкл.",
    "Audio": "Аудио",
    "Audio playlist": "Аудиосписок",
+   "Author": "Автор",
    "Back 15 seconds": "Назад на 15 секунд",
+   "Back to Screen": "Назад к экрану",
+   "Back to Service": "Назад к служению",
+   "Back to where the video starts": "Вернуться туда, где видео начинается",
    "Bible": "Библия",
    "Bible, too (Bold while editing a slide)": "Тоже Библия (при правке слайда — жирный)",
+   "Bibles": "Библии",
    "Blinds": "Жалюзи",
+   "Built in": "Встроенная",
+   "Built-in": "Встроенная",
    "Cancel": "Отмена",
+   "CCLI Song #": "Номер CCLI",
+   "Change it": "Изменить",
    "Changing songs, playlists and settings is done at the computer for now. Running the show works from here.": "Песни, списки и настройки пока меняются за компьютером. Вести показ можно отсюда.",
    "Changing things": "Изменения",
    "Checkerboard": "Шахматы",
    "Choose": "Выбрать",
    "Choose a library or playlist (⌘P)": "Выберите список или библиотеку (⌘P)",
    "Choose a song…": "Выбрать песню…",
+   "Choose which media the strip shows": "Выберите, какие медиа показать на полосе",
    "Choosing from the menu bar is done at the computer, not from the remote page.": "Выбор в строке меню делается за компьютером, а не со страницы пульта.",
    "Choosing the stage layouts": "Выбор макетов сцены",
-   "CLEAR": "ПУСТО",
+   "Chorus": "Припев",
+   "Clear": {
+    "in": [
+     [
+      ".vd",
+      "УБРАТЬ"
+     ]
+    ],
+    "else": "Очистить"
+   },
+   "CLEAR": {
+    "in": [
+     [
+      ".video-points",
+      "УБРАТЬ"
+     ]
+    ],
+    "else": "ПУСТО"
+   },
    "Clear All": "Очистить всё",
    "Clear everything": "Очистить всё",
+   "Clear from the screen": "Убрать с экрана",
    "Clear it": "Убрать",
    "Clear the slide, media, props, audio or messages: the layer keys under the preview": "Убрать слайд, медиа, накладки, аудио или сообщения: кнопки слоёв под предпросмотром",
    "Clearing": "Очистка",
    "Click to show it": "Нажмите, чтобы показать",
    "Clock": "Часы",
    "Close": "Закрыть",
+   "Colour bars": "Полосы",
    "comes to the remote page with the next step. Use the computer for now.": "появится на странице пульта на следующем этапе. Пока пользуйтесь компьютером.",
    "Connect": "Подключить",
+   "Connect Again": "Подключиться снова",
    "Connected": "Подключено",
    "Connecting…": "Подключение…",
    "Continuous": "Подряд",
+   "Controls": "УПРАВЛЕНИЕ",
    "Copy": "Копировать",
    "Copy Style": "Копировать стиль",
    "Copy, cut, paste the picked slides (objects in Edit)": "Копировать, вырезать, вставить выбранные слайды (в Редакторе — объекты)",
@@ -5965,11 +7334,12 @@ const REMOTE_WORDS = {
    "Details": "Сведения: автор песни, издатель и номер CCLI",
    "Disable": "Отключить слайд",
    "Disconnected at the computer: click to connect again": "Отключено на компьютере: нажмите, чтобы подключиться снова",
+   "Disconnected at the computer.": "Отключено на компьютере.",
    "Dissolve": "Плавно",
    "Done": "Готово",
    "Door": "Двери",
-   "Drag it into a playlist": "Перетащите в список",
    "Drag it into a playlist or a library": "Перетащите в список или в библиотеку",
+   "Drag to give the media more rows, or fewer": "Потяните, чтобы дать медиа больше рядов или меньше",
    "Duplicate": "Дублировать",
    "Edit": {
     "in": [
@@ -5982,12 +7352,25 @@ const REMOTE_WORDS = {
    },
    "Edit this slide": "Изменить этот слайд",
    "Edit Words": "Изменить слова",
-   "Every key (press ?)": "Все клавиши (нажмите ?)",
+   "End here": "КОНЕЦ ЗДЕСЬ",
+   "End the video where it is now, every time": "Заканчивать видео на этом месте каждый раз",
+   "Ends at": "КОНЕЦ",
+   "English": "на английском",
    "Every other transition": "Все остальные переходы и их длительность",
    "every song you keep": "все ваши песни",
+   "Exporting is done at the computer for now.": "Экспорт пока делается за компьютером.",
    "Fade": "Затухание",
    "Fade Black": "Через чёрный",
    "Fade White": "Через белый",
+   "File": {
+    "in": [
+     [
+      ".vd",
+      "ФАЙЛ"
+     ]
+    ],
+    "else": "Файл"
+   },
    "Fill with Song…": "Заполнить песней…",
    "Filter": "Фильтр",
    "Find a song, a line or a verse": "Найти песню, строку или стих",
@@ -5995,30 +7378,55 @@ const REMOTE_WORDS = {
    "First slide of the song, or verse in Bible": "Первый слайд песни или первый стих в Библии",
    "Flip": "Переворот",
    "Fly In": "Влёт",
+   "Folders become libraries": "Папки становятся библиотеками",
    "Forward 15 seconds": "Вперёд на 15 секунд",
+   "Free songbooks are added at the computer for now.": "Бесплатные сборники пока добавляются за компьютером.",
+   "Free Songbooks…": "Бесплатные сборники…",
    "Go to Next": "Переход дальше",
+   "Go to the next item": "Перейти к следующему пункту",
    "Go to the slide on screen": "Перейти к слайду, который на экране",
+   "Goes On to the Next Song": "Переходит к следующей песне",
    "Going places": "Переходы",
+   "Gone": {
+    "in": [
+     [
+      ".vd",
+      "ПРОШЛО"
+     ]
+    ],
+    "else": "Удалено"
+   },
    "Grid": "Сетка",
    "Group": "Часть",
    "Hide": "Скрыть",
    "Hide the media strip": "Скрыть полосу медиа",
    "Hot Key…": "Горячая клавиша…",
-   "How long one track fades into the next": "Сколько длится плавный переход одного трека в следующий",
+   "How slides and media go on screen": "Как слайды и медиа появляются на экране",
+   "How the slides are drawn here": "Как здесь выглядят слайды",
+   "Import Folder…": "Импорт папки…",
    "Import Songs": "Импорт песен",
-   "Import songs or slides": "Импорт песен или слайдов",
    "Import…": "Импорт…",
+   "Importing a folder of songs is done at the computer for now.": "Папка с песнями пока импортируется за компьютером.",
    "In Edit: a new text box, duplicate, pick everything": "В Редакторе: новый текстовый блок, дублировать, выбрать всё",
    "In Edit: nudge the picked object (Shift for one pixel)": "В Редакторе: сдвинуть выбранный объект (с Shift — на один пиксель)",
+   "Install": "Установить",
+   "Install from File…": "Установить из файла…",
    "Iris": "Диафрагма",
    "is empty": "— пустой список",
+   "Jump": "ПЕРЕМОТКА",
    "Jump to a group (C for the chorus), or a slide’s own hot key": "Перейти к части (C — припев) или по собственной горячей клавише слайда",
    "Keep playing until stopped: after the last track, start again from the first (with Play through off, play this track again)": "Играть, пока не остановят: после последнего трека начать снова с первого (если «Подряд» выключено — повторять этот трек)",
    "Keys": "Клавиши",
    "Label": "Метка",
+   "Languages": "Языки",
+   "Large": "Большой",
    "Last slide of the song, or verse in Bible": "Последний слайд песни или последний стих в Библии",
+   "Layout": "Макет",
+   "Length": "Длительность",
    "Library": "Библиотека",
+   "List": "Список",
    "Longest": "Самые длинные",
+   "Look a passage up, then Add to playlist": "Найдите отрывок, затем нажмите «Добавить в список»",
    "Looking up the Bible comes to the remote page with the next step. Use the Bible page at the computer for now.": "Поиск по Библии появится на странице пульта на следующем этапе. Пока пользуйтесь страницей Библии на компьютере.",
    "Loop": {
     "in": [
@@ -6029,37 +7437,64 @@ const REMOTE_WORDS = {
     ],
     "else": "По кругу"
    },
+   "Loops": {
+    "in": [
+     [
+      ".vd, .vd-handle",
+      "По кругу"
+     ]
+    ],
+    "else": "По кругу"
+   },
+   "Lower third": "Нижняя треть",
    "Macros": "Макросы",
+   "Main": "Основная",
    "Media": "Медиа",
+   "Media goes on with": "Переход для медиа",
    "Media Playlists": "Медиасписки",
+   "Medium": "Средний",
    "Menus and windows": "Меню и окна",
+   "Message": "Сообщение",
    "Messages": "Сообщения",
    "More": "Ещё",
    "Move": "Перемещаться",
    "Move Down": "Переместить вниз",
+   "Move Earlier": "Раньше",
    "Move In": "Въезд",
+   "Move Later": "Позже",
    "Move Up": "Переместить вверх",
    "Mute": "Выключить звук",
    "New": "Новый таймер",
    "New library": "Новая библиотека",
    "New Media Playlist…": "Новый медиасписок…",
    "New playlist": "Новый список",
+   "New Presentation: from words, blank slides or files": "Новая презентация: из текста, пустых слайдов или файлов",
    "New song": "Новая песня",
    "Next": "Далее",
    "Next at the end of a song goes on to the next song": "«Далее» в конце песни переходит к следующей песне",
    "Next slide": "Следующий слайд",
    "Next track": "Следующий трек",
+   "No macros yet": "Макросов пока нет",
+   "No media is on screen": "На экране нет медиа",
+   "No pictures or videos yet": "Картинок и видео пока нет",
+   "No props yet": "Накладок пока нет",
    "No song is open": "Песня не открыта",
    "No songs here yet. Make one, import some, or drag songs onto this library’s name.": "Здесь пока нет песен. Создайте песню, импортируйте или перетащите песни на название этой библиотеки.",
+   "No timers yet": "Таймеров пока нет",
    "No tracks yet. Add music files from this computer.": "Треков пока нет. Добавьте музыкальные файлы с этого компьютера.",
+   "Not connected to SoftPresenter. Trying again…": "Нет связи с SoftPresenter. Пробуем снова…",
    "Notes": "Заметки",
+   "Nothing": "Ничего",
    "Nothing found": "Ничего не найдено",
+   "Nothing on screen": "Ничего нет на экране",
    "Nothing showing": "Ничего не показано",
    "Nothing to play": "НЕЧЕГО ИГРАТЬ",
    "Nothing to redo": "Нечего повторять",
    "Nothing to tell you. Trouble, questions, and what happens out of sight (added to another playlist, a file read or written) come here.": "Пока сообщать нечего. Сюда приходят неполадки, вопросы и то, что происходит вне поля зрения (добавлено в другой список, файл прочитан или записан).",
    "Nothing to undo": "Нечего отменять",
    "Notices": "Уведомления",
+   "Notices: A question is waiting: click to answer it": "Уведомления: вопрос ждёт ответа — нажмите, чтобы ответить",
+   "Notices: Something went wrong: click to see": "Уведомления: что-то пошло не так — нажмите, чтобы посмотреть",
    "Off": {
     "in": [
      [
@@ -6074,22 +7509,27 @@ const REMOTE_WORDS = {
     "else": "Выкл"
    },
    "ON": "ВКЛ",
+   "On screen": "На экране",
    "ON SCREEN": "НА ЭКРАНЕ",
+   "One language": "Один язык",
    "Open": "Открыть",
    "Open a group of choices; go back": "Открыть группу пунктов; назад",
    "Open Timers, Messages, Props, Macros, Stage, Audio, VoxLive": "Открыть Таймеры, Сообщения, Накладки, Макросы, Сцену, Аудио, VoxLive",
    "Or use the sample backgrounds": "Или возьмите образцы фонов",
    "Order": "Порядок",
+   "Other languages": "Другие языки",
    "Password": "Пароль",
    "Paste": "Вставить",
    "Paste Style": "Вставить стиль",
    "Pause": "Пауза",
    "Pick several in the left column: grow the pick, or pick them all": "Выбрать несколько в левой колонке: расширить выбор или выбрать всё",
    "Picture": "Картинка",
+   "Pictures": "Картинки",
    "Placeholder": "Пустое место",
    "Play": "Воспроизвести",
    "Play on Announcements Layer": "Показать на слое объявлений",
    "Play the tracks in a random order": "Воспроизводить треки в случайном порядке",
+   "Play this track": "Воспроизвести этот трек",
    "Play through": "Подряд",
    "Playing": "ИГРАЕТ",
    "Playlist": "Список",
@@ -6101,69 +7541,123 @@ const REMOTE_WORDS = {
    "Previous slide": "Предыдущий слайд",
    "Previous track": "Предыдущий трек",
    "Props": "Накладки",
+   "Public domain": "Общественное достояние",
+   "Publisher": "Издатель",
    "Push": "Выталкивание",
-   "Ready": "ГОТОВО",
+   "Put it on screen": "Показать на экране",
+   "Quick Help": "Быстрая справка",
+   "Quick Help: switch it on, then point at anything to see what it does. For every key, press ?": "Быстрая справка: включите её и наведите указатель на что угодно, чтобы узнать, что это делает. Все клавиши — нажмите ?",
+   "Ready": "Готово",
    "Reconnecting…": "Переподключение…",
    "Redo": "Повторить",
+   "Remote": "Пульт",
    "Remote Control": "Удалённое управление",
    "Remove from Playlist": "Убрать из списка",
    "Rename": "Переименовать",
+   "Reorder or Remove…": "Переставить или убрать…",
    "Reset": "Сбросить",
    "Reveal": "Открытие",
    "Running the slides": "Показ слайдов",
    "s": "с",
+   "Save": "Сохранить",
+   "Saved": "Сохранённые",
    "Scaling": "Масштаб",
+   "Screen": "Экран",
+   "Screens": "Экраны",
    "Service": "Служение",
    "Service (⌥S)": "Служение (⌥S)",
    "Service, Bible (ready for a reference), Edit (in the app ⌘1 ⌘2 ⌘3; a browser keeps those)": "Служение, Библия (готова к вводу ссылки), Редактор (в приложении ⌘1 ⌘2 ⌘3; в браузере они заняты)",
    "Settings": "Настройки",
    "Settings are changed at the computer.": "Настройки меняются за компьютером.",
+   "Shared by churches": "Ими поделились церкви",
    "Show": "Показать",
-   "Show a message": "Показать сообщение",
    "Show keys on buttons": "Клавиши на кнопках",
    "Show that picture or video": "Показать эту картинку или видео",
+   "Show the slides as": "Показать слайды как",
    "Shuffle": "Вперемешку",
    "Sign In": "Войти",
+   "Sign Out": "Выйти",
+   "Sign out of this device?": "Выйти на этом устройстве?",
    "Sign Out of This Device…": "Выйти на этом устройстве…",
    "Signing in…": "Вход…",
+   "Size": "Размер",
    "Slide": "Слайд",
    "Slide size": "Размер слайдов",
+   "Slides": "Слайды",
+   "Slides go on with": "Переход для слайдов",
    "Slides…": "Слайды…",
+   "Small": "Маленький",
+   "SoftPresenter forgets this device. Signing in again needs the password.": "SoftPresenter забудет это устройство. Чтобы войти снова, понадобится пароль.",
    "SoftPresenter Remote Control": "Пульт SoftPresenter",
    "Something went wrong: click to see": "Что-то пошло не так: нажмите, чтобы посмотреть",
    "Song": "Песня",
    "Song Files…": "Файлы песен…",
-   "Song libraries": "Библиотеки песен",
+   "Sound": "Звук",
    "Split": "Разделение",
    "Stage": "Сцена",
    "Stage screens on or off (⇧⌘2)": "Экраны для сцены: включить или выключить (⇧⌘2)",
+   "Start": "Старт",
+   "Start again from the beginning": "Начать заново с начала",
+   "Start here": "НАЧАЛО ЗДЕСЬ",
+   "Start or stop": "Запустить или остановить",
    "Start that timer, show that message or prop, run that macro, switch the stage to that layout, play that track": "Запустить этот таймер, показать это сообщение или накладку, выполнить этот макрос, переключить сцену на этот макет, включить этот трек",
+   "Start the video from where it is now, every time": "Начинать видео с этого места каждый раз",
+   "Starts at": "НАЧАЛО",
+   "Stay on the last picture": "Остаться на последнем кадре",
+   "Stays on the Last Slide": "Остаётся на последнем слайде",
+   "Stop": "Стоп",
    "Swap": "Обмен",
    "Table": "Таблица",
+   "Take off": "Убрать",
+   "Take the video off the screen": "Убрать видео с экрана",
    "Template": "Шаблон",
-   "The car with the lights on, please": "Чья машина с включёнными фарами?",
+   "Test pattern:": "Тестовая картинка:",
+   "The backdrop is set at the computer for now: Settings › Screens.": "Заставка пока выбирается за компьютером: Настройки › Экраны.",
    "The computer didn't answer.": "Компьютер не ответил.",
    "The item above or below, picked at its first slide; in Bible, the verse before or after": "Пункт выше или ниже; в Библии — стих до или после",
    "The keys listed in Settings › Keys do what it says there. Any other key can be added.": "Клавиши из списка Настройки › Клавиши делают то, что там указано. Можно добавить любую другую клавишу.",
    "The live tools": "Инструменты показа",
    "The menu for the slide on screen": "Меню слайда, который на экране",
    "The picked slide or verse goes on screen (after a search, or ↑ ↓)": "Выбранный слайд или стих выходит на экран (после поиска или ↑ ↓)",
+   "The sample backgrounds are added at the computer for now: the media bin’s list, Add the Sample Backgrounds.": "Образцы фонов пока добавляются за компьютером: в списке медиатеки, «Добавить образцы фонов».",
+   "The video's sound, on or off": "Звук видео: включён или выключен",
+   "The video's volume": "Громкость видео",
+   "The volume videos play at is set at the computer for now.": "Громкость видео пока настраивается за компьютером.",
+   "The whole video again": "Снова видео целиком",
+   "Theme": "Тема",
    "then 1–9": "затем 1 … 9",
+   "Then clears": "Затем уйдёт с экрана",
    "This device is remembered once it signs in, until it is forgotten in Settings › Phone remote on the computer.": "Это устройство запоминается после входа, пока его не забудут на компьютере: Настройки › Пульт на телефоне.",
+   "This Device…": "Это устройство…",
+   "This input’s sound, on or off": "Включить или выключить звук этого входа",
    "This library has no songs yet.": "В этой библиотеке пока нет песен.",
    "This list": "Этот список (внизу — «Клавиши на кнопках»)",
-   "This sample only has": "В этом примере есть только",
+   "This picture": "Эта картинка",
    "Timers": "Таймеры",
    "track": "Трек",
    "Transition": "Переход",
+   "Transitions": "Переходы",
+   "Translation": "Перевод",
+   "Two languages": "Два языка",
+   "Type a message for the screens": "Напишите сообщение для экранов",
+   "Type the message first.": "Сначала введите сообщение.",
    "Typing in a box: bold, italic, underlined, for the words selected (or the whole box)": "При вводе в блоке: жирный, курсив, подчёркнутый — для выбранных слов (или всего блока)",
    "Undo": "Отменить",
    "Undo, redo": "Отменить, повторить",
+   "Use as Backdrop": "Сделать заставкой",
+   "Use it in": "Использовать в",
+   "Verse 1": "Куплет 1",
+   "Verse 2": "Куплет 2",
+   "Video": "Видео",
+   "Video inputs are added at the computer for now.": "Видеовходы пока добавляются за компьютером.",
+   "View": "Вид",
    "Volume": "Громкость",
-   "VoxLive": "VoxLive",
    "Waiting for SoftPresenter": "Ждём SoftPresenter",
    "Waiting for SoftPresenter to answer. Try again in a moment.": "Ждём ответа SoftPresenter. Попробуйте ещё раз через минуту.",
    "When a track ends, go on to the next": "Когда трек кончится, перейти к следующему",
+   "Where in the track": "Место в треке",
+   "Where the message goes": "Куда идёт сообщение",
+   "White": "Белый",
    "Wipe": "Шторка",
    "With nothing on screen, move the pick; Space or Page Down or Enter puts it on": "Когда на экране пусто, выбрать слайд; пробел, Page Down или Enter выводит его на экран",
    "Words": {
@@ -6176,12 +7670,75 @@ const REMOTE_WORDS = {
     "else": "Слова"
    },
    "Words from Text…": "Слова из текста…",
-   "Words once…": "Слова один раз…",
    "Words only": "Только слова",
+   "Words Only": "Только слова",
+   "Year": "Год",
+   "Your languages": "Ваши языки",
    "Zoom In": "Приближение",
    "Letting a phone, iPad or Mac show its screen is decided at the computer, not from the remote page.": "Разрешить телефону, iPad или Mac показывать свой экран можно только за компьютером, а не со страницы пульта.",
    "There is no track to play. Add music at the computer.": "Нет трека для воспроизведения. Добавьте музыку за компьютером.",
-   "Not connected to SoftPresenter.": "Нет связи с SoftPresenter."
+   "Not connected to SoftPresenter.": "Нет связи с SoftPresenter.",
+   "Find a song, a line of its words, or a Bible verse. Press / to start typing.": "Найдите песню, строку её текста или стих Библии. Нажмите /, чтобы начать ввод.",
+   "Open this item. Its slides show in the middle; nothing changes on screen.": "Открыть этот пункт. Его слайды появятся посередине; на экране ничего не изменится.",
+   "More to do with this.": "Другие действия с этим.",
+   "Type to show only the items whose names have these letters.": "Введите буквы, чтобы показать только названия, в которых они есть.",
+   "Put this slide on screen.": "Показать этот слайд на экране.",
+   "Show this picture or video on the media layer, behind the words.": "Показать эту картинку или видео на слое медиа, за словами.",
+   "Choose what goes in this empty place in the playlist.": "Выберите, что будет на этом пустом месте в списке.",
+   "Change slides at once, with no fade.": "Слайды сменяются сразу, без перехода.",
+   "Fade from one slide to the next.": "Плавный переход от слайда к слайду.",
+   "How large the slides are drawn here.": "Размер слайдов в этом окне.",
+   "Which screens this preview shows: the audience’s or the stage’s.": "Какие экраны показывает этот предпросмотр: зала или сцены.",
+   "Take everything off the screens.": "Убрать всё с экранов.",
+   "Put this timer back to its full time.": "Вернуть таймер к полному времени.",
+   "Type words to show once, without keeping them as a message.": "Напечатайте слова, чтобы показать их один раз, не сохраняя как сообщение.",
+   "Show this message on the screens, or take it off.": "Показать это сообщение на экранах или убрать его.",
+   "Choose which audio playlist plays.": "Выберите, какой аудиосписок играет.",
+   "Move to another place in the track.": "Перейти к другому месту трека.",
+   "How loud the music plays.": "Громкость музыки.",
+   "How long one track fades into the next": "Сколько длится плавный переход одного трека в следующий",
+   "Add music to this audio playlist.": "Добавить музыку в этот аудиосписок.",
+   "Show or hide the playlist.": "Показать или скрыть список.",
+   "Go back to the slide before.": "Вернуться к предыдущему слайду.",
+   "Go on to the next slide.": "Перейти к следующему слайду.",
+   "At the End": "В конце",
+   "Band": "Полоса",
+   "What the audience sees": "Что видит зал",
+   "1 item": "1 пункт",
+   "No slide on screen": "На экране нет слайда",
+   "words hidden": "текст скрыт",
+   "more of this slide": "продолжение слайда",
+   "The end of this item": "Конец этого пункта",
+   "The end of the service": "Конец служения",
+   "New Media Playlist": "Новый медиасписок",
+   "This media playlist is empty. Add pictures or videos": "Этот медиасписок пуст. Добавьте картинки или видео",
+   "New notices": "Новые уведомления",
+   "Notices: New notices": "Уведомления: новые уведомления",
+   "This media playlist is empty": "Этот медиасписок пуст",
+   "1 step": "1 шаг",
+   "when SoftPresenter opens": "при запуске SoftPresenter",
+   "Run": "Запустить",
+   "Stays until taken off": "Пока не уберут",
+   "Play This Playlist": "Воспроизвести этот список",
+   "Muted": "Без звука",
+   "Sound back on": "Включить звук",
+   "Run this macro now": "Запустить этот макрос сейчас",
+   "On stage": "На сцене",
+   "AT THE END": "В КОНЦЕ",
+   "STARTS AT": "НАЧАЛО",
+   "ENDS AT": "КОНЕЦ",
+   "STOP": "СТОП",
+   "LOOP": "ПО КРУГУ",
+   "NEXT": "ДАЛЕЕ",
+   "Drag it into a playlist": "Перетащите в список",
+   "Import songs or slides": "Импорт песен или слайдов",
+   "Show a message": "Показать сообщение",
+   "Song libraries": "Библиотеки песен",
+   "The car with the lights on, please": "Чья машина с включёнными фарами?",
+   "This sample only has": "В этом примере есть только",
+   "Unmute": "Включить звук",
+   "VoxLive": "VoxLive",
+   "Words once…": "Слова один раз…"
   },
   "patterns": [
    {
@@ -6190,9 +7747,34 @@ const REMOTE_WORDS = {
     "key": "page.tool_tab.hint"
    },
    {
+    "re": "^(\\d+:\\d\\d(?::\\d\\d)?) long · loops$",
+    "to": "{1} · по кругу",
+    "key": "page.media.long_loops"
+   },
+   {
     "re": "^Running SoftPresenter as (.+)$",
     "to": "Вы управляете SoftPresenter с устройства {1}",
     "key": "page.conn.as"
+   },
+   {
+    "re": "^leaves after (\\d+(?:\\.\\d+)?)s$",
+    "to": "уберётся через {1} с",
+    "key": "page.message.leaves_after"
+   },
+   {
+    "re": "^Clears itself after (\\d+)s$",
+    "to": "Уберётся само через {1} с",
+    "key": "page.prop.clears_after"
+   },
+   {
+    "re": "^(\\d+:\\d\\d(?::\\d\\d)?) long$",
+    "to": "Длительность {1}",
+    "key": "page.media.long"
+   },
+   {
+    "re": "^Add to “(.+)” as a Slide$",
+    "to": "Добавить в «{1}» как слайд",
+    "key": "page.media.add_as_slide"
    },
    {
     "re": "^Notices: (\\d+) need you$",
@@ -6200,9 +7782,19 @@ const REMOTE_WORDS = {
     "key": "page.notices.many"
    },
    {
+    "re": "^(.+), (\\d+(?:\\.\\d+)?) s$",
+    "to": "{1t}, {2} с",
+    "key": "page.transition.comma_time"
+   },
+   {
     "re": "^Counts down from (.+?)$",
     "to": "Обратный отсчёт от {1}",
     "key": "tools.timer.down_from"
+   },
+   {
+    "re": "^Add to Playlist “(.+)”$",
+    "to": "Добавить в список «{1}»",
+    "key": "page.media.add_to_playlist"
    },
    {
     "re": "^(.+) (\\d+(?:\\.\\d+)?)s$",
@@ -6215,6 +7807,11 @@ const REMOTE_WORDS = {
     "key": "page.notices.one"
    },
    {
+    "re": "^CCLI Licence # (.+)$",
+    "to": "Лицензия CCLI № {1}",
+    "key": "page.song.ccli"
+   },
+   {
     "re": "^(\\d+(?:\\.\\d+)?) s$",
     "to": "{1} с",
     "key": "common.seconds_unit"
@@ -6223,6 +7820,16 @@ const REMOTE_WORDS = {
     "re": "^(\\d+(?:\\.\\d+)?)s$",
     "to": "{1} с",
     "key": "common.seconds_unit"
+   },
+   {
+    "re": "^(.+?) libraries$",
+    "to": "{1} библиотеках",
+    "key": "setup.ready.libraries"
+   },
+   {
+    "re": "^(.+) · details$",
+    "to": "{1} · сведения",
+    "key": "page.song.details"
    },
    {
     "re": "^Bible · (.+)$",
@@ -6238,6 +7845,11 @@ const REMOTE_WORDS = {
     "re": "^(.+?) tracks$",
     "to": "{1} трека",
     "key": "tools.audio.tracks"
+   },
+   {
+    "re": "^(.+?) slides$",
+    "to": "{1} слайда",
+    "key": "edit.slides.dragged"
    },
    {
     "re": "^Song · (.+)$",
@@ -6263,6 +7875,21 @@ const REMOTE_WORDS = {
     "re": "^Start (.+?)$",
     "to": "Запустить: {1}",
     "key": "tools.steps.timer_start"
+   },
+   {
+    "re": "^(\\d+) steps$",
+    "to": "Шагов: {1}",
+    "key": "page.macro.steps"
+   },
+   {
+    "re": "^(.+?) verse$",
+    "to": "{1} стих",
+    "key": "biblepage.found.verses"
+   },
+   {
+    "re": "^(.+?) video$",
+    "to": "{1} видео",
+    "key": "notices.pack.videos_plain"
    }
   ],
   "keys": {
@@ -6278,10 +7905,17 @@ const REMOTE_WORDS = {
  },
  "uk": {
   "exact": {
+   "+1 s": "+1 С",
+   "+10 s": "+10 С",
+   "−1 s": "−1 С",
+   "−10 s": "−10 С",
+   "1 song": "1 пісня",
    "A Bible passage…": "Уривок з Біблії…",
    "A header…": "Заголовок…",
    "A Library Folder…": "Папка бібліотеки…",
    "A media playlist": "Медіасписок",
+   "A note for the people on stage": "Нотатка для тих, хто на сцені",
+   "A picture": "Зображення",
    "A picture or video": "Зображення або відео",
    "A placeholder…": "Порожнє місце…",
    "A playlist is the running order of a service: songs, Bible passages, pictures and videos, in the order they come.": "Список — це порядок служіння: пісні, уривки з Біблії, зображення й відео в тому порядку, в якому вони йдуть.",
@@ -6290,18 +7924,28 @@ const REMOTE_WORDS = {
    "A small tag beside each button with its key. Also in Settings › Keys.": "Маленька мітка з клавішею біля кожної кнопки. Також у розділі Налаштування › Клавіші.",
    "A Song Bundle…": "Пакет пісень…",
    "A song…": "Пісня…",
+   "A Table": "Таблиця",
+   "A video": "Відео",
+   "A video that plays again from its start": "Відео, яке грає знову з початку",
    "A–Z": "А–Я",
    "Actions": "Дії",
    "Add a Bible passage": "Додати уривок з Біблії",
    "Add a header": "Додати заголовок",
+   "Add a live video input: a camera or computer sending over NDI": "Додати відеовхід для показу наживо: камеру чи компʼютер, що передає через NDI",
    "Add a song": "Додати пісню",
    "Add a track to this playlist": "Додайте трек до цього списку",
+   "Add a video input": "Додати відеовхід",
+   "Add Media": "Додати медіа",
    "Add pictures or videos": "Додати зображення або відео",
+   "Add pictures or videos from this computer": "Додати зображення або відео з цього компʼютера",
    "Add pictures or videos to show behind the words": "Додайте зображення або відео, щоб показувати їх за словами",
    "Add Slide": "Додати слайд",
+   "Add songs": "Додати пісні",
    "Add the Sample Backgrounds": "Додати зразки фонів",
    "Add to playlist": "Додати до списку",
    "Add to Playlist": "Додати до списку",
+   "Add tracks": "Додати треки",
+   "Add Video Input": "Додати вхід",
    "Adding music is done at the computer for now.": "Додавати музику поки що можна за компʼютером.",
    "Adding pictures and videos from here comes with the next step. Add them at the computer for now.": "Додавати зображення й відео звідси можна буде на наступному етапі. Поки що додавайте їх за компʼютером.",
    "Advanced": {
@@ -6314,41 +7958,81 @@ const REMOTE_WORDS = {
     "else": "Більше"
    },
    "All Media": "Усі медіа",
+   "All slides": "Усі слайди",
+   "All Songs": "Усі пісні",
+   "Also on screen:": "Також на екрані:",
+   "An empty place": "Порожнє місце",
    "Announce": "Оголошення",
+   "Another…": "Інший…",
    "Arrangement": "Порядок виконання: співати частини пісні в іншому порядку",
+   "Artist": "Виконавець",
    "As listed": "Як є",
+   "At the end": "У КІНЦІ",
+   "At the end of a song, Next": "Наприкінці пісні кнопка «Далі»",
    "Audience": "Зал",
    "Audience screens on or off (⇧⌘1)": "Екрани для залу: увімкнути або вимкнути (⇧⌘1)",
    "Audience screens, stage screens, on or off": "Екрани для залу, екрани для сцени: увімкнути чи вимкнути",
    "Audio": "Аудіо",
    "Audio playlist": "аудіосписок",
+   "Author": "Автор",
    "Back 15 seconds": "Назад на 15 секунд",
+   "Back to Screen": "Назад до екрана",
+   "Back to Service": "Назад до служіння",
+   "Back to where the video starts": "Повернутися туди, де відео починається",
    "Bible": "Біблія",
    "Bible, too (Bold while editing a slide)": "Також Біблія (жирний шрифт під час редагування слайда)",
+   "Bibles": "Біблії",
    "Blinds": "Жалюзі",
+   "Built in": "Вбудована",
+   "Built-in": "Вбудована",
    "Cancel": "Скасувати",
+   "CCLI Song #": "№ пісні в CCLI",
+   "Change it": "Змінити",
    "Changing songs, playlists and settings is done at the computer for now. Running the show works from here.": "Пісні, списки й налаштування поки що змінюють за компʼютером. Керувати служінням можна звідси.",
    "Changing things": "Зміни",
    "Checkerboard": "Шахівниця",
    "Choose": "Вибрати",
    "Choose a library or playlist (⌘P)": "Вибрати список або бібліотеку (⌘P)",
    "Choose a song…": "Вибрати пісню…",
+   "Choose which media the strip shows": "Виберіть, які медіа показувати на смузі",
    "Choosing from the menu bar is done at the computer, not from the remote page.": "Вибирати в смузі меню можна за компʼютером, не зі сторінки пульта.",
    "Choosing the stage layouts": "Вибір макетів сцени",
-   "CLEAR": "ЧИСТО",
+   "Chorus": "Приспів",
+   "Clear": {
+    "in": [
+     [
+      ".vd",
+      "ЗНЯТИ"
+     ]
+    ],
+    "else": "Прибрати"
+   },
+   "CLEAR": {
+    "in": [
+     [
+      ".video-points",
+      "ПРИБРАТИ"
+     ]
+    ],
+    "else": "ЧИСТО"
+   },
    "Clear All": "Очистити все",
    "Clear everything": "Очистити все",
+   "Clear from the screen": "Прибрати з екрана",
    "Clear it": "Прибрати",
    "Clear the slide, media, props, audio or messages: the layer keys under the preview": "Прибрати слайд, медіа, накладки, аудіо чи повідомлення: клавіші шарів під попереднім переглядом",
    "Clearing": "Очищення",
    "Click to show it": "Клацніть, щоб показати",
    "Clock": "Годинник",
    "Close": "Закрити",
+   "Colour bars": "Смуги",
    "comes to the remote page with the next step. Use the computer for now.": "зʼявиться на сторінці пульта на наступному етапі. Поки що користуйтеся компʼютером.",
    "Connect": "Підключити",
+   "Connect Again": "Підключитися знову",
    "Connected": "Підключено",
    "Connecting…": "Підключення…",
    "Continuous": "Підряд",
+   "Controls": "КЕРУВАННЯ",
    "Copy": "Скопіювати",
    "Copy Style": "Скопіювати стиль",
    "Copy, cut, paste the picked slides (objects in Edit)": "Скопіювати, вирізати, вставити вибрані слайди (обʼєкти в Редакторі)",
@@ -6378,11 +8062,12 @@ const REMOTE_WORDS = {
    "Details": "Відомості: автор, видавець і номер CCLI пісні",
    "Disable": "Вимкнути слайд",
    "Disconnected at the computer: click to connect again": "Відключено на компʼютері: клацніть, щоб підключитися знову",
+   "Disconnected at the computer.": "Відключено на компʼютері.",
    "Dissolve": "Плавно",
    "Done": "Готово",
    "Door": "Двері",
-   "Drag it into a playlist": "Перетягніть у список",
    "Drag it into a playlist or a library": "Перетягніть у список або в бібліотеку",
+   "Drag to give the media more rows, or fewer": "Потягніть, щоб дати медіа більше рядів або менше",
    "Duplicate": "Дублювати",
    "Edit": {
     "in": [
@@ -6395,12 +8080,25 @@ const REMOTE_WORDS = {
    },
    "Edit this slide": "Редагувати цей слайд",
    "Edit Words": "Редагувати слова",
-   "Every key (press ?)": "Усі клавіші (натисніть ?)",
+   "End here": "КІНЕЦЬ ТУТ",
+   "End the video where it is now, every time": "Закінчувати відео на цьому місці щоразу",
+   "Ends at": "КІНЕЦЬ",
+   "English": "англійською",
    "Every other transition": "Усі інші переходи і їхня тривалість",
    "every song you keep": "усі ваші пісні",
+   "Exporting is done at the computer for now.": "Експортувати поки що можна за компʼютером.",
    "Fade": "Згасання",
    "Fade Black": "Згасання в чорне",
    "Fade White": "Згасання в біле",
+   "File": {
+    "in": [
+     [
+      ".vd",
+      "ФАЙЛ"
+     ]
+    ],
+    "else": "Файл"
+   },
    "Fill with Song…": "Заповнити піснею…",
    "Filter": "Фільтр",
    "Find a song, a line or a verse": "Знайти пісню, рядок або вірш",
@@ -6408,30 +8106,55 @@ const REMOTE_WORDS = {
    "First slide of the song, or verse in Bible": "Перший слайд пісні або перший вірш у Біблії",
    "Flip": "Перевертання",
    "Fly In": "Виліт",
+   "Folders become libraries": "Папки стають бібліотеками",
    "Forward 15 seconds": "Уперед на 15 секунд",
+   "Free songbooks are added at the computer for now.": "Безкоштовні збірники поки що додають за компʼютером.",
+   "Free Songbooks…": "Безкоштовні збірники…",
    "Go to Next": "Перейти далі",
+   "Go to the next item": "Перейти до наступного елемента",
    "Go to the slide on screen": "Перейти до слайда, що на екрані",
+   "Goes On to the Next Song": "Переходить до наступної пісні",
    "Going places": "Переходи",
+   "Gone": {
+    "in": [
+     [
+      ".vd",
+      "МИНУЛО"
+     ]
+    ],
+    "else": "Немає"
+   },
    "Grid": "Сітка",
    "Group": "Частина",
    "Hide": "Сховати",
    "Hide the media strip": "Сховати смугу медіа",
    "Hot Key…": "Гаряча клавіша…",
-   "How long one track fades into the next": "Скільки триває плавний перехід одного треку в наступний",
+   "How slides and media go on screen": "Як слайди й медіа зʼявляються на екрані",
+   "How the slides are drawn here": "Як тут виглядають слайди",
+   "Import Folder…": "Імпортувати папку…",
    "Import Songs": "Імпортувати пісні",
-   "Import songs or slides": "Імпортувати пісні або слайди",
    "Import…": "Імпортувати…",
+   "Importing a folder of songs is done at the computer for now.": "Папку з піснями поки що імпортують за компʼютером.",
    "In Edit: a new text box, duplicate, pick everything": "У Редакторі: нове текстове поле, дублювати, вибрати все",
    "In Edit: nudge the picked object (Shift for one pixel)": "У Редакторі: зсунути вибраний обʼєкт (із Shift — на один піксель)",
+   "Install": "Встановити",
+   "Install from File…": "Встановити з файлу…",
    "Iris": "Діафрагма",
    "is empty": "— порожній список",
+   "Jump": "ПЕРЕМОТКА",
    "Jump to a group (C for the chorus), or a slide’s own hot key": "Перейти до частини (C — приспів) або за власною гарячою клавішею слайда",
    "Keep playing until stopped: after the last track, start again from the first (with Play through off, play this track again)": "Грати, доки не зупините: після останнього треку почати знову з першого (коли «Підряд» вимкнено, повторювати цей трек)",
    "Keys": "Клавіші",
    "Label": "Мітка",
+   "Languages": "Мови",
+   "Large": "Великий",
    "Last slide of the song, or verse in Bible": "Останній слайд пісні або останній вірш у Біблії",
+   "Layout": "Макет",
+   "Length": "Тривалість",
    "Library": "Бібліотека",
+   "List": "Список",
    "Longest": "Найдовші",
+   "Look a passage up, then Add to playlist": "Знайдіть уривок, потім натисніть «Додати до списку»",
    "Looking up the Bible comes to the remote page with the next step. Use the Bible page at the computer for now.": "Пошук у Біблії зʼявиться на сторінці пульта на наступному етапі. Поки що користуйтеся сторінкою Біблії на компʼютері.",
    "Loop": {
     "in": [
@@ -6442,37 +8165,64 @@ const REMOTE_WORDS = {
     ],
     "else": "По колу"
    },
+   "Loops": {
+    "in": [
+     [
+      ".vd, .vd-handle",
+      "По колу"
+     ]
+    ],
+    "else": "По колу"
+   },
+   "Lower third": "Нижня третина",
    "Macros": "Макроси",
+   "Main": "Основна",
    "Media": "Медіа",
+   "Media goes on with": "Перехід для медіа",
    "Media Playlists": "Медіасписки",
+   "Medium": "Середній",
    "Menus and windows": "Меню і вікна",
+   "Message": "Повідомлення",
    "Messages": "Повідомлення",
    "More": "Більше",
    "Move": "Переміщення",
    "Move Down": "Перемістити нижче",
+   "Move Earlier": "Раніше",
    "Move In": "Насування",
+   "Move Later": "Пізніше",
    "Move Up": "Перемістити вище",
    "Mute": "Вимкнути звук",
    "New": "Новий таймер",
    "New library": "Нова бібліотека",
    "New Media Playlist…": "Новий медіасписок…",
    "New playlist": "Новий список",
+   "New Presentation: from words, blank slides or files": "Нова презентація: з тексту, порожніх слайдів або файлів",
    "New song": "Нова пісня",
    "Next": "Далі",
    "Next at the end of a song goes on to the next song": "«Далі» в кінці пісні переходить до наступної пісні",
    "Next slide": "Наступний слайд",
    "Next track": "Наступний трек",
+   "No macros yet": "Макросів ще немає",
+   "No media is on screen": "На екрані немає медіа",
+   "No pictures or videos yet": "Зображень і відео ще немає",
+   "No props yet": "Накладок ще немає",
    "No song is open": "Жодну пісню не відкрито",
    "No songs here yet. Make one, import some, or drag songs onto this library’s name.": "Тут ще немає пісень. Створіть пісню, імпортуйте кілька або перетягніть пісні на назву цієї бібліотеки.",
+   "No timers yet": "Таймерів ще немає",
    "No tracks yet. Add music files from this computer.": "Треків ще немає. Додайте музичні файли з цього компʼютера.",
+   "Not connected to SoftPresenter. Trying again…": "Немає звʼязку з SoftPresenter. Пробуємо знову…",
    "Notes": "Нотатки",
+   "Nothing": "Нічого",
    "Nothing found": "Нічого не знайдено",
+   "Nothing on screen": "На екрані нічого немає",
    "Nothing showing": "Нічого не показується",
    "Nothing to play": "НЕМАЄ ЩО ГРАТИ",
    "Nothing to redo": "Нічого повторювати",
    "Nothing to tell you. Trouble, questions, and what happens out of sight (added to another playlist, a file read or written) come here.": "Поки нічого. Сюди приходять проблеми, запитання і те, що стається поза увагою (додано до іншого списку, файл прочитано чи записано).",
    "Nothing to undo": "Нічого відміняти",
    "Notices": "Сповіщення",
+   "Notices: A question is waiting: click to answer it": "Сповіщення: запитання чекає на відповідь — клацніть, щоб відповісти",
+   "Notices: Something went wrong: click to see": "Сповіщення: щось пішло не так — клацніть, щоб переглянути",
    "Off": {
     "in": [
      [
@@ -6487,22 +8237,27 @@ const REMOTE_WORDS = {
     "else": "Вимк"
    },
    "ON": "УВІМК",
+   "On screen": "На екрані",
    "ON SCREEN": "НА ЕКРАНІ",
+   "One language": "Одна мова",
    "Open": "Відкрити",
    "Open a group of choices; go back": "Відкрити набір варіантів; повернутися",
    "Open Timers, Messages, Props, Macros, Stage, Audio, VoxLive": "Відкрити Таймери, Повідомлення, Накладки, Макроси, Сцену, Аудіо, VoxLive",
    "Or use the sample backgrounds": "Або візьміть зразки фонів",
    "Order": "Порядок",
+   "Other languages": "Інші мови",
    "Password": "Пароль",
    "Paste": "Вставити",
    "Paste Style": "Вставити стиль",
    "Pause": "Пауза",
    "Pick several in the left column: grow the pick, or pick them all": "Вибрати кілька в лівій колонці: розширити вибір або вибрати все",
    "Picture": "Зображення",
+   "Pictures": "Зображення",
    "Placeholder": "Порожнє місце",
    "Play": "Відтворити",
    "Play on Announcements Layer": "Відтворити в шарі оголошень",
    "Play the tracks in a random order": "Відтворювати треки у випадковому порядку",
+   "Play this track": "Відтворити цей трек",
    "Play through": "Підряд",
    "Playing": "ГРАЄ",
    "Playlist": "Список",
@@ -6514,69 +8269,123 @@ const REMOTE_WORDS = {
    "Previous slide": "Попередній слайд",
    "Previous track": "Попередній трек",
    "Props": "Накладки",
+   "Public domain": "Суспільне надбання",
+   "Publisher": "Видавець",
    "Push": "Виштовхування",
-   "Ready": "ГОТОВО",
+   "Put it on screen": "Показати на екрані",
+   "Quick Help": "Швидка довідка",
+   "Quick Help: switch it on, then point at anything to see what it does. For every key, press ?": "Швидка довідка: увімкніть її і наведіть вказівник на будь-що, щоб дізнатися, що це робить. Усі клавіші — натисніть ?",
+   "Ready": "Готово",
    "Reconnecting…": "Перепідключення…",
    "Redo": "Повторити",
+   "Remote": "Пульт",
    "Remote Control": "Дистанційне керування",
    "Remove from Playlist": "Вилучити зі списку",
    "Rename": "Перейменувати",
+   "Reorder or Remove…": "Переставити або прибрати…",
    "Reset": "Скинути",
    "Reveal": "Відкриття",
    "Running the slides": "Ведення слайдів",
    "s": "с",
+   "Save": "Зберегти",
+   "Saved": "Збережені",
    "Scaling": "Масштаб",
+   "Screen": "Екран",
+   "Screens": "Екрани",
    "Service": "Служіння",
    "Service (⌥S)": "Служіння (⌥S)",
    "Service, Bible (ready for a reference), Edit (in the app ⌘1 ⌘2 ⌘3; a browser keeps those)": "Служіння, Біблія (готова до введення посилання), Редактор (у програмі ⌘1 ⌘2 ⌘3; у браузері вони зайняті)",
    "Settings": "Налаштування",
    "Settings are changed at the computer.": "Налаштування змінюють за компʼютером.",
+   "Shared by churches": "Ними поділилися церкви",
    "Show": "Показати",
-   "Show a message": "Показати повідомлення",
    "Show keys on buttons": "Клавіші на кнопках",
    "Show that picture or video": "Показати це зображення чи відео",
+   "Show the slides as": "Показати слайди як",
    "Shuffle": "Вперемішку",
    "Sign In": "Увійти",
+   "Sign Out": "Вийти",
+   "Sign out of this device?": "Вийти на цьому пристрої?",
    "Sign Out of This Device…": "Вийти на цьому пристрої…",
    "Signing in…": "Вхід…",
+   "Size": "Розмір",
    "Slide": "Слайд",
    "Slide size": "Розмір слайдів",
+   "Slides": "Слайди",
+   "Slides go on with": "Перехід для слайдів",
    "Slides…": "Слайди…",
+   "Small": "Малий",
+   "SoftPresenter forgets this device. Signing in again needs the password.": "SoftPresenter забуде цей пристрій. Щоб увійти знову, знадобиться пароль.",
    "SoftPresenter Remote Control": "Пульт SoftPresenter",
    "Something went wrong: click to see": "Щось пішло не так: клацніть, щоб побачити",
    "Song": "Пісня",
    "Song Files…": "Файли пісень…",
-   "Song libraries": "Бібліотеки пісень",
+   "Sound": "Звук",
    "Split": "Розділення",
    "Stage": "Сцена",
    "Stage screens on or off (⇧⌘2)": "Екрани для сцени: увімкнути або вимкнути (⇧⌘2)",
+   "Start": "Запустити",
+   "Start again from the beginning": "Почати знову з початку",
+   "Start here": "ПОЧАТОК ТУТ",
+   "Start or stop": "Запустити або зупинити",
    "Start that timer, show that message or prop, run that macro, switch the stage to that layout, play that track": "Запустити цей таймер, показати це повідомлення чи накладку, виконати цей макрос, перемкнути сцену на цей макет, відтворити цей трек",
+   "Start the video from where it is now, every time": "Починати відео з цього місця щоразу",
+   "Starts at": "ПОЧАТОК",
+   "Stay on the last picture": "Лишитися на останньому кадрі",
+   "Stays on the Last Slide": "Залишається на останньому слайді",
+   "Stop": "Зупинити",
    "Swap": "Обмін",
    "Table": "Таблиця",
+   "Take off": "Прибрати",
+   "Take the video off the screen": "Прибрати відео з екрана",
    "Template": "Шаблон",
-   "The car with the lights on, please": "Чиє авто з увімкненими фарами?",
+   "Test pattern:": "Тестове зображення:",
+   "The backdrop is set at the computer for now: Settings › Screens.": "Заставку поки що вибирають за компʼютером: Налаштування › Екрани.",
    "The computer didn't answer.": "Компʼютер не відповів.",
    "The item above or below, picked at its first slide; in Bible, the verse before or after": "Пункт вище чи нижче; у Біблії — вибрати попередній чи наступний вірш",
    "The keys listed in Settings › Keys do what it says there. Any other key can be added.": "Клавіші зі списку Налаштування › Клавіші роблять те, що там указано. Можна додати будь-яку іншу клавішу.",
    "The live tools": "Під час служіння",
    "The menu for the slide on screen": "Меню слайда, що на екрані",
    "The picked slide or verse goes on screen (after a search, or ↑ ↓)": "Вибраний слайд або вірш виходить на екран (після пошуку або ↑ ↓)",
+   "The sample backgrounds are added at the computer for now: the media bin’s list, Add the Sample Backgrounds.": "Зразки фонів поки що додають за компʼютером: у списку медіатеки, «Додати зразки фонів».",
+   "The video's sound, on or off": "Звук відео: увімкнено чи вимкнено",
+   "The video's volume": "Гучність відео",
+   "The volume videos play at is set at the computer for now.": "Гучність відео поки що налаштовують за компʼютером.",
+   "The whole video again": "Знову відео повністю",
+   "Theme": "Тема",
    "then 1–9": "потім 1 … 9",
+   "Then clears": "Потім зникне з екрана",
    "This device is remembered once it signs in, until it is forgotten in Settings › Phone remote on the computer.": "Цей пристрій запамʼятовується після входу, доки його не забудуть на компʼютері: Налаштування › Пульт на телефоні.",
+   "This Device…": "Цей пристрій…",
+   "This input’s sound, on or off": "Увімкнути чи вимкнути звук цього входу",
    "This library has no songs yet.": "У цій бібліотеці поки що немає пісень.",
    "This list": "Цей перелік (унизу є «Клавіші на кнопках»)",
-   "This sample only has": "У цьому зразку є лише",
+   "This picture": "Це зображення",
    "Timers": "Таймери",
    "track": "Трек",
    "Transition": "Перехід",
+   "Transitions": "Переходи",
+   "Translation": "Переклад",
+   "Two languages": "Дві мови",
+   "Type a message for the screens": "Напишіть повідомлення для екранів",
+   "Type the message first.": "Спочатку введіть повідомлення.",
    "Typing in a box: bold, italic, underlined, for the words selected (or the whole box)": "Під час введення в полі: жирний, курсив, підкреслений — для вибраних слів (або всього поля)",
    "Undo": "Відмінити",
    "Undo, redo": "Відмінити, повторити",
+   "Use as Backdrop": "Зробити заставкою",
+   "Use it in": "Використати в",
+   "Verse 1": "Куплет 1",
+   "Verse 2": "Куплет 2",
+   "Video": "Відео",
+   "Video inputs are added at the computer for now.": "Відеовходи поки що додають за компʼютером.",
+   "View": "Вигляд",
    "Volume": "Гучність",
-   "VoxLive": "VoxLive",
    "Waiting for SoftPresenter": "Чекаємо на SoftPresenter",
    "Waiting for SoftPresenter to answer. Try again in a moment.": "Чекаємо на відповідь SoftPresenter. Спробуйте ще раз за мить.",
    "When a track ends, go on to the next": "Коли трек закінчується, переходити до наступного",
+   "Where in the track": "Місце в треку",
+   "Where the message goes": "Куди йде повідомлення",
+   "White": "Біле",
    "Wipe": "Шторка",
    "With nothing on screen, move the pick; Space or Page Down or Enter puts it on": "Коли на екрані порожньо, вибрати слайд; пробіл, Page Down або Enter виводить його на екран",
    "Words": {
@@ -6589,12 +8398,75 @@ const REMOTE_WORDS = {
     "else": "Слова"
    },
    "Words from Text…": "Слова з тексту…",
-   "Words once…": "Швидкий текст…",
    "Words only": "Лише слова",
+   "Words Only": "Лише слова",
+   "Year": "Рік",
+   "Your languages": "Ваші мови",
    "Zoom In": "Наближення",
    "Letting a phone, iPad or Mac show its screen is decided at the computer, not from the remote page.": "Дозволити телефону, iPad чи Mac показувати свій екран можна лише за компʼютером, не зі сторінки пульта.",
    "There is no track to play. Add music at the computer.": "Немає треку для відтворення. Додайте музику за компʼютером.",
-   "Not connected to SoftPresenter.": "Немає звʼязку з SoftPresenter."
+   "Not connected to SoftPresenter.": "Немає звʼязку з SoftPresenter.",
+   "Find a song, a line of its words, or a Bible verse. Press / to start typing.": "Знайдіть пісню, рядок її тексту або вірш Біблії. Натисніть /, щоб почати введення.",
+   "Open this item. Its slides show in the middle; nothing changes on screen.": "Відкрити цей пункт. Його слайди зʼявляться посередині; на екрані нічого не зміниться.",
+   "More to do with this.": "Інші дії з цим.",
+   "Type to show only the items whose names have these letters.": "Введіть літери, щоб показати лише назви, у яких вони є.",
+   "Put this slide on screen.": "Показати цей слайд на екрані.",
+   "Show this picture or video on the media layer, behind the words.": "Показати це зображення чи відео на шарі медіа, за словами.",
+   "Choose what goes in this empty place in the playlist.": "Виберіть, що буде на цьому порожньому місці у списку.",
+   "Change slides at once, with no fade.": "Слайди змінюються одразу, без переходу.",
+   "Fade from one slide to the next.": "Плавний перехід від слайда до слайда.",
+   "How large the slides are drawn here.": "Розмір слайдів у цьому вікні.",
+   "Which screens this preview shows: the audience’s or the stage’s.": "Які екрани показує цей перегляд: зали чи сцени.",
+   "Take everything off the screens.": "Прибрати все з екранів.",
+   "Put this timer back to its full time.": "Повернути таймер до повного часу.",
+   "Type words to show once, without keeping them as a message.": "Введіть текст, щоб показати його один раз, не зберігаючи як повідомлення.",
+   "Show this message on the screens, or take it off.": "Показати це повідомлення на екранах або прибрати його.",
+   "Choose which audio playlist plays.": "Виберіть, який аудіосписок грає.",
+   "Move to another place in the track.": "Перейти до іншого місця треку.",
+   "How loud the music plays.": "Гучність музики.",
+   "How long one track fades into the next": "Скільки триває плавний перехід одного треку в наступний",
+   "Add music to this audio playlist.": "Додати музику до цього аудіосписку.",
+   "Show or hide the playlist.": "Показати або сховати список.",
+   "Go back to the slide before.": "Повернутися до попереднього слайда.",
+   "Go on to the next slide.": "Перейти до наступного слайда.",
+   "At the End": "Наприкінці",
+   "Band": "Смуга",
+   "What the audience sees": "Що бачить зал",
+   "1 item": "1 пункт",
+   "No slide on screen": "На екрані немає слайда",
+   "words hidden": "текст приховано",
+   "more of this slide": "продовження слайда",
+   "The end of this item": "Кінець цього пункту",
+   "The end of the service": "Кінець служіння",
+   "New Media Playlist": "Новий медіасписок",
+   "This media playlist is empty. Add pictures or videos": "Цей медіасписок порожній. Додайте зображення або відео",
+   "New notices": "Нові сповіщення",
+   "Notices: New notices": "Сповіщення: нові сповіщення",
+   "This media playlist is empty": "Цей медіасписок порожній",
+   "1 step": "1 крок",
+   "when SoftPresenter opens": "під час запуску SoftPresenter",
+   "Run": "Запустити",
+   "Stays until taken off": "Доки не приберуть",
+   "Play This Playlist": "Відтворити цей список",
+   "Muted": "Без звуку",
+   "Sound back on": "Увімкнути звук",
+   "Run this macro now": "Запустити цей макрос зараз",
+   "On stage": "На сцені",
+   "AT THE END": "НАПРИКІНЦІ",
+   "STARTS AT": "ПОЧАТОК",
+   "ENDS AT": "КІНЕЦЬ",
+   "STOP": "СТОП",
+   "LOOP": "ПО КОЛУ",
+   "NEXT": "ДАЛІ",
+   "Drag it into a playlist": "Перетягніть у список",
+   "Import songs or slides": "Імпортувати пісні або слайди",
+   "Show a message": "Показати повідомлення",
+   "Song libraries": "Бібліотеки пісень",
+   "The car with the lights on, please": "Чиє авто з увімкненими фарами?",
+   "This sample only has": "У цьому зразку є лише",
+   "Unmute": "Увімкнути звук",
+   "VoxLive": "VoxLive",
+   "Words once…": "Швидкий текст…"
   },
   "patterns": [
    {
@@ -6603,9 +8475,34 @@ const REMOTE_WORDS = {
     "key": "page.tool_tab.hint"
    },
    {
+    "re": "^(\\d+:\\d\\d(?::\\d\\d)?) long · loops$",
+    "to": "{1} · по колу",
+    "key": "page.media.long_loops"
+   },
+   {
     "re": "^Running SoftPresenter as (.+)$",
     "to": "Ви керуєте SoftPresenter із пристрою {1}",
     "key": "page.conn.as"
+   },
+   {
+    "re": "^leaves after (\\d+(?:\\.\\d+)?)s$",
+    "to": "зникне через {1} с",
+    "key": "page.message.leaves_after"
+   },
+   {
+    "re": "^Clears itself after (\\d+)s$",
+    "to": "Зникне само через {1} с",
+    "key": "page.prop.clears_after"
+   },
+   {
+    "re": "^(\\d+:\\d\\d(?::\\d\\d)?) long$",
+    "to": "Тривалість {1}",
+    "key": "page.media.long"
+   },
+   {
+    "re": "^Add to “(.+)” as a Slide$",
+    "to": "Додати до «{1}» як слайд",
+    "key": "page.media.add_as_slide"
    },
    {
     "re": "^Notices: (\\d+) need you$",
@@ -6613,9 +8510,19 @@ const REMOTE_WORDS = {
     "key": "page.notices.many"
    },
    {
+    "re": "^(.+), (\\d+(?:\\.\\d+)?) s$",
+    "to": "{1t}, {2} с",
+    "key": "page.transition.comma_time"
+   },
+   {
     "re": "^Counts down from (.+?)$",
     "to": "Зворотний відлік від {1}",
     "key": "tools.timer.down_from"
+   },
+   {
+    "re": "^Add to Playlist “(.+)”$",
+    "to": "Додати до списку «{1}»",
+    "key": "page.media.add_to_playlist"
    },
    {
     "re": "^(.+) (\\d+(?:\\.\\d+)?)s$",
@@ -6628,6 +8535,11 @@ const REMOTE_WORDS = {
     "key": "page.notices.one"
    },
    {
+    "re": "^CCLI Licence # (.+)$",
+    "to": "Ліцензія CCLI № {1}",
+    "key": "page.song.ccli"
+   },
+   {
     "re": "^(\\d+(?:\\.\\d+)?) s$",
     "to": "{1} с",
     "key": "common.seconds_unit"
@@ -6636,6 +8548,16 @@ const REMOTE_WORDS = {
     "re": "^(\\d+(?:\\.\\d+)?)s$",
     "to": "{1} с",
     "key": "common.seconds_unit"
+   },
+   {
+    "re": "^(.+?) libraries$",
+    "to": "{1} бібліотеках",
+    "key": "setup.ready.libraries"
+   },
+   {
+    "re": "^(.+) · details$",
+    "to": "{1} · відомості",
+    "key": "page.song.details"
    },
    {
     "re": "^Bible · (.+)$",
@@ -6651,6 +8573,11 @@ const REMOTE_WORDS = {
     "re": "^(.+?) tracks$",
     "to": "{1} треки",
     "key": "tools.audio.tracks"
+   },
+   {
+    "re": "^(.+?) slides$",
+    "to": "{1} слайди",
+    "key": "edit.slides.dragged"
    },
    {
     "re": "^Song · (.+)$",
@@ -6676,6 +8603,21 @@ const REMOTE_WORDS = {
     "re": "^Start (.+?)$",
     "to": "Запустити {1}",
     "key": "tools.steps.timer_start"
+   },
+   {
+    "re": "^(\\d+) steps$",
+    "to": "Кроків: {1}",
+    "key": "page.macro.steps"
+   },
+   {
+    "re": "^(.+?) verse$",
+    "to": "{1} вірш",
+    "key": "biblepage.found.verses"
+   },
+   {
+    "re": "^(.+?) video$",
+    "to": "{1} відео",
+    "key": "notices.pack.videos_plain"
    }
   ],
   "keys": {
@@ -6706,14 +8648,14 @@ const UI_LANGS = ['en', 'de', 'es', 'ru', 'uk'];
 // What is content: langtool's list (less the keys: a key's name is a word of the page's, "Space" is Espacio, Shift is
 // Mayús), and the remote page's own (a message's words, a header's name, a group's name on a
 // slide, the running timer's name and time). The harvest of the page's words reads this same line.
-const UI_CONTENT = '.thumb, #canvas, .canvas, .ob, .sl-words, .tt, .clip .nm, .grp-h b, .verse, .vt, input, textarea, select option[value=""] ~ option, .st-key, .readout .txtline, #found .t, .ed-songs .t, .plbtn > span, .sh-src .t, .mono.num, .item .num, script, style, svg, .cat-words, .bi-hit, .lv-name, .lv-tname, .lv-track .t, [data-c="audioPl"] option, .card .t b, .card .t span, .sh-hrow .hn, .sh-head, .strip .lbl:not(.say), #found .fd-row b, #found .fd-row em, #runTimer, #remotetest, #selftest, .rm-content';
+const UI_CONTENT = '.lv-macro .t b, .thumb, #canvas, .canvas, .ob, .sl-words, .tt, .clip:not(.sh-addtile) .nm, .grp-h b, .verse, .vt, input, textarea, select option[value=""] ~ option, .st-key, .readout .txtline, #found .t, .ed-songs .t, .plbtn > span, .sh-src .t:not(.sh-allnm), .mono.num, .item .num, script, style, svg, .cat-words, .bi-hit, .lv-name, .lv-tname, .lv-track .t, [data-c="audioPl"] option, .card .t b, .card .t span, .sh-hrow .hn, .sh-head, .strip .lbl:not(.say), #found .fd-row b, #found .fd-row em, #runTimer, #remotetest, #selftest, .ph-words, .rm-content, .bb-name b, .bb-short, .bb-lang b, .sh-easy .w, .sh-trow .w, .vd-file b';
 const UI_ATTRS = ['title', 'placeholder', 'aria-label'];
 
 const UI = (() => {
   let lang = 'en', words = null, format = null, titleSrc = null;
   const srcText = new WeakMap(), outText = new WeakMap();      // a text node → its English, and what was last written in it
   const srcAttr = new WeakMap();                               // an element → { attr: { src, out } }
-  const isContent = el => !!(el && el.closest && el.closest(UI_CONTENT));
+  const isContent = el => !!(el && el.closest && !(el.hasAttribute && el.hasAttribute('data-say')) && el.closest(UI_CONTENT));      // data-say: the page's own words, set inside a place that otherwise holds content
   // A number as the language writes it: "13,613" → "13.613" (grouped from five figures), "0.4" → "0,4"
   const num = s => { if (!format) return s; const m = /^(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?$/.exec(s); if (!m) return s;
     const whole = m[1].replace(/,/g, ''), grouped = whole.length >= (format.group_from || 4) ? whole.replace(/\B(?=(\d{3})+(?!\d))/g, format.group || ',') : whole;
@@ -6844,18 +8786,23 @@ function remoteConnect() {
     if (e.code === 4401) { REMOTE.status = 'off'; return location.replace('/login'); }      // signed out: the device was forgotten, or the password changed
     if (e.code === 4000) { REMOTE.status = 'stopped'; renderTop(); return trouble('Disconnected at the computer. Click Connect in the top bar to connect again.'); }
     REMOTE.status = 'lost'; renderTop();
+    if (REMOTE.hold) return;      // ?away=lost: the look of a lost connection, held to be looked at
     setTimeout(() => { if (REMOTE.on && !REMOTE.socket && REMOTE.status !== 'stopped') remoteConnect(); }, REMOTE.retry);
     REMOTE.retry = Math.min(REMOTE.retry * 2, 8000);
   });
 }
 function remoteTake(m) {
   if (typeof m.now === 'number') REMOTE.offset = m.now - Date.now();
-  if (m.type === 'snapshot') { REMOTE.epoch = m.epoch; REMOTE.version = m.version; REMOTE.parts = m.parts || {}; REMOTE.you = m.you || null; REMOTE.lastBeat = Date.now(); REMOTE.status = 'on'; remoteApply(true); }
+  if (m.type === 'snapshot') { if (REMOTE.epoch != null && m.epoch !== REMOTE.epoch) remoteForget(); REMOTE.epoch = m.epoch; REMOTE.version = m.version; REMOTE.parts = m.parts || {}; REMOTE.you = m.you || null; REMOTE.lastBeat = Date.now(); REMOTE.status = 'on'; remoteApply(true);
+    if (state.src.type === 'lib' && !REMOTE.library && state.src.id === 'all') remoteFetchSongs(); else if (state.src.type === 'lib') { const l = byId(DOC.libraries, state.src.id); if (l && !REMOTE.libs[l.name]) remoteFetchLibrary(l.name); } }
   else if (m.type === 'change') { REMOTE.version = m.version; Object.assign(REMOTE.parts, m.parts || {}); REMOTE.lastBeat = Date.now(); REMOTE.status = 'on'; remoteApply(false, Object.keys(m.parts || {})); }
   else if (m.type === 'reply') { const done = REMOTE.waiting.get(m.id); REMOTE.waiting.delete(m.id); if (done) done(m.reply || { ok: false }); }
   else if (m.type === 'beat') REMOTE.lastBeat = Date.now();
   else if (m.type === 'error') trouble(m.text || 'The app couldn’t read what this page sent.');
 }
+// The app started again: what was read from the one before is dropped and read again. Its slides' pictures have new addresses,
+// so a slide kept from before would show a picture that is no longer there (the app's test, 14 December).
+function remoteForget() { REMOTE.slides.clear(); REMOTE.queue.length = 0; REMOTE.loading.clear(); REMOTE.libs = {}; REMOTE.library = null; REMOTE.lists = {}; REMOTE.tracks = null; REMOTE.tracksAsked = false; }
 // The live preview: the first byte says what the picture is (1: what the audience sees), a JPEG after it.
 function remotePicture(blob) {
   blob.slice(0, 1).arrayBuffer().then(head => {
@@ -6899,18 +8846,22 @@ function songObject(key, title, more) {
     slides: cached ? cached.slides : [], loaded: !!cached, ...more };
 }
 function remoteApply(all, changed = []) {
+  if (all && DOC.voxlive) { DOC.voxlive.connected = false; DOC.voxlive.screens = []; }      // the sample's VoxLive is not the app's: no Translation tab until the app sends its own
   const P = REMOTE.parts, has = k => all || changed.includes(k);
   // The app's language and its way of writing numbers (parts.app): the page's words follow it, live (remote-lang.js)
   if (has('app') && P.app && typeof UI === 'object') UI.set(P.app.language, P.app.format);
   if (has('bin')) {
     REMOTE.mediaById = !!(P.bin || {}).by_id;
     DOC.media = ((P.bin || {}).items || []).filter(b => okId(b.id)).map(b => ({ id: b.id, num: b.number, name: b.name, bg: '#151515', poster: b.poster || null, video: b.kind === 'video', length: 0, loop: !!b.loop, scaling: b.fit === 'fit' ? 'Scale to Fit' : 'Scale to Fill' }));
-    DOC.mediaPlaylists = ((P.bin || {}).playlists || []).filter(p => okId(p.id)).map(p => ({ id: p.id, name: p.name, items: [], follow: null }));
+    DOC.mediaPlaylists = ((P.bin || {}).playlists || []).filter(p => okId(p.id)).map(p => ({ id: p.id, name: p.name, items: (Array.isArray(p.items) ? p.items : []).map(x => x && typeof x === 'object' ? x.id : x).filter(okId), follow: null }));      // the app sends each playlist's items (15 December)
   }
   if (has('timers')) DOC.timers = (P.timers || []).filter(t => okId(t.id)).map(t => { const k = t.kind || {};
     return { id: t.id, name: t.name, kind: k.type === 'countdown' ? 'down' : k.type === 'countdown_to' ? 'to' : 'up', start: k.type === 'countdown' ? k.seconds || 0 : k.type === 'elapsed' ? k.start || 0 : 0,
-      at: k.type === 'countdown_to' ? `${two(k.hour)}:${two(k.minute)}` : '10:30', left: 0, run: !!t.running, words: t.words, app: t }; });
-  if (has('messages')) DOC.messages = (P.messages || []).map(m => ({ id: nameId('rm', m.name), name: m.name, text: m.text || '', leaves: m.leaves_after || 0, look: 'Band', showing: !!m.showing }));
+      at: k.type === 'countdown_to' ? `${two(k.hour)}:${two(k.minute)}` : '10:30', left: 0, run: !!t.running, description: t.description, app: t }; });
+  // The typed message is the app's own kept one, marked `quick` in its list; the Messages plate shows it as its own, never among
+  // the saved cards. An app that doesn't say (before dev.36) is read by that message's English name, as well as can be done.
+  if (has('messages')) { const list = P.messages || [], says = list.some(m => typeof m.quick === 'boolean');
+    DOC.messages = list.map(m => ({ id: nameId('rm', m.name), name: m.name, text: m.text || '', leaves: m.leaves_after || 0, look: 'Band', showing: !!m.showing, quick: says ? m.quick === true : m.name === 'Quick message' })); }
   if (has('props')) DOC.props = (P.props || []).map(p => ({ id: nameId('rp', p.name), name: p.name, clears: p.clears_after || 0, objects: [], showing: !!p.showing }));
   if (has('macros')) DOC.macros = (P.macros || []).map((m, n) => ({ id: nameId('rc', m.name), name: m.name, color: SWATCHES[2 + n % 6], atStart: !!m.startup, steps: [], appSteps: m.steps || [] }));
   if (has('versions')) DOC.versions = ((P.versions || {}).versions || []).filter(v => okId(v.id)).map(v => ({ id: v.id, name: v.name }));
@@ -6946,7 +8897,8 @@ function remotePlaylists() {
   // A built-in playlist shows its label in the app's language ("Culto") while its stored name ("Service") keeps its id the
   // same through a language switch; commands name it by its number (the app refuses the stored name while it shows another)
   const shown = x => (typeof x.label === 'string' && x.label) || x.name;
-  DOC.playlists = (P.playlists || []).map(p => ({ id: nameId('rpl', p.name), name: shown(p), num: p.number, rev: p.rev, front: !!p.front, items: p.front ? frontItems : [] }));
+  DOC.playlists = (P.playlists || []).map(p => ({ id: nameId('rpl', p.name), name: shown(p), num: p.number, rev: p.rev, orderRev: p.order_rev, front: !!p.front, items: p.front ? frontItems : [], count: !p.front && Number.isInteger(p.items) ? p.items : undefined }));      // count: for a playlist that is not open, what the app says is in it (headers counted too: the app sends one number); the open one counts its own rows
+  DOC.songCount = Number.isInteger((P.library || {}).songs) ? P.library.songs : undefined;      // and how many songs the library has, however many the page has read
   if (!DOC.playlists.length) DOC.playlists = [{ id: nameId('rpl', front.name || ''), name: shown(front) || 'Playlist', front: true, items: frontItems }];
   const libSongs = remoteLibrarySongs();
   DOC.songs = [...songs.values(), ...libSongs];
@@ -6993,10 +8945,12 @@ function remoteLive() {
   }
   const media = REMOTE.parts.media || {};
   state.mediaOn = media.showing ? media.showing.id : null;
+  state.ndiMuted = media.ndi_muted;
   state.message = L.message ? ((DOC.messages.find(m => m.name === L.message) || {}).id || null) : null;
   state.propsOn = (L.props || []).map(n => (DOC.props.find(p => p.name === n) || {}).id).filter(Boolean);
   remoteAudio();
-  state.ann = null; state.advanceLeft = 0; state.build = L.build || 0;
+  // the announcements layer: the app says whether it is on and what is on it; the page shows that it is, and its name
+  state.ann = (L.layers && L.layers.announcements) || L.announcements ? { remote: true, name: typeof L.announcements === 'string' ? L.announcements : '' } : null; state.advanceLeft = 0; state.build = L.build || 0;
 }
 // Nothing that ticks is sent: times are worked out from when things started, on the app's clock.
 function remoteTimes() {
@@ -7005,15 +8959,40 @@ function remoteTimes() {
     const a = t.app || {}, k = a.kind || {}, counted = (a.counted_ms || 0) + (a.started_at ? now - a.started_at : 0);
     if (k.type === 'countdown') t.left = Math.max(a.overrun ? -Infinity : 0, Math.round(((k.seconds || 0) * 1000 - counted) / 1000));
     else if (k.type === 'elapsed') t.left = Math.round(Math.min((k.start || 0) * 1000 + counted, k.end == null ? Infinity : k.end * 1000) / 1000);
-    else if (k.type === 'countdown_to') t.left = secondsTo(t.at);
+    else if (k.type === 'countdown_to') {
+      if (a.running) {
+        const local = Math.floor(now / 1000) + (a.local_offset_seconds || 0);
+        const day = ((local % 86400) + 86400) % 86400;
+        const left = k.hour * 3600 + k.minute * 60 + (k.second || 0) - day;
+        t.left = a.overrun ? left : Math.max(0, left);
+      } else {
+        t.left = a.held_seconds ?? 0;
+      }
+    }
     t.run = !!a.running;
   }
   const v = (REMOTE.parts.media || {}).video;
-  if (v) { state.video.playing = !!v.playing; state.video.pos = Math.floor((v.started_at ? now - v.started_at : v.position_ms || 0) / 1000); state.video.loop = !!v.loop; state.video.mute = !!v.mute; }
+  if (v) {
+    const length = v.duration_ms == null ? null : v.duration_ms / 1000;
+    const startsAt = v.starts_at ?? 0, endsAt = v.ends_at ?? length;
+    // A point set: the start after the video's beginning, or the end before its length (both are always sent, as bounds)
+    const trimmed = startsAt > 0.001 || (endsAt != null && length != null && endsAt < length - 0.001);
+    let pos = (v.started_at ? now - v.started_at : v.position_ms || 0) / 1000;
+    if (v.started_at && v.loop && endsAt > startsAt && pos >= endsAt) pos = startsAt + (pos - startsAt) % (endsAt - startsAt);      // only a running video goes round: paused at its end point, it is at its end point
+    Object.assign(state.video, { playing: !!v.playing, pos: Math.min(endsAt ?? Infinity, Math.max(startsAt, pos)),
+      loop: !!v.loop, mute: !!v.mute, startsAt, endsAt, trimmed, endAction: v.end_action });
+    // The design draws the points on the media item itself: the groove's hatching (in, out) and the handle's “Then …” (end)
+    const on = state.mediaOn && mediaById(state.mediaOn);
+    if (on && on.video) { if (length != null) on.length = length; on.in = trimmed ? startsAt : 0; on.out = trimmed && endsAt != null && length != null && endsAt < length - 0.001 ? endsAt : 0; on.end = ['stop', 'clear', 'loop', 'next'].includes(v.end_action) ? v.end_action : null; }
+    DOC.settings.sound.video.level = v.volume ?? 100;
+  } else {
+    Object.assign(state.video, { startsAt: null, endsAt: null, trimmed: false, endAction: null });
+  }
   const au = REMOTE.parts.audio || {};
   state.audio.pos = Math.floor((au.started_at ? now - au.started_at : au.position_ms || 0) / 1000);
 }
-function remoteTick() { remoteTimes(); remoteAudioPlace(); paintAudio(); paintClock(); }      // in place, as the sample's clock does: a press is never lost to a redraw
+function remoteTick() { if (REMOTE.status !== 'on') return paintClock();      // the app is gone: nothing counts on without it
+  remoteTimes(); remoteAudioPlace(); paintAudio(); paintClock(); }      // in place, as the sample's clock does: a press is never lost to a redraw
 
 // The audio player (the app since 9bc1cc6). The status names the playing track, where it is (from when it started, on the
 // app's clock, or where it was paused) and the switches; the tracks' names come from `audio`, asked for when the track isn't
@@ -7042,8 +9021,17 @@ remoteWrapA('audio', (orig, [what, n]) => { const a = state.audio, pl = audioPl(
 // a slider is sent once it has settled, not at every step of a drag
 // (wrapped when the page starts as a remote: the sliders' own handlers are defined after this file)
 function remoteSliders() { if (remoteSliders.done) return; remoteSliders.done = true;
-  const later = {}, settle = (k, f) => { clearTimeout(later[k]); later[k] = setTimeout(f, 250); }, seek = TYPED.seek, volume = TYPED.volume, cross = C.crossfade;
+  const later = {}, settle = (k, f) => { clearTimeout(later[k]); later[k] = setTimeout(f, 250); }, seek = TYPED.seek, vseek = TYPED.vseek, volume = TYPED.volume, cross = C.crossfade;
   TYPED.seek = v => { if (!REMOTE.on) return seek(v); state.audio.pos = +v; paintAudio(); settle('seek', () => remoteSend(['audio', 'seek', String(Math.round(+v))])); };
+  TYPED.vseek = v => {
+    if (!REMOTE.on) return vseek(v);
+    const item = state.mediaOn, sv = state.video, to = Math.max(sv.startsAt ?? 0, Math.min(sv.endsAt ?? Infinity, +v)), e = $('vSeek');      // kept between the video's points, as the jumps are
+    sv.pos = to; if (e && +e.value !== to) e.value = to;
+    paintClock();
+    settle('vseek', () => { if (item && item === state.mediaOn) remoteSend(['video', 'seek', String(to)]); });
+  };
+  const soundLevel = TYPED.soundLevel;
+  TYPED.soundLevel = (v, el) => { if (!REMOTE.on) return soundLevel(v, el); renderRight(); refuse('The volume videos play at is set at the computer for now.'); };      // the app has no command for it yet; the slider goes back
   TYPED.volume = (v, el) => { volume(v, el); if (REMOTE.on) settle('volume', () => remoteSend(['audio', 'volume', String(Math.round(+v))])); };
   C.crossfade = v => REMOTE.on ? remoteSend(['audio', 'crossfade', String(+v)]) : cross(v); }
 
@@ -7105,10 +9093,11 @@ const aimOf = key => { const d = deckByKey(key), p = frontPl(); if (!(d && d.ite
 remoteWrap('go', (orig, key, q, s) => {
   const d = deckByKey(key); if (!d || !d.slides) return;
   if (q == null) q = d.seq.indexOf(s);
-  const n = (q >= 0 ? d.seq[q] : s) + 1, aim = aimOf(key);
+  const aim = aimOf(key), none = (!d.song || d.song.loaded) && !d.slides.length;      // a presentation with no slides: no slide number to send, and the app puts nothing on screen
+  const n = none ? [] : [(q >= 0 ? d.seq[q] : s) + 1];
   state.cue = null;
-  if (aim) return remoteSend(['go', aim[0], aim[1], n, ...aim.slice(2)]);
-  if (d.song && (d.song.appId || d.song.num)) return remoteSend(['go', d.song.appId || d.song.num, n]);
+  if (aim) return remoteSend(['go', aim[0], aim[1], ...n, ...aim.slice(2)]);
+  if (d.song && (d.song.appId || d.song.num)) return remoteSend(['go', d.song.appId || d.song.num, ...n]);
   refuse('That can’t be put on screen from here yet.');
 });
 remoteWrap('step', (orig, dir) => {
@@ -7118,14 +9107,24 @@ remoteWrap('step', (orig, dir) => {
   const aim = aimOf(state.openItem);
   remoteSend([dir > 0 ? 'next' : 'previous', ...(aim || [])]);
 });
-remoteWrap('clear', (orig, layer) => remoteSend(['clear', layer || 'all']));
+remoteWrap('clear', (orig, layer) => { remoteSend(['clear', layer || 'all']); if (layer === 'messages' && state.stageMsg) remoteSend(['stage', 'message', 'clear']); });      // the stage's message has its own command (the app session, 15 December)
 // A media item is named to the app by its own id where the app takes one (its bin part says by_id), never by its place in the
 // bin: with tiles dragged to new places a number can be a second stale, and a tap would show a different picture (the app's
 // media-updates review, 28 November). An older app, which knows only numbers and names, gets those.
 remoteWrap('showMedia', (orig, id) => { const m = mediaById(id); if (m) remoteSend(['media', 'show', REMOTE.mediaById ? m.id : m.num || m.name]); });
 remoteWrap('playMediaPlaylist', (orig, id) => { const mp = byId(DOC.mediaPlaylists, id); if (mp) remoteSend(['media-playlist', 'play', mp.name]); });
 remoteWrap('versionUse', (orig, id, keep) => remoteSend(id ? ['version', 'use', versionName(id), ...(keep ? ['--keep'] : [])] : ['version', 'off']));
-remoteWrap('mutate', () => refuse(AT_THE_COMPUTER));
+// A change is refused, and what the page would have said after it ("Added 2 songs…") is not said: in the same turn a
+// notice is dropped.
+remoteWrap('mutate', () => { refuse(AT_THE_COMPUTER); REMOTE.refusedNow = true; queueMicrotask(() => { REMOTE.refusedNow = false; }); });
+remoteWrap('toast', (orig, ...a) => { if (!REMOTE.refusedNow) return orig(...a); });
+// A sheet that could only end in that sentence says it at once, instead of asking for a name first (14 December: the app's
+// test found the import sheet; these are its kin). None of them leads to anything the app is sent. The page's own
+// question, signing out, asks through the real one.
+const remoteConfirm = confirmDo;
+for (const name of ['ask', 'confirmDo', 'pickSong']) remoteWrap(name, () => refuse(AT_THE_COMPUTER));
+remoteWrap('renameInPlace', () => { refuse(AT_THE_COMPUTER); return true; });      // a name is not opened for typing either (true: it was dealt with, so no sheet is asked for)
+remoteWrap('exportSheet', () => refuse('Exporting is done at the computer for now.'));
 remoteWrapA('mode', (orig, [m]) => REASON[m] ? refuse(REASON[m]) : orig([m]));      // Bible and Edit aren't on the page yet: a tap says so
 remoteWrapA('out', (orig, [k]) => remoteSend([k, state[k] ? 'off' : 'on']));
 remoteWrapA('identify', () => remoteSend(['identify', state.identify ? 'off' : 'on']));
@@ -7134,15 +9133,28 @@ remoteWrapA('timer', (orig, [what, id]) => { const t = byId(DOC.timers, id); if 
 remoteWrapA('message', (orig, [id]) => { const m = byId(DOC.messages, id); if (m) remoteSend(state.message === id ? ['message', 'hide'] : ['message', 'show', m.name]); });
 remoteWrapA('prop', (orig, [id]) => { const p = byId(DOC.props, id); if (p) remoteSend(['prop', state.propsOn.includes(id) ? 'hide' : 'show', p.name]); });
 remoteWrapA('macro', (orig, [id]) => { const m = byId(DOC.macros, id); if (m) remoteSend(['macro', 'run', m.name]); });
+const REMOTE_JUMP = { fwd: 10, fwd1: 1, back1: -1, back10: -10 };      // the handle's jumps, kept between the video's points
 remoteWrapA('video', (orig, [what]) => { const v = state.video;
-  remoteSend(what === 'play' ? ['video', v.playing ? 'pause' : 'play'] : what === 'restart' ? ['video', 'restart'] : what === 'fwd' ? ['video', 'seek', v.pos + 10] : what === 'loop' || what === 'mute' ? ['video', what, v[what] ? 'off' : 'on'] : ['video', what]); });
-remoteWrapA('stageMsg', () => refuse('Stage messages come to the remote page with the next step. Use the computer for now.'));
+  if (what === 'mute' && typeof state.ndiMuted === 'boolean') return remoteSend(['video', 'mute', state.ndiMuted ? 'off' : 'on']);
+  remoteSend(what === 'play' ? ['video', v.playing ? 'pause' : 'play'] : what === 'restart' ? ['video', 'restart'] : REMOTE_JUMP[what] ? ['video', 'seek', String(Math.max(v.startsAt ?? 0, Math.min(v.endsAt ?? videoOn()?.length ?? Infinity, v.pos + REMOTE_JUMP[what])))] : what === 'loop' || what === 'mute' ? ['video', what, v[what] ? 'off' : 'on'] : ['video', what]); });
+// The video handle's deeper rows: what happens at the end, and its start and end points, are the app's own commands
+remoteWrapA('vidEnd', (orig, [e]) => remoteSend(['video', 'end', e]));
+remoteWrapA('vidMark', (orig, [w]) => w === 'in' ? remoteSend(['video', 'starts-at', 'here']) : w === 'out' ? remoteSend(['video', 'ends-at', 'here']) : remoteSend(['video', 'starts-at', 'reset']).then(() => remoteSend(['video', 'ends-at', 'reset'])));
+// The Messages plate's own message: for the stage (the app's `stage message`), or typed for the screens (its quick message)
+remoteWrapA('stageMsg', (orig, [what]) => { const f = $('stageMsg'), text = f ? f.value.trim() : ''; if (what !== 'show') { state.stageDraft = ''; return remoteSend(['stage', 'message', 'clear']); } if (!text) return refuse('Type the message first.'); remoteSend(['stage', 'message', text]); });
+remoteWrapA('messageQuick', (orig, [what]) => { const f = $('quickMsg'), text = f ? f.value.trim() : ''; if (what !== 'show') { state.quickDraft = ''; return remoteSend(['message', 'hide']); } if (!text) return refuse('Type the message first.'); state.quickDraft = text; remoteSend(['message', 'show', '--text', text]); });      // the words stay in the field until the app says they are up
+remoteWrapA('addInput', () => refuse('Video inputs are added at the computer for now.'));
 // What makes or changes things opens nothing here: it says at once where it is done (a form filled in vain helps nobody).
 for (const name of ['transSheet', 'messageEdit', 'timerEdit', 'propNew', 'macroNew', 'newSong', 'importSheet', 'audioNew', 'macroStepDel', 'macroAtStart']) remoteWrapA(name, () => refuse(REASON.edit));
+// The backdrop is set at the computer (the app keeps its command from pages: it can name a file on the computer), and a folder is imported there
+for (const name of ['bdSet', 'bdClear', 'bdChoose', 'bdFile', 'bdFit', 'bdKeep']) remoteWrapA(name, () => refuse('The backdrop is set at the computer for now: Settings › Screens.'));
+remoteWrapA('importFolder', () => refuse('Importing a folder of songs is done at the computer for now.'));
+// Nothing is imported from here yet, and no file chooser opens to say otherwise (the app's test, 14 December: Song Files… said a song came in)
+for (const name of ['importDo', 'importPres', 'npFiles']) remoteWrapA(name, (orig, [what]) => { closeSheet(); refuse(what === 'folder' ? 'Importing a folder of songs is done at the computer for now.' : REASON.edit); });
+remoteWrapA('freeSongbooks', () => refuse('Free songbooks are added at the computer for now.'));
 remoteWrapA('addMedia', () => refuse('Adding pictures and videos from here comes with the next step. Add them at the computer for now.'));
 remoteWrapA('sampleBackgrounds', () => refuse('The sample backgrounds are added at the computer for now: the media bin’s list, Add the Sample Backgrounds.'));
 // A message shown once: the app keeps it as "Quick message"
-remoteWrapA('messageOnce', () => ask('Show a message', 'Words', '', v => remoteSend(['message', 'show', '--text', v]), { placeholder: 'The car with the lights on, please', ok: 'Show' }));
 remoteWrapA('continuous', () => remoteSend(['continuous', DOC.settings.continuous ? 'off' : 'on']));
 remoteWrapA('notesOpen', orig => { const closing = state.notesOpen; orig([]); if (closing) remoteSend(['notices', 'seen'], true); });
 remoteWrapA('notesClear', () => remoteSend(['notices', 'clear']));
@@ -7150,7 +9162,10 @@ remoteWrapA('undo', () => refuse('Undo for changes made from here comes with the
 remoteWrapA('redo', () => refuse('Undo for changes made from here comes with the next step. Use Undo at the computer.'));
 // another playlist: the app runs from the one in front, so choosing one here puts it in front there too
 remoteWrapA('src', (orig, [type, id]) => { if (type === 'lib' && id === 'all') { orig([type, id]); if (!REMOTE.library) remoteFetchSongs(); return; }
-  if (type === 'lib') { const l = byId(DOC.libraries, id); if (!l) return; orig([type, id]); if (!REMOTE.libs[l.name]) remoteFetchLibrary(l.name); return; } const p = byId(DOC.playlists, id); if (p && !p.front) remoteSend(['playlist', 'open', Number.isSafeInteger(p.num) ? String(p.num) : p.name]); else orig([type, id]); });
+  if (type === 'lib') { const l = byId(DOC.libraries, id); if (!l) return; orig([type, id]); if (!REMOTE.libs[l.name]) remoteFetchLibrary(l.name); return; }
+  const p = byId(DOC.playlists, id); if (!p || p.front) return orig([type, id]);
+  const args = Number.isSafeInteger(p.num) && okId(p.orderRev) ? [String(p.num), '--rev', p.orderRev] : [p.name];
+  remoteSend(['playlist', 'open', ...args]); });
 remoteWrap('render', orig => {
   if (state.mode !== 'show') { const why = REASON[state.mode] || REASON[state.mode === 'themes' ? 'edit' : 'settings']; state.mode = 'show'; state.sels = []; setTimeout(() => refuse(why), 0); }
   orig(); remoteLoadVisible();
@@ -7161,15 +9176,22 @@ remoteWrap('renderTop', orig => {
   const why = { bible: REASON.bible, edit: REASON.edit };
   for (const b of document.querySelectorAll('#modes [data-a^="mode:"]')) { const m = b.dataset.a.slice(5); if (why[m]) { b.classList.add('rm-not'); b.title = why[m]; } }
   const gear = $('gear'); if (gear) { gear.classList.add('rm-not'); gear.title = REASON.settings; }
+  // Without the app the page says so in words, and what it last knew goes grey: nothing here is live until the app answers
+  // again (the app's test, 14 December: for 16 s the page kept "on screen" and the lit Audience and Stage keys)
+  const away = REMOTE.status === 'lost' || REMOTE.status === 'stopped'; let band = $('rmAway');
+  if (!band) { band = document.createElement('div'); band.id = 'rmAway'; band.setAttribute('role', 'status'); const say = document.createElement('span'), again = document.createElement('button'); again.className = 'btn sm'; again.dataset.a = 'remoteAgain'; again.textContent = 'Connect Again'; band.append(document.createElement('i'), say, again); document.body.append(band); }
+  document.body.classList.toggle('rm-away', away); band.hidden = !away; band.lastChild.hidden = REMOTE.status !== 'stopped';
+  band.querySelector('span').textContent = REMOTE.status === 'stopped' ? 'Disconnected at the computer.' : 'Not connected to SoftPresenter. Trying again…';
   const c = $('connBtn'); if (!c) return;
   c.classList.add('rm'); c.classList.toggle('live', REMOTE.status === 'on'); c.classList.toggle('lost', REMOTE.status === 'lost' || REMOTE.status === 'stopped');
   c.querySelector('span').textContent = { on: 'Connected', connecting: 'Connecting…', lost: 'Reconnecting…', stopped: 'Connect', off: 'Not connected' }[REMOTE.status] || 'Not connected';
   c.title = REMOTE.status === 'on' ? `Running SoftPresenter${REMOTE.you ? ` as ${REMOTE.you.device}` : ''}` : REMOTE.status === 'stopped' ? 'Disconnected at the computer: click to connect again' : 'Waiting for SoftPresenter';
 });
+A.remoteAgain = () => { if (REMOTE.status !== 'stopped') return; REMOTE.status = 'connecting'; renderTop(); remoteConnect(); };
 M.link = () => REMOTE.on ? [
   { head: REMOTE.you ? REMOTE.you.device : 'This device' },
-  REMOTE.status === 'stopped' ? { t: 'Connect Again', f: () => { REMOTE.status = 'connecting'; renderTop(); remoteConnect(); } } : null,
-  { t: 'Sign Out of This Device…', f: () => confirmDo('Sign out of this device?', 'SoftPresenter forgets this device. Signing in again needs the password.', 'Sign Out', () => remoteSignOut()) },
+  REMOTE.status === 'stopped' ? { t: 'Connect Again', f: () => A.remoteAgain() } : null,
+  { t: 'Sign Out of This Device…', f: () => remoteConfirm('Sign out of this device?', 'SoftPresenter forgets this device. Signing in again needs the password.', 'Sign Out', () => remoteSignOut()) },
 ].filter(Boolean) : [];
 function remoteSignOut() {
   if (REMOTE.mode === 'fixture') { REMOTE.status = 'off'; return renderTop(); }
@@ -7180,7 +9202,7 @@ function remoteSignOut() {
 remoteWrap('monitorHTML', orig => {
   if (state.monitor !== 'Audience' || monScreen()) return html`<div class="bg" style="background:#000"></div><div class="off">This picture comes to the remote page with the next step</div>`;
   if (!REMOTE.preview) return orig();
-  return html`<img class="rm-preview" src="${REMOTE.preview}" alt="" aria-label="What the audience sees" draggable="false">${state.audience ? '' : html`<div class="off">The audience screens are off</div>`}`;
+  return html`<img class="rm-preview" src="${REMOTE.preview}" alt="" aria-label="What the audience sees" data-say draggable="false">${state.audience ? '' : html`<div class="off">The audience screens are off</div>`}`;
 });
 function remotePaintPreview() { if (REMOTE.on) renderMonitor(); }
 
@@ -7206,7 +9228,11 @@ class FixtureSocket extends EventTarget {
       this.emit(JSON.stringify(first ? (es ? first.snapshotSpanish : first.snapshot) : es && F.snapshotSpanish ? F.snapshotSpanish : F.snapshot)); if (m.preview) this.picture(); return; }
     if (m.type !== 'command') return;
     const a = m.args, reply = r => this.emit(JSON.stringify({ type: 'reply', id: m.id, reply: r }));
-    if (a[0] === 'audio' && AU.snapshotAudio) { const then = (r, change) => { reply(r.reply); if (change) this.emit(JSON.stringify(AU[change])); };
+    // The app publishes its state right after a command, so a change often reaches the page before the command's reply
+    // (dev.31). ?changefirst=1 plays them in that order; the page must behave the same either way, since it draws from
+    // changes alone and a reply only answers the question asked.
+    const changeFirst = new URLSearchParams(location.search).get('changefirst') === '1';
+    if (a[0] === 'audio' && AU.snapshotAudio) { const then = (r, change) => { if (change && changeFirst) this.emit(JSON.stringify(AU[change])); reply(r.reply); if (change && !changeFirst) this.emit(JSON.stringify(AU[change])); };
       if (a.length === 1) return then(AU.replyAudioList);
       if (a[1] === 'loop' && a[2] === 'on') return then(AU.replyLoopOn, 'changeAfterLoopOn');
       if (a[1] === 'seek') return a[2] === '+15' ? then(AU.replySeekPlus15, 'changeAfterSeek') : +a[2] > 40 ? then(AU.replySeekPastEnd) : reply({ ok: true, text: 'Done.' });
@@ -7237,6 +9263,10 @@ document.addEventListener('error', e => { if (e.target && e.target.matches && e.
 'use strict';
 
 /* ───────── clicks and menus ───────── */
+// A card that opens on a click opens from the keyboard too: Enter or Space while it has the focus (not while a key or field inside it has)
+document.addEventListener('keydown', e => { const c = e.target; if ((e.key === 'Enter' || e.key === ' ') && c.matches && c.matches('[role="button"][data-a]') && !e.metaKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); e.stopPropagation(); const a = c.dataset.a; act(a, c, e); flushRender(); const again = document.querySelector(`[role="button"][data-a="${a}"]`); if (again) again.focus(); } }, true);
+// Enter in a field marked data-enter does that field's main action (the stage message: show it)
+document.addEventListener('keydown', e => { const f = e.target.closest && e.target.closest('input[data-enter]'); if (f && e.key === 'Enter' && !e.isComposing) { e.preventDefault(); act(f.dataset.enter, f, e); flushRender(); } });
 document.addEventListener('click', e => {
   if (e.target.closest && e.target.closest('.renaming')) return;      // a click inside a name being retyped places the caret, nothing else
   const el = e.target.closest('[data-a]'), inMenu = e.target.closest('#menu');
@@ -7253,30 +9283,300 @@ document.addEventListener('pointerup', pointerGone, true); document.addEventList
 document.addEventListener('contextmenu', e => {
   const el = e.target.closest('[data-m]'); if (!el) return;
   e.preventDefault();
+  if (phApp()) return;      // a phone on the real page: a long press opens no menu, since every line of those menus is done at the computer for now
   const [kind, ...rest] = el.dataset.m.split(':'), args = rest.join(':').split(',');
   if (M[kind]) openMenu(M[kind](args), e.clientX, e.clientY);
 });
 document.addEventListener('change', e => {
-  if (e.target.matches('select, input[type=range]') && !e.target.closest('#sheet')) setTimeout(() => e.target.blur(), 0);      // so the arrow keys go back to running the show
+  if (e.target.matches('select, input[type=range]') && !e.target.closest('#sheet') && !(Date.now() - (e.target.keyedAt || 0) < 1000)) setTimeout(() => e.target.blur(), 0);      // (a slider moved by its own keys keeps the keyboard: see keydown)      // so the arrow keys go back to running the show
   const el = e.target.closest('[data-c]'); if (!el) return;
   const n = el.dataset.c.indexOf(':'), name = n < 0 ? el.dataset.c : el.dataset.c.slice(0, n), args = n < 0 ? [] : el.dataset.c.slice(n + 1).split(',');
   fromField = pointerHeld && !!pointerEl && pointerEl !== el && !el.contains(pointerEl);      // only when the press that ended the edit landed on something else
   try { if (C[name]) C[name](el.type === 'checkbox' ? el.checked : el.value, args, el); } finally { fromField = false; }
 });
 A.nav = () => document.body.classList.toggle('nav-open');
+// PROPOSED, 15 December: the phone has four places, named in a row over Prev, Clear All and Next (?phone=old is the phone as it was:
+// what is on screen, the slides and the three keys, with the playlist in a drawer).
+// PROPOSED, 15 December (the owner: "rethink the whole idea of this phone remote thing ... like apples remote tv"): three places.
+// Remote is the clicker: what is on screen, what Next shows, and Next under the thumb. Service is everything that can go on
+// (the items, an item's slides, the media, Find, and adding to it). Screen is what is on now and the extras. ?phonenav=four is the four places before.
+// a phone on the remote page: what the app cannot take from a page is not offered at all (body.ph-app; the app session's test, 15 December)
+const phApp = () => document.body.classList.contains('ph-app') && document.body.classList.contains('ph2') && matchMedia('(max-width: 720px)').matches;
+const PH3 = !/[?&]phonenav=four/.test(location.search) && !/[?&]phone=old/.test(location.search);
+// PROPOSED, 15 December (the owner: "lets work on the room role and other roles"). The app has three roles (remote/policy.rs):
+// Control (the password: everything the page can do), Buttons (runs the show and keeps nothing) and Room (a phone that scanned a
+// room's code: songs and Bible passages already there, Next, Back, Clear). The sample takes the role from ?role=room|buttons;
+// the real page must be told it by the app. A role only ever hides: what a role may not send is not on its page.
+const ROLE = (/[?&]role=(room|buttons)\b/.exec(location.search) || [])[1] || 'control', ROOM = ROLE === 'room';
+const ROOM_NAME = decodeURIComponent((/[?&]room=([^&]+)/.exec(location.search) || [])[1] || 'Youth Room');
+const PH_TABS = ROOM ? [['remote', 'Remote'], ['playlist', 'Songs'], ['bible', 'Bible']] : PH3 ? [['remote', 'Remote'], ['playlist', 'Service'], ['live', 'Screen']] : [['slides', 'Slides'], ['playlist', 'Playlist'], ['media', 'Media'], ['live', 'Live']];
+const phNavOf = t => document.body.classList.contains('ph-set') ? 'live' : ROOM && t === 'bible' ? 'bible' : PH3 && (t === 'slides' || t === 'media' || t === 'import' || t === 'bible') ? 'playlist' : t;
+const PH_HOME = PH3 ? 'remote' : 'slides';
+const phGo = t => { if (t !== 'slides' && typeof phWordsOff === 'function') phWordsOff(); requestAnimationFrame(() => { if (typeof phFree === 'function') phFree(); }); state.phTab = t; document.body.dataset.ph = t; document.body.classList.remove('nav-open'); for (const b of document.querySelectorAll('.ph-nav button')) { const on = b.dataset.a === 'phTab:' + phNavOf(t); b.classList.toggle('on', on); b.setAttribute('aria-selected', String(on)); } };
+A.phTab = ([t]) => { if (document.body.classList.contains('ph-set')) phSetLeave(); if (t === 'bible') return A.phBible(); if (ROOM && (t === 'live' || t === 'media')) return; if (t === 'live' && state.phTab === 'live' && state.phSec) return A.phBack(); phGo(t); };
+// PROPOSED, 15 December (the owner, asked what the phone still lacked to run a Room box by itself: "ok add those fix them").
+// Reordering and removing a service's items, editing a slide's words, and the Bible, each as a phone page of its own. None of
+// it is offered on the remote page until the app takes these from a page: there each key says so at once.
+const phAtComputer = why => typeof REMOTE !== 'undefined' && REMOTE.on ? (refuse(why || 'Changing songs, playlists and settings is done at the computer for now. Running the show works from here.'), true) : false;
+// The Room phone. Its top row names the room where the screen switches are for the others (it may not switch screens); the
+// name is a key: Hand Over to Another Phone (this phone shows a code the next one scans, so a song need not be cleared to change
+// hands) and Leave This Room. Two states take the keys away and say why: another phone took the room; the main desk has it.
+//   ?role=room&roomstate=taken|desk shows each.
+function phRoomDraw() {
+  if (!ROOM) return; document.body.classList.add('role-room');
+  let k = $('phRoomKey'); if (!k) { k = document.createElement('button'); k.id = 'phRoomKey'; k.className = 'ph-roomkey'; k.dataset.a = 'phRoom'; document.querySelector('.top-right').append(k); }
+  put(k, html`<span class="rm-content">${ROOM_NAME}</span><i>Room</i>`);
+  const st = state.roomState || (/[?&]roomstate=(taken|desk|left)/.exec(location.search) || [])[1] || ''; document.body.dataset.room = st;
+  let band = $('phRoomBand'); if (!band) { band = document.createElement('div'); band.id = 'phRoomBand'; band.className = 'ph-roomband'; band.setAttribute('role', 'status'); document.querySelector('.main').prepend(band); }
+  put(band, st === 'taken' ? html`<b>Another phone has this room now</b><span>To take it back, scan the code on the room’s screen when nothing is showing, or ask for a hand-over.</span>`
+    : st === 'desk' ? html`<b>The main desk has this room</b><span>You can watch. The keys come back when the desk lets go.</span>`
+    : st === 'left' ? html`<b>You left this room</b><span>To come back, scan the code on the room’s screen when nothing is showing.</span>` : '');
+}
+A.phRoom = () => openSheet({ title: ROOM_NAME, body: html`<div class="ui-cards ph-room-cards">
+    <button class="ui-card" data-a="phRoomHand"><b>Hand Over to Another Phone</b><span>Shows a code for the next phone to scan. Yours stops when theirs starts</span></button>
+    <button class="ui-card" data-a="phRoomLeave"><b>Leave This Room</b><span>This phone forgets the room. What is on the screen stays</span></button></div>`, buttons: [{ t: 'Close' }] });
+// a stand-in for the code: the app draws the real one (a one-time join code, dead once it is used)
+const phRoomCode = () => { let seed = 7; const bit = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) & 0x10000; const n = 21, eye = (x, y) => [[0, 0], [n - 7, 0], [0, n - 7]].some(([ex, ey]) => x >= ex && x < ex + 7 && y >= ey && y < ey + 7 && (x === ex || x === ex + 6 || y === ey || y === ey + 6 || (x > ex + 1 && x < ex + 5 && y > ey + 1 && y < ey + 5)));
+  const near = (x, y) => [[0, 0], [n - 7, 0], [0, n - 7]].some(([ex, ey]) => x >= ex - 1 && x < ex + 8 && y >= ey - 1 && y < ey + 8);
+  return html`<svg class="ph-qr" viewBox="0 0 ${n} ${n}" role="img" aria-label="A code to scan (a sample)"><rect width="${n}" height="${n}" fill="#fff"/>${Array.from({ length: n * n }, (_, i) => { const x = i % n, y = (i / n) | 0, on = near(x, y) ? eye(x, y) : !!bit(); return on ? html`<rect x="${x}" y="${y}" width="1" height="1" fill="#000"/>` : ''; })}</svg>`; };
+A.phRoomHand = () => openSheet({ title: 'Hand Over', body: html`<div class="ph-hand">${phRoomCode()}<p class="ui-p">The next phone scans this with its camera. The code works once. Your phone keeps the room until theirs has it.</p></div>`, buttons: [{ t: 'Cancel' }] });
+// Leaving with something showing would lock the room: its code shows only on a clear screen. So the phone clears first, or hands over.
+const phRoomShowing = () => anythingOn();
+A.phRoomLeave = () => { const go = () => { state.roomState = 'left'; phRoomDraw(); };
+  if (!phRoomShowing()) { closeSheet(); return go(); }
+  openSheet({ title: 'Something is on the screen', body: html`<p class="ui-p">The room’s code shows only when the screen is clear. If you leave now, nobody can take the room until someone clears it.</p>
+    <div class="ui-cards ph-room-cards"><button class="ui-card" data-a="phRoomHand"><b>Hand Over to Another Phone</b><span>What is on the screen stays</span></button></div>`,
+    buttons: [{ t: 'Cancel' }, { t: 'Clear All and Leave', primary: true, f: () => { A.clear(['all']); go(); } }] }); };
+// Settings on the phone: the sections as a list (reached from Screen), each opening as a page, with a way back in the top row.
+// The pages are the computer's own, laid out for a narrow screen.
+function phSetBackKey() { const b = document.querySelector('.ph-back-svc button'); if (!b) return; const set = document.body.classList.contains('ph-set'), page = set && state.phTab === 'slides';
+  b.dataset.a = set ? 'phSetBack' : 'phTab:playlist'; const nm = !set ? (ROOM ? 'Songs' : 'Service') : page ? 'Settings' : 'Screen'; b.setAttribute('aria-label', 'Back to ' + nm); put(b, html`${I.prev}<b>${nm}</b>`); b.dataset.drawn = '1'; }
+function phSetLeave() { document.body.classList.remove('ph-set'); if (state.mode === 'settings') { state.mode = 'show'; render(); } phSetBackKey(); }
+A.phSettings = () => { if (phAtComputer()) return; state.mode = 'settings'; document.body.classList.add('ph-set'); render(); phGo('playlist'); phSetBackKey(); };
+// Only what a phone can sensibly set is listed there. The rest is the computer's business (its keyboard, its terminal, its
+// folders) or needs room a phone does not have (the table of groups).
+// Phone remote is left to the computer too: its switch, port and "forget every device" could shut out the phone that set them.
+const PH_SET = ['Screens', 'AirPlay', 'Sound', 'Slides', 'Language', 'Integrations', 'About'];
+function phSetMark() { for (const b of document.querySelectorAll('#left [data-a^="section:"]')) b.classList.toggle('ph-not', !PH_SET.includes(b.dataset.a.slice(8))); for (const g of document.querySelectorAll('#left .st-navg')) g.classList.toggle('ph-not', !g.querySelector('[data-a^="section:"]:not(.ph-not)')); }
+A.phSetBack = () => { if (state.phTab === 'slides') { phGo('playlist'); phSetBackKey(); } else { phSetLeave(); phGo('live'); } };
+{ const sec0 = A.section; A.section = (args, el, ev) => { sec0(args, el, ev); if (document.body.classList.contains('ph-set')) { phGo('slides'); phSetBackKey(); const c = document.querySelector('.center'); if (c) c.querySelectorAll('*').forEach(e => { if (e.scrollTop) e.scrollTop = 0; }); } }; }
+// Reorder or Remove: the service's items as rows with Up, Down and Remove. Undo takes a change back, and the row says so.
+A.phEdit = () => { if (phAtComputer()) return; state.phEdit = !state.phEdit; document.body.classList.toggle('ph-editing', !!state.phEdit); state.phEditUndo = 0; phEditDraw(); };
+function phEditDraw() {
+  document.body.classList.toggle('ph-editing', !!state.phEdit && state.src.type === 'pl');
+  if (!state.phEdit || state.src.type !== 'pl') { const e = $('phEdit'); if (e) e.remove(); return; }
+  if (!$('phEdit')) { const e = document.createElement('div'); e.id = 'phEdit'; e.className = 'ph-edit'; $('left').prepend(e); }
+  const items = playlist().items, nameOf = it => (decks().find(d => d.key === it.id) || {}).title || it.name || '';
+  put('phEdit', html`<div class="ph-ed-h"><b class="rm-content">${playlist().name}</b>${state.phEditUndo ? html`<button class="btn" data-a="phEditUndo">Undo</button>` : ''}<button class="btn primary" data-a="phEdit">Done</button></div>
+    ${items.length ? items.map((it, n) => html`<div class="ph-ed-row ${it.kind === 'header' ? 'head' : ''}"><span class="t rm-content">${nameOf(it)}</span>
+      <button data-a="phMove:${it.id},-1" aria-label="Move up" ${{ disabled: n === 0 }}><span aria-hidden="true">↑</span></button><button class="dn" data-a="phMove:${it.id},1" aria-label="Move down" ${{ disabled: n === items.length - 1 }}><span aria-hidden="true">↓</span></button><button class="rm" data-a="phRemove:${it.id}">Remove</button></div>`) : html`<p class="ui-p">Nothing in this service yet.</p>`}`);
+}
+A.phMove = ([id, by]) => { const L = playlist().items, i = L.findIndex(x => x.id === id), j = i + +by; if (i < 0 || j < 0 || j >= L.length) return; mutate(() => { const [x] = L.splice(i, 1); L.splice(j, 0, x); }); state.phEditUndo = (state.phEditUndo || 0) + 1; phEditDraw(); };
+A.phRemove = ([id]) => { removeItems([id]); state.itemPick = []; state.phEditUndo = (state.phEditUndo || 0) + 1; render(); phEditDraw(); };      // never the song itself: it stays in the library
+A.phEditUndo = () => { if (!state.phEditUndo) return; A.undo(); state.phEditUndo--; render(); phEditDraw(); };
+// Edit on the slides page: while it is on, tapping a slide opens its words to change and nothing goes on screen.
+A.phWords = () => { if (!state.phWords && phAtComputer()) return; state.phWords = !state.phWords; document.body.classList.toggle('ph-words-edit', !!state.phWords); const k = document.querySelector('.ph-edkey'); if (k) { k.classList.toggle('on', !!state.phWords); k.setAttribute('aria-pressed', String(!!state.phWords)); k.textContent = state.phWords ? 'Done' : 'Edit'; } };
+const phWordsOn = () => !!state.phWords && matchMedia('(max-width: 720px)').matches;
+{ const go0 = A.go; A.go = (args, el, ev) => phWordsOn() ? A.phSlideEdit(args) : go0(args, el, ev); }
+{ const at0 = A.goAt; A.goAt = (args, el, ev) => { if (!phWordsOn()) return at0(args, el, ev); const d = deckByKey(args[0]); return A.phSlideEdit([args[0], d ? d.seq[+args[1]] : -1]); }; }      // a group sung again is the same slide
+for (const k of ['media', 'playMp']) { const f0 = A[k]; A[k] = (args, el, ev) => phWordsOn() && state.phTab === 'slides' ? refuse('Only a song’s slides have words to change here.') : f0(args, el, ev); }
+const phWordsOff = () => { if (!state.phWords) return; state.phWords = false; document.body.classList.remove('ph-words-edit'); const k = document.querySelector('.ph-edkey'); if (k) { k.classList.remove('on'); k.setAttribute('aria-pressed', 'false'); k.textContent = 'Edit'; } };
+A.phSlideEdit = ([key, n]) => { const d = deckByKey(key), sl = d && d.slides[+n]; if (!sl || !d.song) return refuse('Only a song’s slides have words to change here.');
+  const box = sl.objects.find(o => o.role === 'main') || sl.objects.find(o => o.kind === 'text' && !o.linked); if (!box) return refuse('This slide has no words.');
+  openSheet({ title: `${sl.group || 'Slide'} · ${d.title}`, body: html`<label class="ui-f"><span class="cap">Words</span><textarea class="field ph-words-box" id="phWordsBox" rows="6" spellcheck="true">${box.text || ''}</textarea></label>`,
+    buttons: [{ t: 'Cancel' }, { t: 'Save', primary: true, f: () => { const v = $('phWordsBox').value.replace(/\s+$/, ''); if (v !== box.text) mutate(() => { box.text = v; }); } }] }); };
+// The Bible on the phone: type a reference or pick a book and a chapter, then tap a verse to put it on screen. Next and Prev
+// read on through the chapter, as at the computer. A passage goes into the service from the same page.
+const phB = () => state.phB || (state.phB = { step: 'verses', test: 'nt' });
+A.phBible = () => { if (phAtComputer('Looking up the Bible comes to the remote page with the next step. Use the Bible page at the computer for now.')) return; phGo('bible'); phBibleDraw(); };
+A.phBStep = ([st, t]) => { Object.assign(phB(), { step: st }, t ? { test: t } : {}); phBibleDraw(); };
+const phBLook = r => { if (!r || r.missing) return refuse(`This sample only has ${BIBLE_SAMPLE}`); lookUp(r, true); phB().step = 'verses'; phBibleDraw(); const b = $('phBible'); if (b) b.scrollTop = 0; };
+A.phBRef = () => { const v = ($('phBRef') || {}).value || ''; if (!v.trim()) return; const r = parseRef(v); if (!r) return refuse('Type a book, a chapter and a verse, like John 3:16'); phBLook(r); if (r && !r.missing && /[:.,]\s*\d|\d\s+\d/.test(v)) { const e = document.querySelector(`.ph-b-v[data-a="phBVerse:${r.from}"]`); if (e) e.scrollIntoView({ block: 'center' }); } };
+A.phBBook = ([code]) => { const b = BOOKS.find(x => x[0] === code || x.code === code); phB().book = b.name || b[1]; phB().n = b.chapters || b[2]; phB().step = 'chapters'; phBibleDraw(); };
+A.phBChap = ([c]) => phBLook(parseRef(`${phB().book} ${c}`));
+A.phBTurn = ([by]) => { const r = B().ref; phBLook(parseRef(`${r.book} ${r.chapter + +by}`)); };
+A.phBVerse = ([v]) => { const r = B().ref; v = +v; B().opts.per = 'verse'; lookUp({ ...r, from: v, to: v }, true); const d = bibleDeck(), at = Math.max(0, d.slides.findIndex(sl => sl.v === v)); state.cue = null; go('bible', at); phBibleDraw(); };
+A.phBAdd = () => { const r = B().ref, vs = chapterVerses(r.book, r.chapter), opt = sel => vs.map(v => html`<option value="${v}" ${{ selected: v === sel }}>${v}</option>`), on = state.live && state.live.deck === 'bible' && state.on ? (bibleDeck().slides[state.live.s] || {}).v : null;
+  openSheet({ title: `Add from ${r.book} ${r.chapter}`, body: html`<div class="ph-b-range"><label class="ui-f"><span class="cap">From verse</span><select class="field" id="phBFrom">${opt(on || vs[0])}</select></label><label class="ui-f"><span class="cap">To verse</span><select class="field" id="phBTo">${opt(on || vs[vs.length - 1])}</select></label></div>`, note: `It goes to the end of ${playlist().name}`,
+    buttons: [{ t: 'Cancel' }, { t: 'Add to the Service', primary: true, f: () => { const a = +$('phBFrom').value, b = +$('phBTo').value, p = { book: r.book, chapter: r.chapter, from: Math.min(a, b), to: Math.max(a, b) }, pl = playlist();
+      if (pl.items.some(it => it.kind === 'passage' && samePassage(it.passage, p))) return refuse(`${refTitle(p)} is already in ${pl.name}`), false;
+      mutate(() => { pl.items.push({ id: newId('it'), kind: 'passage', passage: p }); }); toast(`${refTitle(p)} added to ${pl.name}`); } }] }); };
+function phBibleDraw() {
+  let box = $('phBible'); if (!box) { box = document.createElement('div'); box.id = 'phBible'; box.className = 'ph-bible'; document.querySelector('.main').append(box); box.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.id === 'phBRef') { e.preventDefault(); A.phBRef(); } }); }
+  const m = phB(), r = B().ref, bk = x => ({ code: x.code || x[0], name: x.name || x[1], n: x.chapters || x[2] });
+  const find = html`<div class="ph-b-find"><input class="field" id="phBRef" placeholder="John 3:16" autocomplete="off" autocapitalize="words" enterkeyhint="go" aria-label="A book, chapter and verse"><button class="btn primary" data-a="phBRef">Go</button></div>`;
+  if (m.step === 'books') { const all = BOOKS.map(bk), ot = all.slice(0, 39), nt = all.slice(39), list = m.test === 'ot' ? ot : nt;
+    return put('phBible', html`${find}<div class="ph-b-seg" role="group" aria-label="Testament"><button class="${m.test === 'ot' ? 'on' : ''}" data-a="phBStep:books,ot">Old Testament</button><button class="${m.test !== 'ot' ? 'on' : ''}" data-a="phBStep:books,nt">New Testament</button></div>
+      <div class="ph-b-books">${list.map(b => html`<button data-a="phBBook:${b.code}" class="${b.name === r.book ? 'on' : ''}">${b.name}</button>`)}</div>`); }
+  if (m.step === 'chapters') return put('phBible', html`${find}<button class="ph-b-up" data-a="phBStep:books">${I.prev}<b>${m.book}</b><span>Books</span></button>
+    <div class="ph-b-chaps">${Array.from({ length: m.n }, (_, i) => i + 1).map(c => html`<button data-a="phBChap:${c}" class="${m.book === r.book && c === r.chapter ? 'on' : ''} ${hasText(m.book, c) ? '' : 'none'}">${c}</button>`)}</div>`);
+  const vs = chapterVerses(r.book, r.chapter), first = (B().rows.find(x => x.bible !== 'none') || { bible: 'kjv' }).bible, onV = state.live && state.live.deck === 'bible' && state.on ? (bibleDeck().slides[state.live.s] || {}).v : null;
+  put('phBible', html`${find}<div class="ph-b-head"><button class="ph-b-up" data-a="phBStep:books,${BOOKS.map(bk).findIndex(b => b.name === r.book) < 39 ? 'ot' : 'nt'}"><b>${r.book} ${r.chapter}</b><span>Change</span></button><button class="ph-b-turn" data-a="phBTurn:-1" aria-label="The chapter before" ${{ disabled: !hasText(r.book, r.chapter - 1) }}>${I.prev}</button><button class="ph-b-turn" data-a="phBTurn:1" aria-label="The next chapter" ${{ disabled: !hasText(r.book, r.chapter + 1) }}>${I.next}</button></div>
+    <div class="ph-b-vs">${vs.map(v => html`<button class="ph-b-v ${v === onV ? 'live' : ''}" data-a="phBVerse:${v}"><i>${v}</i><span class="rm-content">${bibleText(first, r.book, r.chapter, v)}</span></button>`)}</div>
+    <button class="ph-row-key" data-a="phBAdd"><span>Add a Passage to the Service…</span></button>`);
+}
+// PROPOSED, 15 December (the owner: "we need to be able to import songs in from the phone/tablet/laptop ... build around the most
+// complex way"; "i should be able to upload .pro files and softpresetner files and so on from the phone, well basicly like from a
+// computer can do"): importing on the phone, as a page of Service. Three steps: where from (files on this device, pasted words,
+// TimelyChurch when it is connected), what was found (each file with what will happen to it, and a tick to leave it out), and
+// where it goes (the library, and this service too). Every source ends in the same list.
+// The kinds are the app's own (crates/sp-app: load.rs, deck.rs, media.rs, pack.rs, file_drop.rs), by their endings. In the app the
+// file itself goes to SoftPresenter, which reads it as it reads a file chosen at the computer, and the list is what it answers.
+// HERE, AS A SAMPLE ONLY, plain words and chord sheets are read in the page, and every other kind is listed by its ending
+// with what the app does with that kind; nothing of those files is read.
+const PH_KINDS = [
+  ['words', 'txt text cho chordpro chopro crd'],                       // read here, for the sample
+  ['song', 'sppres pcpres pro xml sps sqlite zip rtf doc docx odt'],   // a song file, or a songbook of them
+  ['pack', 'sppack probundle'],
+  ['deck', 'pptx ppsx ppt pps key odp'], ['pdf', 'pdf'],
+  ['picture', 'png jpg jpeg webp bmp gif heic heif tif tiff psd avif jp2'],
+  ['video', 'mp4 mov m4v mkv webm avi wmv flv mpg mpeg m2ts mts ts ogv 3gp vob divx'],
+  ['bible', 'spbible']];
+const phKindOf = name => { const e = (/\.([^.]+)$/.exec(name) || [, ''])[1].toLowerCase(); return (PH_KINDS.find(([, l]) => l.split(' ').includes(e)) || ['other'])[0]; };
+const phImp = () => state.phImp || (state.phImp = { step: 'source', rows: [], toService: true });
+const phImpSong = sg => { const have = DOC.songs, words = sg.slides.some(x => slideWords(x).trim()), same = have.find(h => h.title === sg.title && songText(h) === songText(sg)), named = !same && have.find(h => h.title === sg.title);
+  return { kind: 'words', name: sg.title, s: sg, state: !words ? 'empty' : same ? 'same' : named ? 'named' : 'new', pick: !!words && !same }; };
+const phImpTake = (rows, from) => { Object.assign(phImp(), { rows, step: 'review', from }); phImportDraw(); };
+const phImpFilesIn = files => Promise.all(files.map(f => { const kind = phKindOf(f.name), bare = f.name.replace(/\.[^.]+$/, '');
+  return kind === 'words' ? f.text().then(t => ({ ...phImpSong(importSongText(f.name, t)), file: f.name })) : Promise.resolve({ kind, name: bare, file: f.name, f, state: kind === 'other' ? 'other' : 'new', pick: kind !== 'other', as: /\.(pptx|ppsx)$/i.test(f.name) ? 'slides' : 'pictures', canSlides: /\.(pptx|ppsx)$/i.test(f.name) }); })).then(rows => phImpTake(rows, 'files'));
+const PH_TIMELY = () => [song('Morning by Morning', [['Verse 1', ['Morning by morning\nNew mercies I see', '']], ['Chorus', ['Great is your faithfulness', '']]]), song('Harbour Lights', [['Verse 1', ['A different first line here', '']]]), songById(DOC.songs[0].id)];
+const PH_SAYS = {
+  words: r => ({ new: `Song · ${r.s.slides.length} slide${r.s.slides.length === 1 ? '' : 's'} · ${[...new Set(r.s.slides.map(x => x.group))].join(', ')}`, same: 'Song · already in the library, word for word', named: 'Song · one with this name is here with other words: this comes in beside it', empty: 'No words were found in it' })[r.state],
+  song: () => 'Song file · read as it comes in', pack: () => 'Song pack · its songs, themes and pictures; its playlist comes in as a new playlist',
+  deck: r => r.as === 'slides' ? 'Presentation · as slides: the words stay words' : 'Presentation · as pictures: the exact look, a picture a slide',
+  pdf: () => 'PDF · a picture slide for each page', picture: () => 'Picture · into Media', video: () => 'Video · into Media', bible: () => 'Bible · added to the Bibles',
+  other: () => 'Not a kind of file SoftPresenter reads' };
+function phImportDraw() {
+  let box = $('phImport'); if (!box) { box = document.createElement('div'); box.id = 'phImport'; box.className = 'ph-import'; document.querySelector('.main').append(box); }
+  const m = phImp(), t = timelySt(), pl = playlist();
+  if (m.step === 'paste') return put('phImport', html`<h2>Paste the Words</h2><p class="ui-p">A song's name on the first line, then its words. A line that says Verse, Chorus or Bridge starts a new group.</p>
+    <textarea id="phImpText" class="ph-imp-text" placeholder="Song name&#10;&#10;Verse 1&#10;The first line…" spellcheck="false"></textarea>
+    <div class="ph-imp-foot"><button class="btn" data-a="phImpStep:source">Back</button><button class="btn primary" data-a="phImpPaste">Read It</button></div>`);
+  if (m.step === 'review') { const n = m.rows.filter(r => r.pick).length, inService = m.rows.some(r => r.pick && /words|song|deck|pdf|picture|video/.test(r.kind));
+    return put('phImport', html`<h2>${m.rows.length === 1 ? '1 File' : `${m.rows.length} Files`}</h2>
+      <div class="ph-imp-list">${m.rows.map((r, i) => html`<div class="ph-imp-item"><button class="ph-imp-row ${r.pick ? 'on' : ''} is-${r.state}" data-a="phImpPick:${i}" role="checkbox" aria-checked="${r.pick}" ${{ disabled: r.state === 'empty' || r.state === 'same' || r.state === 'other' }}><i class="ph-tick"></i><span class="t"><b class="rm-content">${r.name}</b><span>${PH_SAYS[r.kind](r)}</span></span></button>
+        ${r.kind === 'deck' && r.pick ? html`<div class="ph-imp-as" role="group" aria-label="How it comes in"><button class="${r.as === 'slides' ? 'on' : ''}" data-a="phImpAs:${i},slides" ${{ disabled: !r.canSlides }}>As Slides</button><button class="${r.as === 'pictures' ? 'on' : ''}" data-a="phImpAs:${i},pictures">As Pictures</button></div>` : ''}</div>`)}</div>
+      ${inService ? html`<button class="ph-imp-row ph-imp-also ${m.toService ? 'on' : ''}" data-a="phImpAlso" role="checkbox" aria-checked="${m.toService}"><i class="ph-tick"></i><span class="t"><b>Add to This Service Too</b><span class="rm-content">${pl.name}</span></span></button>` : ''}
+      <div class="ph-imp-foot"><button class="btn" data-a="phImpStep:source">Back</button><button class="btn primary" data-a="phImpGo" ${{ disabled: !n }}>${n === 1 ? 'Import 1' : `Import ${n}`}</button></div>`); }
+  put('phImport', html`<h2>Import</h2>
+    <button class="ph-imp-src" data-a="phImpFiles"><b>From This Device</b><span>Songs, song packs, presentations, PDFs, pictures and videos, several at once</span></button>
+    <button class="ph-imp-src" data-a="phImpStep:paste"><b>Paste the Words</b><span>Copied from a message, a document or a web page</span></button>
+    <button class="ph-imp-src" data-a="phImpTimely" ${{ disabled: !t.on }}><b>From TimelyChurch</b><span>${t.on ? html`<span class="rm-content">${t.church}</span>: the songs of its next service` : 'Not connected. It is connected in Settings, at the computer'}</span></button>`);
+}
+// On the remote page nothing is offered that would end in "not here": until the app takes a file from a page, the key says so at once.
+A.phImport = () => { if (typeof REMOTE !== 'undefined' && REMOTE.on) return refuse('Importing from this device is done at the computer for now.'); state.phImp = null; phImp(); phGo('import'); phImportDraw(); };
+A.phImpStep = ([st]) => { phImp().step = st; phImportDraw(); };
+// no list of endings for the chooser: a phone greys out files whose endings it does not know, so every file can be chosen and the list says what each is
+A.phImpFiles = () => pickFiles('', phImpFilesIn);
+A.phImpPaste = () => { const v = ($('phImpText') || {}).value || ''; if (!v.trim()) return; phImpTake([phImpSong(importSongText('Pasted song', v))], 'paste'); };
+A.phImpTimely = () => phImpTake(PH_TIMELY().map(phImpSong), 'timely');
+A.phImpPick = ([i]) => { const r = phImp().rows[+i]; if (r) r.pick = !r.pick; phImportDraw(); };
+A.phImpAs = ([i, how]) => { const r = phImp().rows[+i]; if (r && (how !== 'slides' || r.canSlides)) r.as = how; phImportDraw(); };
+A.phImpAlso = () => { phImp().toService = !phImp().toService; phImportDraw(); };
+A.phImpGo = () => { const m = phImp(), take = m.rows.filter(r => r.pick); if (!take.length) return;
+  if (typeof REMOTE !== 'undefined' && REMOTE.on) return refuse('Importing from this device is done at the computer for now.');      // until the app takes a file from a page
+  const count = { songs: 0, media: 0, other: 0 };
+  mutate(() => { for (const r of take) {
+    if (r.kind === 'picture' || r.kind === 'video') { const md = mediaFromFile(r.f); DOC.media.push(md); if (m.toService) playlist().items.push({ id: newId('it'), kind: 'media', media: md.id }); count.media++; continue; }
+    if (r.kind === 'pack' || r.kind === 'bible') { count.other++; continue; }      // the sample has nothing to show for these
+    const sg = r.s || song(r.name, r.kind === 'song' ? [['Verse 1', ['(read by SoftPresenter as it comes in)', '']]] : []);
+    if (!r.s && r.kind !== 'song') sg.slides = [1, 2, 3].map(n => slide('', r.kind === 'deck' && r.as === 'slides' ? `Slide ${n}` : '', '', { label: `Page ${n}` }));
+    if (!DOC.songs.includes(sg)) DOC.songs.push(sg); if (m.toService) playlist().items.push({ id: newId('it'), kind: 'song', song: sg.id }); count.songs++; } });
+  state.phImp = null; phGo('playlist'); render(); toast(`${take.length === 1 ? '1 file' : take.length + ' files'} came in${m.toService && count.songs + count.media ? `: ${count.songs + count.media} at the end of ${playlist().name}` : ''}`); };
+// The Remote page is drawn from the slides list itself (the slide on screen and the one after it), so it shows the same thing
+// with the sample service and with the app behind it.
+// The top row's left end holds the way back, or Live's preview. How much room it has depends on the words on Audience and Stage,
+// which differ by language, so it is measured, not assumed.
+function phFree() { const first = [document.querySelector('.top-mid .findwrap'), document.querySelector('.top-right')].filter(e => e && e.offsetParent).map(e => e.getBoundingClientRect().left); if (first.length) document.body.style.setProperty('--ph-free', Math.max(0, Math.min(...first) - 18) + 'px'); }
+addEventListener('resize', phFree);
+function phRemoteDraw() {
+  phFree();
+  phRoomDraw(); document.body.classList.toggle('role-buttons', ROLE === 'buttons');
+  document.body.classList.toggle('ph-app', typeof REMOTE !== 'undefined' && !!REMOTE.on);      // on the remote page what the app cannot take from a page yet is not shown at all
+  if (document.body.classList.contains('ph-set')) phSetMark();
+  if (state.phTab === 'bible' && $('phBible') && !$('phBible').contains(document.activeElement)) phBibleDraw();
+  if (!PH3 || !document.body.classList.contains('ph2')) return;
+  let box = $('phRemote'); if (!box) { box = document.createElement('div'); box.id = 'phRemote'; box.className = 'ph-remote'; document.querySelector('.main').append(box);
+    const back = document.createElement('div'); back.className = 'ph-back ph-back-svc'; { const k = document.createElement('button'); k.dataset.a = 'phTab:playlist'; k.setAttribute('aria-label', 'Back to Service'); back.append(k); } document.body.append(back);
+  }
+  if (!$('phSvc')) { const more = document.createElement('div'); more.id = 'phSvc'; more.className = 'ph-svc'; $('left').append(more); }      // the list is drawn again with the service, and this goes with it
+  put('phSvc', html`<button class="ph-row-key" data-a="phTab:media"><span>Media</span>${I.next}</button><button class="ph-row-key" data-a="phBible"><span>Bible</span>${I.next}</button><button class="ph-row-key" data-a="menu:addItem"><span>Add to the Service…</span></button><button class="ph-row-key" data-a="phImport"><span>Import…</span>${I.next}</button>${state.src.type === 'pl' ? html`<button class="ph-row-key" data-a="phEdit"><span>Reorder or Remove…</span></button>` : ''}`);
+  phEditDraw();
+  { const b = document.querySelector('.ph-back-svc button'); if (b && !b.dataset.drawn) { b.dataset.drawn = '1'; put(b, html`${I.prev}<b>${ROOM ? 'Songs' : 'Service'}</b>`); if (ROOM) b.setAttribute('aria-label', 'Back to Songs'); } }
+  // Drawn from what the page knows, never from the order of the list: the slide on screen, and what Next will put on as step() has it.
+  const on = state.on, nx = nextPeek();
+  const line = ((document.querySelector('#pgFoot .readout .l1') || {}).textContent || '').trim(), other = !on && line && !/^(Nothing|Backdrop)/.test(line) && (state.mediaOn || state.ann) ? line : '';
+  const also = [state.message ? 'Messages' : '', (state.propsOn || []).length ? 'Props' : ''].filter(Boolean);      // the parts' own names, which every language already has
+  const a = on ? { lbl: on.group || '', title: on.title || '', words: on.hidden ? '' : slideWords(on.slide), hidden: !!on.hidden } : null;
+  const openName = (decks().find(x => x.key === state.openItem) || {}).title || '';
+  const sig = JSON.stringify([a, nx, other, also, openName, typeof REMOTE === 'object' && REMOTE.on]);
+  if (box.dataset.sig === sig) return; box.dataset.sig = sig;
+  const end = nx && nx.end, far = nx && !nx.end && a && nx.title && nx.title !== a.title;
+  put('phRemote', html`<button class="phr-item" data-a="phTab:slides"><b class="rm-content">${(a && a.title) || (nx && nx.title) || openName || 'Service'}</b><span>All slides ${I.next}</span></button>
+    <div class="phr-now ${a || other ? 'on' : ''}"><span class="cap">${a ? html`On screen${a.lbl ? html` · <span class="rm-content">${a.lbl}</span>` : ''}${a.hidden ? html` · <span>words hidden</span>` : ''}` : other ? 'On screen' : also.length ? 'No slide on screen' : 'Nothing on screen'}</span><div class="phr-words rm-content">${a ? a.words : other}</div>${also.length ? html`<span class="phr-also"><span>Also on screen:</span> ${also.map((w, i) => html`${i ? ' · ' : ''}<span>${w}</span>`)}</span>` : ''}</div>
+    <button class="phr-next" data-a="step:1" ${{ disabled: !!end }}><span class="cap">${nx && !end ? html`<span>Next</span>${nx.build ? html` · <span>more of this slide</span>` : html` · <span class="rm-content">${far ? nx.title + ' · ' : ''}${nx.group}</span>`}` : 'Next'}</span><span class="phr-words rm-content">${end ? (nx.item ? 'The end of this item' : 'The end of the service') : nx ? nx.words : ''}</span><span class="phr-go">Next ${I.next}</span></button>`);
+}
+// PROPOSED, 15 December: the phone's Live page as one list. Each thing that can be on screen is a row once, with a lamp and,
+// while it is on, a Clear key; a row with an arrow opens its part (timers, messages…) with the whole page, and Live goes back.
+// ?phonelive=tabs is the six layer keys over the tabs, as before.
+const PH_ROWS = [['slide', 'Slide'], ['media', 'Media'], ['announcements', 'Announce'], ['messages', 'Messages', 'Messages'], ['props', 'Props', 'Props'], ['audio', 'Audio', 'Audio'], [null, 'Timers', 'Timers'], [null, 'Macros', 'Macros'], [null, 'Stage', 'Stage'], [null, 'Translation', 'VoxLive']];
+// On the remote page the parts the app does not send yet are not listed (they would open on words that send you to the computer).
+const PH_APP_LATER = ['Stage', 'VoxLive'];
+// A part with nothing in it says so on the phone, where its page would otherwise be blank.
+if (typeof TAB === 'object') for (const [tab, list, words] of [['Props', () => DOC.props, 'No props yet'], ['Macros', () => DOC.macros, 'No macros yet'], ['Timers', () => DOC.timers, 'No timers yet']]) {
+  const orig = TAB[tab]; if (orig) TAB[tab] = () => (list() || []).length ? orig() : [orig(), html`<p class="ph-empty">${words}</p>`]; }
+function phLiveDraw() {
+  if (!document.body.classList.contains('ph-list')) return;
+  let box = $('phLive'); if (!box) { box = document.createElement('div'); box.id = 'phLive'; box.className = 'ph-live'; $('layers').before(box); }
+  document.body.classList.toggle('ph-sec', !!state.phSec);
+  if (state.phSec) return put('phLive', html`<div class="ph-back"><button data-a="phBack" aria-label="Back to Screen">${I.prev}<b>${tabName(state.phSec)}</b></button></div>`);
+  const lit = { Messages: !!state.message || !!state.stageMsg, VoxLive: !!state.vox };      // a row lights for what is on a screen and can be cleared; a running timer is neither
+  // two kinds of thing, two looks: what only comes off the screen is a row of three keys (lit while it is on; a tap clears it),
+  // and what opens is a list of rows with an arrow
+  put('phLive', html`<div class="cap ph-cap">Clear from the screen</div><div class="ph-layers">${PH_ROWS.filter(r => !r[2]).map(([k, nm]) => html`<button class="layer ${layerOn(k) ? 'on' : ''}" data-a="clear:${k}"><i class="led"></i><span class="nm">${nm}</span></button>`)}</div><div class="cap ph-cap">Open</div>`,
+    PH_ROWS.filter(([, , tab]) => tab && (tab !== 'VoxLive' || voxReady()) && !(PH_APP_LATER.includes(tab) && typeof REMOTE === 'object' && REMOTE.on)).map(([k, nm, tab]) => { const on = k ? layerOn(k) || !!lit[tab] : !!lit[tab], clr = k && (layerOn(k) || (k === 'messages' && state.stageMsg));
+    return html`<div class="ph-row ${on ? 'on' : ''}"><button class="ph-open" data-a="phSec:${tab}"><i class="led"></i><span class="nm">${nm}</span></button>${clr ? html`<button class="ph-clr" data-a="clear:${k}">Clear</button>` : ''}<button class="ph-go" data-a="phSec:${tab}" aria-label="${nm}">${I.next}</button></div>`; }),
+    html`<button class="ph-row-key ph-device" data-a="phSettings"><span>Settings</span>${I.next}</button>`,
+    typeof REMOTE !== 'undefined' && REMOTE.on ? html`<button class="ph-row-key" data-a="menu:link"><span>This Device…</span></button>` : '');
+}
+A.phSec = ([t]) => { state.phSec = t; state.tab = t; renderRight(); const r = document.querySelector('.right'); if (r) r.scrollTop = 0; };
+A.phBack = () => { state.phSec = null; renderRight(); };
+// The phone's slides, two ways: a list of rows with their words, or the pictures two across. The choice is kept on the phone.
+const phView = v => { document.body.classList.toggle('ph-grid', v === 'grid'); try { localStorage.setItem('sp-phone-slides', v); } catch (_) {}
+  let box = $('phView'); if (!box) { box = document.createElement('div'); box.id = 'phView'; box.className = 'ph-view'; box.setAttribute('role', 'group'); box.setAttribute('aria-label', 'Slides'); $('slides').before(box); }
+  box.replaceChildren(...[['list', 'List'], ['grid', 'Pictures']].map(([k, nm]) => { const b = document.createElement('button'); b.textContent = nm; b.dataset.a = 'phView:' + k; b.className = k === v ? 'on' : ''; b.setAttribute('aria-pressed', String(k === v)); return b; }));
+  { const b = document.createElement('button'); b.textContent = 'Edit'; b.dataset.a = 'phWords'; b.className = 'ph-edkey' + (state.phWords ? ' on' : ''); b.setAttribute('aria-pressed', String(!!state.phWords)); box.append(b); } };
+A.phView = ([v]) => phView(v);
+// On the phone the slide Next goes to is marked, so the key's result is seen before it is pressed: the slide after the one on screen, in the order shown.
+{ let due = false, seen = null; const mark = () => { due = false; if (!document.body.classList.contains('ph2')) return; const all = [...document.querySelectorAll('#slides .slide[data-a^="go"]')], at = all.findIndex(e => e.classList.contains('live')), next = at >= 0 ? all[at + 1] : null;
+    try { phRemoteDraw(); } catch (e) { console.error(e); }
+    for (const e of document.querySelectorAll('#slides .ph-next')) if (e !== next) e.classList.remove('ph-next'); if (next && !next.classList.contains('ph-next')) next.classList.add('ph-next');
+    if (next && matchMedia('(max-width: 720px)').matches && at >= 0 && all[at] !== seen) { seen = all[at];      // once for each slide that goes on screen: bring the one after it into view too, as far as the one on screen stays in view
+      const box = $('slides'), b = box.getBoundingClientRect(), n = next.getBoundingClientRect(), l = all[at].getBoundingClientRect(), by = Math.min(n.bottom - b.bottom + 12, l.top - b.top - 60);
+      if (l.top >= b.top && l.bottom <= b.bottom && by > 0) box.scrollTop += by; } };
+  addEventListener('DOMContentLoaded', () => { new MutationObserver(() => { if (!due) { due = true; requestAnimationFrame(mark); } }).observe($('slides'), { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] }); mark(); }); if (document.readyState !== 'loading') dispatchEvent(new Event('DOMContentLoaded')); }
+// A tap on the phone's small picture of what is on screen makes it wide.
+const PH_NARROW = matchMedia('(max-width: 720px)');
+{ let from = null;      // a press and a release in one spot, not a click: a phone sends no click for a picture
+  document.addEventListener('pointerdown', e => { from = PH_NARROW.matches && document.body.classList.contains('ph2') && e.target.closest('#program .monitor') ? [e.clientX, e.clientY] : null; });
+  document.addEventListener('pointerup', e => { if (from && Math.hypot(e.clientX - from[0], e.clientY - from[1]) < 12 && e.target.closest('#program .monitor')) document.body.classList.toggle('ph-wide'); from = null; }); }
 
 /* ───────── typing ───────── */
 const TYPED = {
+  quickDraft: v => { state.quickDraft = v; }, stageDraft: v => { state.stageDraft = v; },      // words half typed on the Messages plate are kept through a redraw (on the remote page the app's changes redraw it at any moment)
   find: () => renderFind(),
   filter: (v, el) => { state.filter = v; renderShowLeft(); const f = document.querySelector('[data-i="filter"]'); f.focus(); f.setSelectionRange(v.length, v.length); },
   size: v => { DOC.settings.size = +v; document.documentElement.style.setProperty('--tile', v + 'px'); },
-  vseek: v => { const r = rowVideo(); if (r) r.v.pos = +v; syncVideo(); paintClock(); },
+  vseek: v => { const r = rowVideo(), e = $('vSeek'); if (r) { v = Math.max(r.m.in || 0, Math.min(vidEndAt(r.m), +v)); r.v.pos = v; if (e && +e.value !== v) e.value = v; }      // the handle stays between the video's points, as the jumps do
+    syncVideo(); paintClock(); if (e && r) e.style.setProperty('--p', (r.m.length ? +v / r.m.length * 100 : 0) + '%'); },
   volume: v => { const a = state.audio; a.volume = +v; if (+v > 0) a.muted = false; syncAudio(); document.querySelectorAll('[data-i="volume"]').forEach(e => { e.style.setProperty('--p', v + '%'); if (e !== document.activeElement) e.value = v; }); for (const id of ['aVol', 'soundPctM']) if ($(id)) $(id).textContent = v + '%'; },
-  soundLevel: v => { DOC.settings.sound.video.level = +v; const e = document.querySelector('[data-i="soundLevel"]'); if (e) e.style.setProperty('--p', v + '%'); if ($('soundPct')) $('soundPct').textContent = v + '%'; syncVideo(); },
+  soundLevel: v => { DOC.settings.sound.video.level = +v; document.querySelectorAll('[data-i="soundLevel"]').forEach(e => e.style.setProperty('--p', v + '%')); if ($('soundPct')) $('soundPct').textContent = v + '%'; syncVideo(); },
   seek: v => { const a = state.audio; a.pos = +v; syncAudio(); paintAudio(); },
   bref: v => typedRef(v),
+  bdFind: v => bdFind(v),
   biblesFilter: v => { put('biblesList', biblesList(v)); }, bbFind: v => { bbState().q = v; bbDraw(); },
   fontFind: v => { put('fontList', fontRows(v)); },
+  timelyCode: v => { const b = $('timelyGo'), t = timelySt(); if (b) b.disabled = !(timelyFits(v) && !t.pairing && !t.wait); },      // Connect is greyed until what is typed is as long as a pairing code
 };
 document.addEventListener('input', e => { const k = e.target.dataset && e.target.dataset.i; if (k && TYPED[k]) TYPED[k](e.target.value, e.target); });
 document.addEventListener('pointerup', e => { if (e.target.matches && e.target.matches('input[type=range]')) e.target.blur(); });
@@ -7344,6 +9644,8 @@ document.addEventListener('keydown', e => {
   // The show's keys go by their place on the keyboard, not the letter it types, so they work with any layout (C is the chorus
   // with a Russian layout too, where it types "с"); typing a reference in Bible still takes the letter typed.
   const pk = /^Key[A-Z]$/.test(e.code || '') ? e.code.slice(3).toLowerCase() : e.code === 'Slash' ? '/' : /^Digit[0-9]$/.test(e.code || '') ? e.code.slice(5) : k;
+  // Command-N opens New Presentation, wherever the keyboard is not in a field (the app's rule). A browser keeps Command-N for its own new window, so in a browser tab this page never hears it: there Control-N does it, and the New key over the list
+  if (cmd && pk === 'n' && !e.shiftKey && !e.altKey && !state.sheet && !state.menu && state.mode !== 'settings' && !(el.matches && el.matches('input, textarea, select, [contenteditable]'))) { e.preventDefault(); return A.newSong(); }
   if (state.menu) {       // a menu is open: the arrows move in it, Enter chooses, Esc closes
     const items = [...document.querySelectorAll('#menu .ui-mi:not(.dim)')], at = items.indexOf(document.activeElement);
     if (k === 'Escape') { e.preventDefault(); return closeMenu(); }
@@ -7374,9 +9676,12 @@ document.addEventListener('keydown', e => {
     return;
   }
   if (k === 'Escape' && el.matches && el.matches('.sc-name input, .st-in')) { el.value = el.defaultValue; el.blur(); return; }      // a name retyped in place: Escape puts it back
+  if (el.matches && el.matches('input[type=range]') && /^(Arrow|Home|End|Page)/.test(k)) { el.keyedAt = Date.now(); return; }      // a slider that has the keyboard takes its own keys: they move it, and never the slides
+  if (k === 'Escape' && state.sheet && !state.menu && el.matches && el.matches('#sheet input:not([type=range]), #sheet textarea, #sheet select')) { e.preventDefault(); return closeSheet(); }      // Escape leaves a window from inside its field too
   if (el.matches && el.matches('input:not([type=range]), textarea, select')) { if (k === 'Enter' && state.sheet && el.tagName === 'INPUT') { const b = $('sheet').querySelector('.btn.primary'); if (b) b.click(); } return; }
   if (state.sheet) { if (k === 'Escape') closeSheet(); else if (k === 'Enter' && $('sheet').querySelector('.ui-choice.on:not([disabled])')) { e.preventDefault(); $('sheet').querySelector('.ui-choice.on').click(); } return; }      // Enter takes the choice ringed
   if (k === 'Escape' && state.notesOpen) { e.preventDefault(); return A.notesOpen(); }      // Escape closes the list of notices, and clears nothing
+  if (state.mode === 'bible' && k === 'Escape' && state.bible.optsOpen && !state.sheet && !state.menu) { e.preventDefault(); return A.boClose(); }      // Escape leaves Slide Options, as it leaves a window
   if (k === 'Escape' && state.mode === 'show' && state.srcMenu) { e.preventDefault(); state.srcMenu = false; return renderShowLeft(); }      // Escape closes the chooser; it never clears the screens then
   if (k === 'Escape' && state.mode === 'edit' && state.reflow) { e.preventDefault(); state.reflow = false; return render(); }      // and the words editor
   if (cmd && !e.altKey && cmdKey(e.code, e.shiftKey)) return e.preventDefault();
@@ -7470,7 +9775,7 @@ let chordTimer = 0;
 function startChord(kind) { endChord(); state.chord = { kind }; document.body.classList.add('chord-' + kind); chordTimer = setTimeout(endChord, 4000); }
 function endChord() { clearTimeout(chordTimer); state.chord = null; document.body.classList.remove('chord-tab', 'chord-media'); }
 function chordPick(n) {       // after Option-1…7 or Option-M, a number does that thing: start a timer, show a message, run a macro, show a picture
-  const kind = state.chord.kind, sel = kind === 'media' ? '#media .clip' : { Timers: '[data-a^="timer:run"]', Messages: '.card [data-a^="message:"]', Props: '.card [data-a^="prop:"]', Macros: '.lv-run', Stage: '.lv-lay', Audio: '[data-a^="audio:track"]', VoxLive: '.card [data-a^="vox:"]' }[state.tab];
+  const kind = state.chord.kind, sel = kind === 'media' ? '#media .clip[data-drag]' : { Timers: '[data-a^="timer:run"]', Messages: '.card [data-a^="message:"]', Props: '.card [data-a^="prop:"]', Macros: '.lv-run', Stage: '.lv-lay', Audio: '[data-a^="audio:track"]', VoxLive: '.card [data-a^="vox:"]' }[state.tab];
   const el = sel && [...document.querySelectorAll(kind === 'media' ? sel : '#tabbody ' + sel)][n - 1];
   if (el) el.click(); startChord(kind);
 }
@@ -7481,7 +9786,7 @@ function cmdKey(code, shift) {
   if (shift) switch (code) {
     case 'Digit1': A.out(['audience']); return true;
     case 'Digit2': A.out(['stage']); return true;
-    case 'KeyM': if (state.mode === 'show' || state.mode === 'bible') { state.mediaHidden = false; render(); startChord('media'); } return true;
+    case 'KeyM': if (state.mode === 'show' || state.mode === 'bible') { if (state.mode === 'bible' && state.bibleNew) state.bible.mediaShown = true; else state.mediaHidden = false; render(); startChord('media'); } return true;
     default: return false;
   }
   switch (code) {
@@ -7510,6 +9815,114 @@ function altKey(code) {
 const keyList = a => keysDoing(a).map(keyLabel).join('  ');
 const onoffKeys = () => html`<button class="btn ${DOC.settings.showKeys ? 'onkey' : ''}" data-a="showKeys">${sw(DOC.settings.showKeys, 'On', 'Off')}</button>`;
 A.showKeys = () => { DOC.settings.showKeys = !DOC.settings.showKeys; render(); if (state.sheet) A.keysSheet(); };
+// Quick Help (the owner, 28 November: "when the mouse is hovering over the bible input field, the helper text comes down, and
+// that's kinda unnecessary when they don't need it … it should only show up if they click on the question mark button in the top
+// right, just like Logic Pro has it"). Hints are off until the ? key at the top right is lit. Three hints show whatever it is set to:
+// why a greyed control is greyed, the whole of a name cut short, and the ? key's own, since it has to explain itself.
+// Drawn two ways for him to choose: a hint under the thing pointed at (the default here), or one panel that stays put (?qh=panel).
+// A hint for literally everything (the owner, 28 November: "we should add hints for litterly everything now since people turn it
+// on deliberitly to find out what things do"). Where a control has no hint written on it, one comes from, in this order:
+// this table, by what the control does (its action, then its action without its last part); then the sentence of the Settings
+// row it sits in. A control with neither shows nothing, and the self-test counts those.
+const QH_HINTS = {
+  find: 'Find a song, a line of its words, or a Bible verse. Press / to start typing.',
+  openItem: 'Open this item. Its slides show in the middle; nothing changes on screen.',
+  inputPick: 'Use this video input.', inFold: 'Show or hide what is known about this input’s feed.', inMute: 'Turn this input’s sound on or off.', addInput: 'Add a live video input from the network.',
+  go: 'Put this slide on screen.', goAt: 'Put this slide on screen.',
+  media: 'Show this picture or video on the media layer, behind the words.',
+  fillSlot: 'Choose what goes in this empty place in the playlist.',
+  mediaKind: 'How pictures and videos go on screen.', playMp: 'Play this media playlist’s items one after another, on the media layer.',
+  'trans:Cut': 'Change slides at once, with no fade.', 'trans:Dissolve': 'Fade from one slide to the next.', trans: 'How one slide changes to the next.',
+  monitor: 'Which screens this preview shows: the audience’s or the stage’s.',
+  'timer:run': 'Start this timer, or stop it.', 'timer:reset': 'Put this timer back to its full time.', timer: 'This timer’s controls.', timerOpen: 'This timer. Click to open its settings under it; click again to fold them away.', timerSet: 'Change this timer. It is kept as you type.', timerClock: 'Choose the time with keys, an hour or five minutes at a step.', timerPad: 'Step the time. It is kept at once.', timerKind: 'How this timer counts: down from a length, down to a time of day, or up.', timerOver: 'Go on counting past the end, so a running-over shows.',
+  tab: 'Show this list in the right column.', mode: 'Go to this part of SoftPresenter.', 'mode:settings': 'Open Settings.',
+  clear: 'Take this layer off the screens.', 'clear:all': 'Take everything off the screens.',
+  bibleSide: 'What the left column shows: the books, the passages shown before, or nothing.',
+  bibleBooks: 'Choose a book.', bibleChapter: 'Open this chapter.', bibleVerse: 'Click to pick. Double-click to put it on screen.',
+  bRef: 'Type a reference, such as John 3:16, and press Enter.',
+  'bibleView:Page': 'Show the chapter as a page of text.', 'bibleView:Slides': 'Show the passage as the slides that go on screen.', bibleView: 'How the passage is laid out here.',
+  bibleOptions: 'How verses are split into slides, and what shows with them.', bibleFold: 'Change which translations show.',
+  edKind: 'What to edit: slides, themes, props or stage layouts.', edSong: 'Edit this song’s slides.', edSlideGo: 'Edit this slide.',
+  edPick: 'Pick this box on the slide. Double-click to rename it.', edZoom: 'How large the slide is drawn here. It doesn’t change the slide.',
+  'itab:Text': 'The words’ look: font, size, colour and spacing.', 'itab:Box': 'The box itself: its place, size, turn and order.', 'itab:Animation': 'How the box comes onto the slide and leaves it.', itab: 'A page of this box’s settings.',
+  fontSheet: 'Choose the font.', 'edIn:style.weight': 'How heavy the letters are.', 'edIn:style.size': 'The size of the words, in points.',
+  'edIn:frame': 'Where the box is and how big, in the slide’s pixels (1920 × 1080).', 'edIn:rotation': 'Turn the box, in degrees.',
+  'edIn:opacity': 'How solid the box is. At 100% nothing shows through it.', 'edIn:gradient': 'Fade the background from one colour to another.',
+  'edIn:stroke': 'The outline’s width, in points.', 'edIn:style': 'A part of the words’ look.', edIn: 'Change this value.',
+  'edStyle:copy': 'Copy this box’s look, to paste onto another.', 'edStyle:paste': 'Give this box the look that was copied.', edStyle: 'Copy or paste a box’s look.',
+  'edBump:stroke': 'Outline the box. ⋯ sets the outline’s width and colour.',
+  'edToggle:shadow': 'A soft shadow under the box.', 'edToggle:style.bold': 'Bold.', 'edToggle:style.italic': 'Italic.', 'edToggle:style.underline': 'Underline.', 'edToggle:style.strike': 'A line through the words.',
+  'edObj:front': 'Bring this box in front of the one above it.', 'edObj:back': 'Send this box behind the one below it.', 'edObj:rename': 'Name this box.', 'edObj:dup': 'Make a copy of this box.', 'edObj:del': 'Delete this box.',
+  edSet: 'Use this colour.', thSet: 'Use this colour.', ipop: 'More settings for this row.', edLive: 'Send changes to the screens as they are made.', words: 'Edit all the song’s words at once, as text.',
+  section: 'Open this page of Settings.', setup: 'Go through the first-time setup again. Your answers are filled in.',
+  scrOpen: 'Open this screen’s settings, or go back to all the screens.', scrOn: 'Switch this screen on or off.',
+  scrPurpose: 'What this screen is for. Choosing one sets the screen up for that job.', scrSet: 'Send this screen to this display or output.',
+  scrFine: 'The rest of this screen’s settings: layers, see-through, key, colour and edges.', scrLayer: 'Show or hide this layer on this screen.',
+  'scrMove': 'Move this screen up or down the list.', scrRemove: 'Remove this screen from SoftPresenter. The display itself is left alone.', scrAdd: 'Add a screen.',
+  integ: 'Open this integration’s page.', integAsk: 'Tell us which app or device you’d like SoftPresenter to work with.',
+  report: 'Tell us what isn’t working, or what you’d like SoftPresenter to do.', askKind: 'Choose what this is.', askSee: 'Show exactly what is sent with it.',
+  updCheck: 'Look for a newer SoftPresenter now.', updNotes: 'What changed in each version.', updCancel: 'Stop the download and delete what was fetched.', updNow: 'Install the update and start SoftPresenter again.',
+  reportsSee: 'Show the next report, whole, before anything is sent.', reportsCopy: 'Copy the report.',
+  rmDrop: 'Close this device’s connection. It stays remembered.', rmForget: 'Forget this device. It signs in, or pairs, again.', rmForgetAll: 'Forget every device.',
+  deckPair: 'Show a one-time code to pair a Stream Deck or Companion.', quickHelp: 'Quick Help: switch it on, then point at anything to see what it does. For every key, press ?',
+  keysSheet: 'The list of every key.', sheetClose: 'Close this window.', sheetBtn: null,
+  lvPick: 'Choose one. The one in use is ticked.', propOpen: 'Open or close this prop’s settings.', propSet: 'Change this prop. It is kept as you leave the field.', propClears: 'Whether the prop goes away by itself after some seconds.', propPic: 'Make the prop from a picture, without the editor.', macroName: 'This macro’s name.', macroColour: 'This macro’s colour.', propEdit: 'Open this prop in the editor, where it is drawn like a slide.', audioRename: 'Type a new name where the name stands.', audioName: 'The name. Enter keeps it; Escape leaves it as it was.', vidFold: 'Show or put away the deeper control of the video.', vidEnd: 'What the video does when it ends.', vidMark: 'Start or end the video at the place it is at now, every time it plays.', msgTo: 'Where the typed message goes: the audience screens, or the stage. A lit lamp means one is up there.', messageQuick: 'Show what is typed in the field on the screens, or take it off.', messageOpen: 'Open or close this message’s settings.', messageSet: 'Change this message. It is kept as you leave the field.', messageLeaves: 'Whether the message goes away by itself after some seconds.', messageLook: 'How the message is drawn on the screens.', message: 'Show this message on the screens, or take it off.',
+  'setPick:copyrightAt,first': 'Show the copyright line on a song’s first slide.', 'setPick:copyrightAt,last': 'Show the copyright line on a song’s last slide.',
+  'setPick:copyrightAt,every': 'Show the copyright line on every slide of a song.', 'setPick:copyrightAt,none': 'Never show the copyright line.', setPick: 'Use this choice.',
+  'setVal:ccliLicence': 'Your church’s CCLI licence number, shown in the copyright line.', setVal: 'Change this value.',
+  endLook: 'Choose the end mark’s sign, size, colour and place.', transPick: 'Change slides this way.', transSheet: 'Every kind of change between slides, with its time and direction.',
+  'view:grid': 'Show the slides as a grid of pictures.', 'view:list': 'Show the slides as a list of their words.', 'view:table': 'Show the slides as a table, with their groups and keys.', view: 'How the slides are laid out here.',
+  'i:filter': 'Type to show only the items whose names have these letters.', 'i:size': 'How large the slides are drawn here.',
+  'edSlideOp:add': 'Add a slide after this one.', 'edSlideOp:dup': 'Make a copy of this slide.', 'edSlideOp:del': 'Delete this slide.', edSlideOp: 'Add, copy, delete or move this slide.',
+  'edSlide:label': 'The slide’s group, such as Verse or Chorus.', 'edSlide:template': 'Which of the theme’s layouts this slide uses.', 'edSlide:advance': 'Go on to the next slide by itself after a time.', edSlide: 'A setting of this slide.',
+  edThemeOf: 'Edit the theme layout this slide uses.',
+  'test:off': 'Take the test picture off the screens.', test: 'Put a test picture on the screens, for lining them up.',
+  scrDetails: 'A technical line on every card: its output in full, format, key and theme.', scrAddAsk: 'Add a screen, starting from what it is for.',
+  bdChoose: 'Choose the picture the audience screens show where they would be black.', bdClear: 'Take the backdrop away. The screens are black again when nothing is showing.', bdFit: 'Fill the screen with the backdrop, or show all of it.', bdKeep: 'Lit, the backdrop is here every time SoftPresenter opens. Dark, it goes when SoftPresenter quits.', bdSet: 'Use this picture as the backdrop.', bdPl: 'Show every picture, or only this media playlist’s.',
+  mirrorOn: 'Let a phone, iPad or Mac show its screen through SoftPresenter.',
+  soundMain: 'Make this the main sound output.', sound: 'Choose where this sound plays.', volume: 'How loud the music plays.', soundLevel: 'How loud a video’s sound plays.', 'i:volume': 'How loud the music plays.', 'i:soundLevel': 'How loud a video’s sound plays.',
+  'soundStream:music': 'Send music to the stream. Off keeps walk-in music out of it.', 'soundStream:video': 'Send a video’s sound to the stream.',
+  groupAdd: 'Add a group, such as Bridge or Tag, with its own colour.', groupName: 'This group’s name.', groupColour: 'This group’s colour.', groupKey: 'The key that goes to this group.',
+  'mcpLevel:off': 'No AI assistant can connect.', 'mcpLevel:prep': 'An assistant can find songs and passages and prepare playlists. It can’t change the screens.', 'mcpLevel:run': 'An assistant can also change what is on screen, asking you each time.', mcpLevel: 'What an AI assistant may do.',
+  endLookSet: 'Use this for the end mark.', endLookSize: 'Make the end mark smaller or larger.',
+  uiSize: 'How large the buttons and words are in your windows.',
+  'clickMode:one': 'A click on any slide puts it on screen.', 'clickMode:double': 'A double-click puts a slide on screen. Within the item already on screen, one click does.', 'keyStyle:standard': 'SoftPresenter’s own keys.', 'keyStyle:softprojector': 'Esc and the full stop take the slide off screen.', keyStyle: 'Which set of keys runs the show.',
+  keyDoes: 'Choose what this key does in the show.', keyAdd: 'Add another key, or a clicker’s button, and choose what it does.', keysReset: 'Put every key back to what it did at first.',
+  cvFilter: 'Show only these rows.',
+  'step:-1': 'Go back to the slide before.', 'step:1': 'Go on to the next slide.', step: 'Go to the slide before or after.',
+  nav: 'Show or hide the playlist.', audioPl: 'Choose which audio playlist plays.', 'i:seek': 'Move to another place in the track.',
+  'audio:play': 'Play the track, or pause it.', 'audio:track': 'Play this track.', 'audio:add': 'Add music to this audio playlist.', audio: 'A control of the audio player.',
+  out: 'Switch these screens on or off.', menu: 'More to do with this.', say: null };
+const qhFind = el => { for (const attr of ['data-a', 'data-c', 'data-i']) { let k = el.getAttribute(attr); if (k && attr === 'data-i') k = 'i:' + k; while (k) { if (QH_HINTS[k]) return QH_HINTS[k]; const cut = Math.max(k.lastIndexOf(','), k.lastIndexOf('.'), k.lastIndexOf(':')); k = cut > 0 ? k.slice(0, cut) : ''; } }
+  if (el.id && QH_HINTS[el.id]) return QH_HINTS[el.id];
+  const row = el.closest('.sline'), line = row && row.querySelector(':scope > div:first-child > span'); if (line && line.textContent.trim()) return line.textContent.trim();
+  if (el.tagName === 'SUMMARY') return 'Open or close this part.';
+  return ''; };
+const qhHintOf = el => el.getAttribute('title') || el.dataset.hint || qhFind(el);
+const QH_PANEL = new URLSearchParams(location.search).get('qh') === 'panel';
+const qhOn = () => !!DOC.settings.quickHelp;
+const qhPaint = () => { const b = document.querySelector('.keysbtn'); if (b) { b.classList.toggle('onkey', qhOn()); b.setAttribute('aria-pressed', String(qhOn())); }
+  let p = document.getElementById('qhpanel'); if (QH_PANEL && qhOn()) { if (!p) { p = document.createElement('div'); p.id = 'qhpanel'; document.body.appendChild(p); } qhSay(null); } else if (p) p.remove(); qhHide(); };
+const qhTipEl = () => document.getElementById('qhtip') || (() => { const t = document.createElement('div'); t.id = 'qhtip'; t.hidden = true; t.setAttribute('role', 'tooltip'); document.body.appendChild(t); return t; })();
+const qhHide = () => { const t = document.getElementById('qhtip'); if (t) t.hidden = true; };
+const qhName = el => (el.getAttribute('aria-label') || (el.querySelector(':scope > span') || el).textContent || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+const qhSay = (el, hint) => { const p = document.getElementById('qhpanel'); if (!p) return;
+  put(p, html`<div class="qh-h"><span class="cap">Quick Help</span><button class="btn sm" data-a="keysSheet">Every Key</button></div><b>${el ? qhName(el) || 'This' : 'Point at anything'}</b><p>${el ? hint : 'Its name and what it does show here. Click ? again to put Quick Help away.'}</p>`); };
+const qhTip = (el, hint) => { const t = qhTipEl(), r = el.getBoundingClientRect(); t.textContent = hint; t.hidden = false; const w = t.offsetWidth, h = t.offsetHeight;
+  t.style.left = Math.max(8, Math.min(innerWidth - w - 8, r.left + r.width / 2 - w / 2)) + 'px'; t.style.top = (r.bottom + 8 + h > innerHeight ? r.top - h - 8 : r.bottom + 8) + 'px'; };
+// A hint lives in title in this prototype. On pointing, it moves to data-hint so the browser's own tip never shows, and Quick Help decides.
+document.addEventListener('mouseover', e => { const el = e.target.closest && e.target.closest('[title], [data-hint], button, select, input, summary, [data-a], [data-c]'); if (!el) { qhHide(); return; }
+  if (el.hasAttribute('title')) { el.dataset.hint = el.getAttribute('title'); el.removeAttribute('title'); }
+  const hint = el.dataset.hint || qhFind(el); if (!hint) return qhHide();
+  const greyed = el.disabled || el.matches('.na, [aria-disabled="true"]'), cut = el.scrollWidth > el.clientWidth + 1, always = greyed || cut || el.dataset.always === '1';
+  if (qhOn() && QH_PANEL && !always) { qhHide(); return qhSay(el, hint); }
+  // No key says what it is on hover unless ? is lit (the owner, 9 December: "when hovering over any button it shoudnt say what
+  // it is, only if the question mark button in the top right is turned on, thats for any button"). Before, a key drawn as a
+  // picture alone always said its name. What still shows without ?: why a greyed key is greyed, and a name that is cut off.
+  if (qhOn() || always) qhTip(el, hint); else qhHide(); }, true);
+document.addEventListener('mouseout', e => { const el = e.target.closest && e.target.closest('[data-hint], button, select, input, summary, [data-a], [data-c]'); if (el && !el.contains(e.relatedTarget)) { qhHide(); if (QH_PANEL && qhOn()) qhSay(null); } }, true);
+document.addEventListener('mousedown', qhHide, true);
+A.quickHelp = () => { DOC.settings.quickHelp = !qhOn(); qhPaint(); };
 A.keysSheet = () => {
   // ← and → move the cue only while they are still Previous and Next; the clears no key does are their buttons alone
   const cueKeys = ['ArrowLeft', 'ArrowRight'].filter(k => DOC.settings.keyDoes[k] === (k === 'ArrowLeft' ? 'previous' : 'next')),
@@ -7540,12 +9953,13 @@ function renderFind() {
   const row = (a, title, tag, line) => { const kind = a.startsWith('bible') ? 'bible' : 'song', drag = kind === 'bible' ? 'passage,' + a.slice(10) : 'song,' + a.slice(9).split(',')[0];
     return html`<button class="fd-row ${kind}" data-a="${a}" draggable="true" data-drag="find:${drag}" title="Drag it into a playlist${kind === 'song' ? ' or a library' : ''}"><i class="fd-ico">${kind === 'bible' ? I.book : I.note}</i><b>${title}</b><span class="mono">${tag}</span><em>${line}</em></button>`; };
   const lang = readLang(text), bib = bibleIn(lang) || 'kjv', short = BIBLE_DATA.bibles[bib].short;      // Bible rows in the language being read
-  const rows = !ref ? [] : ref.missing ? [html`<div class="none">This sample only has ${BIBLE_SAMPLE}</div>`] : [row(`bibleOpen:${ref.book},${ref.chapter},${ref.from},${ref.to}`, refTitle(ref, bib), `Bible · ${short}`, bibleText(bib, ref.book, ref.chapter, ref.from))];
+  const noBible = typeof REMOTE === 'object' && REMOTE.on;      // the page cannot look the Bible up in the app yet, and the sample's verses are not the app's
+  const rows = !ref || noBible ? [] : ref.missing ? [html`<div class="none">This sample only has ${BIBLE_SAMPLE}</div>`] : [row(`bibleOpen:${ref.book},${ref.chapter},${ref.from},${ref.to}`, refTitle(ref, bib), `Bible · ${short}`, bibleText(bib, ref.book, ref.chapter, ref.from))];
   let n = 0;
   for (const s of DOC.songs) for (let k = 0; k < s.slides.length && n < 6; k++) if ([s.title, s.slides[k].group, allWords(s.slides[k])].join('\n').toLowerCase().includes(want)) { rows.push(row(`findSong:${s.id},${k}`, s.title, `Song · ${s.slides[k].group}`, slideWords(s.slides[k]).split('\n')[0])); n++; }
   if (/^\d+$/.test(want)) for (const s of DOC.songs) if (s.from && s.from.no === +want) { rows.push(row(`findSong:${s.id},0`, s.title, `Song · № ${s.from.no}`, slideWords(s.slides[0]).split('\n')[0])); n++; }      // a song from the catalog, by the catalog's number for it
-  rows.push(...catFind(want, Math.max(2, 6 - n)));      // then the downloaded songbooks' songs, before Bible verses
-  if (!ref && want.length >= 3) { let b = 0; const src = BIBLE_DATA.text[bib]; for (const book in src) for (const ch in src[book]) for (const v in src[book][ch]) if (b < 3 && src[book][ch][v].toLowerCase().includes(want)) { rows.push(row(`bibleOpen:${book},${ch},${v},${v}`, refTitle({ book, chapter: +ch, from: +v, to: +v }, bib), `Bible · ${short}`, src[book][ch][v])); b++; } }
+  if (!ROOM) rows.push(...catFind(want, Math.max(2, 6 - n)));      // then the downloaded songbooks' songs, before Bible verses
+  if (!ref && !noBible && want.length >= 3) { let b = 0; const src = BIBLE_DATA.text[bib]; for (const book in src) for (const ch in src[book]) for (const v in src[book][ch]) if (b < 3 && src[book][ch][v].toLowerCase().includes(want)) { rows.push(row(`bibleOpen:${book},${ch},${v},${v}`, refTitle({ book, chapter: +ch, from: +v, to: +v }, bib), `Bible · ${short}`, src[book][ch][v])); b++; } }
   // The list has a line at its foot saying what the keys do. After a drop the box rests: it has given the keyboard back to
   // the show (Space, the arrows, Return and letters run the slides), so the list says so and steps back: its rows dim, the
   // box's words dim, and / shows in the box again. The rows still drag, for the next song. (SoftPresenter2's ask, 27 November.)
@@ -7574,19 +9988,23 @@ function findAdd() {
 }
 A.findSong = ([id, k]) => {       // jump to it and cue that slide; nothing goes on screen until Enter
   $('find').value = ''; $('found').hidden = true; $('find').blur(); state.mode = 'show'; deckCache = null;
+  const onPhone = document.body.classList.contains('ph2') && matchMedia('(max-width: 720px)').matches && typeof phGo === 'function';      // on the phone the song found opens, with the slide marked
   let d = decks().find(x => x.song && x.song.id === id);
   if (!d) { state.src = { type: 'lib', id: 'all' }; state.openSong = id; deckCache = null; d = decks()[0]; } else if (state.src.type === 'lib') state.openSong = id; else state.openItem = d.key;
   setCue(d.key, null, +k); render();
-  const el = document.querySelector('#slides .cued'); if (el) el.scrollIntoView({ block: 'center' });
+  const show = () => { const el = document.querySelector('#slides .cued'); if (el) el.scrollIntoView({ block: 'center' }); };
+  if (onPhone) return requestAnimationFrame(() => { phGo('slides'); show(); requestAnimationFrame(show); });      // the list is hidden until its page shows, and a hidden list cannot be scrolled (the app session's fourth pass, 15 December)
+  show();
 };
 
 /* ───────── the clock: it changes only the text it owns, and redraws the rest only when something really changed ───────── */
 function paintClock() {
   $('clock').textContent = new Date().toLocaleTimeString('en-GB');
   for (const t of DOC.timers) { const el = document.querySelector(`[data-time="${CSS.escape(t.id)}"]`); if (el) el.textContent = fmt(t.left); }
-  const run = DOC.timers.find(t => t.run), rt = $('runTimer'); rt.hidden = !run; if (run) rt.textContent = `${run.name} ${fmt(run.left)}`;
+  const run = DOC.timers.find(t => t.run), rt = $('runTimer'); rt.hidden = !run; if (run) { if (!rt.firstChild || rt.firstChild.nodeType !== 1) { const n = document.createElement('span'), tm = document.createElement('span'); n.className = 'rt-n'; tm.className = 'rt-t'; rt.replaceChildren(n, tm); } rt.firstChild.textContent = run.name; rt.lastChild.textContent = fmt(run.left); rt.title = run.name; }      // the name gives way before the time does
   const r = rowVideo(), m = r && r.m, v = r ? r.v : state.video;
-  if (m && $('vSeek')) { if (document.activeElement !== $('vSeek')) $('vSeek').value = v.pos; $('vGone').textContent = mmss(v.pos); $('vLeft').textContent = '-' + mmss(m.length - v.pos); }
+  if (m && $('vSeek')) { if (document.activeElement !== $('vSeek')) $('vSeek').value = v.pos; $('vSeek').style.setProperty('--p', (m.length ? v.pos / m.length * 100 : 0) + '%'); $('vGone').textContent = mmss(v.pos); const left = Math.max(0, vidEndAt(m) - v.pos); $('vLeft').textContent = '-' + mmss(left);
+    const soon = state.vidLook && v.playing && vidEnd(m, v) !== 'loop' && left <= 30, last = soon && left <= 10; for (const id of ['vLeft', 'vLeftD']) { const e = $(id); if (e) { e.textContent = '-' + mmss(left); e.classList.toggle('soon', !!soon && !last); e.classList.toggle('last', !!last); } } if ($('vGoneD')) $('vGoneD').textContent = mmss(Math.max(0, v.pos - (m.in || 0))); }
   const a = state.audio, pl = audioPl(), tr = pl && pl.tracks[a.track];
   paintAudio();
   if ($('lvAdv')) $('lvAdv').textContent = state.advanceLeft;
@@ -7595,15 +10013,15 @@ function paintClock() {
 function tick() {
   if (typeof REMOTE !== 'undefined' && REMOTE.on) return remoteTick();      // the app keeps the time: nothing is worked out here but the clocks
   let changed = false;
-  for (const t of DOC.timers) { if (!t.run || LINK.on) continue; /* linked, the app keeps the time */ if (t.kind === 'up') t.left++; else if (t.kind === 'to') t.left = secondsTo(t.at); else if (t.left > 0) t.left--; if (t.kind !== 'up' && t.left === 0) { t.run = false; changed = true; } }
+  for (const t of DOC.timers) { if (!t.run || LINK.on) continue; /* linked, the app keeps the time */ if (t.kind === 'up') { t.left++; if (t.end != null && !t.over && t.left >= t.end) { t.run = false; changed = true; } } else { if (t.kind === 'to') t.left = secondsTo(t.at); else if (t.left > 0 || t.over) t.left--; if (t.left <= 0 && !(t.over && t.kind === 'down')) { t.left = 0; t.run = false; changed = true; } } }      // Runs over: a count down goes on below zero, a count up goes on past Stops at
   const m = videoOn(), v = state.video;
   if (m && m.url && v.playing && !$('monVideo').hidden) { const el = $('monVideo'); v.pos = Math.floor(el.currentTime); if (el.ended) { if (state.mediaPl) state.mediaPl.left = 0; else { v.playing = false; changed = true; } } }
-  else if (m && v.playing) { v.pos++; if (v.pos >= m.length) { if (state.mediaPl) { v.pos = m.length; state.mediaPl.left = 0; } else if (v.loop) v.pos = 0; else { v.pos = m.length; v.playing = false; changed = true; } } }
+  else if (m && v.playing) { v.pos++; const hi = vidEndAt(m); if (v.pos >= hi) { const e = vidEnd(m, v); if (state.mediaPl) { v.pos = m.length; state.mediaPl.left = 0; } else if (e === 'loop') v.pos = m.in || 0; else { v.pos = hi; v.playing = false; changed = true; if (e === 'clear' || e === 'next') clear('media'); if (e === 'next') step(1); } } }
   if (state.mediaPl) { const mp = byId(DOC.mediaPlaylists, state.mediaPl.id), cur = mp && mediaById(mp.items[state.mediaPl.n]);
     if (!mp) state.mediaPl = null; else { if (!cur || !cur.video) state.mediaPl.left--; if (state.mediaPl.left <= 0) { state.mediaPl.n = (state.mediaPl.n + 1) % mp.items.length; state.mediaPl.left = 8; showMedia(mp.items[state.mediaPl.n], true); changed = true; } } }
   if (state.ann && state.ann.media) { const am = annMedia(), av = state.annVideo; if (!am) state.ann = null;
     else if (am.video && av && av.playing) { av.pos++; if (av.pos >= am.length) { if (av.loop) av.pos = 0; else { av.pos = am.length; av.playing = false; changed = true; } } } }
-  else if (state.ann) { const s = songById(state.ann.song); if (!s) state.ann = null; else if (--state.ann.left <= 0) { state.ann.q = (state.ann.q + 1) % s.slides.length; state.ann.left = s.slides[state.ann.q].advance || 8; changed = true; } }
+  else if (state.ann && !state.ann.remote) { const s = songById(state.ann.song); if (!s) state.ann = null; else if (--state.ann.left <= 0) { state.ann.q = (state.ann.q + 1) % s.slides.length; state.ann.left = s.slides[state.ann.q].advance || 8; changed = true; } }
   if (state.message && state.messageLeft > 0 && --state.messageLeft === 0) { const msg = byId(DOC.messages, state.message); if (msg && msg.once) DOC.messages.splice(DOC.messages.indexOf(msg), 1); state.message = null; changed = true; }
   for (const id of [...state.propsOn]) { const p = byId(DOC.props, id); if (p && p.left > 0 && --p.left === 0) { state.propsOn.splice(state.propsOn.indexOf(id), 1); changed = true; } }
   const a = state.audio, pl = audioPl();
@@ -7611,13 +10029,16 @@ function tick() {
   else if (a.playing && pl && pl.tracks[a.track]) { a.pos++; if (a.pos >= pl.tracks[a.track].length) { audioEnded(a, pl); changed = true; } }
   if (state.advanceLeft > 0 && state.on && --state.advanceLeft === 0) return step(1);
   const typing = document.activeElement && document.activeElement.matches('input, textarea, select, [contenteditable]');
+  { const b = $('roBig'), im = state.mediaOn && mediaById(state.mediaOn), rv = rowVideo(); if (b) b.textContent = rv ? mmss(Math.max(0, vidEndAt(rv.m) - rv.v.pos)) : im && im.input ? mmss(inputSecs()) : b.textContent; }
+  { const e = $('inTime'), im = state.mediaOn && mediaById(state.mediaOn); if (e && im && im.input) { e.textContent = mmss(inputSecs()); const f = $('inFrames'), x = inputOf(im); if (f && x) f.textContent = inputFrames(x); } }      /* a live input's stats count on */
   if (changed && !typing && !state.menu && !drag) render(); else paintClock();
 }
 
 /* ───────── start ───────── */
 // Served by SoftPresenter, the address's testing switches (?demo=, ?selftest…) are ignored: a demo presses buttons, and there they would press them in the real app.
 const q = new URLSearchParams(REMOTE_MODE === 'app' ? '' : location.search);
-if (REMOTE_MODE) remoteStart();      // served by SoftPresenter: its own state; only reads are sent until someone presses something
+if (REMOTE_MODE) { document.body.classList.add('rm-page'); remoteStart(); const away = new URLSearchParams(location.search).get('away');      // ?remote=fixture&away=lost|stopped: the page without the app, held to be looked at
+  if (away && REMOTE_MODE === 'fixture') setTimeout(() => { REMOTE.hold = true; REMOTE.socket && REMOTE.socket.close(away === 'stopped' ? 4000 : 1006); }, 600); }      // served by SoftPresenter: its own state; only reads are sent until someone presses something
 else { go(DOC.playlists[0].items[3].id, null, 2); showMedia('m1'); }          // start as the app's sample does
 tick(); setInterval(tick, 1000);
 requestAnimationFrame(() => scrollToDeck(state.openItem, false));
@@ -7626,6 +10047,13 @@ const DEMOS = {
   bible: () => { lookUp(parseRef('ps 23 1-4')); go('bible', null, 1); }, bibleRows: () => { state.mode = 'bible'; B().fold = false; B().view = 'slides'; render(); }, bibleOptions: () => { state.mode = 'bible'; render(); A.bibleOptions(); },
   bibles: () => { state.mode = 'bible'; render(); A.biblesSheet(); },
   biblenew: () => { state.bibleNew = true; DEMOS.bible(); }, biblesnew: () => { state.bibleNew = true; DEMOS.bible(); A.bbOpen(); }, biblenewone: () => { state.bibleNew = true; B().rows.splice(1); DEMOS.bible(); }, biblenewpassage: () => { state.bibleNew = true; B().opts.per = 'passage'; B().opts.refAt = 'none'; DEMOS.bible(); },
+  backdrop: () => { DOC.settings.edBackdrop = 'check'; DEMOS.edit(); }, backdropblack: () => { DOC.settings.edBackdrop = 'slide'; DEMOS.edit(); }, backdroplight: () => { DOC.settings.edBackdrop = 'light'; DEMOS.edit(); }, backdropmedia: () => { DOC.settings.edBackdrop = 'media'; DEMOS.edit(); },
+  animtab: () => { DEMOS.edit(); state.itab = 'Animation'; render(); },
+  animset: () => { DEMOS.edit(); const o = edTarget().holder.objects.find(x => x.id === state.sels[0]); o.build = { in: 'Fly In', from: 'Bottom', when: 'On a click of Next', delay: 0, secs: 0.5, out: 'Dissolve', byPara: true }; state.itab = 'Animation'; render(); },
+  animin: () => { DEMOS.animset(); state.ipop = 'animin'; render(); }, animout: () => { DEMOS.animset(); state.ipop = 'animout'; render(); },
+  // media in rows: many items (mediarows), three rows (mediarows3), one (mediarows1); add ?mediarow=1 for the one long row
+  mediarows: () => { if (DOC.media.some(x => x.id === 'mx0')) return render(); const base = DOC.media.slice(); for (let i = 0; i < 17; i++) { const b = base[i % base.length]; DOC.media.push({ ...b, id: 'mx' + i, name: ['Sunrise', 'Pines', 'Harbour', 'Linen', 'Slate', 'Meadow', 'Dusk', 'Stone', 'River', 'Cloud', 'Field', 'Amber', 'Night', 'Shore', 'Hills', 'Frost', 'Ember 2'][i] }); } render(); },
+  mediarows3: () => { DOC.settings.mediaRows = 3; DEMOS.mediarows(); }, mediarows2: () => { DOC.settings.mediaRows = 2; DEMOS.mediarows(); },
   boxtab: () => { DEMOS.edit(); state.itab = 'Box'; render(); }, boxgrad: () => { DEMOS.edit(); state.ipop = 'boxgrad'; render(); }, boxoutline: () => { DEMOS.boxtab(); state.ipop = 'boxoutline'; render(); },
   edit: () => { enterEdit(DOC.playlists[0].items[3].id, 2); state.sels = [edTarget().holder.objects[0].id]; state.itab = 'Text'; render(); }, editShape: () => { enterEdit(DOC.playlists[0].items[3].id, 0); edInsert('shape', 'star'); }, textnew: () => { state.inspNew = true; DEMOS.edit(); }, textnewshadow: () => { state.inspNew = true; state.ipop = 'shadow'; DEMOS.edit(); }, textnewspacing: () => { state.inspNew = true; state.ipop = 'spacing'; DEMOS.edit(); }, textnewlines: () => { state.inspNew = true; state.ipop = 'lines'; DEMOS.edit(); }, textnewgrad: () => { state.inspNew = true; state.ipop = 'gradient'; DEMOS.edit(); },
   themes: () => { state.mode = 'themes'; render(); }, layout: () => editOther('layout', DOC.stageLayouts[0].id), prop: () => editOther('prop', DOC.props[1].id),
@@ -7657,7 +10085,20 @@ const DEMOS = {
   integwlanone: () => DEMOS.integ('wla'), integwlaoff: () => { catState().offline = true; DEMOS.integ('wla'); }, integwlalook: () => { catState().looking = true; DEMOS.integ('wla'); },
   integcanva: () => { DOC.settings.canva = true; DEMOS.integ('canva'); }, integcanvaoff: () => { DOC.settings.canva = false; canvaSt().oldScript = true; DEMOS.integ('canva'); },
   integcanvanew: () => { DOC.settings.canva = true; Object.assign(canvaSt(), { pages: 0, divider: 0, design: '' }); DEMOS.integ('canva'); },
-  integtimely: () => { Object.assign(timelySt(), { offered: true, on: true }); DEMOS.integ('timely'); }, integtimelyoff: () => { timelySt().offered = true; DEMOS.integ('timely'); }, rmoff: () => { DOC.settings.remote = false; DEMOS.remote(); },
+  integtimely: () => { timelySt().on = true; DEMOS.integ('timely'); }, integtimelyoff: () => DEMOS.integ('timely'),
+  // TimelyChurch's card in each state the app's has (the same names as the app's SOFTPRESENTER_TIMELYCHURCH_SHOW, where it has them)
+  integtimelyheld: () => { const t = timelySt(); t.on = true; t.services[0].held = true; DEMOS.integ('timely'); },
+  integtimelyheldtwo: () => { const t = timelySt(); t.on = true; t.services[0].held = t.services[2].held = true; DEMOS.integ('timely'); },
+  integtimelyunreachable: () => { Object.assign(timelySt(), { on: true, trouble: true }); DEMOS.integ('timely'); },
+  integtimelyunread: () => { Object.assign(timelySt(), { on: true, unread: 'locked' }); DEMOS.integ('timely'); },
+  integtimelydenied: () => { Object.assign(timelySt(), { on: true, unread: 'denied' }); DEMOS.integ('timely'); },
+  integtimelypaused401: () => { Object.assign(timelySt(), { on: true, paused: 'TimelyChurch didn’t recognise this computer’s connection just now. If it keeps saying so, disconnect here and connect again with a new pairing code.' }); DEMOS.integ('timely'); },
+  integtimelypaused403: () => { Object.assign(timelySt(), { on: true, paused: 'Your church’s TimelyChurch subscription isn’t active, so its services can’t come in for now.' }); DEMOS.integ('timely'); },
+  integtimelypairing: () => { timelySt().pairing = true; DEMOS.integ('timely'); },
+  integtimelywait: () => { timelySt().wait = '2:32 PM'; DEMOS.integ('timely'); },
+  integtimelycode: () => { DEMOS.integ('timely'); const f = $('timelyCode'); f.value = 'DEMO-20'; TYPED.timelyCode(f.value); },
+  integtimelyrefused: () => { timelySt().said = 'TimelyChurch didn’t take that pairing code. Make a new one in TimelyChurch (Worship › Setlists › Devices) and type it here.'; DEMOS.integ('timely'); },
+  integtimelygone: () => { timelySt().gone = true; DEMOS.integ('timely'); }, rmoff: () => { DOC.settings.remote = false; DEMOS.remote(); },
   rmfirst: () => { DOC.settings.remote = false; Object.assign(rmSet(), { password: false, devices: [], pages: [] }); DEMOS.remote(); },
   rmnone: () => { Object.assign(rmSet(), { pages: [] }); DEMOS.remote(); },
   rmwarn: () => { Object.assign(rmSet(), { short: true, wrong: 3 }); state.rmChange = true; DEMOS.remote(); for (const d of document.querySelectorAll('.st-rmmore')) d.open = true; }, font: () => { DEMOS.edit(); A.fontSheet(); },
@@ -7666,7 +10107,41 @@ const DEMOS = {
   dbg: () => { const sc = document.createElement('script'); sc.src = 'dbg.js'; document.body.appendChild(sc); },
   identify: () => { state.mode = 'settings'; state.identify = true; render(); }, ann: () => { state.ann = { song: DOC.songs[5].id, q: 0, left: 8 }; render(); },
 };
-if (q.get('boxold')) state.boxNew = false;      // the Box tab as it was, for comparison
+// the dashboard look, all of it at one address: ?dash=1 (cards as plates) or ?dash=2 (cards as strips). The tab keys were
+// approved on 9 December (no pictures, the chosen key held down, the page under them changing at once); the layer keys in
+// their tray and the cards are proposals.
+// Since 9 December it is how the prototype looks ("can we add this the current desing into the site that way we can then
+// continue working off of that"); ?dashold=1 shows the column as it was, for comparison.
+if (!q.get('dashold') && !q.get('tabs')) { state.tabLook = 'd'; state.tabLit = 'c'; document.body.classList.add('dash', 'dash-card-a', 'notray'); /* The playing video's controls: the handle (the owner's choice, 9 December) is the look; ?video=b|c show the two he turned down, ?video=old the row alone.
+   Any ?video= value also puts a sample video on, to look at; ?open=1 starts with the controls open. */
+  /* Video inputs (approved 11 December: "ok amazing, add this stuff to the defualt view now"): the two Add tiles, the window that
+     chooses an input, an input's tile, its row and stats under the preview, and the readout used while media is on by itself.
+     ?ndisrc=old shows the page without them; the other values are states to look at. */
+  if (q.get('ndisrc') !== 'old') { state.ndiMedia = true; const w = q.get('ndisrc') || '1';      /* states to look at: none, looking, empty, lost, nocards, nothing */
+    if (w === 'none' || w === 'looking') state.ndi = w; if (w === 'empty') state.ndiEmpty = true; if (w === 'nocards' || w === 'nothing') state.noCards = true; if (w === 'nothing') state.ndiEmpty = true;
+    if (w === 'lost') { DOC.media.push({ id: 'm-ndi', name: 'Camera 1', input: 'STREAM-PC (Camera 1)', bg: 'linear-gradient(160deg,#2b3a4a,#11161c 70%)', scaling: 'Scale to Fill' }); state.ndiLost = ['STREAM-PC (Camera 1)']; } }
+  /* Approved on 10 December ("add ?media=3&list=i&dots=3 to the normal look"): the slides' dots as lamps in their group's colour,
+     one row of keys over the media strip in place of two, and the service list's redrawn icons. ?dots=old, ?media=old and
+     ?list=old each show that part as it was, for comparison. */
+  if (q.get('dots') !== 'old') document.body.classList.add('sdot', 'sdot-3');
+  if (q.get('bible') !== 'old' && !q.has('selftest') && !/strict\.html$/.test(location.pathname)) state.bibleNew = true;      // strict.html is the self-test under the app's policy: it runs without ?selftest, and checks the view as it was      // PROPOSED, 11 December: the Bible view's simpler top line, Show key and reading room (?bible=old for the view as it was)
+  if (q.get('phone') !== 'old') { document.body.classList.add('ph2'); document.body.dataset.ph = state.phTab = state.phTab || PH_HOME; if (PH3) document.body.classList.add('ph-three'); let v = q.get('phoneslides'); if (v !== 'grid' && v !== 'list') { try { v = localStorage.getItem('sp-phone-slides'); } catch (_) {} } phView(v === 'grid' ? 'grid' : 'list'); }
+  if (q.get('phonestrip') === 'on') document.body.classList.add('ph-strip');
+  if (q.get('phonelive') !== 'tabs' && q.get('phone') !== 'old') document.body.classList.add('ph-list');
+  if (q.get('phonepreview') === 'big') document.body.classList.add('ph-big');
+  if (q.get('phonevid') === 'full') document.body.classList.add('phonevid-full');      // PROPOSED, 14 December: on a phone the open video handle leaves out two rows (?phonevid=full for all its rows)
+  if (q.get('opts') === 'popup') state.boPopup = true;
+  if (q.get('get') === 'old') state.getOld = true;
+  if (q.get('backdrop') === 'old') state.bdOld = true;      // the page without the backdrop (approved 13 December)      // the chooser without its Add songs part
+  if (q.get('face') === 'old') document.body.classList.add('face-old');      // the computer's own faces, as before 11 December (?face=old)
+  if (q.get('media') !== 'old') { state.mediaLook = 3; document.body.classList.add('md1', 'md2', 'md3'); }
+  if (q.get('list') !== 'old') { state.listLook = 'i'; document.body.classList.add('li'); }
+  { const vq = q.get('video'); state.vidLook = vq === 'old' ? null : /^[bc]$/.test(vq || '') ? vq : 'a'; state.vidMore = q.get('more') ? +q.get('more') : state.vidLook === 'a' ? 2 : 0; if (state.vidLook) document.body.classList.add('vid-' + state.vidLook); if (q.get('open')) state.vidOpen = true;
+    if (vq) { const m = DOC.media.find(x => x.video); if (m) { state.mediaOn = m.id; state.video.pos = 52; state.video.loop = false; m.end = 'stop'; } } } if (q.get('link')) document.body.classList.add('showlink'); /* ?notice=error|warn|update|new puts one sample notice of that kind in the list, to see the Notices key's lamp */ if (q.get('notice')) { const k = { error: ['trouble', 'The second screen stopped answering'], warn: ['warn', 'The disk is nearly full'], update: ['update', 'SoftPresenter 0.9.1 is ready to install'], new: ['info', 'Added to Sunday morning'] }[q.get('notice')]; if (k) NOTES.unshift({ kind: k[0], text: k[1], time: new Date() }); } /* the Sample data key is the prototype's own, not the product's: hidden unless ?link=1 */ }
+render();      // the first drawing came before these were read
+if (/^[abcd]$/.test(q.get('tabs') || '')) state.tabLook = q.get('tabs'); if (/^(a|b|c)$/.test(q.get('lit') || '')) state.tabLit = q.get('lit'); if (/^(fade|slide|rise)$/.test(q.get('page') || '')) state.pageAnim = q.get('page');      // the tab row's three looks, to choose from
+if (q.get('mediarow')) state.mediaRowsOff = true; if (q.get('boxold')) state.boxNew = false; if (q.get('animold')) state.animNew = false;      // the Box tab as it was, for comparison
+qhPaint();
 if (DEMOS[q.get('demo')]) DEMOS[q.get('demo')]();
 // The two screen switches are written in the page itself: their keys, as the computer names them
 for (const [id, k] of [['outAudience', '⇧⌘1'], ['outStage', '⇧⌘2']]) { const b = $(id); if (b) { b.title = b.title.replace(k, keyText(k)); const t = b.querySelector('.kh'); if (t) t.textContent = keyText(k); } }
@@ -7743,6 +10218,14 @@ Object.assign(DEMOS, {      // Testing aids: notices, the status button and its 
   notesnew: () => { toast('“Harbour Lights” added to Wednesday Evening'); trouble('SoftPresenter didn’t answer. Open it, then connect again.'); render(); },
   // A newer build installed over the running copy (as built, 24 November): said once, as information; nothing restarts by itself
   reports: () => { A.setup([4]); }, reportseu: () => { state.reportsEU = true; DOC.settings.reports = null; A.setup([4]); },
+  // Quick Help: on with a hint showing (qhelp), off with only a greyed key's reason showing (qhelpoff); add &qh=panel for the panel
+  qhelp: () => { DOC.settings.quickHelp = true; qhPaint(); const el = document.getElementById('outAudience'); if (el) el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); },
+  qhelpoff: () => { DOC.settings.quickHelp = false; qhPaint(); const el = document.getElementById('outAudience'); if (el) el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); },
+  qhelpself: () => { DOC.settings.quickHelp = false; qhPaint(); const el = document.querySelector('.keysbtn'); if (el) el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); },
+  // Report a Problem or Ask for Something: from Settings' key (report), an idea (reportidea), what is sent (reportsee), untick (reportbare)
+  report: () => { state.mode = 'settings'; state.section = 'About'; state.integAsk = null; render(); A.report(); },
+  reportidea: () => { DEMOS.report(); A.askKind(['idea']); }, reportsee: () => { DEMOS.report(); A.askSee(); },
+  reportbare: () => { DEMOS.report(); askSt().incl = false; askSheet(); }, reportsent: () => { DEMOS.report(); askSt().phase = 'sent'; askSheet(); },
   // Request an Integration: the card, and its window empty, filled, sending, sent, and failed
   integask: () => { state.mode = 'settings'; state.section = 'Integrations'; state.integ = null; state.integAsk = null; render(); A.integAsk(); },
   integaskcard: () => { state.mode = 'settings'; state.section = 'Integrations'; state.integ = null; render(); const el = document.querySelector('.st-icard.more'); if (el) el.scrollIntoView({ block: 'end' }); },
@@ -7827,7 +10310,7 @@ Object.assign(DEMOS, {
   ndilost: () => { DEMOS.edit(); edInsert('ndi', 'STREAM-PC (Camera 1)'); state.ndiLost = ['STREAM-PC (Camera 1)']; trouble('NDI “Camera 1” stopped sending. Its slides show without it until it is back.'); render(); },
   webadd: () => { DEMOS.edit(); edInsert('web', ''); render(); },
 });
-if (/^(ndi|webadd|deck|rmdevices|rmlocal|integask|scrvox)/.test(q.get('demo') || '') && DEMOS[q.get('demo')]) DEMOS[q.get('demo')]();
+if (/^(ndi|webadd|deck|rmdevices|rmlocal|integask|scrvox|qhelp|mediarows|report)/.test(q.get('demo') || '') && DEMOS[q.get('demo')]) DEMOS[q.get('demo')]();
 // Testing aid: the inspector's tabs for each kind: a picture, a web page's Box, and two kinds picked together
 Object.assign(DEMOS, {
   insppic: () => { DEMOS.edit(); edInsert('media', 'm1'); render(); },
@@ -7855,3 +10338,12 @@ if (['about', 'mediafold'].includes(q.get('demo'))) DEMOS[q.get('demo')]();
     installedpc: () => { DEMOS.installpc(); A.sheetBtn([1]); A.notesOpen(); }, movemac: () => { clear('all'); updSt().place = 'outside'; render(); updOffer(); },
     wsetup1: mock('1'), wsetup1b: mock('1b'), wsetup2: mock('2'), wsetup2b: mock('2b'), wsetup3: mock('3'), wsetupfail: mock('fail'), wfinishing: mock('finishing') });
   if (/^(upd|install|movemac|wsetup|wfinishing|whatsnew)/.test(q.get('demo') || '') && DEMOS[q.get('demo')]) DEMOS[q.get('demo')](); }
+
+// On a phone on the real page: the cards of Messages, Props, Timers and Macros do not open (their fields are changed at the computer for now),
+// and the media chooser only chooses.
+for (const k of ['messageOpen', 'propOpen', 'timerOpen', 'macroOpen']) { const orig = A[k]; if (orig) A[k] = a => { if (phApp()) return; return orig(a); }; }
+{ const src = M.mediaSrc; M.mediaSrc = () => { const all = src().filter(Boolean); if (!phApp()) return all; const cut = all.findIndex(x => x.sep); return [...(cut < 0 ? all : all.slice(0, cut)), ...all.filter(x => x.t && x.t.startsWith('Play This Playlist'))]; }; }
+// The Service page's own rows live in the list's box, which is drawn again whenever the list changes: put them back each time.
+{ const left = document.getElementById('left'); if (left && typeof MutationObserver === 'function') new MutationObserver(() => { if (document.body.classList.contains('ph2') && !document.getElementById('phSvc')) requestAnimationFrame(() => { try { phRemoteDraw(); } catch (e) { console.error(e); } }); }).observe(left, { childList: true }); }
+// A playlist or library picked on the phone closes the chooser, as picking from a list does.
+{ const src = A.src; A.src = a => { const r = src(a); if (document.body.classList.contains('ph2') && matchMedia('(max-width: 720px)').matches && state.srcMenu) { state.srcMenu = false; render(); } return r; }; }

@@ -5,6 +5,17 @@
 #[allow(unsafe_code)]
 mod windows;
 
+/// Up Wi-Fi and Ethernet hardware with IPv4 addresses, as (name, Wi-Fi, address).
+/// Ask off the window and screens threads.
+#[cfg(windows)]
+pub use windows::network::network_interfaces;
+
+/// Moves the file or folder at `path` (whole: its folder resolved) to the Recycle Bin, through
+/// the Shell's own recycling, which never erases instead: an item the Bin can't take stays where
+/// it is and the error says why. Windows only.
+#[cfg(windows)]
+pub use windows::to_recycle_bin;
+
 /// The app is a window program on Windows (no console opens beside it), so a command typed in
 /// a console (`SoftPresenter.exe song list`) has nowhere to print. This joins the console it
 /// was typed in, for whichever of the standard input, output and error is not already a pipe
@@ -146,6 +157,19 @@ pub fn pretend_session_end(window: isize, close_app: bool) {
     let _ = (window, close_app);
 }
 
+/// Whether Windows is set to show no animations (Settings › Accessibility › Visual effects ›
+/// Animation effects, off): `None` where it can't be asked, and on other systems.
+pub fn reduce_motion() -> Option<bool> {
+    #[cfg(windows)]
+    {
+        windows::reduce_motion()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// The part of the monitor under this point that the taskbar leaves free, as `(x, y, width,
 /// height)` in pixels, or `None` where it can't be asked.
 pub fn work_area_at(x: i32, y: i32) -> Option<(i32, i32, u32, u32)> {
@@ -204,6 +228,73 @@ pub fn machine_text(key: &str, name: &str) -> Option<String> {
         let _ = (key, name);
         None
     }
+}
+
+/// A text value under the signed-in user's own part of the registry (`HKEY_CURRENT_USER`), such
+/// as how they write the time (`Control Panel\International`, `sTimeFormat`): read at once, with
+/// no program started. None where there is no such value, and on other systems.
+pub fn user_text(key: &str, name: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows::user_text(key, name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (key, name);
+        None
+    }
+}
+
+/// The texts of a list value (`REG_MULTI_SZ`) under the signed-in user's own part of the
+/// registry, in order, such as the languages they chose (`Control Panel\International\User
+/// Profile`, `Languages`): read at once, with no program started. Empty where there is no such
+/// value, and on other systems.
+pub fn user_texts(key: &str, name: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        windows::user_texts(key, name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (key, name);
+        Vec::new()
+    }
+}
+
+/// Sets a text value (`REG_SZ`) in a key that is already there under the signed-in user's own part
+/// of the registry, such as the version Installed apps shows for a program the user installed; a
+/// key that isn't there is not made. On other systems it does nothing.
+pub fn set_user_text(key: &str, name: &str, value: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::set_user_text(key, name, value)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (key, name, value);
+        Ok(())
+    }
+}
+
+/// Sets a number value (`REG_DWORD`) in a key that is already there under the signed-in user's own
+/// part of the registry; a key that isn't there is not made. On other systems it does nothing.
+pub fn set_user_number(key: &str, name: &str, value: u32) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::set_user_number(key, name, value)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (key, name, value);
+        Ok(())
+    }
+}
+
+/// The texts in a list as Windows hands one over (`REG_MULTI_SZ`, or the languages of
+/// `GetUserPreferredUILanguages`): wide characters, each text ended by a NUL, the list by one
+/// more; an empty text is passed over.
+pub fn texts_of(data: &[u16]) -> Vec<String> {
+    data.split(|&c| c == 0).filter(|text| !text.is_empty()).map(String::from_utf16_lossy).collect()
 }
 
 /// Whether `folder` is on the signed-in user's own PATH (false where it can't be read, and on
@@ -339,6 +430,165 @@ pub fn ui_languages() -> Vec<String> {
 #[cfg(windows)]
 pub use windows::{DisplayKeptOn, keep_display_on};
 
+/// What Windows answered when asked never to slow this program down ([`never_throttled`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unthrottled {
+    /// Neither its speed nor its timers are held back, wherever its windows are.
+    SpeedAndTimers,
+    /// Its speed is not held back; this Windows doesn't know the request about timers (it came
+    /// with Windows 11) and refused the two together with this error.
+    SpeedOnly { timers_error: u32 },
+    /// Windows refused both ways, the second with this error: nothing is changed.
+    Refused { error: u32 },
+}
+
+/// The two things Windows may hold back in a program it takes for background work, as the
+/// request names them (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED` and
+/// `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION`).
+pub const THROTTLE_SPEED: u32 = 0x1;
+pub const THROTTLE_TIMERS: u32 = 0x4;
+
+/// Asks, through `set`, that neither be held back; refused, asks for the speed alone, which an
+/// older Windows knows. `set` is given what the request is about and says Windows' error when
+/// it is refused.
+pub fn unthrottle_with(mut set: impl FnMut(u32) -> Result<(), u32>) -> Unthrottled {
+    match set(THROTTLE_SPEED | THROTTLE_TIMERS) {
+        Ok(()) => Unthrottled::SpeedAndTimers,
+        Err(timers_error) => match set(THROTTLE_SPEED) {
+            Ok(()) => Unthrottled::SpeedOnly { timers_error },
+            Err(error) => Unthrottled::Refused { error },
+        },
+    }
+}
+
+impl Unthrottled {
+    /// The line for the log.
+    pub fn words(self) -> String {
+        match self {
+            Unthrottled::SpeedAndTimers => "Windows is asked never to slow the program down or coarsen its timers \
+                 while another program is in front."
+                .to_owned(),
+            Unthrottled::SpeedOnly { timers_error } => format!(
+                "Windows is asked never to slow the program down while another program is in front. It would not \
+                 promise the same of its timers (error {timers_error}; that came with Windows 11)."
+            ),
+            Unthrottled::Refused { error } => format!(
+                "Windows would not promise to leave the program's speed alone while another program is in front \
+                 (error {error}); nothing is changed."
+            ),
+        }
+    }
+}
+
+/// Asks Windows never to slow this program down (its "efficiency mode", which a program gets
+/// while another is in front or its windows are covered) and always to keep the timer as fine
+/// as the program asked, which Windows 11 otherwise stops doing for a program
+/// whose windows are all hidden: the screens go on playing while the operator works in another
+/// program. For the whole run; no priority is raised. `None` on every system but Windows.
+pub fn never_throttled() -> Option<Unthrottled> {
+    #[cfg(windows)]
+    {
+        Some(unthrottle_with(windows::set_power_throttling))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// How often Windows' clock ticks: a wait with a time limit ends on a tick, so it can end this
+/// much late. `coarsest` is what a computer left alone has (15.6 ms as a rule), `finest` the
+/// least it can be made, `now` what it is at this moment for the whole computer (since Windows
+/// 10's 2004 a program that hasn't asked for finer is promised no better than the coarsest).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimerResolution {
+    pub now: std::time::Duration,
+    pub finest: std::time::Duration,
+    pub coarsest: std::time::Duration,
+}
+
+impl TimerResolution {
+    /// From Windows' own counts, of a ten-millionth of a second each.
+    pub fn from_100ns(now: u32, finest: u32, coarsest: u32) -> TimerResolution {
+        let time = |count: u32| std::time::Duration::from_nanos(u64::from(count) * 100);
+        TimerResolution { now: time(now), finest: time(finest), coarsest: time(coarsest) }
+    }
+
+    /// For the log: "15.6 ms (it can be 0.5 ms to 15.6 ms)".
+    pub fn words(&self) -> String {
+        let ms = |time: std::time::Duration| format!("{:.1} ms", time.as_secs_f64() * 1000.0);
+        format!("{} (it can be {} to {})", ms(self.now), ms(self.finest), ms(self.coarsest))
+    }
+}
+
+/// Windows' timer as it stands (`NtQueryTimerResolution`: one quick call). `None` on every
+/// system but Windows, or when Windows doesn't say.
+pub fn timer_resolution() -> Option<TimerResolution> {
+    #[cfg(windows)]
+    {
+        windows::timer_resolution()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Windows' timer made fine (a tick every millisecond, `timeBeginPeriod(1)`) for this program
+/// while raised, so that a wait of a few milliseconds ends when it should, not on the next of
+/// the 15.6 ms ticks. Lowered again (`timeEndPeriod(1)`) by [`FineTimer::lower`] or when
+/// dropped, once for each time it was raised; one that Windows refused is not asked for again
+/// and is never lowered. On every other system it does nothing and is never raised.
+#[derive(Debug, Default)]
+pub struct FineTimer {
+    raised: bool,
+    refused: bool,
+}
+
+impl FineTimer {
+    pub const fn new() -> FineTimer {
+        FineTimer { raised: false, refused: false }
+    }
+
+    /// Raises it unless it is raised (or was refused). Whether it is raised now.
+    pub fn raise(&mut self) -> bool {
+        if !self.raised && !self.refused {
+            self.raised = Self::begin();
+            self.refused = !self.raised;
+        }
+        self.raised
+    }
+
+    /// Lowers it if it is raised.
+    pub fn lower(&mut self) {
+        if std::mem::take(&mut self.raised) {
+            #[cfg(windows)]
+            windows::timer_period_end();
+        }
+    }
+
+    pub fn raised(&self) -> bool {
+        self.raised
+    }
+
+    fn begin() -> bool {
+        #[cfg(windows)]
+        {
+            windows::timer_period_begin()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+}
+
+impl Drop for FineTimer {
+    fn drop(&mut self) {
+        self.lower();
+    }
+}
+
 /// Who owns a file or folder and who may open it, read and set with Windows' own security
 /// calls, and the user this program runs as: what keeps the control socket's folder to one
 /// user. Access lists go in and out written down as Windows writes them (SDDL); what they mean
@@ -382,9 +632,142 @@ pub fn process_stats() -> Option<ProcessStats> {
     }
 }
 
+/// When this process was made, as Windows noted it, and the processor time (kernel and user) it
+/// has used since: for the command line's timing line, which says how long a run took before its
+/// own code began. Windows counts both in steps of its clock's tick (about 16 ms, finer while a
+/// program holds the timer finer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessStart {
+    pub made: std::time::SystemTime,
+    pub processor: std::time::Duration,
+}
+
+/// The figures above, or `None` where they can't be asked (every system but Windows).
+pub fn process_start() -> Option<ProcessStart> {
+    #[cfg(windows)]
+    {
+        windows::process_start()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// A moment as Windows writes it (tenths of a microsecond since 1601) by the system's clock;
+/// `None` for one before 1970, which no process of ours began at.
+pub fn system_time_of(filetime: u64) -> Option<std::time::SystemTime> {
+    const FROM_1601_TO_1970: u64 = 116_444_736_000_000_000;
+    let since_1970 = filetime.checked_sub(FROM_1601_TO_1970)?;
+    let since = std::time::Duration::new(since_1970 / 10_000_000, (since_1970 % 10_000_000) as u32 * 100);
+    std::time::UNIX_EPOCH.checked_add(since)
+}
+
+/// Waits up to `timeout_ms` for the process with this number to end: true once it has (or if it
+/// is already gone), false if it still runs when the time is up. Only Windows asks (the app's
+/// updater, waiting for the app to quit); elsewhere it answers at once that it has ended.
+pub fn wait_for_process(pid: u32, timeout_ms: u32) -> bool {
+    #[cfg(windows)]
+    {
+        windows::wait_for_process(pid, timeout_ms)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, timeout_ms);
+        true
+    }
+}
+
+/// Whose an Authenticode signature Windows checked and trusts is, read from that same check.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Signer {
+    /// The signing certificate's name as Windows shows it ("Esrael Natekin").
+    pub name: String,
+    /// The extended key usages the signing certificate names (OIDs, "1.3.6.1.5.5.7.3.3").
+    pub usages: Vec<String>,
+    /// The chain Windows built and trusted, each certificate's DER encoding: the signing
+    /// certificate first, the root last.
+    pub chain: Vec<Vec<u8>>,
+}
+
+/// Who signed the program or library at `path`, when it carries an Authenticode signature that
+/// Windows checks and trusts (WinVerifyTrust, with every certificate but the root checked for
+/// revocation, from Windows's cache when it is up to date and else from Microsoft's lists):
+/// the signing certificate's name, key usages and chain, read from the same checked state, so
+/// they are the ones whose signature was checked. Any other answer (no signature, a broken or
+/// untrusted one, a revoked certificate, revocation that couldn't be checked, a file that can't
+/// be read) is an error saying which. Only Windows checks; elsewhere it is always an error.
+pub fn authenticode(path: &std::path::Path) -> Result<Signer, String> {
+    #[cfg(windows)]
+    {
+        windows::trust::authenticode(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err("only Windows checks Authenticode signatures".to_owned())
+    }
+}
+
+/// A Windows program's own version, as its version resource gives it (ProductVersion);
+/// `None` when it has none, or elsewhere than on Windows.
+pub fn product_version(path: &std::path::Path) -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows::trust::product_version(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// From now on, a library this process loads by name alone is looked for only in Windows's own
+/// System32 folder, never beside the program or on the PATH (SetDefaultDllDirectories): the
+/// app's updater asks it first thing, since it runs from a folder of downloads. Whether Windows
+/// took it. Elsewhere it does nothing.
+pub fn load_libraries_from_system_only() -> bool {
+    #[cfg(windows)]
+    {
+        windows::load_libraries_from_system_only()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{path_with, path_without};
+    use super::{path_with, path_without, system_time_of, texts_of};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    /// Windows' count of time (tenths of a microsecond since 1601) as the system's clock's.
+    #[test]
+    fn a_moment_as_windows_writes_it_is_read_by_the_systems_clock() {
+        // 1970's start, and 11 December 2026 12:20:36.617 UTC (1796991636.617 s after it).
+        assert_eq!(system_time_of(116_444_736_000_000_000), Some(UNIX_EPOCH));
+        let moment = 116_444_736_000_000_000 + 17_969_916_366_170_000;
+        assert_eq!(system_time_of(moment), Some(UNIX_EPOCH + Duration::from_millis(1_796_991_636_617)));
+        // A tenth of a microsecond is 100 ns, kept.
+        assert_eq!(system_time_of(116_444_736_000_000_001), Some(UNIX_EPOCH + Duration::from_nanos(100)));
+        // Before 1970: nothing (no process of ours began then).
+        assert_eq!(system_time_of(0), None);
+        assert_eq!(system_time_of(116_444_735_999_999_999), None);
+    }
+
+    /// A list as Windows hands it over: the user's languages as the registry holds them, and
+    /// the odd shapes (nothing, one NUL, no last NUL).
+    #[test]
+    fn a_list_of_texts_is_read_as_windows_hands_it_over() {
+        let wide = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+        assert_eq!(texts_of(&wide("en-US\0ru\0uk-UA\0\0")), ["en-US", "ru", "uk-UA"]);
+        assert_eq!(texts_of(&wide("sr-Latn-RS\0\0")), ["sr-Latn-RS"]);
+        assert_eq!(texts_of(&wide("de-DE\0en-US")), ["de-DE", "en-US"], "no last NUL");
+        assert!(texts_of(&wide("\0")).is_empty());
+        assert!(texts_of(&[]).is_empty());
+    }
 
     #[test]
     fn a_folder_goes_on_the_end_of_the_path_once() {
@@ -439,6 +822,70 @@ mod tests {
             assert_eq!(nul.kind(), std::io::ErrorKind::InvalidInput);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_is_asked_for_speed_and_timers_then_for_speed_alone() {
+        use super::{THROTTLE_SPEED, THROTTLE_TIMERS, Unthrottled, unthrottle_with};
+        let mut asked = Vec::new();
+        let both = unthrottle_with(|about| {
+            asked.push(about);
+            Ok(())
+        });
+        assert_eq!(both, Unthrottled::SpeedAndTimers);
+        assert_eq!(asked, [THROTTLE_SPEED | THROTTLE_TIMERS], "asked once");
+        // A Windows that doesn't know the request about timers refuses the two together.
+        let mut asked = Vec::new();
+        let older = unthrottle_with(|about| {
+            asked.push(about);
+            if about & THROTTLE_TIMERS != 0 { Err(87) } else { Ok(()) }
+        });
+        assert_eq!(older, Unthrottled::SpeedOnly { timers_error: 87 });
+        assert_eq!(asked, [THROTTLE_SPEED | THROTTLE_TIMERS, THROTTLE_SPEED]);
+        assert!(older.words().contains("error 87"), "{}", older.words());
+        // Refused both ways: the second error is the one said, and nothing more is asked.
+        let mut asked = 0;
+        let refused = unthrottle_with(|about| {
+            asked += 1;
+            Err(if about == THROTTLE_SPEED { 5 } else { 87 })
+        });
+        assert_eq!(refused, Unthrottled::Refused { error: 5 });
+        assert_eq!(asked, 2);
+        assert!(refused.words().contains("error 5") && refused.words().ends_with("nothing is changed."));
+        assert_eq!(
+            both.words(),
+            "Windows is asked never to slow the program down or coarsen its timers while another program is in front."
+        );
+        // Only Windows is asked.
+        assert_eq!(super::never_throttled().is_some(), cfg!(windows));
+    }
+
+    #[test]
+    fn the_timer_is_said_in_milliseconds() {
+        let timer = super::TimerResolution::from_100ns(156_250, 5_000, 156_250);
+        assert_eq!(timer.now, std::time::Duration::from_micros(15_625));
+        assert_eq!(timer.words(), "15.6 ms (it can be 0.5 ms to 15.6 ms)");
+        assert_eq!(
+            super::TimerResolution::from_100ns(10_000, 5_000, 156_250).words(),
+            "1.0 ms (it can be 0.5 ms to 15.6 ms)"
+        );
+        // Only Windows has such a timer to read.
+        assert_eq!(super::timer_resolution().is_some(), cfg!(windows));
+    }
+
+    /// Off Windows there is no such timer: never raised, nothing asked. On Windows it is raised
+    /// once, lowered once, and can be raised again.
+    #[test]
+    fn the_fine_timer_is_raised_and_lowered_in_pairs() {
+        let mut timer = super::FineTimer::new();
+        assert!(!timer.raised());
+        assert_eq!(timer.raise(), cfg!(windows));
+        assert_eq!(timer.raise(), cfg!(windows), "raised already: not asked for again");
+        assert_eq!(timer.raised(), cfg!(windows));
+        timer.lower();
+        timer.lower();
+        assert!(!timer.raised());
+        assert_eq!(timer.raise(), cfg!(windows));
     }
 
     #[cfg(windows)]

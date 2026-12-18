@@ -7,7 +7,7 @@
 //! The file is not trusted. The zip is read through [`sp_model::bounded_zip`] (bounded sizes
 //! and entry counts, overlapping entries refused, a name used only as a key), XML parts are
 //! refused when they declare a document type (so no entity is expanded and nothing is fetched),
-//! nest too deeply or carry too many attributes, and a picture over [`LARGEST_PICTURE`] is
+//! nest too deeply, carry too many attributes or declare too many namespaces, and a picture over [`LARGEST_PICTURE`] is
 //! left out.
 //!
 //! A text box takes the look most of its letters have, and words whose run differs (bold,
@@ -38,6 +38,13 @@ const LARGEST_PART: usize = 16 * 1024 * 1024;
 /// How deep an XML part may nest, and how many attributes one element may carry.
 const MOST_DEPTH: usize = 64;
 const MOST_ATTRIBUTES: usize = 64;
+/// The most namespace declarations (`xmlns`) in scope at once in a part, and in a whole part,
+/// both counted before parsing (`xml_limits`): the XML reader's time grows steeply with those in
+/// scope. A part's root declares a handful, and a slide may declare one more on each shape and
+/// each row and column of a table (an extension's own, side by side), so a full slide has
+/// hundreds in all while few are ever in scope together.
+const MOST_NAMESPACES_IN_SCOPE: usize = 64;
+const MOST_NAMESPACES: usize = 4096;
 /// Shapes inside shapes (groups) are followed this deep.
 const MOST_GROUP_DEPTH: usize = 8;
 
@@ -177,6 +184,12 @@ fn checked(document: &Document) -> bool {
 }
 
 fn parse(text: &str) -> Option<Document<'_>> {
+    if crate::xml_limits::too_many_attributes(text, MOST_ATTRIBUTES)
+        || crate::xml_limits::too_many_namespaces(text, MOST_NAMESPACES)
+        || crate::xml_limits::too_many_namespaces_in_scope(text, MOST_NAMESPACES_IN_SCOPE)
+    {
+        return None;
+    }
     let options =
         roxmltree::ParsingOptions { allow_dtd: false, nodes_limit: 1_000_000, ..roxmltree::ParsingOptions::default() };
     let document = Document::parse_with_options(text, options).ok()?;
@@ -814,7 +827,7 @@ impl<'a, 'p> SlideCx<'a, 'p> {
     fn picture_object(&mut self, name: &str, frame: SlideRect, path: &str, crop: Option<[f32; 4]>) -> Option<Object> {
         let (file, _, _) = self.picture(path, crop)?;
         let mut object = base_object(name, frame);
-        object.kind = ObjectKind::Image { file, fit: ImageFit::Stretch };
+        object.kind = ObjectKind::Image { file, file_name: None, fit: ImageFit::Stretch };
         Some(object)
     }
 
@@ -1106,7 +1119,7 @@ impl<'a, 'p> SlideCx<'a, 'p> {
                     object.rotation = rotation;
                     object.flip_h = flip_h;
                     object.flip_v = flip_v;
-                    object.kind = ObjectKind::Shape { shape: kind };
+                    object.kind = ObjectKind::Shape { shape: kind, corner: None };
                     self.objects.push(object);
                 }
                 None => self.flag(t("notices.pptx.shape_not_drawn", "a shape couldn't be drawn")),
@@ -1784,7 +1797,7 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds, ["image", "text", "shape"]);
-        let ObjectKind::Image { file, fit } = &second.objects[0].kind else { unreachable!() };
+        let ObjectKind::Image { file, fit, .. } = &second.objects[0].kind else { unreachable!() };
         assert_eq!((file.as_str(), *fit), ("picture-1.png", ImageFit::Stretch));
         assert_eq!(second.objects[0].frame, Some(SlideRect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 }));
         let (words, style) = text_of(&second.objects[1]);
@@ -1800,7 +1813,7 @@ mod tests {
         let shape = &second.objects[2];
         assert_eq!(shape.fill, Some(Rgba::rgb(255, 0, 0)));
         assert_eq!(shape.stroke.map(|s| s.color), Some(Rgba::rgb(0, 255, 0)));
-        assert!(matches!(shape.kind, ObjectKind::Shape { shape: Shape::Rectangle }));
+        assert!(matches!(shape.kind, ObjectKind::Shape { shape: Shape::Rectangle, .. }));
         // The two sizes in the box are no longer a reason to check: the 36 point word is a span.
         assert!(read.check.iter().all(|(n, _)| *n != 2), "{:?}", read.check);
         let ObjectKind::Text { spans, .. } = &second.objects[1].kind else { unreachable!() };
@@ -1896,6 +1909,30 @@ mod tests {
     }
 
     #[test]
+    fn a_part_with_too_many_namespaces_in_scope_is_not_read_and_a_slide_full_of_shapes_is() {
+        let declared =
+            |from: usize, n: usize| -> String { (from..from + n).map(|n| format!(" xmlns:p{n}=\"u\"")).collect() };
+        // 64 in scope at once are read; 65 are not.
+        let part = |inner: usize| format!("<r{}><c{}/></r>", declared(0, 32), declared(32, inner));
+        assert!(parse(&part(32)).is_some(), "64 in scope");
+        assert!(parse(&part(33)).is_none(), "65 in scope");
+        // A slide of 500 shapes, each declaring its extension's namespace: read.
+        let shape = "<p:sp><a:ext><a16:creationId xmlns:a16=\"u16\" id=\"1\"/></a:ext></p:sp>";
+        let slide = |shapes: usize| format!("<p:sld xmlns:a=\"a\" xmlns:p=\"p\">{}</p:sld>", shape.repeat(shapes));
+        assert!(parse(&slide(500)).is_some(), "side by side, three in scope");
+        assert!(parse(&slide(MOST_NAMESPACES - 2)).is_some(), "the most a part may have");
+        assert!(parse(&slide(MOST_NAMESPACES - 1)).is_none(), "one more");
+        // Elements one inside another, each declaring a prefix, 2,000 deep: the reader's time
+        // grows with the cube of the depth, so the part is refused before it is read.
+        let open: String = (0..2_000).map(|n| format!("<a xmlns:p{n}=\"u\">")).collect();
+        let deep = format!("<r>{open}{}</r>", "</a>".repeat(2_000));
+        let began = std::time::Instant::now();
+        assert!(parse(&deep).is_none());
+        let took = began.elapsed();
+        assert!(took < std::time::Duration::from_secs(1), "refused before it is read, not after {took:?}");
+    }
+
+    #[test]
     fn a_slide_with_an_entity_is_left_empty_and_named_not_read() {
         let hostile =
             "<!DOCTYPE x [<!ENTITY e SYSTEM \"file:///etc/hosts\">]><p:sld xmlns:p=\"p\"><p:cSld>&e;</p:cSld></p:sld>";
@@ -1906,6 +1943,28 @@ mod tests {
         let read = read(&bytes, "Hostile.pptx", 300, &mut numbered_saver()).unwrap();
         assert!(read.slides[0].objects.is_empty());
         assert!(read.check.iter().any(|(n, why)| *n == 1 && why.join("; ").contains("couldn't be read")));
+    }
+
+    #[test]
+    fn slide_attribute_limit_counts_namespace_declarations() {
+        let read_slide = |count| {
+            // The slide root also declares four namespaces, which roxmltree exposes separately.
+            let attrs: String = (0..count - 4).map(|n| format!(" a{n}=\"1\"")).collect();
+            let shape = text_shape("Title", "<p:ph type=\"title\"/>", "", "<a:p><a:r><a:t>Welcome</a:t></a:r></a:p>");
+            let bytes = frame(&[(String::new(), slide(&attrs, "", &shape), vec![])], vec![]);
+            read(&bytes, "Slide.pptx", 300, &mut numbered_saver()).unwrap()
+        };
+        let accepted = read_slide(64);
+        assert!(accepted.check.is_empty());
+        assert!(
+            accepted.slides[0]
+                .objects
+                .iter()
+                .any(|object| { matches!(&object.kind, ObjectKind::Text { text, .. } if text == "Welcome") })
+        );
+        let refused = read_slide(65);
+        assert!(refused.slides[0].objects.is_empty());
+        assert!(refused.check.iter().any(|(n, why)| *n == 1 && why.join("; ").contains("couldn't be read")));
     }
 
     fn unzip_all(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
@@ -2033,7 +2092,7 @@ mod tests {
                     ObjectKind::Image { .. } => {
                         format!("image {:?}", o.frame.map(|f| (f.x as i32, f.y as i32, f.w as i32, f.h as i32)))
                     }
-                    ObjectKind::Shape { shape } => format!("shape {shape:?}"),
+                    ObjectKind::Shape { shape, .. } => format!("shape {shape:?}"),
                     _ => "other".to_owned(),
                 })
                 .collect();

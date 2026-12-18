@@ -7,14 +7,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::convert::Layout;
-use crate::play::{Opened, Wanted, choose};
+use crate::play::{Opened, Wanted, Why, choose, find_device};
 use crate::player::{Card, Finished, Halt};
-use crate::{Device, Mode};
+use crate::{Device, Driver, Found, Mode};
 
 /// True when the testing switch asks for pretend devices.
 pub fn active() -> bool {
     // Testing aid: list made-up DeckLink devices (see this module).
-    std::env::var_os("SOFTPRESENTER_PRETEND_DECKLINK").is_some_and(|value| !value.is_empty() && value != "0")
+    crate::testing_aid("SOFTPRESENTER_PRETEND_DECKLINK").is_some_and(|value| !value.is_empty() && value != "0")
 }
 
 /// The persistent ids pretend devices have: far from any real card's.
@@ -115,20 +115,16 @@ pub struct PretendOpener;
 impl crate::play::Opener for PretendOpener {
     type Card = SimCard;
 
-    fn open(&mut self, wanted: &Wanted) -> Result<Opened<SimCard>, String> {
-        let devices = devices();
-        let device = devices
-            .iter()
-            .find(|device| device.is(wanted.id, &wanted.device))
-            .ok_or_else(|| format!("{} isn't connected.", wanted.device))?;
+    fn open(&mut self, wanted: &Wanted) -> Result<Opened<SimCard>, Why> {
+        let found = Found { driver: Driver::Ready("pretend".to_owned()), devices: devices() };
+        let device = find_device(&found, wanted)?;
         let (mode, format) = choose(device, wanted)?;
         let layout = Layout { width: mode.width, height: mode.height, format, row_bytes: format.row_bytes(mode.width) };
         let card = SimCard::new();
         // Testing aid: SOFTPRESENTER_PRETEND_DECKLINK_STALL=<seconds> has each pretend card stop
         // giving frames back that long after it starts, as a card taken away does, so the
         // output's opening it again and the operator's warning can be seen.
-        card.sim().stall_after = std::env::var("SOFTPRESENTER_PRETEND_DECKLINK_STALL")
-            .ok()
+        card.sim().stall_after = crate::testing_aid("SOFTPRESENTER_PRETEND_DECKLINK_STALL")
             .and_then(|seconds| seconds.trim().parse::<f64>().ok())
             .filter(|seconds| *seconds > 0.0)
             .map(Duration::from_secs_f64);

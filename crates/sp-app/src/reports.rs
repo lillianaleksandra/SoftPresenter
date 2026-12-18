@@ -45,8 +45,8 @@ use crate::log_scrub::Scrubber;
 pub use facts::{Facts, GpuFacts};
 
 /// Where the reports of a public build go: the SoftPresenter project's own server. Not a
-/// secret: the route takes a report from anyone, and checks it strictly. Integration requests
-/// go there too (`integration_request`).
+/// secret: the route takes a report from anyone, and checks it strictly. Reports of a problem and
+/// requests go there too (`report_request`).
 pub(crate) const SERVER: &str = "https://reports.softpresenter.com";
 const ROUTE: &str = "/v1/public/report";
 
@@ -129,6 +129,9 @@ struct State {
     preview: Option<String>,
     quit: bool,
     quit_done: bool,
+    /// The reporter's first round is over: whether reports are on, and may be counted and sent,
+    /// is known (a start that fails waits for it, `start_failed`).
+    first_round_done: bool,
     /// How many reports have gone this run, and why the last try failed, if it did.
     sent: u64,
     last_error: Option<String>,
@@ -250,6 +253,26 @@ pub fn gpu_chosen(chosen: &sp_render::wgpu::AdapterInfo) {
             driver: format!("{} {}", chosen.driver, chosen.driver_info).trim().to_owned(),
             device_type: format!("{:?}", chosen.device_type),
         });
+    }
+}
+
+/// The graphics the app chose, for Report a Problem's details, asked from the window's thread:
+/// `Some(None)` before it has chosen, or where the reporter wasn't started; `None` while the
+/// reporter's thread holds the lock this moment, so the caller asks again at its next turn rather
+/// than wait (as `set_facts` never waits).
+pub fn gpu_facts() -> Option<Option<GpuFacts>> {
+    let Some(shared) = SHARED.get() else { return Some(None) };
+    gpu_in(&shared.state)
+}
+
+/// The graphics in the reporter's state without waiting: `None` only while another thread holds
+/// the lock. A lock left poisoned by a thread that panicked holding it is read all the same (as
+/// `lock` does), or the caller would ask again for ever and never begin.
+fn gpu_in(state: &Mutex<State>) -> Option<Option<GpuFacts>> {
+    match state.try_lock() {
+        Ok(state) => Some(state.gpu.clone()),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner().gpu.clone()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
     }
 }
 
@@ -477,6 +500,40 @@ pub fn quit_done() -> bool {
     began.elapsed() >= QUIT_BUDGET || shared.state.try_lock().is_ok_and(|state| state.quit_done)
 }
 
+/// How long a start that failed waits for the reporter to know whether reports are on: it asks
+/// where the computer is first, which on a Mac runs a small program.
+const DECIDING_WAIT: Duration = Duration::from_secs(3);
+
+/// The start failed: what happened goes into the report (an event, `kind`, and for some the log's
+/// line under an area, which the report's cleaner keeps only if it can hold no name), and that report
+/// goes now, as at a quit ([`quit_begin`]), when reports are on and the person was told in an
+/// earlier run; in this run nobody has been, as no window ever opened. It waits, at most a few
+/// seconds, for the reporter to know whether reports are on; nothing is on screen then. Call
+/// [`wait_sent`] before the program ends.
+pub fn start_failed(kind: &'static str, line: Option<(&str, &str)>) {
+    let Some(shared) = SHARED.get() else { return };
+    let state = lock(shared);
+    let waited = shared.wake.wait_timeout_while(state, DECIDING_WAIT, |state| !state.first_round_done);
+    drop(waited);
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    stats::event(kind);
+    if let Some((area, line)) = line {
+        stats::problem_in(area, line);
+    }
+    quit_begin();
+}
+
+/// Waits, at most `most`, for the report a failed start began sending ([`start_failed`]) to have
+/// gone (or to be kept on disk for the next start). Nothing waits when none was begun.
+pub fn wait_sent(most: Duration) {
+    let began = Instant::now();
+    while !quit_done() && began.elapsed() < most {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A panic: writes what a crash report needs to a file in the app's own folder, which the
 /// reporter sends (at once if the app lives on, else at the next start). Only while reports are
 /// on and the person has been told; otherwise nothing is written. Called from the panic hook,
@@ -500,7 +557,7 @@ pub fn on_panic(info: &std::panic::PanicHookInfo<'_>) {
         uptime_s: stats::since_start_ms() / 1000,
     };
     let _ = std::fs::create_dir_all(&folder);
-    let name = format!("crash-{}.json", chrono::Utc::now().timestamp_millis());
+    let name = format!("crash-{}.json", jiff::Timestamp::now().as_millisecond());
     let part = folder.join(format!("{name}.part"));
     if write_private(&part, serde_json::to_string(&record).unwrap_or_default().as_bytes()).is_ok() {
         let _ = std::fs::rename(part, folder.join(name));
@@ -640,6 +697,10 @@ impl Reporter {
                 state.quit
             };
             self.round(quit);
+            if !lock(&self.shared).first_round_done {
+                lock(&self.shared).first_round_done = true;
+                self.shared.wake.notify_all();
+            }
             if quit {
                 let mut state = lock(&self.shared);
                 state.quit_done = true;
@@ -716,7 +777,7 @@ impl Reporter {
         if quit || due {
             self.last_report = Some(Instant::now());
             let up = self.began.elapsed().as_secs_f64();
-            self.collector.close_minute(up, chrono::Utc::now().timestamp());
+            self.collector.close_minute(up, crate::when::unix_now());
             let report = self.running_report(&facts, true);
             self.enqueue(report);
         }
@@ -748,7 +809,7 @@ impl Reporter {
             let taken = stats::take();
             let sample = self.sampler.sample();
             let up = self.began.elapsed().as_secs_f64();
-            self.collector.tick(up, chrono::Utc::now().timestamp(), sample, &taken, facts);
+            self.collector.tick(up, crate::when::unix_now(), sample, &taken, facts);
             if self.last_footprint.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
                 self.sampler.ask_footprint();
                 self.last_footprint = Some(Instant::now());
@@ -775,7 +836,7 @@ impl Reporter {
             facts: Some(facts),
             ffmpeg: self.ffmpeg.unwrap_or(false),
             uptime_s: self.began.elapsed().as_secs(),
-            now_unix: chrono::Utc::now().timestamp(),
+            now_unix: crate::when::unix_now(),
         }
     }
 
@@ -817,7 +878,7 @@ impl Reporter {
         if std::fs::create_dir_all(&folder).is_err() {
             return;
         }
-        let name = format!("{:016}-{}.json.gz", chrono::Utc::now().timestamp_micros(), &random_hex()[..6]);
+        let name = format!("{:016}-{}.json.gz", jiff::Timestamp::now().as_microsecond(), &random_hex()[..6]);
         let part = folder.join(format!("{name}.part"));
         if std::fs::write(&part, body).is_ok() {
             let _ = std::fs::rename(part, folder.join(name));

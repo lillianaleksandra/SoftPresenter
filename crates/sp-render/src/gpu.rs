@@ -1,14 +1,14 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use vello::low_level::vello_encoding::Patch;
 use vello::peniko::{Blob, Color, ImageAlphaType, ImageData};
 use vello::{AaConfig, AaSupport, RenderParams, Renderer, RendererOptions, Scene, wgpu};
 
-use crate::picture::rows_hold;
+use crate::picture::{clear_pixels, rows_hold};
 use crate::yuv::ToColours;
-use crate::{Picture, PixelOrder, YuvColours, YuvMatrix, YuvPlanes};
+use crate::{Picture, PixelOrder, YuvChroma, YuvColours, YuvMatrix, YuvPlanes};
 
 /// Paints scenes into GPU textures. One per thread that draws.
 pub struct Painter {
@@ -20,7 +20,7 @@ pub struct Painter {
     /// Copies a BGRA texture that is already on the GPU into a moving picture's: made the first
     /// time one is shown, or by [`Painter::prepare_texture_copy`].
     swizzle: Option<Swizzle>,
-    /// Turns a video's two planes into a moving picture's pixels: made the first time a video
+    /// Turns a video's planes into a moving picture's pixels: made the first time a video
     /// is shown that way, or by [`Painter::prepare_video`].
     to_colours: Option<ToColours>,
     /// Textures [`Painter::show_texture`] sent to the GPU that it may not have finished with,
@@ -157,6 +157,48 @@ impl MovingPicture {
     }
 }
 
+/// Scenes keep a frame's image blob alive. Its texture can be used by any painter on the
+/// same device, and is released when the last copy of that blob goes away.
+struct SharedFramePixels {
+    clear: Blob<u8>,
+    id: OnceLock<u64>,
+}
+
+type FrameTextures = HashMap<u64, (wgpu::Device, wgpu::Texture)>;
+static FRAME_TEXTURES: OnceLock<Mutex<FrameTextures>> = OnceLock::new();
+
+impl AsRef<[u8]> for SharedFramePixels {
+    fn as_ref(&self) -> &[u8] {
+        self.clear.data()
+    }
+}
+
+impl Drop for SharedFramePixels {
+    fn drop(&mut self) {
+        let Some(id) = self.id.get() else { return };
+        let texture = FRAME_TEXTURES.get().and_then(|textures| crate::pictures::timed_lock(textures).ok()?.remove(id));
+        drop(texture);
+    }
+}
+
+fn frame_textures<'a>(scene: &'a Scene, device: &wgpu::Device) -> Vec<(&'a ImageData, wgpu::Texture)> {
+    let Some(Ok(textures)) = FRAME_TEXTURES.get().map(crate::pictures::timed_lock) else { return Vec::new() };
+    if textures.is_empty() {
+        return Vec::new();
+    }
+    scene
+        .encoding()
+        .resources
+        .patches
+        .iter()
+        .filter_map(|patch| {
+            let Patch::Image { image, .. } = patch else { return None };
+            let (owner, texture) = textures.get(&image.data.id())?;
+            (owner == device).then(|| (image, texture.clone()))
+        })
+        .collect()
+}
+
 /// True for graphics that cannot run the renderer's early stages, so that a painter runs them
 /// on the processor instead and leaves the graphics only the last one, which fills in the
 /// pixels:
@@ -212,7 +254,7 @@ fn one_line(error: &str) -> String {
 /// the name asked for), as a GPU whose compiler won't take one of the painter's shaders does:
 /// to try what the app says and does then, on any computer.
 fn shader_fails_aid(device: &wgpu::Device) {
-    if std::env::var_os("SOFTPRESENTER_SHADER_FAILS").is_none() {
+    if crate::testing_aid("SOFTPRESENTER_SHADER_FAILS").is_none() {
         return;
     }
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -305,11 +347,11 @@ impl Painter {
         });
         // The renderer takes the pixels from the texture, by the picture's name. The picture's
         // own are clear and never looked at while the texture is kept; they are there because
-        // the renderer stops the thread if it is ever asked to draw a picture with neither
-        // (and memory nothing reads or writes costs next to nothing).
-        let clear = vec![0u8; (width as usize).checked_mul(height as usize)?.checked_mul(4)?];
+        // the renderer stops the thread if it is ever asked to draw a picture with neither,
+        // and sends them, as many as the size says, when it has no texture for the picture
+        // (another painter's renderer). Every such picture reads the same clear memory.
         let image = ImageData {
-            data: Blob::new(Arc::new(clear)),
+            data: clear_pixels(width, height)?,
             format: order.format(),
             alpha_type: ImageAlphaType::Alpha,
             width,
@@ -410,7 +452,7 @@ impl Painter {
         true
     }
 
-    /// Sends a moving picture its new pixels as a video's two planes (see [`YuvPlanes`]), which
+    /// Sends a moving picture its new pixels as a video's planes (see [`YuvPlanes`]), which
     /// the GPU turns into colours: the moving picture must have the planes' size and have been
     /// made for [`PixelOrder::Rgba`] (the GPU writes red first, so the picture is the very bytes
     /// [`Painter::show_rows`] would have sent had the processor turned them into colours, and is
@@ -432,6 +474,35 @@ impl Painter {
         }
         self.renderer.mark_override_image_dirty(&moving.picture.image);
         true
+    }
+
+    /// Converts one frame into an immutable GPU picture. Screens, previews and thumbnails on
+    /// this device share that texture. Scenes already built keep the frame they were given.
+    pub fn picture_from_planes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        planes: &YuvPlanes<'_>,
+    ) -> Option<Picture> {
+        let (width, height) = (planes.width, planes.height);
+        let most = device.limits().max_texture_dimension_2d;
+        if width == 0 || height == 0 || width > most || height > most {
+            return None;
+        }
+        let texture = target_texture(device, width, height);
+        let to_colours = self.to_colours.get_or_insert_with(|| ToColours::new(device));
+        if !to_colours.convert(device, queue, planes, &texture) {
+            return None;
+        }
+        let pixels = Arc::new(SharedFramePixels { clear: clear_pixels(width, height)?, id: OnceLock::new() });
+        let data = Blob::new(pixels.clone());
+        let id = *pixels.id.get_or_init(|| data.id());
+        crate::pictures::timed_lock(FRAME_TEXTURES.get_or_init(Mutex::default))
+            .ok()?
+            .insert(id, (device.clone(), texture));
+        let image =
+            ImageData { data, format: PixelOrder::Rgba.format(), alpha_type: ImageAlphaType::Alpha, width, height };
+        Some(Picture { image })
     }
 
     /// Where the time went the last time [`Painter::show_planes`] sent a picture (nothing
@@ -465,13 +536,20 @@ impl Painter {
         let Some(moving) = self.moving_picture(device, width, height, PixelOrder::Rgba) else { return Ok(()) };
         let (cw, ch) = YuvPlanes::chroma_size(width, height);
         let (luma, chroma) = (vec![16u8; width as usize * height as usize], vec![128u8; cw as usize * ch as usize * 2]);
+        // Warm the layout used for most FFmpeg videos on this platform.
+        let (chroma, chroma_row) = if cfg!(any(target_os = "macos", windows)) {
+            (YuvChroma::Interleaved(&chroma), cw as usize * 2)
+        } else {
+            let (cb, cr) = chroma.split_at(chroma.len() / 2);
+            (YuvChroma::Separate { cb, cr }, cw as usize)
+        };
         let planes = YuvPlanes {
             width,
             height,
             luma: &luma,
             luma_row: width as usize,
-            chroma: &chroma,
-            chroma_row: cw as usize * 2,
+            chroma,
+            chroma_row,
             colours: YuvColours { matrix: YuvMatrix::Bt709, full_range: false },
         };
         self.show_planes(device, queue, &moving, &planes);
@@ -626,7 +704,22 @@ impl Painter {
             self.forget_unused_moving_pictures(scene);
             return done.map_err(PaintError::from);
         }
+        // The display and thumbnail renderers have different atlases. Give each the texture
+        // only for this render, so an atlas cannot keep old video textures alive on its own.
+        let frames = frame_textures(scene, device);
+        for (image, texture) in &frames {
+            let whole = wgpu::TexelCopyTextureInfoBase {
+                texture: texture.clone(),
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            };
+            self.renderer.override_image(image, Some(whole));
+        }
         let done = self.renderer.render_to_texture(device, queue, scene, target, &params);
+        for (image, _) in frames {
+            self.renderer.override_image(image, None);
+        }
         self.forget_unused_moving_pictures(scene);
         done.map_err(PaintError::from)
     }
@@ -783,10 +876,17 @@ fn read_back(
     slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = tx.send(result);
     });
+    // The answer may be dropped without being given, the copy made all the same: the graphics
+    // library (wgpu-core 30.0.2) does that when another thread sets a window's surface up at
+    // this moment and that set-up meets work handed to the GPU meanwhile. Neither way waits for
+    // an answer that cannot come any more (the channel closes with it), and the buffer itself
+    // then says, below, whether the copy is in it.
     match gently {
         None => {
             device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
-            rx.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+            if let Ok(mapped) = rx.recv() {
+                mapped.map_err(|e| e.to_string())?;
+            }
         }
         Some(within) => {
             let until = std::time::Instant::now() + within;
@@ -794,7 +894,7 @@ fn read_back(
                 device.poll(wgpu::PollType::Poll).map_err(|e| e.to_string())?;
                 match rx.try_recv() {
                     Ok(mapped) => break mapped.map_err(|e| e.to_string())?,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err("The copy was lost.".to_owned()),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
                     Err(std::sync::mpsc::TryRecvError::Empty) if std::time::Instant::now() >= until => {
                         return Err("The GPU took too long to give the picture back.".to_owned());
                     }
@@ -805,7 +905,7 @@ fn read_back(
             }
         }
     }
-    let mapped = slice.get_mapped_range().map_err(|e| e.to_string())?;
+    let mapped = slice.get_mapped_range().map_err(|e| format!("The copy was lost: {e}"))?;
     let mut pixels = Vec::with_capacity(row * h as usize);
     for padded in mapped.chunks(padded_row) {
         pixels.extend_from_slice(&padded[..row]);
@@ -836,6 +936,12 @@ impl CachedSide {
         self.under.is_some()
     }
 
+    /// The part drawn live below the picture of a side cached in two parts: what
+    /// [`FadeBlend::draw_over`](crate::FadeBlend::draw_over) is drawn over.
+    pub fn under(&self) -> Option<&Scene> {
+        self.under.as_ref()
+    }
+
     /// Puts a newer lower part under the picture of a side cached in two parts (a playing
     /// video's picture that was copied, not sent into its texture). Does nothing for another.
     pub fn set_under(&mut self, under: Scene) {
@@ -856,8 +962,9 @@ impl CachedSide {
         (self.picture.picture.width(), self.picture.picture.height())
     }
 
-    /// A view of the side's texture, for [`FadeBlend`](crate::FadeBlend). Only a whole side (not
-    /// a split one, whose texture is clear where the picture below shows) is a picture by itself.
+    /// A view of the side's texture, for [`FadeBlend`](crate::FadeBlend). Only a whole side is a
+    /// picture by itself; a split one's texture is clear where the picture below shows, with
+    /// each pixel's colour as it is and how solid it is beside it (straight alpha).
     pub(crate) fn view(&self) -> wgpu::TextureView {
         self.picture.texture.create_view(&wgpu::TextureViewDescriptor::default())
     }
@@ -1026,5 +1133,181 @@ mod tests {
         ] {
             assert!(early_stages_on_processor(&named(intel_mac, kind, Backend::Metal)), "{intel_mac}");
         }
+    }
+
+    #[test]
+    fn windows_starts_vulkan_and_directx_and_leaves_opengl_for_later() {
+        use vello::util::backends_to_start;
+        use wgpu::Backends;
+        // Windows, nothing asked for: OpenGL is not started with the others, and is what is
+        // started if they give no device.
+        assert_eq!(backends_to_start(true, false, None), (Backends::VULKAN | Backends::DX12, Backends::GL));
+        // A WGPU_BACKEND left empty by the shell asks for nothing.
+        assert_eq!(
+            backends_to_start(true, false, Some(Backends::empty())),
+            (Backends::VULKAN | Backends::DX12, Backends::GL)
+        );
+        // The person's own choice is wgpu's to carry out, as before: what WGPU_BACKEND names,
+        // or every backend when only an adapter or a power preference was named (the adapter
+        // named may be an OpenGL one). Nothing is left for later.
+        assert_eq!(backends_to_start(true, true, Some(Backends::GL)), (Backends::GL, Backends::empty()));
+        assert_eq!(backends_to_start(true, true, Some(Backends::DX12)), (Backends::DX12, Backends::empty()));
+        assert_eq!(backends_to_start(true, true, None), (Backends::default(), Backends::empty()));
+        // A Mac and Linux are as they were.
+        assert_eq!(backends_to_start(false, false, None), (Backends::default(), Backends::empty()));
+        assert_eq!(backends_to_start(false, true, Some(Backends::VULKAN)), (Backends::VULKAN, Backends::empty()));
+    }
+
+    #[test]
+    fn a_real_gpu_through_vulkan_or_directx_is_tried_before_opengl_and_the_processor_last() {
+        use vello::util::adapter_order;
+        // Every pair a system can list, best first: the order the adapters are tried in.
+        let wanted = [
+            (DeviceType::DiscreteGpu, Backend::Vulkan),
+            (DeviceType::DiscreteGpu, Backend::Dx12),
+            (DeviceType::IntegratedGpu, Backend::Vulkan),
+            (DeviceType::IntegratedGpu, Backend::Dx12),
+            (DeviceType::VirtualGpu, Backend::Vulkan),
+            (DeviceType::VirtualGpu, Backend::Dx12),
+            (DeviceType::Other, Backend::Vulkan),
+            (DeviceType::Other, Backend::Dx12),
+            // OpenGL guesses the kind from a name: none of its guesses comes before an adapter
+            // Vulkan or DirectX 12 vouches for.
+            (DeviceType::DiscreteGpu, Backend::Gl),
+            (DeviceType::IntegratedGpu, Backend::Gl),
+            (DeviceType::VirtualGpu, Backend::Gl),
+            (DeviceType::Other, Backend::Gl),
+            // Graphics worked out on the processor are the last resort, through any backend.
+            (DeviceType::Cpu, Backend::Vulkan),
+            (DeviceType::Cpu, Backend::Dx12),
+            (DeviceType::Cpu, Backend::Gl),
+        ];
+        let mut listed = wanted.to_vec();
+        listed.reverse();
+        listed.sort_by_key(|(kind, backend)| adapter_order(*kind, *backend));
+        assert_eq!(listed, wanted);
+        let before =
+            |a: (DeviceType, Backend), b: (DeviceType, Backend)| adapter_order(a.0, a.1) < adapter_order(b.0, b.1);
+        // What was wrong before: an OpenGL adapter of a "better" kind came before a Vulkan or
+        // a DirectX 12 one. (Software graphics that OpenGL calls `Other` still come before
+        // DirectX 12's own in this order, which goes by the kind: what keeps them behind is
+        // that the choice knows them by their names too, and tries software graphics last.)
+        assert!(before((DeviceType::IntegratedGpu, Backend::Vulkan), (DeviceType::DiscreteGpu, Backend::Gl)));
+        assert!(before((DeviceType::Other, Backend::Dx12), (DeviceType::IntegratedGpu, Backend::Gl)));
+        // Kept as it was: a discrete card before an integrated chip, and Vulkan before
+        // DirectX 12 for the same chip.
+        assert!(before((DeviceType::DiscreteGpu, Backend::Dx12), (DeviceType::IntegratedGpu, Backend::Vulkan)));
+        assert!(before((DeviceType::IntegratedGpu, Backend::Vulkan), (DeviceType::IntegratedGpu, Backend::Dx12)));
+        // Every pair has its own place, so the order never rests on how the system listed them.
+        for (i, a) in wanted.iter().enumerate() {
+            for b in &wanted[i + 1..] {
+                assert!(before(*a, *b), "{a:?} before {b:?}");
+            }
+        }
+    }
+
+    /// What `vello::util::choose_adapter` chooses among adapters given as (kind, backend,
+    /// whether it makes a device): `first` are those of the backends started with the app,
+    /// `later` those of the backends started only if needed. The adapter chosen, and whether
+    /// the later backends were started.
+    fn chosen(
+        first: &[(DeviceType, Backend, bool)],
+        later: &[(DeviceType, Backend, bool)],
+    ) -> (Option<(DeviceType, Backend)>, bool) {
+        use vello::util::{adapter_order, choose_adapter, runs_on_processor};
+        let in_order = |listed: &[(DeviceType, Backend, bool)]| {
+            let mut listed = listed.to_vec();
+            listed.sort_by_key(|(kind, backend, _)| adapter_order(*kind, *backend));
+            listed.into_iter().map(|adapter| (adapter, runs_on_processor("", adapter.0))).collect::<Vec<_>>()
+        };
+        let mut asked = Vec::new();
+        let (made, started) = choose_adapter(
+            &mut asked,
+            in_order(first),
+            |_| in_order(later),
+            |asked: &mut Vec<(DeviceType, Backend)>, (kind, backend, makes), _| {
+                asked.push((kind, backend));
+                makes.then_some((kind, backend))
+            },
+        );
+        // An adapter is never asked twice, and none after the one that made a device.
+        let mut once = asked.clone();
+        once.dedup();
+        assert_eq!(once, asked);
+        assert_eq!(made.map(|(adapter, _)| adapter), asked.last().copied().filter(|_| made.is_some()));
+        // The adapter chosen is said to be of the later backends exactly when it is.
+        if let Some((adapter, of_later)) = made {
+            assert_eq!(of_later, later.iter().any(|(kind, backend, _)| (*kind, *backend) == adapter));
+        }
+        (made.map(|(adapter, _)| adapter), started)
+    }
+
+    #[test]
+    fn opengl_is_started_only_without_a_real_gpu_and_software_graphics_come_last() {
+        use Backend::{Dx12, Gl, Vulkan};
+        use DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other};
+        let warp = (Cpu, Dx12, true);
+        // An ordinary PC: its Vulkan driver makes the device, and OpenGL is never started,
+        // whatever it would have listed.
+        assert_eq!(chosen(&[(IntegratedGpu, Vulkan, true)], &[]), (Some((IntegratedGpu, Vulkan)), false));
+        assert_eq!(
+            chosen(&[(IntegratedGpu, Vulkan, true), (IntegratedGpu, Dx12, true), warp], &[(DiscreteGpu, Gl, true)]),
+            (Some((IntegratedGpu, Vulkan)), false)
+        );
+        // Vulkan refuses, DirectX 12 makes the device: still no OpenGL.
+        assert_eq!(
+            chosen(&[(IntegratedGpu, Vulkan, false), (IntegratedGpu, Dx12, true), warp], &[(IntegratedGpu, Gl, true)]),
+            (Some((IntegratedGpu, Dx12)), false)
+        );
+        // A PC whose only real driver is an OpenGL one: DirectX 12 lists only Windows' software
+        // graphics, so OpenGL is started and its GPU draws.
+        assert_eq!(chosen(&[warp], &[(IntegratedGpu, Gl, true)]), (Some((IntegratedGpu, Gl)), true));
+        assert_eq!(chosen(&[warp], &[(Other, Gl, true)]), (Some((Other, Gl)), true));
+        assert_eq!(chosen(&[], &[(DiscreteGpu, Gl, true)]), (Some((DiscreteGpu, Gl)), true));
+        // Its OpenGL adapter is refused (an old chip without compute shaders): the software
+        // graphics found first draw, and the start does not fail.
+        assert_eq!(chosen(&[warp], &[(IntegratedGpu, Gl, false)]), (Some((Cpu, Dx12)), true));
+        // A real GPU that refuses, then nothing real through OpenGL either.
+        assert_eq!(chosen(&[(IntegratedGpu, Dx12, false), warp], &[(Other, Gl, false)]), (Some((Cpu, Dx12)), true));
+        // Only software graphics: OpenGL is started to look, lists nothing, and they draw.
+        assert_eq!(chosen(&[warp], &[]), (Some((Cpu, Dx12)), true));
+        // Software graphics of the first backends before software graphics through OpenGL.
+        assert_eq!(chosen(&[warp], &[(Cpu, Gl, true)]), (Some((Cpu, Dx12)), true));
+        assert_eq!(chosen(&[(Cpu, Dx12, false)], &[(Cpu, Gl, true)]), (Some((Cpu, Gl)), true));
+        // Nothing at all, or nothing that makes a device: none is chosen (the app then says
+        // this computer's graphics can't run it).
+        assert_eq!(chosen(&[], &[]), (None, true));
+        assert_eq!(chosen(&[(Cpu, Dx12, false)], &[(IntegratedGpu, Gl, false)]), (None, true));
+        // The order among real GPUs is as it was: a discrete card before an integrated chip,
+        // and Vulkan before DirectX 12 for the same chip.
+        assert_eq!(
+            chosen(&[(IntegratedGpu, Vulkan, true), (DiscreteGpu, Dx12, true)], &[]),
+            (Some((DiscreteGpu, Dx12)), false)
+        );
+        assert_eq!(
+            chosen(&[(IntegratedGpu, Dx12, true), (IntegratedGpu, Vulkan, true)], &[]),
+            (Some((IntegratedGpu, Vulkan)), false)
+        );
+    }
+
+    #[test]
+    fn software_graphics_are_known_by_name_where_opengl_calls_them_something_else() {
+        use vello::util::{choose_adapter, runs_on_processor};
+        assert!(runs_on_processor("D3D12 (Microsoft Basic Render Driver)", DeviceType::Other));
+        assert!(runs_on_processor("llvmpipe (LLVM 15.0.7, 256 bits)", DeviceType::IntegratedGpu));
+        assert!(runs_on_processor("Anything", DeviceType::Cpu));
+        assert!(!runs_on_processor("Intel(R) HD Graphics 4600", DeviceType::IntegratedGpu));
+        // So Windows' software graphics shown through OpenGL as "other" do not come before
+        // DirectX 12's own, on which the painters know to work the early stages out themselves.
+        let first = vec![(
+            "Microsoft Basic Render Driver",
+            runs_on_processor("Microsoft Basic Render Driver", DeviceType::Cpu),
+        )];
+        let later = vec![(
+            "D3D12 (Microsoft Basic Render Driver)",
+            runs_on_processor("D3D12 (Microsoft Basic Render Driver)", DeviceType::Other),
+        )];
+        let (made, started) = choose_adapter(&mut (), first, |_| later, |_, name, _| Some(name));
+        assert_eq!((made, started), (Some(("Microsoft Basic Render Driver", false)), true));
     }
 }

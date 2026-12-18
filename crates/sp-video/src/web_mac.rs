@@ -1,7 +1,7 @@
 //! Web pages on macOS: the system's web view (WKWebView), in a borderless window far off every
 //! screen, its pictures taken with its own snapshot call and drawn into RGBA frames.
 //!
-//! Two of the web view's settings used here are not in Apple's published interface, and are
+//! Three of the web view's settings used here are not in Apple's published interface, and are
 //! called only when the web view answers to them (so a macOS without them gets a slower page,
 //! never a crash):
 //!
@@ -9,42 +9,55 @@
 //!   off-screen as hidden and all but stops it (no animation frames, timers twice a second,
 //!   pictures taking a second), which was measured;
 //! - drawing its own background, turned off: so a page with no background of its own is
-//!   see-through over the slide, as a caption layer must be.
+//!   see-through over the slide, as a caption layer must be;
+//! - WebRTC's peer connections, turned off: the content rules never see their connections
+//!   (UDP, and TURN over TCP), and the web block probe showed an outside page reaching this
+//!   computer through them. A page has no `RTCPeerConnection` then, as on Linux; the VoxLive
+//!   screen page doesn't use one. If a macOS lacks the setting, the view logs it and keeps
+//!   WebRTC.
 //!
-//! What a page may do is decided by [`Guard`], its navigation and interface delegate (see the
-//! notes in `web.rs`).
+//! [`Guard`] checks navigations and permissions. A WebKit content rule list also checks what
+//! an outside page loads (see `web.rs`).
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use block2::{DynBlock, RcBlock};
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{NSBackingStoreType, NSColor, NSImage, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask};
 use objc2_core_foundation::{CFRunLoop, CGPoint, CGRect, CGSize, kCFRunLoopDefaultMode};
 use objc2_foundation::{NSError, NSNumber, NSObject, NSObjectProtocol, NSString, NSURL, NSURLRequest};
 use objc2_web_kit::{
-    WKAudiovisualMediaTypes, WKFrameInfo, WKMediaCaptureType, WKNavigation, WKNavigationAction,
-    WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy,
-    WKPermissionDecision, WKSecurityOrigin, WKSnapshotConfiguration, WKUIDelegate, WKWebView, WKWebViewConfiguration,
-    WKWebsiteDataStore, WKWindowFeatures,
+    WKAudiovisualMediaTypes, WKContentRuleList, WKContentRuleListStore, WKFrameInfo, WKMediaCaptureType, WKNavigation,
+    WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
+    WKNavigationResponsePolicy, WKPermissionDecision, WKSecurityOrigin, WKSnapshotConfiguration, WKUIDelegate,
+    WKWebView, WKWebViewConfiguration, WKWebsiteDataStore, WKWindowFeatures,
 };
 
-use crate::web::{Loading, WebFrames, may_go, on_this_computer};
+use crate::web::{GIVE_UP, Loading, Opening, WebFrames, host, local_rule_json, may_go};
 
-/// A picture asked for and not back after this long is given up on, so a page that hangs
-/// doesn't stop the pictures for good.
-const GIVE_UP: Duration = Duration::from_secs(2);
-
-/// How far the page has got, kept by its delegate: 0 loading, 1 loaded, 2 failed; and whether
-/// it was opened at an address of this computer's own (a test's stand-in), the only kind that
-/// may go on to plain http here.
+/// How far the page has got (0 loading, 1 loaded, 2 failed) and its remaining privileges.
 #[derive(Default)]
 struct State {
     loading: Cell<u8>,
-    opened_here: Cell<bool>,
+    opening: Cell<Opening>,
+    rules_installed: Cell<bool>,
+}
+
+impl State {
+    fn allows_navigation(&self, scheme: &str, host: &str, main: bool) -> bool {
+        let opening = self.opening.get();
+        if !self.rules_installed.get() || !may_go(scheme, host, main, opening) {
+            return false;
+        }
+        // A local page can leave for the web, but it cannot take its local privileges with it.
+        self.opening.set(opening.after_navigation(host, main));
+        true
+    }
 }
 
 define_class!(
@@ -86,8 +99,13 @@ define_class!(
                     can_say_download && action.shouldPerformDownload(),
                 )
             };
-            let here = self.ivars().opened_here.get();
-            let go = !new_window && !download && url.is_some_and(|url| goes(&url, main, here));
+            let go = !new_window
+                && !download
+                && url.is_some_and(|url| {
+                    let scheme = url.scheme().map(|scheme| scheme.to_string()).unwrap_or_default();
+                    let host = url.host().map(|host| host.to_string()).unwrap_or_default();
+                    self.ivars().allows_navigation(&scheme, &host, main)
+                });
             decision.call((if go { WKNavigationActionPolicy::Allow } else { WKNavigationActionPolicy::Cancel },));
         }
 
@@ -124,9 +142,11 @@ define_class!(
         /// screen doesn't stay blank.
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
         fn process_ended(&self, web: &WKWebView) {
-            self.ivars().loading.set(0);
-            // SAFETY: a plain call on a live web view, on the main thread.
-            unsafe { web.reload() };
+            if self.ivars().rules_installed.get() {
+                self.ivars().loading.set(0);
+                // SAFETY: a plain call on a live web view, on the main thread.
+                unsafe { web.reload() };
+            }
         }
     }
 
@@ -169,12 +189,121 @@ impl Guard {
     }
 }
 
-/// True for a place a frame may go (see `web::may_go`): https anywhere, plain http on this
-/// computer only for a page opened here.
-fn goes(url: &NSURL, main: bool, opened_here: bool) -> bool {
-    let scheme = url.scheme().map(|scheme| scheme.to_string()).unwrap_or_default();
-    let host = url.host().map(|host| host.to_string()).unwrap_or_default();
-    may_go(&scheme, &host, main, opened_here)
+/// A page waiting for compilation. Weak references let a page close while it waits.
+struct PendingLoad {
+    view: Weak<WKWebView>,
+    guard: Weak<Guard>,
+    request: Retained<NSURLRequest>,
+}
+
+impl PendingLoad {
+    fn complete(self, rules: Option<&WKContentRuleList>) {
+        let (Some(view), Some(guard)) = (self.view.load(), self.guard.load()) else { return };
+        let Some(rules) = rules else {
+            guard.ivars().loading.set(2);
+            return;
+        };
+        // SAFETY: plain calls on live objects on the main thread. Install the rules in this
+        // view's controller before the initial request reaches WebKit.
+        unsafe {
+            view.configuration().userContentController().addContentRuleList(rules);
+            guard.ivars().rules_installed.set(true);
+            view.loadRequest(&self.request);
+        }
+    }
+}
+
+enum RuleList {
+    Unstarted { retry_at: Option<Instant> },
+    Compiling(Vec<PendingLoad>),
+    Ready(Retained<WKContentRuleList>),
+}
+
+const RULE_RETRY_DELAY: Duration = Duration::from_secs(60);
+
+impl RuleList {
+    fn start(&mut self, now: Instant) -> bool {
+        if matches!(self, RuleList::Unstarted { retry_at } if retry_at.is_none_or(|at| now >= at)) {
+            *self = RuleList::Compiling(Vec::new());
+            return true;
+        }
+        false
+    }
+}
+
+thread_local! {
+    static RULE_LIST: RefCell<RuleList> = const { RefCell::new(RuleList::Unstarted { retry_at: None }) };
+}
+
+pub(super) static RULE_FAILURE_LOGGER: OnceLock<fn(&str)> = OnceLock::new();
+
+fn load_with_rules(mtm: MainThreadMarker, load: PendingLoad) {
+    let compile = RULE_LIST.with(|cache| {
+        let mut state = cache.borrow_mut();
+        let compile = state.start(Instant::now());
+        match &mut *state {
+            RuleList::Compiling(waiting) => {
+                waiting.push(load);
+            }
+            RuleList::Ready(rules) => {
+                let rules = rules.clone();
+                drop(state);
+                load.complete(Some(&rules));
+            }
+            RuleList::Unstarted { .. } => {
+                drop(state);
+                load.complete(None);
+            }
+        }
+        compile
+    });
+    if !compile {
+        return;
+    }
+    // SAFETY: the WebKit rule store is obtained on the main thread.
+    let Some(store) = (unsafe { WKContentRuleListStore::defaultStore(mtm) }) else {
+        rules_compiled(Err("WebKit's rule list store is unavailable.".to_owned()), Instant::now());
+        return;
+    };
+    let done = RcBlock::new(|rules: *mut WKContentRuleList, error: *mut NSError| {
+        // SAFETY: WebKit calls this on the main thread with live objects or null pointers.
+        let result = unsafe {
+            if let Some(error) = error.as_ref() {
+                Err(error.localizedDescription().to_string())
+            } else {
+                Retained::retain(rules).ok_or_else(|| "WebKit returned no rule list.".to_owned())
+            }
+        };
+        rules_compiled(result, Instant::now());
+    });
+    // SAFETY: the store is live on the main thread, both strings are valid, and WebKit copies
+    // the completion block and calls it once, on the main thread.
+    unsafe {
+        store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(
+            Some(&NSString::from_str("SoftPresenterBlockLocalAddresses")),
+            Some(&NSString::from_str(&local_rule_json())),
+            Some(&done),
+        );
+    }
+}
+
+fn rules_compiled(result: Result<Retained<WKContentRuleList>, String>, now: Instant) {
+    let next = match &result {
+        Ok(rules) => RuleList::Ready(rules.clone()),
+        Err(_) => RuleList::Unstarted { retry_at: Some(now + RULE_RETRY_DELAY) },
+    };
+    let RuleList::Compiling(waiting) = RULE_LIST.with(|cache| cache.replace(next)) else { return };
+    if let Err(reason) = &result {
+        let message = format!("Web pages could not load because WebKit's local address rules failed: {reason}");
+        if let Some(log) = RULE_FAILURE_LOGGER.get() {
+            log(&message);
+        } else {
+            eprintln!("[web] {message}");
+        }
+    }
+    for load in waiting {
+        load.complete(result.as_deref().ok());
+    }
 }
 
 /// A page in its off-screen window.
@@ -192,10 +321,12 @@ impl Page {
     pub fn open(address: &str, width: u32, height: u32, frames: WebFrames) -> Result<Page, String> {
         let mtm = MainThreadMarker::new().ok_or("A web page is opened on the main thread.")?;
         let url = NSURL::URLWithString(&NSString::from_str(address))
-            .ok_or_else(|| format!("{address} isn't a web address."))?;
+            .ok_or_else(|| format!("The web address for {} couldn't be read.", host(address)))?;
+        // Grant local privileges only when Foundation also reads a local host.
+        let opening = Opening::confirmed(address, &url.host().map_or_else(String::new, |host| host.to_string()));
         // The window: borderless, see-through, far off every screen, never in the window
         // cycle, Mission Control or the Window menu, and never taking a click.
-        let place = CGRect::new(CGPoint::new(-40000.0, -40000.0), CGSize::new(f64::from(width), f64::from(height)));
+        let place = CGRect::new(off_screen(), CGSize::new(f64::from(width), f64::from(height)));
         // SAFETY: a plain initialiser on the main thread.
         let window = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
@@ -233,7 +364,17 @@ impl Page {
             configuration.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(mtm));
             // A page's video or sound plays without a click: a slide is never clicked.
             configuration.setMediaTypesRequiringUserActionForPlayback(WKAudiovisualMediaTypes::None);
-            configuration.preferences().setJavaScriptCanOpenWindowsAutomatically(false);
+            let preferences = configuration.preferences();
+            preferences.setJavaScriptCanOpenWindowsAutomatically(false);
+            // Set before the view takes the preferences. The setter takes one BOOL and returns
+            // nothing, and is called only when the preferences say they have it.
+            let peer_connections = sel!(_setPeerConnectionEnabled:);
+            let answers: bool = msg_send![&*preferences, respondsToSelector: peer_connections];
+            if answers {
+                let _: () = msg_send![&*preferences, _setPeerConnectionEnabled: false];
+            } else if let Some(log) = RULE_FAILURE_LOGGER.get() {
+                log("This Mac's web view has no setting to turn WebRTC off: web pages keep it.");
+            }
             WKWebView::initWithFrame_configuration(
                 WKWebView::alloc(mtm),
                 CGRect::new(CGPoint::new(0.0, 0.0), points),
@@ -241,7 +382,7 @@ impl Page {
             )
         };
         let guard = Guard::new(mtm);
-        guard.ivars().opened_here.set(on_this_computer(address));
+        guard.ivars().opening.set(opening);
         // SAFETY: the delegates are weak references; `guard` is kept by `Page` for as long as
         // the view.
         unsafe {
@@ -266,8 +407,8 @@ impl Page {
         }
         window.setContentView(Some(&view));
         window.orderFrontRegardless();
-        // SAFETY: a plain call on a live view with a request made here.
-        unsafe { view.loadRequest(&NSURLRequest::requestWithURL(&url)) };
+        let request = NSURLRequest::requestWithURL(&url);
+        load_with_rules(mtm, PendingLoad { view: Weak::from(&view), guard: Weak::from(&guard), request });
         Ok(Page {
             window,
             view,
@@ -282,6 +423,18 @@ impl Page {
     /// visible and rests it (no animation frames, slow timers); shown, it runs at once.
     pub fn set_shown(&self, shown: bool) {
         self.view.setHidden(!shown);
+    }
+
+    /// Puts the window back where it is kept, far off every screen, when it is found on a
+    /// display (the system has moved it: it is see-through, kept in front and as big as a
+    /// screen, so a page there would show over whatever is on that display); true then. A
+    /// window on no display is left where it is.
+    pub fn keep_off_screen(&self) -> bool {
+        let found = self.window.screen().is_some();
+        if found {
+            self.window.setFrameOrigin(off_screen());
+        }
+        found
     }
 
     pub fn loading(&self) -> Loading {
@@ -321,6 +474,10 @@ impl Page {
     }
 
     pub fn ask(&self, script: &str, reply: impl FnOnce(Option<String>) + 'static) {
+        if !self.guard.ivars().rules_installed.get() {
+            reply(None);
+            return;
+        }
         let reply = RefCell::new(Some(reply));
         let done = RcBlock::new(move |result: *mut AnyObject, _error: *mut NSError| {
             // SAFETY: WebKit passes the script's result as a live object, or null.
@@ -349,9 +506,57 @@ impl Drop for Page {
     }
 }
 
+/// Where a page's window is kept: far off every screen.
+fn off_screen() -> CGPoint {
+    CGPoint::new(-40000.0, -40000.0)
+}
+
 /// Runs the main thread's run loop for a while.
 pub fn pump(seconds: f64) {
     // SAFETY: the default mode is a static string the framework defines; running the current
     // thread's run loop for a while has no other requirement.
     unsafe { CFRunLoop::run_in_mode(kCFRunLoopDefaultMode, seconds, false) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn going_outside_in_the_main_frame_drops_local_privileges() {
+        assert!(!State::default().allows_navigation("https", "example.org", true), "outside fails closed");
+        for opening in [Opening::Local, Opening::LoopbackHttp] {
+            let state = State { opening: Cell::new(opening), ..State::default() };
+            assert!(!state.allows_navigation("https", "example.org", true), "no navigation before rules");
+            assert!(!state.allows_navigation("https", "router.lan", true), "even for a local box");
+            state.rules_installed.set(true);
+            assert!(state.allows_navigation("https", "router.lan", true));
+            assert!(state.allows_navigation("https", "example.org", false));
+            assert!(!state.allows_navigation("http", "example.org", true));
+            assert_eq!(state.opening.get(), opening, "only the main frame changes privileges");
+            assert!(state.allows_navigation("https", "example.org", true));
+            assert_eq!(state.opening.get(), Opening::Outside);
+            for main in [true, false] {
+                assert!(!state.allows_navigation("https", "router.lan", main));
+                assert!(!state.allows_navigation("http", "127.0.0.1", main));
+            }
+        }
+    }
+
+    #[test]
+    fn rule_compile_failure_can_be_retried_on_a_later_open() {
+        let start = |now| RULE_LIST.with(|cache| cache.borrow_mut().start(now));
+        let now = Instant::now();
+        assert!(start(now));
+        assert!(!start(now), "other opens share the compilation already in flight");
+        rules_compiled(Err("test compilation failure".to_owned()), now);
+        assert!(!start(now));
+        assert!(!start(now + Duration::from_secs(59)));
+        let retry = now + Duration::from_secs(60);
+        assert!(start(retry), "the next open can compile again after a minute");
+        assert!(!start(retry), "only one retry is started");
+        rules_compiled(Err("test retry failure".to_owned()), retry);
+        assert!(!start(retry), "a failed retry starts a fresh cooldown");
+        assert!(start(retry + Duration::from_secs(60)));
+    }
 }

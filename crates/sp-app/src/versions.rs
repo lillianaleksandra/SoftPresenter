@@ -59,6 +59,7 @@ pub struct On {
 pub struct Switch {
     pub on: Option<On>,
     last: Option<Showing>,
+    last_asked: Option<ShowWith>,
 }
 
 impl Switch {
@@ -74,16 +75,14 @@ impl Switch {
         self.on = version.map(|version| On { version, from: showing, keep });
     }
 
-    /// An item went into the playlist in front at `at`: the item last on screen and the one the
-    /// version is on for move down with the items from there on, so they are still the same.
-    pub fn item_put_in(&mut self, at: usize) {
+    /// The items of the playlist in front changed places (put in, taken out, moved): `now` says
+    /// where the item at a place is now, `None` when it was taken out. The item last on screen
+    /// and the one the version is on for follow theirs, so a song the playlist has twice is still
+    /// told from its other copy; one taken out is known by its song alone.
+    pub fn items_moved(&mut self, now: impl Fn(usize) -> Option<usize>) {
         let from = self.on.as_mut().and_then(|on| on.from.as_mut());
         for showing in [self.last.as_mut(), from].into_iter().flatten() {
-            if let Some(item) = showing.item.as_mut()
-                && *item >= at
-            {
-                *item += 1;
-            }
+            showing.item = showing.item.and_then(&now);
         }
     }
 
@@ -94,14 +93,43 @@ impl Switch {
         }
     }
 
+    /// Resolves the current playlist setting for a slide being shown. Returns true when
+    /// the screens have a different version to draw.
+    pub fn follow(
+        &mut self,
+        here: Showing,
+        services: &crate::service::Services,
+        versions: &[sp_model::Version],
+    ) -> bool {
+        let before = self.version();
+        let have = |id| versions.iter().any(|version| version.id == id);
+        self.forget_unless(have);
+        let asked = here
+            .item
+            .and_then(|at| services.front().items.get(at))
+            .and_then(crate::service::Item::show_with)
+            .filter(|asked| have(asked.version));
+        self.slide_on(here, asked);
+        self.version() != before
+    }
+
     /// A slide is on screen from `here`, whose playlist item asks to be shown in `asked`.
     /// Another item than the one the version is on for ends it, unless it is kept; a version
     /// waiting for the next item takes this one; an item set to a version brings it when it goes
-    /// up. Returns true when the version changed.
+    /// up or when it is shown again after its setting changed. Returns true when the switch changed.
     pub fn slide_on(&mut self, here: Showing, asked: Option<ShowWith>) -> bool {
         let before = self.on;
         let new_item = self.last.is_none_or(|last| !last.same(here));
         self.last = Some(here);
+        let previous_ask = std::mem::replace(&mut self.last_asked, asked);
+        if !new_item && previous_ask != asked {
+            if let Some(asked) = asked {
+                self.on = Some(On { version: asked.version, from: Some(here), keep: asked.keep });
+            } else if self.version() == previous_ask.map(|asked| asked.version) {
+                self.on = None;
+            }
+            return self.on != before;
+        }
         // Whether the version on is this item's: switched on with it, or waiting for it.
         let mut on_for_it = false;
         if let Some(on) = self.on.as_mut() {
@@ -146,13 +174,21 @@ impl Switch {
 /// true if any did.
 pub fn forget_in_playlists(services: &mut crate::service::Services, have: impl Fn(Uuid) -> bool) -> bool {
     let mut changed = false;
-    for item in services.list.iter_mut().flat_map(|list| list.items.iter_mut()) {
-        if let Some(set) = item.show_with_mut()
-            && set.is_some_and(|wanted| !have(wanted.version))
-        {
-            *set = None;
-            changed = true;
+    let gone = |item: &crate::service::Item| item.show_with().is_some_and(|wanted| !have(wanted.version));
+    for list in &mut services.list {
+        if !list.items.iter().any(gone) {
+            continue;
         }
+        list.edit(|items| {
+            for (item, _) in items {
+                if gone(item)
+                    && let Some(set) = item.show_with_mut()
+                {
+                    *set = None;
+                }
+            }
+        });
+        changed = true;
     }
     if changed {
         services.changed = true;
@@ -378,6 +414,7 @@ impl crate::App {
     /// given), and everything drawn with them drawn again.
     fn versions_saved(&mut self, changed: &[usize], show: Option<(Option<Uuid>, usize)>) {
         for at in changed {
+            self.hold_theme_for_output(*at);
             if !self.themes_unsaved.contains(at) {
                 self.themes_unsaved.push(*at);
             }
@@ -395,7 +432,9 @@ impl crate::App {
             running.home_state.renaming_template = None;
             running.canvas_for = None;
         }
-        self.refresh_output();
+        if self.show.live().is_none() {
+            self.refresh_output();
+        }
         self.save_unsaved();
     }
 
@@ -556,14 +595,44 @@ mod tests {
         let mut switch = Switch::default();
         switch.use_version(Some(OFFERING), false, Some(item(1, 2)));
         switch.slide_on(item(1, 2), None);
+        let put_in = |at: usize| move |place: usize| Some(if place >= at { place + 1 } else { place });
         // Put in below: nothing moves.
-        switch.item_put_in(3);
+        switch.items_moved(put_in(3));
         assert!(switch.lights(2, OFFERING));
         // Put in above: both move down with the item.
-        switch.item_put_in(0);
+        switch.items_moved(put_in(0));
         assert!(switch.lights(3, OFFERING));
         assert!(!switch.slide_on(item(1, 3), None), "the same item: the version goes on");
         assert_eq!(switch.version(), Some(OFFERING));
+    }
+
+    /// The song is in the playlist twice (items 1 and 3), on screen in a version from item 3.
+    /// Moved, the version follows its item; the other copy, put on screen, ends it.
+    #[test]
+    fn a_version_on_for_one_copy_of_a_song_follows_it_as_the_items_move() {
+        let mut switch = Switch::default();
+        switch.use_version(Some(OFFERING), false, Some(item(1, 3)));
+        switch.slide_on(item(1, 3), None);
+        // Item 3 moved to the top: the others move down one.
+        switch.items_moved(|place| {
+            Some(if place == 3 {
+                0
+            } else if place < 3 {
+                place + 1
+            } else {
+                place
+            })
+        });
+        assert!(switch.lights(0, OFFERING) && !switch.lights(2, OFFERING));
+        assert!(!switch.slide_on(item(1, 0), None), "the same copy: the version stays");
+        assert_eq!(switch.version(), Some(OFFERING));
+        // An item under it taken out (at 1): it stays at the top, and the other copy (at 2) moves
+        // up to 1.
+        switch.items_moved(|place| if place == 1 { None } else { Some(if place > 1 { place - 1 } else { place }) });
+        assert!(switch.lights(0, OFFERING));
+        // The other copy goes on screen: another item, back to the usual look.
+        assert!(switch.slide_on(item(1, 1), None));
+        assert_eq!(switch.version(), None);
     }
 
     #[test]
@@ -664,5 +733,18 @@ mod tests {
         assert_eq!(left, [None, Some(ShowWith { version: COMMUNION, keep: false }), None]);
         assert!(services.changed);
         assert!(!forget_in_playlists(&mut services, |_| true));
+    }
+
+    #[test]
+    fn deleting_a_version_keeps_both_copies_of_a_songs_uids() {
+        use crate::service::{Item, Services};
+        let mut services = Services::default();
+        let mut first = Item::song("a", "A");
+        *first.show_with_mut().unwrap() = Some(ShowWith { version: OFFERING, keep: true });
+        services.list[0].items = vec![first, Item::song("b", "B"), Item::song("a", "A")];
+        let before = services.list[0].uids();
+        assert!(forget_in_playlists(&mut services, |_| false));
+        assert_eq!(services.list[0].items[0], services.list[0].items[2]);
+        assert_eq!(services.list[0].uids(), before);
     }
 }

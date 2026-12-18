@@ -13,7 +13,7 @@
 //! grid of thumbnails of full-size pages would fill it with full-size pictures: a 60-page deck
 //! took a gigabyte that way.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{LockResult, Mutex, MutexGuard, OnceLock};
@@ -41,17 +41,82 @@ fn small_name(file: &str) -> String {
     format!("{file}\u{0}small")
 }
 
+/// The pending key for a full-size read queued by the window. Both queues cache full-size
+/// pictures under the file name, but a screen can start its read while the window's is queued.
+fn window_full_name(file: &str) -> String {
+    format!("{file}\u{0}window")
+}
+
 static LOADER: OnceLock<Loader> = OnceLock::new();
 static SMALL_LOADER: OnceLock<SmallLoader> = OnceLock::new();
 static KEPT: OnceLock<Mutex<Kept>> = OnceLock::new();
 /// Files for the loader thread to read, and what to do once one is read.
-static QUEUE: OnceLock<Mutex<Sender<String>>> = OnceLock::new();
+static SCREEN_QUEUE: PictureQueue = PictureQueue::new("pictures");
+/// A grid of thumbnails can queue many reads. The screens' reads have their own queue.
+static WINDOW_QUEUE: PictureQueue = PictureQueue::new("window pictures");
+
+enum PictureWork {
+    Read { file: String, kind: ReadKind, stamp: u64 },
+    ShrinkNdi(String, u64),
+}
+
+#[derive(Clone, Copy)]
+enum ReadKind {
+    Screen,
+    WindowFull,
+    WindowSmall,
+}
+
+impl ReadKind {
+    fn pending_key(self, file: &str) -> String {
+        match self {
+            Self::Screen => file.to_owned(),
+            Self::WindowFull => window_full_name(file),
+            Self::WindowSmall => small_name(file),
+        }
+    }
+}
+
+struct PictureQueue {
+    name: &'static str,
+    sender: OnceLock<Mutex<Sender<PictureWork>>>,
+}
+
+impl PictureQueue {
+    const fn new(name: &'static str) -> Self {
+        Self { name, sender: OnceLock::new() }
+    }
+
+    fn push(&self, work: PictureWork) -> bool {
+        let queue = self.sender.get_or_init(|| {
+            let (tx, rx) = channel();
+            let started = std::thread::Builder::new().name(self.name.to_owned()).spawn(move || {
+                for work in rx {
+                    match work {
+                        PictureWork::Read { file, kind, stamp } => read_into_kept(&file, kind, stamp),
+                        PictureWork::ShrinkNdi(source, revision) => shrink_stopped_ndi(&source, revision),
+                    }
+                }
+            });
+            if let Err(e) = started {
+                eprintln!("could not start the {} loader: {e}", self.name);
+            }
+            Mutex::new(tx)
+        });
+        queue.lock().is_ok_and(|tx| tx.send(work).is_ok())
+    }
+}
+
 type Loaded = Box<dyn Fn() + Send + Sync>;
 static ON_LOADED: Mutex<Option<Loaded>> = Mutex::new(None);
+type WindowLoaded = Box<dyn Fn(&str) + Send + Sync>;
+static WINDOW_LOADED: OnceLock<WindowLoaded> = OnceLock::new();
 
 thread_local! {
     /// Whether this thread only draws pictures already kept (the screens' thread).
     static KEPT_ONLY: Cell<bool> = const { Cell::new(false) };
+    /// Picture files the current window drawing is waiting for.
+    static WINDOW_PENDING: RefCell<Option<HashSet<String>>> = const { RefCell::new(None) };
     /// How long this thread has waited, in all, for the locks every thread that draws shares
     /// (the pictures kept, the font files read).
     static LOCK_WAITS: Cell<Duration> = const { Cell::new(Duration::ZERO) };
@@ -59,9 +124,21 @@ thread_local! {
 
 /// Takes one of the locks every thread that draws shares, adding the time it waited for it to
 /// this thread's [`lock_waits`].
+///
+/// Always `Ok`: a lock a thread panicked while holding is taken all the same, and no longer
+/// marked. What these locks keep (the pictures read, the font files read) is changed one entry
+/// at a time, so a thread that died part-way left at worst one entry or the count of bytes a
+/// little out, never something unsafe to read. Left marked, the pictures' lock failed every
+/// taker for the rest of the run: nothing was kept or found any more, so each drawing read its
+/// pictures' files again, on the screens' thread too, and a video's or web page's newest picture
+/// was never found; the screens' thread starting over after a fault (`sp-app`'s `output.rs`)
+/// would have come back to that.
 pub(crate) fn timed_lock<T>(lock: &Mutex<T>) -> LockResult<MutexGuard<'_, T>> {
     let asked = Instant::now();
-    let taken = lock.lock();
+    let taken = lock.lock().or_else(|poisoned| {
+        lock.clear_poison();
+        Ok(poisoned.into_inner())
+    });
     LOCK_WAITS.with(|waits| waits.set(waits.get() + asked.elapsed()));
     taken
 }
@@ -82,6 +159,26 @@ pub fn set_picture_loader(loader: Loader) {
 /// without it a file is read whole and shrunk.
 pub fn set_small_picture_loader(loader: SmallLoader) {
     let _ = SMALL_LOADER.set(loader);
+}
+
+/// Wakes the operator's window when a file read by the picture loader has finished.
+pub fn set_window_picture_waker(wake: impl Fn(&str) + Send + Sync + 'static) {
+    let _ = WINDOW_LOADED.set(Box::new(wake));
+}
+
+/// Draws with cached pictures and queues any missing ones. Returns the files still needed
+/// by the drawing so the window can redraw it when one of those reads finishes.
+pub fn with_async_pictures<R>(draw: impl FnOnce() -> R) -> (R, HashSet<String>) {
+    struct Restore(Option<HashSet<String>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WINDOW_PENDING.with(|pending| pending.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(WINDOW_PENDING.with(|pending| pending.replace(Some(HashSet::new()))));
+    let drawn = draw();
+    let pending = WINDOW_PENDING.with(|pending| pending.take().unwrap_or_default());
+    (drawn, pending)
 }
 
 /// Reads a file's picture for a small copy: at that size if the app says how, else whole and
@@ -115,7 +212,7 @@ pub fn read_ahead(slide: &sp_model::Slide) {
                 && !kept.pictures.contains_key(file.as_str())
                 && !kept.live.contains(file.as_str())
             {
-                queue_read(&mut kept, file);
+                queue_read(&mut kept, file, ReadKind::Screen);
             }
         }
     }
@@ -124,53 +221,98 @@ pub fn read_ahead(slide: &sp_model::Slide) {
 /// True while a file's picture is being read by the loader thread (so it is drawn as nothing
 /// for now, not as a picture that can't be read).
 pub(crate) fn coming(file: &str) -> bool {
-    KEPT.get().and_then(|kept| timed_lock(kept).ok()).is_some_and(|kept| kept.reading.contains(file))
+    WINDOW_PENDING.with(|pending| pending.borrow().as_ref().is_some_and(|pending| pending.contains(file)))
+        || KEPT.get().and_then(|kept| timed_lock(kept).ok()).is_some_and(|kept| kept.reading.contains_key(file))
 }
 
 /// Has the loader thread read a file, unless it is reading it already.
-fn queue_read(kept: &mut Kept, file: &str) {
-    if !kept.reading.insert(file.to_owned()) {
-        return;
+fn queue_read(kept: &mut Kept, file: &str, kind: ReadKind) -> bool {
+    // An outstanding full-size read also makes the small copy.
+    if kept.reading.contains_key(file) {
+        return true;
     }
-    let queue = QUEUE.get_or_init(|| {
-        let (tx, rx) = channel::<String>();
-        let started = std::thread::Builder::new().name("pictures".to_owned()).spawn(move || {
-            for file in rx {
-                read_into_kept(&file);
-            }
-        });
-        if let Err(e) = started {
-            eprintln!("could not start the picture loader: {e}");
-        }
-        Mutex::new(tx)
-    });
-    if queue.lock().map(|tx| tx.send(file.to_owned())).is_err() {
-        kept.reading.remove(file);
+    let key = kind.pending_key(file);
+    if kept.reading.contains_key(&key)
+        || matches!(kind, ReadKind::WindowSmall) && kept.reading.contains_key(&window_full_name(file))
+    {
+        return true;
     }
+    kept.read_stamp += 1;
+    let stamp = kept.read_stamp;
+    let queue = if matches!(kind, ReadKind::Screen) { &SCREEN_QUEUE } else { &WINDOW_QUEUE };
+    if !queue.push(PictureWork::Read { file: file.to_owned(), kind, stamp }) {
+        return false;
+    }
+    kept.reading.insert(key, stamp);
+    true
 }
 
 /// On the loader thread: reads a file, keeps its picture and small copy, and says it is there.
-fn read_into_kept(file: &str) {
-    let read = LOADER.get().and_then(|load| load(file));
-    let small = read.as_ref().map(|full| full.shrunk(SMALL_SIDE));
+fn read_into_kept(file: &str, kind: ReadKind, stamp: u64) {
     let kept = KEPT.get_or_init(|| Mutex::new(Kept::new(KEEP_BYTES)));
-    if let Ok(mut kept) = timed_lock(kept) {
-        kept.reading.remove(file);
-        // A video's newest frame shown in its place meanwhile wins over its still.
-        if !kept.live.contains(file) {
-            if let Some(small) = small {
-                kept.insert(&small_name(file), Some(small));
+    let small_key = small_name(file);
+    let key = kind.pending_key(file);
+    let small = matches!(kind, ReadKind::WindowSmall);
+    if timed_lock(kept).is_ok_and(|kept| kept.reading.get(&key) == Some(&stamp)) {
+        let read = std::panic::catch_unwind(|| {
+            let full = timed_lock(kept).ok().and_then(|mut kept| {
+                // A read may outlast playback. Only a still can be kept as the file's picture.
+                if kept.live.contains(file) { None } else { kept.get(file) }
+            });
+            if small {
+                match full.flatten() {
+                    Some(full) => Some(full.shrunk(SMALL_SIDE)),
+                    None => read_small(file),
+                }
+            } else {
+                full.unwrap_or_else(|| LOADER.get().and_then(|load| load(file)))
             }
-            kept.insert(file, read);
+        })
+        .unwrap_or_default();
+        let copy = if small { None } else { read.as_ref().map(|full| full.shrunk(SMALL_SIDE)) };
+        if let Ok(mut kept) = timed_lock(kept)
+            && kept.reading.get(&key) == Some(&stamp)
+        {
+            kept.reading.remove(&key);
+            // A video's newest frame shown in its place meanwhile wins over its still.
+            if !kept.live.contains(file) {
+                if small {
+                    if read.is_some() || !kept.pictures.contains_key(&small_key) {
+                        kept.insert(&small_key, read);
+                    }
+                } else if read.is_some() || !kept.pictures.contains_key(file) {
+                    if let Some(copy) = copy {
+                        kept.insert(&small_key, Some(copy));
+                    }
+                    kept.insert(file, read);
+                }
+            }
         }
     }
-    if let Some(loaded) = ON_LOADED.lock().ok().as_ref().and_then(|on| on.as_ref()) {
+    if matches!(kind, ReadKind::Screen)
+        && let Some(loaded) = ON_LOADED.lock().ok().as_ref().and_then(|on| on.as_ref())
+    {
         loaded();
+    }
+    if let Some(wake) = WINDOW_LOADED.get() {
+        wake(file);
     }
 }
 
 fn kept_only() -> bool {
     KEPT_ONLY.with(Cell::get)
+}
+
+fn queue_for_window(kept: &mut Kept, file: &str, small: bool) -> bool {
+    WINDOW_PENDING.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        let Some(pending) = pending.as_mut() else { return false };
+        let kind = if small { ReadKind::WindowSmall } else { ReadKind::WindowFull };
+        if queue_read(kept, file, kind) {
+            pending.insert(file.to_owned());
+        }
+        true
+    })
 }
 
 /// The picture a file names: read the first time it is asked for, then kept. A file that
@@ -184,7 +326,10 @@ pub(crate) fn picture(file: &str) -> Option<Picture> {
             return found;
         }
         if kept_only() {
-            queue_read(&mut kept, file);
+            queue_read(&mut kept, file, ReadKind::Screen);
+            return kept.get(&small_name(file)).flatten();
+        }
+        if queue_for_window(&mut kept, file, false) {
             return kept.get(&small_name(file)).flatten();
         }
     }
@@ -213,6 +358,9 @@ pub(crate) fn picture_at(file: &str, drawn_side: f64) -> Option<Picture> {
         if let Some(found) = kept.get(&small) {
             return found;
         }
+        if !kept_only() && queue_for_window(&mut kept, file, true) {
+            return None;
+        }
         // The full picture, if it is kept already, makes the copy without reading the file
         // (the screens' thread draws it as it is rather than spend time shrinking it).
         if let Some(Some(full)) = kept.get(file) {
@@ -224,7 +372,7 @@ pub(crate) fn picture_at(file: &str, drawn_side: f64) -> Option<Picture> {
             return Some(copy);
         }
         if kept_only() {
-            queue_read(&mut kept, file);
+            queue_read(&mut kept, file, ReadKind::Screen);
             return None;
         }
     }
@@ -249,7 +397,16 @@ pub(crate) fn shown(name: &str) -> Option<Picture> {
 /// The name a web page box's frames are shown under: its address and its size in slide units
 /// (a page is laid out at its box's size, so two boxes of different sizes are two pages).
 pub fn web_key(url: &str, width: f32, height: f32) -> String {
-    format!("web:{}x{}:{url}", width.round() as i64, height.round() as i64)
+    format!("{WEB}{}x{}:{url}", width.round() as i64, height.round() as i64)
+}
+
+/// How every [`web_key`] starts. A video's frames are shown under its file's name, which never
+/// does: the two share the pictures kept here.
+const WEB: &str = "web:";
+
+/// True for a name a web page box's frames are shown under ([`web_key`]), not a video's file.
+pub fn is_web_key(name: &str) -> bool {
+    name.starts_with(WEB)
 }
 
 /// Puts a picture in place of a file's, until it is forgotten: how a video on a slide shows its
@@ -263,12 +420,15 @@ pub fn show_picture(file: &str, picture: Picture) {
     }
 }
 
-/// Forgets a file's picture, so it is read again the next time it is drawn.
+/// Forgets a file's picture. A still already requested by the screens can finish reading.
 pub fn forget_picture(file: &str) {
     if let Some(Ok(mut kept)) = KEPT.get().map(timed_lock) {
+        let small = small_name(file);
         kept.remove(file);
-        kept.remove(&small_name(file));
+        kept.remove(&small);
         kept.live.remove(file);
+        kept.reading.remove(&small);
+        kept.reading.remove(&window_full_name(file));
     }
 }
 
@@ -281,7 +441,8 @@ struct Kept {
     /// Files whose picture is shown in place of theirs (see [`show_picture`]).
     live: HashSet<String>,
     /// Files the loader thread is reading.
-    reading: HashSet<String>,
+    reading: HashMap<String, u64>,
+    read_stamp: u64,
 }
 
 fn bytes_of(picture: Option<&Picture>) -> usize {
@@ -290,7 +451,15 @@ fn bytes_of(picture: Option<&Picture>) -> usize {
 
 impl Kept {
     fn new(limit: usize) -> Kept {
-        Kept { limit, bytes: 0, clock: 0, pictures: HashMap::new(), live: HashSet::new(), reading: HashSet::new() }
+        Kept {
+            limit,
+            bytes: 0,
+            clock: 0,
+            pictures: HashMap::new(),
+            live: HashSet::new(),
+            reading: HashMap::new(),
+            read_stamp: 0,
+        }
     }
 
     /// The picture kept for a file (`Some(None)` for one known to be missing), marked as just used.
@@ -331,14 +500,66 @@ impl Kept {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_lock_a_thread_panicked_holding_is_taken_all_the_same_with_what_it_kept() {
+        let lock = std::sync::Arc::new(std::sync::Mutex::new(vec![1, 2]));
+        let theirs = lock.clone();
+        let died = std::thread::spawn(move || {
+            let mut kept = theirs.lock().unwrap();
+            kept.push(3);
+            panic!("a fault while the lock is held");
+        })
+        .join();
+        assert!(died.is_err() && lock.is_poisoned());
+        let kept = super::timed_lock(&lock).expect("always taken");
+        assert_eq!(*kept, vec![1, 2, 3]);
+        drop(kept);
+        assert!(!lock.is_poisoned(), "and no longer marked");
+        assert!(super::timed_lock(&lock).is_ok());
+    }
+
     use super::*;
 
     fn square(side: u32) -> Option<Picture> {
         Picture::from_rgba(side, side, vec![0; (side * side * 4) as usize])
     }
 
+    // The callback for the screens belongs to the process, even in tests.
+    static SCREEN_TEST: Mutex<()> = Mutex::new(());
+
+    struct HeldRead {
+        file: &'static str,
+        started: Sender<std::thread::ThreadId>,
+        finish: std::sync::mpsc::Receiver<()>,
+    }
+
+    static HELD_READS: Mutex<Vec<HeldRead>> = Mutex::new(Vec::new());
+
+    fn hold_read(file: &'static str) -> (std::sync::mpsc::Receiver<std::thread::ThreadId>, Sender<()>) {
+        let (started, reading) = channel();
+        let (release, finish) = channel();
+        HELD_READS.lock().unwrap().push(HeldRead { file, started, finish });
+        (reading, release)
+    }
+
     fn wide_picture(file: &str) -> Option<Picture> {
+        let held = {
+            let mut reads = HELD_READS.lock().unwrap();
+            reads.iter().position(|read| read.file == file).map(|i| reads.remove(i))
+        };
+        if let Some(read) = held {
+            read.started.send(std::thread::current().id()).unwrap();
+            read.finish.recv_timeout(Duration::from_secs(5)).expect("the test released the read");
+        }
         file.starts_with("wide").then(|| Picture::from_rgba(1280, 720, vec![255; 1280 * 720 * 4])).flatten()
+    }
+
+    #[test]
+    fn a_web_page_boxs_name_is_told_from_a_videos() {
+        assert!(is_web_key(&web_key("https://example.org/captions", 1920.0, 300.4)));
+        for video in ["Loop.mp4", "/Media/Announcements.mov", "C:\\Media\\web.mp4", "webcast.mp4", ""] {
+            assert!(!is_web_key(video), "{video}");
+        }
     }
 
     #[test]
@@ -373,7 +594,9 @@ mod tests {
 
     #[test]
     fn the_screens_thread_never_reads_a_file_itself() {
+        let _screen = SCREEN_TEST.lock().unwrap();
         set_picture_loader(wide_picture);
+        let (_reading, release) = hold_read("wide-screens");
         let (tx, rx) = channel();
         let tx = Mutex::new(tx);
         let drawn = std::thread::spawn(move || {
@@ -383,6 +606,7 @@ mod tests {
             // Not kept yet: nothing for now, and it is coming, not missing.
             let first = picture("wide-screens");
             let coming_then = coming("wide-screens");
+            release.send(()).unwrap();
             // Once the loader has read it, it is there, full size; and a small copy too.
             rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the loader said it was read");
             (
@@ -397,6 +621,151 @@ mod tests {
         assert_eq!(after, Some(1280));
         assert_eq!(small, Some(SMALL_SIDE), "the loader made the small copy as well");
         assert!(!coming("wide-screens"));
+    }
+
+    #[test]
+    fn window_full_reads_wake_only_the_window() {
+        let _screen = SCREEN_TEST.lock().unwrap();
+        let within = Duration::from_secs(5);
+        set_picture_loader(wide_picture);
+        let (wake_screen, screen) = channel();
+        std::thread::spawn(move || {
+            draw_kept_only(move || {
+                let _ = wake_screen.send(());
+            });
+        })
+        .join()
+        .unwrap();
+        let (wake_window, window) = channel();
+        set_window_picture_waker(move |file| {
+            if file.starts_with("wide-async-") {
+                let _ = wake_window.send(file.to_owned());
+            }
+        });
+
+        let draw = |file: &str, side| {
+            let (picture, pending) = with_async_pictures(|| picture_at(file, side));
+            assert!(picture.is_none());
+            assert_eq!(pending, HashSet::from([file.to_owned()]));
+        };
+        let stamp = |file: &str, kind: ReadKind| {
+            KEPT.get().unwrap().lock().unwrap().reading.get(&kind.pending_key(file)).copied()
+        };
+
+        const WINDOW: &str = "wide-async-window";
+        let (reading, release) = hold_read(WINDOW);
+        draw(WINDOW, 2560.0);
+        assert_ne!(reading.recv_timeout(within).unwrap(), std::thread::current().id());
+        let first = stamp(WINDOW, ReadKind::WindowFull).unwrap();
+        draw(WINDOW, 1920.0);
+        draw(WINDOW, 320.0);
+        assert_eq!(stamp(WINDOW, ReadKind::WindowFull), Some(first));
+        assert!(stamp(WINDOW, ReadKind::WindowSmall).is_none(), "the full read makes the small copy");
+        assert!(stamp(WINDOW, ReadKind::Screen).is_none());
+        release.send(()).unwrap();
+        assert_eq!(window.recv_timeout(within).unwrap(), WINDOW);
+        assert!(screen.try_recv().is_err(), "a full-size window read must not wake the screens");
+        assert_eq!(picture_at(WINDOW, 2560.0).unwrap().width(), 1280);
+        assert_eq!(picture_at(WINDOW, 320.0).unwrap().width(), SMALL_SIDE);
+    }
+
+    #[test]
+    fn forgetting_a_video_keeps_the_screens_read_and_rejects_the_old_window_read() {
+        let _screen = SCREEN_TEST.lock().unwrap();
+        let within = Duration::from_secs(5);
+        const FILE: &str = "wide-stopping-video";
+        set_picture_loader(wide_picture);
+        let (wake_screen, screen) = channel();
+        std::thread::spawn(move || {
+            draw_kept_only(move || {
+                let _ = wake_screen.send(());
+            });
+        })
+        .join()
+        .unwrap();
+        let slide = sp_model::Slide::new(vec![sp_model::Object::image(FILE.to_owned(), "Video".to_owned(), 16, 9)]);
+        let draw = || {
+            let (picture, pending) = with_async_pictures(|| picture(FILE));
+            assert!(picture.is_none());
+            assert!(pending.contains(FILE));
+        };
+        let kept = KEPT.get_or_init(|| Mutex::new(Kept::new(KEEP_BYTES)));
+        let stamp = |kind: ReadKind| kept.lock().unwrap().reading.get(&kind.pending_key(FILE)).copied();
+
+        let (old_reading, old_release) = hold_read(FILE);
+        draw();
+        let window_thread = old_reading.recv_timeout(within).unwrap();
+        let old = stamp(ReadKind::WindowFull).unwrap();
+        forget_picture(FILE);
+        draw();
+        let new = stamp(ReadKind::WindowFull).unwrap();
+        assert!(new > old);
+
+        let (screen_reading, screen_release) = hold_read(FILE);
+        read_ahead(&slide);
+        assert_ne!(screen_reading.recv_timeout(within).unwrap(), window_thread);
+        let screen_stamp = stamp(ReadKind::Screen).unwrap();
+
+        let (new_reading, new_release) = hold_read(FILE);
+        old_release.send(()).unwrap();
+        assert_eq!(new_reading.recv_timeout(within).unwrap(), window_thread);
+        assert_eq!(stamp(ReadKind::WindowFull), Some(new));
+        assert!(!kept.lock().unwrap().pictures.contains_key(FILE), "the forgotten read did not replace the still");
+
+        show_picture(FILE, square(2).unwrap());
+        assert_eq!(picture(FILE).unwrap().width(), 2);
+        forget_picture(FILE);
+        read_ahead(&slide);
+        assert!(coming(FILE));
+        assert_eq!(stamp(ReadKind::Screen), Some(screen_stamp), "no second read was queued");
+        assert!(stamp(ReadKind::WindowFull).is_none());
+        screen_release.send(()).unwrap();
+        screen.recv_timeout(within).expect("the screen read woke the screens");
+        assert!(!coming(FILE));
+        assert_eq!(picture(FILE).unwrap().width(), 1280);
+        new_release.send(()).unwrap();
+    }
+
+    #[test]
+    fn a_still_read_starting_during_playback_does_not_keep_the_video_frame() {
+        let _screen = SCREEN_TEST.lock().unwrap();
+        let within = Duration::from_secs(5);
+        const BLOCKER: &str = "live-guard-blocker";
+        const FILE: &str = "wide-live-guard.mp4";
+        set_picture_loader(wide_picture);
+        let (wake, loaded) = channel();
+        std::thread::spawn(move || {
+            draw_kept_only(move || {
+                let _ = wake.send(());
+            })
+        })
+        .join()
+        .unwrap();
+
+        let queue = |file: &str| {
+            let slide = sp_model::Slide::new(vec![sp_model::Object::image(file.to_owned(), "Video".to_owned(), 16, 9)]);
+            read_ahead(&slide);
+        };
+        let (blocking, unblock) = hold_read(BLOCKER);
+        queue(BLOCKER);
+        blocking.recv_timeout(within).expect("the screens' reader is busy");
+
+        let (reading, finish) = hold_read(FILE);
+        queue(FILE);
+        show_picture(FILE, square(2).unwrap());
+        unblock.send(()).unwrap();
+        reading.recv_timeout(within).expect("the reader must load the still while the video frame is cached");
+
+        // Stopping playback clears the frame but leaves the screens' still read outstanding.
+        forget_picture(FILE);
+        assert!(coming(FILE));
+        finish.send(()).unwrap();
+        loaded.recv_timeout(within).expect("the blocking read finished");
+        loaded.recv_timeout(within).expect("the still read finished");
+        let kept = KEPT.get().unwrap().lock().unwrap();
+        let width = |name: &str| kept.pictures.get(name).and_then(|(picture, _)| picture.as_ref()).map(Picture::width);
+        assert_eq!(width(FILE), Some(1280));
+        assert_eq!(width(&small_name(FILE)), Some(SMALL_SIDE));
     }
 
     #[test]
@@ -434,6 +803,8 @@ pub const NDI_FADE: Duration = Duration::from_millis(500);
 /// What is known of one NDI source's pictures (see [`show_ndi`]).
 #[derive(Clone, Copy)]
 struct NdiTiming {
+    revision: u64,
+    has_picture: bool,
     /// When its newest picture arrived.
     last: Instant,
     /// After a gap long enough for the picture to have begun fading out: when the new picture
@@ -443,6 +814,8 @@ struct NdiTiming {
     receiving: bool,
     /// The app says the source isn't there (not on the network, or not answering).
     missing: bool,
+    /// When its newest picture was taken, for a source that says ([`show_taken`]).
+    taken: Option<Instant>,
 }
 
 static NDI: Mutex<Option<HashMap<String, NdiTiming>>> = Mutex::new(None);
@@ -473,7 +846,19 @@ fn ndi_visible(last: Instant, back: Option<(Instant, f32)>, now: Instant) -> f32
 /// An NDI source's newest picture, as its receiver's thread hands it over: every box showing the
 /// source shows it from now on. Says the source is sending, and that the screens must draw again.
 pub fn show_ndi(source: &str, picture: Picture) {
+    show_taken(source, picture, None);
+}
+
+/// [`show_ndi`], for a source that knows when its picture was taken (a camera or a capture card
+/// on this computer): whoever shows the picture can then say how long it took to reach a
+/// screen ([`ndi_taken`]).
+pub fn show_taken(source: &str, picture: Picture, taken: Option<Instant>) {
     show_picture(&ndi_key(source), picture);
+    note_input_picture(source, taken);
+}
+
+/// Updates visibility and timing for a capture frame that the screens receive separately.
+pub fn note_input_picture(source: &str, taken: Option<Instant>) {
     let now = Instant::now();
     if let Ok(mut all) = NDI.lock() {
         let all = all.get_or_insert_with(HashMap::new);
@@ -482,9 +867,39 @@ pub fn show_ndi(source: &str, picture: Picture) {
             (now.saturating_duration_since(was.last) > NDI_HOLD).then_some((now, visible))
         });
         let receiving = all.get(source).is_none_or(|was| was.receiving);
-        all.insert(source.to_owned(), NdiTiming { last: now, back, receiving, missing: false });
+        let revision = next_ndi_revision();
+        all.insert(
+            source.to_owned(),
+            NdiTiming { revision, has_picture: true, last: now, back, receiving, missing: false, taken },
+        );
     }
-    NDI_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Whoever draws the screens is told at once, so the picture doesn't wait for its next look.
+    if taken.is_some() {
+        let came = ON_TAKEN.lock().ok().and_then(|came| came.clone());
+        if let Some(came) = came {
+            came();
+        }
+    }
+}
+
+/// Called with each picture shown with the moment it was taken ([`show_taken`]), on the thread
+/// that shows it: it should only wake whoever draws.
+static ON_TAKEN: Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+/// Has `came` called whenever a camera's or a capture card's new picture is there
+/// ([`show_taken`]). Set by the thread that draws the screens; one started later takes its place.
+pub fn on_taken_picture(came: impl Fn() + Send + Sync + 'static) {
+    if let Ok(mut on_taken) = ON_TAKEN.lock() {
+        *on_taken = Some(std::sync::Arc::new(came));
+    }
+}
+
+/// When a source's newest picture was taken, and which picture that is (a number that changes
+/// with each one); `None` for a source that doesn't say, or has none.
+pub fn ndi_taken(source: &str) -> Option<(u64, Instant)> {
+    let all = NDI.lock().ok()?;
+    let timing = all.as_ref()?.get(source)?;
+    Some((timing.revision, timing.taken?))
 }
 
 /// Says whether the app is receiving a source now, and whether it knows the source isn't there.
@@ -492,40 +907,79 @@ pub fn show_ndi(source: &str, picture: Picture) {
 /// nothing is called missing.
 pub fn set_ndi_receiving(source: &str, receiving: bool, missing: bool) {
     let mut starts = false;
+    let mut stopped = None;
     if let Ok(mut all) = NDI.lock() {
         let all = all.get_or_insert_with(HashMap::new);
         let now = Instant::now();
-        let timing =
-            all.entry(source.to_owned()).or_insert(NdiTiming { last: now, back: None, receiving: false, missing });
-        let changed = timing.receiving != receiving || timing.missing != missing;
-        if receiving && !timing.receiving {
-            // Starting afresh: what was kept from the last time is not what the source is
-            // sending now, so it isn't shown while the first picture is awaited.
-            starts = true;
+        let timing = all.entry(source.to_owned()).or_insert(NdiTiming {
+            revision: 0,
+            has_picture: false,
+            last: now,
+            back: None,
+            receiving: false,
+            missing: false,
+            taken: None,
+        });
+        starts = receiving && !timing.receiving;
+        let stops = timing.receiving && !receiving;
+        if starts {
             timing.last = now;
             timing.back = None;
+            timing.has_picture = false;
+        }
+        if timing.receiving != receiving || timing.missing != missing {
+            timing.revision = next_ndi_revision();
         }
         timing.receiving = receiving;
         timing.missing = missing;
-        if changed {
-            NDI_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+        stopped = stops.then_some(timing.revision);
     }
     if starts {
+        // A thumbnail from a previous connection is no longer a live picture. The app calls
+        // this before enabling the new receiver.
         forget_picture(&ndi_key(source));
     }
-    if !receiving {
-        let key = ndi_key(source);
-        if let Some(kept) = KEPT.get()
-            && let Ok(mut kept) = timed_lock(kept)
-            && let Some(Some(picture)) = kept.pictures.get(&key).map(|(picture, _)| picture.clone())
-            && picture.width().max(picture.height()) > SMALL_SIDE
-        {
-            let small = picture.shrunk(SMALL_SIDE);
-            kept.insert(&key, Some(small));
-            kept.live.insert(key);
-        }
+    if let Some(revision) = stopped {
+        SCREEN_QUEUE.push(PictureWork::ShrinkNdi(source.to_owned(), revision));
     }
+}
+
+/// Shrinks a stopped source's still away from the receiver and drawing threads.
+fn shrink_stopped_ndi(source: &str, revision: u64) {
+    let still_stopped = || {
+        NDI.lock().is_ok_and(|all| {
+            all.as_ref().and_then(|all| all.get(source)).is_some_and(|timing| timing.revision == revision)
+        })
+    };
+    if !still_stopped() {
+        return;
+    }
+    let key = ndi_key(source);
+    let Some(picture) = shown(&key).filter(|picture| picture.width().max(picture.height()) > SMALL_SIDE) else {
+        return;
+    };
+    let small = picture.shrunk(SMALL_SIDE);
+    // A restart forgets the old picture before the receiver can publish its first one.
+    if still_stopped()
+        && let Some(kept) = KEPT.get()
+        && let Ok(mut kept) = timed_lock(kept)
+        && kept
+            .pictures
+            .get(&key)
+            .and_then(|(picture, _)| picture.as_ref())
+            .is_some_and(|current| current.same_as(&picture))
+    {
+        kept.insert(&key, Some(small));
+    }
+}
+
+fn next_ndi_revision() -> u64 {
+    NDI_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+/// Whether a source being received has given a picture recently enough to show.
+pub fn ndi_ready(source: &str) -> bool {
+    ndi_quiet(source).is_some_and(|quiet| quiet < NDI_HOLD) && shown(&ndi_key(source)).is_some()
 }
 
 /// Forgets what is kept of a source's pictures.
@@ -533,9 +987,34 @@ pub fn forget_ndi(source: &str) {
     forget_picture(&ndi_key(source));
     if let Ok(mut all) = NDI.lock()
         && let Some(all) = all.as_mut()
+        && all.remove(source).is_some()
     {
-        all.remove(source);
+        next_ndi_revision();
     }
+}
+
+/// The small CPU picture used by the editor for a capture input. The receiver separately
+/// marks each live frame's arrival, so a sampled thumbnail never changes its timing.
+pub fn show_input_thumbnail(source: &str, picture: Picture) {
+    show_picture(&ndi_key(source), picture);
+    next_ndi_revision();
+}
+
+thread_local! {
+    static CAPTURE_PICTURES: std::cell::RefCell<Vec<(String, Picture)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Uses the screens' textures while building their scene. The operator's own painter can
+/// only draw the CPU thumbnail, since the texture is registered with the screens' painter.
+pub fn with_capture_pictures<R>(pictures: Vec<(String, Picture)>, build: impl FnOnce() -> R) -> R {
+    struct Restore(Vec<(String, Picture)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CAPTURE_PICTURES.replace(std::mem::take(&mut self.0));
+        }
+    }
+    let _restore = Restore(CAPTURE_PICTURES.replace(pictures));
+    build()
 }
 
 /// What one NDI box needs to be drawn.
@@ -550,7 +1029,9 @@ pub(crate) struct NdiShown {
 pub(crate) fn ndi_shown(source: &str) -> NdiShown {
     let now = Instant::now();
     let timing = NDI.lock().ok().and_then(|all| all.as_ref().and_then(|all| all.get(source).copied()));
-    let picture = shown(&ndi_key(source));
+    let picture = CAPTURE_PICTURES
+        .with_borrow(|pictures| pictures.iter().find(|(name, _)| name == source).map(|(_, picture)| picture.clone()))
+        .or_else(|| shown(&ndi_key(source)));
     match timing {
         None => NdiShown { visible: if picture.is_some() { 1.0 } else { 0.0 }, picture, stopped: false },
         Some(timing) => {
@@ -572,26 +1053,31 @@ pub fn ndi_quiet(source: &str) -> Option<Duration> {
     timing.receiving.then(|| Instant::now().saturating_duration_since(timing.last))
 }
 
-/// A number that changes whenever an NDI picture arrives or a source starts or stops being
-/// received: the screens draw again when it has moved.
+/// A number that changes whenever any NDI picture arrives or a source starts or stops being
+/// received. The editor uses it to check for new pictures.
 pub fn ndi_changes() -> u64 {
     NDI_CHANGES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// How visible each of these sources' pictures is now, in the order given: the screens draw
-/// again when one has moved on from what they last drew (during a fade, which no picture
-/// announces).
-pub fn ndi_visibility(sources: &[String]) -> Vec<f32> {
+/// Each source's picture revision and visibility, in order. Unrelated sources leave these
+/// values alone. Visibility also changes during a fade, without a new picture.
+pub fn ndi_activity<'a>(sources: impl IntoIterator<Item = &'a String>) -> Vec<(u64, f32)> {
     let now = Instant::now();
     let all = NDI.lock().ok();
     sources
-        .iter()
+        .into_iter()
         .map(|source| {
-            all.as_ref()
-                .and_then(|all| all.as_ref().and_then(|all| all.get(source)))
-                .map_or(0.0, |timing| ndi_visible(timing.last, timing.back, now))
+            all.as_ref().and_then(|all| all.as_ref().and_then(|all| all.get(source))).map_or((0, 0.0), |timing| {
+                let visible = if timing.has_picture { ndi_visible(timing.last, timing.back, now) } else { 0.0 };
+                (timing.revision, visible)
+            })
         })
         .collect()
+}
+
+/// How visible each source's picture is, in the order given.
+pub fn ndi_visibility<'a>(sources: impl IntoIterator<Item = &'a String>) -> Vec<f32> {
+    ndi_activity(sources).into_iter().map(|(_, visible)| visible).collect()
 }
 
 // ---- A phone's, tablet's or computer's screen shown to this computer -------------------------
@@ -658,7 +1144,7 @@ mod mirror_tests {
         assert!(ndi_changes() > before, "the screens are told to draw again");
         let shown = ndi_shown(MIRROR_SOURCE);
         assert!(shown.picture.is_some() && shown.visible == 1.0 && !shown.stopped);
-        assert_eq!(ndi_visibility(&[MIRROR_SOURCE.to_owned()]), [1.0]);
+        assert_eq!(ndi_visibility([MIRROR_SOURCE.to_owned()].iter()), [1.0]);
         assert!(mirror_quiet().is_some_and(|quiet| quiet < Duration::from_secs(1)));
         // No NDI source of any name shows it.
         assert!(ndi_shown("mirror").picture.is_none() && ndi_shown("").picture.is_none());

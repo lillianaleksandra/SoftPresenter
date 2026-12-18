@@ -61,6 +61,50 @@ impl Macro {
     }
 }
 
+/// What a slide does when it goes on screen, in the order it is done: its own actions, then
+/// the steps of each macro it runs, as the macro is now. A macro that has been deleted since
+/// does nothing.
+///
+/// A timer the slide itself starts (a timer's card dropped on it, the editor's Auto-start, its
+/// menu's Start Timer) is started as its Start does: one counting is left to count, and one
+/// stopped part-way goes on from where it stopped. One that has `finished` (reached its end,
+/// [`crate::timers::Timer::finished`]) is reset first, so it counts again from the top, when
+/// the operator put the slide on screen (a click, a key, Next, `sp go`, a macro); not when it
+/// went on `by_itself` (Go to Next), so a walk-in loop coming round again leaves a countdown
+/// that has reached zero there. A macro's own Start Timer step is done as the macro says.
+pub fn slide_does(
+    slide: &sp_model::Slide,
+    macros: &[Macro],
+    by_itself: bool,
+    finished: impl Fn(Uuid) -> bool,
+) -> Vec<ShowAction> {
+    let own = slide.actions.iter().flat_map(|action| {
+        let afresh = match action {
+            ShowAction::Timer { id, act: TimerDo::Start } if !by_itself && finished(*id) => {
+                Some(ShowAction::Timer { id: *id, act: TimerDo::Reset })
+            }
+            _ => None,
+        };
+        afresh.into_iter().chain(std::iter::once(action.clone()))
+    });
+    let ran = slide.macros.iter().filter_map(|id| macros.iter().find(|made| made.id == *id));
+    own.chain(ran.flat_map(|made| made.actions.iter().cloned())).collect()
+}
+
+/// What the log says when slides that set each other going (a slide whose macro goes to a song
+/// whose first slide runs a macro that comes back, and so on round) are stopped.
+pub fn chain_stopped(depth: u8, waiting: usize) -> String {
+    format!("stopped a chain of slides setting each other going after {depth} slides; {waiting} left undone")
+}
+
+/// What a macro a slide runs is called, for the slide's tags and menu; one deleted since is
+/// said plainly, so it can be seen to need taking off.
+pub fn macro_said(macros: &[Macro], id: Uuid) -> String {
+    let gone = t("tools.step.gone.macro", "(a macro that has been deleted)");
+    let name = macros.iter().find(|made| made.id == id).map_or(gone, |made| made.name.as_str());
+    tf("tools.step.macro", "Run Macro: {name}", &[("name", name)])
+}
+
 /// What an action does, in words, given the names of what it names, always in English: for the
 /// command line, which speaks English whatever the window's language. The window says it with
 /// [`said`].
@@ -81,7 +125,7 @@ pub fn describe(
 }
 
 /// What an action does, in words, in the window's language, given the names of what it names.
-/// Something it names that is gone is said plainly ("a song no longer in the library"), so the
+/// Something it names that is gone is said plainly ("a presentation no longer in the library"), so the
 /// step can be seen to need changing.
 #[allow(clippy::too_many_arguments)]
 pub fn said(
@@ -96,7 +140,7 @@ pub fn said(
 ) -> String {
     let gone = |what: &'static str| move || what.to_owned();
     let (song_gone, media_gone) = (
-        gone(t("tools.step.gone.song", "(a song no longer in the library)")),
+        gone(t("tools.step.gone.song", "(a presentation no longer in the library)")),
         gone(t("tools.step.gone.media", "(a picture or video no longer in the media bin)")),
     );
     let named = |template: &str, name: &str| crate::i18n::fill(template, &[("name", name)]);
@@ -132,7 +176,7 @@ pub fn said(
         ShowAction::Audience { on: true } => t("tools.step.audience_on", "Audience Screens On").to_owned(),
         ShowAction::Audience { on: false } => t("tools.step.audience_off", "Audience Screens Off").to_owned(),
         ShowAction::Song { key } => {
-            named(t("tools.step.song", "Go to Song: {name}"), &song_name(key).unwrap_or_else(song_gone))
+            named(t("tools.step.song", "Go to Presentation: {name}"), &song_name(key).unwrap_or_else(song_gone))
         }
         ShowAction::Media { id } => {
             named(t("tools.step.media", "Show Media: {name}"), &media_name(*id).unwrap_or_else(media_gone))
@@ -187,7 +231,7 @@ pub fn announced_song(state: &crate::home::HomeState, key: &str) -> Option<usize
 }
 
 /// The song a step names, by its place among the open songs, found as running the step finds
-/// it: an Announcements step's by `announced_song`, a Go to Song step's as a playlist finds its
+/// it: an Announcements step's by `announced_song`, a Go to Presentation step's as a playlist finds its
 /// songs (by key, id or their one title). `None` when the step names no song, or it can't be
 /// found, so a step reads as gone exactly when running it would find nothing.
 pub fn step_song(show: &sp_engine::Show, state: &crate::home::HomeState, step: &ShowAction) -> Option<usize> {
@@ -303,6 +347,55 @@ mod tests {
     use sp_model::{ClearWhat, TimerDo};
 
     #[test]
+    fn a_slide_does_its_own_actions_then_the_steps_of_the_macros_it_runs() {
+        let timer = Uuid::from_u128(3);
+        let mut lights = Macro::new("Lights".to_owned());
+        lights.actions = vec![ShowAction::Audience { on: true }, ShowAction::Clear { what: ClearWhat::Props }];
+        let mut quiet = Macro::new("Quiet".to_owned());
+        quiet.actions = vec![ShowAction::Clear { what: ClearWhat::Audio }];
+        let macros = [lights.clone(), quiet.clone()];
+        let mut slide = sp_model::Slide::new(Vec::new());
+        assert!(slide_does(&slide, &macros, false, |_| false).is_empty());
+        slide.set_starts_timer(timer, true);
+        // In the order they were put on the slide, not the order of the Macros tab; one deleted
+        // since does nothing, and the rest still run.
+        slide.macros = vec![quiet.id, Uuid::from_u128(99), lights.id];
+        let start = ShowAction::Timer { id: timer, act: TimerDo::Start };
+        assert_eq!(
+            slide_does(&slide, &macros, false, |_| false),
+            [vec![start.clone()], quiet.actions, lights.actions.clone()].concat()
+        );
+        // The macro as it is now: a step added to it since is run too.
+        let mut longer = lights;
+        longer.actions.push(ShowAction::CanvaSync);
+        slide.macros = vec![longer.id];
+        assert_eq!(
+            slide_does(&slide, std::slice::from_ref(&longer), false, |_| false),
+            [vec![start.clone()], longer.actions.clone()].concat()
+        );
+        // The slide's own Start starts a timer that has finished from the top, a Reset going
+        // before it, when the operator put the slide on screen; one that went on by itself (Go
+        // to Next) leaves it at its end. A macro's Start Timer step is done as the macro says.
+        let reset = ShowAction::Timer { id: timer, act: TimerDo::Reset };
+        longer.actions = vec![start.clone()];
+        let does = |by_itself: bool, finished: bool| {
+            slide_does(&slide, std::slice::from_ref(&longer), by_itself, |id| id == timer && finished)
+        };
+        assert_eq!(does(false, true), [reset, start.clone(), start.clone()], "finished, put on by the operator");
+        assert_eq!(does(true, true), [start.clone(), start.clone()], "finished, gone on by itself");
+        // One counting is left to count, and one stopped part-way goes on from there: a plain
+        // Start, however the slide went on.
+        for by_itself in [false, true] {
+            assert_eq!(does(by_itself, false), [start.clone(), start.clone()], "counting or paused");
+        }
+        // Only the timer that has finished is reset.
+        let other = Uuid::from_u128(4);
+        assert_eq!(slide_does(&slide, &[], false, |id| id == other), [start]);
+        assert_eq!(macro_said(&macros, longer.id), "Run Macro: Lights");
+        assert_eq!(macro_said(&macros, Uuid::from_u128(99)), "Run Macro: (a macro that has been deleted)");
+    }
+
+    #[test]
     fn a_macros_file_that_cant_be_read_is_kept_aside_and_never_saved_over() {
         let mut start = Macro::new("Start Service".to_owned());
         start.actions = vec![ShowAction::Clear { what: ClearWhat::All }];
@@ -343,7 +436,7 @@ mod tests {
         let song = ShowAction::Announce { what: Announced::Song { key: "41".to_owned() } };
         assert_eq!(
             describe(&song, |_| None, |_| None, |_| None, |_| None, |_| None, |_| None, |_| None),
-            "Play on the Announcements Layer: (a song no longer in the library)"
+            "Play on the Announcements Layer: (a presentation no longer in the library)"
         );
         assert_eq!(
             describe(&start.actions[1], |_| None, |_| None, |_| None, |_| None, |_| None, |_| None, |_| None),

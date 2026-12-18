@@ -10,9 +10,32 @@ license.workspace = true
 rodio.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+webkit2gtk = { version = "3.1", features = ["v2_40"] }
+url = "2"
+
 [target.'cfg(windows)'.dependencies]
 # PDF pages drawn by Windows' own reader come back as PNG files (pdf_windows.rs).
 image.workspace = true
+url = "2"
+webview2-com = "=0.39.1"
+windows-numerics = "0.3"
+windows = { version = "0.62", features = [
+    "Graphics_Capture",
+    "Graphics_DirectX_Direct3D11",
+    "System",
+    "UI_Composition",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
@@ -26,11 +49,12 @@ objc2-core-video = "0.3"
 objc2-core-graphics = "0.3"
 objc2-image-io = "0.3"
 objc2-core-foundation = "0.3"
-# The names macOS gives the displays ("HP 27f", "3DTV"), for the Screens window; and the
-# off-screen window a web page is drawn in.
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSScreen", "NSGraphics", "NSWindow", "NSView", "NSResponder", "NSImage", "NSColor", "NSApplication", "NSGraphicsContext", "NSImageRep", "objc2-core-foundation", "objc2-core-graphics"] }
+# The names macOS gives the displays ("HP 27f", "3DTV"), for the Screens window; the
+# off-screen window a web page is drawn in; and the drag pasteboard, for a file dragged from
+# another program's own folder (mac/drag.rs); and whether the computer is set to reduce motion.
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace", "NSAccessibility", "NSScreen", "NSGraphics", "NSWindow", "NSView", "NSResponder", "NSImage", "NSColor", "NSApplication", "NSGraphicsContext", "NSImageRep", "NSPasteboard", "objc2-core-foundation", "objc2-core-graphics"] }
 # Web pages in boxes on slides, drawn off-screen by the system's web view.
-objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKWebView", "WKWebViewConfiguration", "WKSnapshotConfiguration", "WKNavigationDelegate", "WKUIDelegate", "WKNavigationAction", "WKNavigationResponse", "WKNavigation", "WKWebsiteDataStore", "WKPreferences", "WKFrameInfo", "WKSecurityOrigin", "WKWindowFeatures", "WKDownload", "WKUserContentController", "WKContentWorld"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKWebView", "WKWebViewConfiguration", "WKSnapshotConfiguration", "WKNavigationDelegate", "WKUIDelegate", "WKNavigationAction", "WKNavigationResponse", "WKNavigation", "WKWebsiteDataStore", "WKPreferences", "WKFrameInfo", "WKSecurityOrigin", "WKWindowFeatures", "WKDownload", "WKUserContentController", "WKContentWorld", "WKContentRuleList", "WKContentRuleListStore"] }
 block2 = "0.6"
 # Videos the system plays go to the GPU without a copy: each decoded picture's memory is
 # handed to wgpu as a texture (mac/gpu.rs). The versions are the ones wgpu itself and Vello
@@ -39,9 +63,15 @@ wgpu = { version = "30", default-features = false, features = ["metal", "wgpu-co
 objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDevice", "MTLTexture", "MTLPixelFormat", "MTLResource", "MTLAllocation"] }
 
 [dev-dependencies]
+regex = "1"
 # The colour check sums FFmpeg's planes as the GPU does, and the zero-copy check
 # (examples/zero_copy.rs) reads textures back from the GPU.
 sp-render.workspace = true
+url = "2"
+# The web block's check (examples/web_probe.rs) serves its outside site over TLS with a
+# certificate made for the run: the rustls and rcgen the app already has.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 # The web engine's check (examples/web_check.rs) runs outside the app, so it starts AppKit itself.
@@ -49,8 +79,14 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSRunningApplication"] }
 pollster.workspace = true
 
-# Calls into the system's media frameworks need `unsafe`; this crate alone allows it, and only
-# in its macOS module. Every unsafe block says why it is sound.
+# A web page's window kept off every display: AppKit's windows are made on the main thread,
+# where the usual harness never runs a test, so it runs its own (tests/web_window.rs).
+[[test]]
+name = "web_window"
+harness = false
+
+# Calls into system frameworks that need `unsafe` are allowed in the modules listed in AGENTS.md.
+# Every unsafe block says why it is sound.
 [lints.rust]
 unsafe_code = "deny"
 

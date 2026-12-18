@@ -20,6 +20,11 @@ SoftPresenter", is fine.
 
 ## Parts that are not SoftPresenter's own
 
+### WebKitGTK
+
+On Linux, the GTK and WebKitGTK Rust bindings are linked under the MIT licence. The system
+libraries come from the distribution. See [the WebKitGTK licence notes](docs/licences/webkitgtk.md).
+
 ### NDI®
 
 The NDI runtime library and the NDI SDK are not part of SoftPresenter and are not covered by
@@ -153,10 +158,13 @@ it carries.
 ### FFmpeg
 
 SoftPresenter plays some videos by running FFmpeg as a separate program. The Mac app, the Windows
-package and the Linux package include FFmpeg 9.0.2, built unchanged from FFmpeg's source, under
-the GNU Lesser General Public License, version 2.1 or later; its licence and the exact source it
-was built from are in the Mac app's `Contents/Resources/FFmpeg`, the Windows package's `Licences`
+package and the Linux package include FFmpeg 9.0.2 under the GNU Lesser General Public
+License, version 2.1 or later: unchanged from FFmpeg's source on the Mac and Linux, and with the
+patches in `scripts/ffmpeg-patches/windows` on Windows. Its licence and the exact source it was
+built from are in the Mac app's `Contents/Resources/FFmpeg`, the Windows package's `Licences`
 folder and the Linux package's `/usr/share/doc/softpresenter`. No FFmpeg code is in or linked with SoftPresenter itself.
+On a PC, the Linux package's FFmpeg is built with NVIDIA's codec headers (nv-codec-headers, MIT
+licence) for NVIDIA's video decoder; their notices are in `nv-codec-headers.txt` in that folder.
 FFmpeg is a trademark of Fabrice Bellard, originator of the FFmpeg project.
 [`docs/licences/ffmpeg.md`](docs/licences/ffmpeg.md) explains.
 
@@ -254,6 +262,17 @@ Sans 7.051 under another name, copyright 2012-2024 the Libertinus Project Author
 Bold Italic and a small black square (U+25AA) added, licensed under the SIL Open Font License 1.1. The licence and the authors
 are kept beside the font files in `crates/sp-render/fonts` and in the Mac app's Resources.
 [`docs/licences/softpresenter-sans.md`](docs/licences/softpresenter-sans.md) explains.
+
+### Inter and JetBrains Mono
+
+SoftPresenter's own window is set in two typefaces built into the program, so it is drawn the same
+on every computer: Inter 4.1 (<https://github.com/rsms/inter>), copyright 2016 the Inter Project
+Authors, for ordinary words, and JetBrains Mono 2.304
+(<https://github.com/JetBrains/JetBrainsMono>), copyright 2020 the JetBrains Mono Project Authors,
+for numbers, clocks and key labels. Both are unchanged and licensed under the SIL Open Font
+License 1.1. Each one's licence is kept beside the font files in `crates/sp-app/fonts`, and goes
+with the Mac app, the Windows package and the Linux package.
+[`docs/licences/interface-fonts.md`](docs/licences/interface-fonts.md) explains.
 
 ### Sample backgrounds
 

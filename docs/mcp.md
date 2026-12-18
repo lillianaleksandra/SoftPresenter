@@ -173,8 +173,9 @@ screens now?") and goes ahead only on Yes.
 
 | Tool | Does | Needs |
 |---|---|---|
-| `get_status` | What is on the screens (song, slide, words, media, message), the next slide, each screen and what it is doing, and the playlist in front | the first switch |
-| `search_songs` | Songs whose title or words hold the words given, with each song's id; with no words, the library's songs (the first 50, or as many as asked, up to 200) | the first switch |
+| `get_status` | What is on the screens (song, slide, words, media, message), the next slide, each screen and what it is doing, NDI input and output figures from `sp status`, and the playlist in front | the first switch |
+| `set_screen` | Renames a screen, changes an existing NDI output's name or frame rate or an existing DeckLink output's format, or switches the screen off. Give `screen` and one or more of `name`, `ndi_name`, `rate`, `mode` and `off` | both switches; asks |
+| `search_songs` | Songs whose title or words hold the words given, with each song's id (a hymn's number finds that song first, then the songs whose numbers begin with it); with no words, the library's songs (the first 50, or as many as asked, up to 200) | the first switch |
 | `read_song` | A song's words as song text (groups, slides, translation under `--`), with its details | the first switch |
 | `look_up_bible` | A passage's verses in the translations the Bible page uses, leaving the page as it is | the first switch |
 | `search_bible` | Verses holding the words given, leaving the Bible page as it is | the first switch |
@@ -193,7 +194,7 @@ screens now?") and goes ahead only on Yes.
 | `show_bible_passage` | A passage's first verse on the screens | both switches; asks |
 | `next_slide`, `previous_slide` | The next or previous slide on the screens, as the arrow keys do | both switches; asks |
 | `clear_screens` | Clears the slide, media, props, messages, audio, the announcements, or all of them | both switches; asks |
-| `show_message` | A message kept in SoftPresenter, or a few words given, over the slides (words given are kept as SoftPresenter's quick message, in place of the words it had, as the Messages tab's Words once… keeps them) | both switches; asks |
+| `show_message` | A message kept in SoftPresenter, or a few words given, over the slides (words given are kept as SoftPresenter's quick message, in place of the words it had, as the words typed at the top of the Messages tab are) | both switches; asks |
 
 Each tool answers in words and, where it has them, with the same facts as JSON
 (`structuredContent`), which some assistants are shown in place of the words. The facts say what
@@ -201,6 +202,9 @@ each is on its own: `search_songs` gives each song's `title` and `id` and where 
 found (`where_found`: "in its title and on slide 2", with `title_holds_the_words` and
 `slides_holding_the_words`), `read_playlist` each item's `number`, `uid`, `kind`, `title` and a
 song's `song_id`, and so on.
+
+When you name a playlist by its number, pass the `rev` from `list_playlists` so an old order is
+refused. This applies to `read_playlist`, `add_to_playlist`, `remove_from_playlist` and `show_playlist_item`.
 
 Songs, items and messages are found by name as `sp` finds them (in part, any case; a name that
 fits several is never guessed), and better by the ids the lists give. Before asking, the server
@@ -230,11 +234,12 @@ later stays closed to assistants until it is looked at.
   elicitation) is refused, with a sentence saying so; the person can do it in SoftPresenter, or
   use an assistant that asks, such as Claude Code.
 - **Never, whatever the switches say:** quitting the app or choosing from the menu bar; Settings;
-  the screens' setup; Remote Control and its password; connecting VoxLive, Canva or TimelyChurch,
+  adding or deleting screens, switching one back on, choosing a different display or kind of
+  output, or changing other screen settings; Remote Control and its password; connecting VoxLive, Canva or TimelyChurch,
   or anything holding a key or a sign-in; deleting songs, libraries, playlists, themes or Bibles;
   importing or exporting files, or anything that names a file or folder on the computer (an
   assistant's words are only ever words: the disk is never looked at for them); web pages on
-  slides and NDI.
+  slides or adding NDI inputs.
 - **A Bible SoftPresenter doesn't offer**: `install_bible` takes the short name of one that
   `list_bibles` lists to download (ASV, or НПУ in any case); any other name, or a file's path, is
   refused as not offered, pointing to `list_bibles`.

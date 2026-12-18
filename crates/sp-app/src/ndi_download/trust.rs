@@ -1,5 +1,8 @@
 //! Whether the NDI in the app's own folder is still the one the app put there, asked each time
-//! before it counts as installed or is opened.
+//! before it counts as installed or is opened; and on a Mac, of every NDI runtime the app would
+//! open, wherever it is (a folder `NDI_RUNTIME_DIR_V6` names, `/usr/local/lib`, NDI Tools' apps),
+//! whether it carries NDI's own signature. SoftPresenter is signed there with library validation
+//! off, as NDI's runtime is signed by NDI's team, so macOS would load any library into it.
 //!
 //! That folder is in the user's data, often in Documents, which other programs can write to and
 //! which a syncing service may bring in from another computer. A library there is code the app
@@ -72,7 +75,16 @@ pub fn file_mark(file: &Path) -> std::io::Result<String> {
 
 /// Whether `runtime` is the file noted beside it when the app installed it: its SHA-256 is the
 /// one in the note. A note from before the hash was kept gets it now.
+///
+/// One at a time. At the start the library is asked about from two threads at once (the one
+/// that finds out for the window, and NDI's own, which waits for the answer), and for a note
+/// from before the hash was kept both wrote the note, through the same part-written file:
+/// one found the file there already, the other found it gone, neither noted the hash, and
+/// NDI counted as not installed for that run and, the note still without its hash, likely
+/// for the next as well.
 pub fn matches_note(runtime: &Path) -> Result<(), String> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let folder = runtime.parent().ok_or("it is in no folder")?;
     let note = folder.join(INFO_FILE);
     let bytes = std::fs::read(&note).map_err(|_| "there is no note of what SoftPresenter installed".to_owned())?;
@@ -98,8 +110,14 @@ fn verify(runtime: &Path) -> Result<(), String> {
     }
 }
 
-/// The check sp-ndi asks before a runtime in the app's own folder counts or is opened: yes, no,
-/// or, when it may not wait and nothing is known of this file yet, not known (a thread of its
+/// Whether a check is being found out on a thread of its own now: the window then looks for NDI
+/// again soon, not in its usual few seconds, so NDI found at the start isn't late.
+pub fn finding_out() -> bool {
+    known().lock().is_ok_and(|known| !known.asking.is_empty())
+}
+
+/// The check sp-ndi asks before a runtime in the app's own folder (on a Mac, any runtime) counts
+/// or is opened: yes, no, or, when it may not wait and nothing is known of this file yet, not known (a thread of its
 /// own then finds out).
 pub fn check(runtime: &Path, may_wait: bool) -> Option<bool> {
     check_with(runtime, may_wait, verify)
@@ -123,7 +141,7 @@ fn check_with(runtime: &Path, may_wait: bool, verify: fn(&Path) -> Result<(), St
     let find_out = move || {
         let found = verify(&path);
         if let Err(why) = &found {
-            crate::applog::problem("ndi", &format!("the NDI in SoftPresenter's own folder is not used: {why}"));
+            crate::applog::problem("ndi", &format!("the NDI at {} is not used: {why}", path.display()));
         }
         if let Ok(mut known) = known().lock() {
             known.asking.remove(&path);
@@ -184,6 +202,34 @@ mod tests {
         std::fs::write(&runtime, b"changed since").unwrap();
         assert!(matches_note(&runtime).is_err());
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn an_old_install_asked_about_from_several_threads_at_once_passes_for_each() {
+        // As at the start, when the window's side and NDI's thread both ask: before, they
+        // wrote the note through one part-written file, and the library passed for neither.
+        for round in 0..20 {
+            let folder = folder(&format!("old-at-once-{round}"));
+            let runtime = folder.join("libndi.so.6");
+            std::fs::write(&runtime, b"installed by an earlier version").unwrap();
+            note(&folder, "");
+            let go = std::sync::Barrier::new(4);
+            let answers: Vec<Result<(), String>> = std::thread::scope(|scope| {
+                let asking: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            go.wait();
+                            matches_note(&runtime)
+                        })
+                    })
+                    .collect();
+                asking.into_iter().map(|thread| thread.join().unwrap()).collect()
+            });
+            assert_eq!(answers, vec![Ok(()); 4], "round {round}");
+            let noted: Installed = serde_json::from_slice(&std::fs::read(folder.join(INFO_FILE)).unwrap()).unwrap();
+            assert_eq!(noted.runtime, file_mark(&runtime).unwrap());
+            let _ = std::fs::remove_dir_all(&folder);
+        }
     }
 
     #[test]

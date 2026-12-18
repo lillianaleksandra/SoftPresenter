@@ -60,18 +60,33 @@ pub(super) fn wait_for(waiting: bool, until: Option<Instant>, now: Instant) -> D
 }
 
 /// What came of looking for a window's next picture.
-pub(super) enum Next {
+pub(super) enum Next<P = Option<wgpu::CurrentSurfaceTexture>> {
     /// What the window system gave: a picture, or why there is none. `None` when the window's
     /// surface isn't set up (see `super::next_texture`).
-    Came(Option<wgpu::CurrentSurfaceTexture>),
+    Came(P),
     /// Asked for, and not come yet: the window's thread is still waiting for it.
     NotYet,
 }
 
-/// A window's surface, and its next picture, asked for on a thread of its own.
-pub(super) struct NextPicture {
-    surface: Arc<wgpu::Surface<'static>>,
-    asker: Asker<Option<wgpu::CurrentSurfaceTexture>>,
+/// A window's surface, and its next picture, asked for on a thread of its own. The surface
+/// and the picture are wgpu's, but for the tests.
+pub(super) struct NextPicture<S = wgpu::Surface<'static>, P = Option<wgpu::CurrentSurfaceTexture>> {
+    // A picture that came after the screens' thread stopped waiting for it waits in the asker
+    // until taken, and wgpu panics when one is let go after its surface (it looks the surface
+    // up to give the picture back). Without care, the screens' thread panicked now and then
+    // when a window went (a screen hidden or turned off, a display gone, a window made again,
+    // quitting), and it draws every screen, NDI and DeckLink. So the asker goes first (fields
+    // are let go in the order they are declared), and as it goes it takes the waiting picture
+    // and lets it go here, on this thread, while the surface is still held, before it lets the
+    // window's thread go (see `Asker`'s `Drop`); that thread lets go of any picture it still
+    // holds before its share of the surface. Left to the channel, the waiting picture was now
+    // and then let go on the window's thread instead, after this was gone: whichever end of a
+    // channel goes last lets go of what is in it. The window's thread still held its share of
+    // the surface then, but only because of the order the compiler happened to let go of what
+    // the thread held, which Rust leaves open.
+    // `a_picture_that_came_but_was_not_taken_is_let_go_before_its_surface` checks it.
+    asker: Asker<P>,
+    surface: Arc<S>,
 }
 
 impl NextPicture {
@@ -85,18 +100,30 @@ impl NextPicture {
         slow: Option<Duration>,
         came: impl Fn() + Send + 'static,
     ) -> NextPicture {
-        let theirs = surface.clone();
-        let ask = move || {
+        let ask = move |surface: &wgpu::Surface<'static>| {
             if let Some(slow) = slow {
                 std::thread::sleep(slow);
             }
-            super::next_screen_texture(&theirs)
+            super::next_screen_texture(surface)
         };
-        NextPicture { asker: Asker::new("window pictures", ask, came), surface }
+        NextPicture::asking(surface, ask, came)
+    }
+}
+
+impl<S: Send + Sync + 'static, P: Send + 'static> NextPicture<S, P> {
+    /// Starts the window's thread, which gets each picture asked for with `ask`; `came` as for
+    /// [`NextPicture::new`].
+    fn asking(
+        surface: Arc<S>,
+        ask: impl Fn(&S) -> P + Send + Sync + 'static,
+        came: impl Fn() + Send + 'static,
+    ) -> NextPicture<S, P> {
+        let theirs = surface.clone();
+        NextPicture { asker: Asker::new("window pictures", move || ask(&theirs), came), surface }
     }
 
     /// The surface the window is drawn on.
-    pub(super) fn surface(&self) -> &wgpu::Surface<'static> {
+    pub(super) fn surface(&self) -> &S {
         &self.surface
     }
 
@@ -108,7 +135,7 @@ impl NextPicture {
 
     /// Asks for the window's next picture, unless one is asked for already, and waits for it
     /// at most `wait`.
-    pub(super) fn take(&mut self, wait: Duration) -> Next {
+    pub(super) fn take(&mut self, wait: Duration) -> Next<P> {
         match self.asker.take(wait) {
             Some(came) => Next::Came(came),
             None => Next::NotYet,
@@ -149,8 +176,9 @@ impl<T: Send + 'static> Asker<T> {
         let told = tell.clone();
         let started = std::thread::Builder::new().name(name.to_owned()).spawn(move || {
             for () in asked {
+                // Given back, when the asker has gone, and let go of here, at once.
                 if give.send(theirs()).is_err() {
-                    return;
+                    break;
                 }
                 // Looked at after it is given: an asker that stops waiting at this very moment
                 // either finds it (it looks once more after saying so) or is told (see `tell`).
@@ -159,6 +187,11 @@ impl<T: Send + 'static> Asker<T> {
                     came();
                 }
             }
+            // Anything given and never taken goes with `give`, before what it was asked with
+            // (a window's share of its surface, see `NextPicture`): said here, as Rust leaves
+            // open the order in which a thread's closure lets go of what it holds.
+            drop(give);
+            drop(theirs);
         });
         let thread = match started {
             Ok(_) => Some((asks, given)),
@@ -211,6 +244,22 @@ impl<T: Send + 'static> Asker<T> {
                 Some((self.ask)())
             }
         }
+    }
+}
+
+impl<T> Drop for Asker<T> {
+    /// What came and wasn't taken is let go here, on the thread letting the asker go, before
+    /// the thread is let go: then where it goes never depends on which end of the channel goes
+    /// last (the one that does lets go of what is in it). Taken first, then the end it comes by
+    /// let go while the thread still holds the other (which lets go of anything put in
+    /// meanwhile, here too), and only then is the thread told to end.
+    fn drop(&mut self) {
+        let Some((asks, given)) = self.thread.take() else { return };
+        while let Ok(waiting) = given.try_recv() {
+            drop(waiting);
+        }
+        drop(given);
+        drop(asks);
     }
 }
 
@@ -283,5 +332,83 @@ mod tests {
         assert_eq!(asker.take(Duration::from_secs(5)), Some(7));
         assert!(began.elapsed() < Duration::from_secs(1));
         assert_eq!(asker.take(Duration::from_secs(5)), Some(7));
+    }
+
+    /// A window passed over is owed its picture; the picture comes and waits to be taken, and
+    /// the window goes (hidden, turned off, or at quit) before it is. The picture must be let go
+    /// while its surface is still there, on the thread that let the window go, by the time that
+    /// is done; and the surface in the end. The picture takes `linger` to be let go: time for
+    /// the window's thread, woken as the window goes, to end and let go of the surface too, if
+    /// that came first.
+    fn a_window_goes_with_its_picture_waiting(linger: Duration) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::thread::ThreadId;
+        // Stand-ins for wgpu's surface and picture. A wgpu picture let go without being shown
+        // looks its surface up, and wgpu panics if the surface has gone.
+        struct Surface {
+            gone: Arc<AtomicBool>,
+        }
+        impl Drop for Surface {
+            fn drop(&mut self) {
+                self.gone.store(true, Ordering::SeqCst);
+            }
+        }
+        struct Picture {
+            gone: Arc<AtomicBool>,
+            linger: Duration,
+            /// Whether the surface had gone when this was let go, and on which thread it was.
+            found: Arc<Mutex<Option<(bool, ThreadId)>>>,
+        }
+        impl Drop for Picture {
+            fn drop(&mut self) {
+                std::thread::sleep(self.linger);
+                *self.found.lock().unwrap() = Some((self.gone.load(Ordering::SeqCst), std::thread::current().id()));
+            }
+        }
+        let gone = Arc::new(AtomicBool::new(false));
+        let found = Arc::new(Mutex::new(None));
+        // The picture comes only once the test lets it.
+        let (let_go, held_back) = channel::<()>();
+        let held_back = Mutex::new(held_back);
+        let theirs = found.clone();
+        let ask = move |surface: &Surface| {
+            let _ = held_back.lock().unwrap().recv();
+            Picture { gone: surface.gone.clone(), linger, found: theirs.clone() }
+        };
+        let (tell, told) = channel::<()>();
+        let surface = Arc::new(Surface { gone: gone.clone() });
+        let mut next = NextPicture::asking(surface, ask, move || {
+            let _ = tell.send(());
+        });
+        // Passed over: the window is owed its picture.
+        assert!(matches!(next.take(Duration::from_millis(10)), Next::NotYet));
+        // It comes, and waits to be taken; the window goes before it is.
+        let_go.send(()).unwrap();
+        told.recv_timeout(Duration::from_secs(5)).expect("told that it has come");
+        drop(next);
+        let found = *found.lock().unwrap();
+        let (surface_gone, on) = found.expect("the picture was let go as the window went, not later");
+        assert!(!surface_gone, "the picture was let go while its surface was still there");
+        assert_eq!(on, std::thread::current().id(), "on the thread that let the window go");
+        let began = Instant::now();
+        while !gone.load(Ordering::SeqCst) {
+            assert!(began.elapsed() < Duration::from_secs(5), "the surface is let go in the end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_picture_that_came_but_was_not_taken_is_let_go_before_its_surface() {
+        a_window_goes_with_its_picture_waiting(Duration::from_millis(200));
+    }
+
+    /// The same, many times over: how the window's thread and the thread letting the window go
+    /// meet differs each time. Before the asker took the waiting picture itself, the channel let
+    /// it go on the window's thread now and then (once on GitHub's Linux machine, after weeks).
+    #[test]
+    fn a_picture_that_came_but_was_not_taken_is_let_go_before_its_surface_every_time() {
+        for _ in 0..200 {
+            a_window_goes_with_its_picture_waiting(Duration::from_millis(1));
+        }
     }
 }

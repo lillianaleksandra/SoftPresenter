@@ -467,6 +467,85 @@ pub fn voxlive_wanted(screens: &[Screen], pictured: &[Uuid]) -> bool {
     screens.iter().any(|screen| shows_voxlive(screen) && (!screen.is_off() || pictured.contains(&screen.id)))
 }
 
+/// How "What the room sees" (the Program preview, while it looks at no one screen) shows the
+/// show: every layer, as ever, but VoxLive's captions only as the room's screen shows them. The
+/// room's screen is the first audience screen going out that isn't a key (a key shows its
+/// fill's picture); with none going out, the preview leaves the captions out too. So a screen
+/// switched to leave them out is never shown with them in the operator's window, whatever
+/// another screen (a stream) shows.
+pub fn room_look(screens: &[Screen]) -> Look {
+    let room =
+        screens.iter().find(|screen| screen.kind == Kind::Audience && screen.look.key_of.is_none() && !screen.is_off());
+    Look { voxlive: room.is_some_and(shows_voxlive), ..Look::default() }
+}
+
+/// Why a screen doesn't show the Backdrop (the one picture that stands where the audience
+/// screens would be black; `backdrop.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoBackdrop {
+    /// A stage screen: the people on stage get their layout, never the room's picture.
+    Stage,
+    /// It shows another screen's key.
+    Key,
+    /// See-through (an NDI screen for a stream, or one a DeckLink card keys, which is always
+    /// see-through): a picture under the words would cover the camera.
+    SeeThrough,
+    /// Its layers leave the media out.
+    NoMedia,
+}
+
+/// Whether a screen of this kind and look shows the Backdrop: an audience screen that shows
+/// the media layer and is neither see-through nor a key. The one rule, for the screens'
+/// drawing (which knows a screen by its look) and for the line on the Backdrop's card.
+/// "What the room sees" (the Program preview, an audience look with every layer) shows it.
+/// Where the Backdrop shows, as its card in Settings › Screens says it: the audience screens
+/// that show it, those that don't with why (a key is passed over: it is the other half of a
+/// screen that is named), and that no stage screen ever does. "Shows on Main projector, Lobby.
+/// Not on Stream (see-through). Never on a stage screen."
+pub fn backdrop_where(screens: &[Screen]) -> String {
+    use crate::i18n::{t, tf};
+    let (mut shows, mut not) = (Vec::new(), Vec::new());
+    for screen in screens {
+        let name = [("name", screen.name.as_str())];
+        match shows_backdrop(screen.kind, &screen.look) {
+            Ok(()) => shows.push(screen.name.clone()),
+            Err(NoBackdrop::SeeThrough) => {
+                not.push(tf("settings.backdrop.not.see_through", "{name} (see-through)", &name))
+            }
+            Err(NoBackdrop::NoMedia) => {
+                not.push(tf("settings.backdrop.not.no_media", "{name} (no media layer)", &name))
+            }
+            Err(NoBackdrop::Stage | NoBackdrop::Key) => {}
+        }
+    }
+    let mut said = if shows.is_empty() {
+        t("settings.backdrop.shows.none", "No audience screen shows it.").to_owned()
+    } else {
+        tf("settings.backdrop.shows", "Shows on {names}.", &[("names", &shows.join(", "))])
+    };
+    if !not.is_empty() {
+        said.push(' ');
+        said.push_str(&tf("settings.backdrop.not", "Not on {names}.", &[("names", &not.join(", "))]));
+    }
+    said.push(' ');
+    said.push_str(t("settings.backdrop.never_stage", "Never on a stage screen."));
+    said
+}
+
+pub fn shows_backdrop(kind: Kind, look: &Look) -> Result<(), NoBackdrop> {
+    if kind == Kind::Stage {
+        Err(NoBackdrop::Stage)
+    } else if look.key_of.is_some() {
+        Err(NoBackdrop::Key)
+    } else if look.see_through.is_some() {
+        Err(NoBackdrop::SeeThrough)
+    } else if !look.media {
+        Err(NoBackdrop::NoMedia)
+    } else {
+        Ok(())
+    }
+}
+
 /// What a screen's background is, in a few words, for `sp screens` and the Screens window:
 /// `None` for an ordinary solid screen.
 pub fn background_words(screens: &[Screen], index: usize) -> Option<String> {
@@ -1108,6 +1187,25 @@ mod tests {
     }
 
     #[test]
+    fn a_screens_file_whose_look_says_translation_off_opens_without_it() {
+        // Saved by a test build that had a Translation tick in a screen's look: with only the
+        // tick off, and with it off beside choices of its own.
+        let saved = r#"{"format":"softpresenter-screens","version":1,"screens":[
+            {"id":"6f0e1c52-8d1e-4d39-9f38-1a2b3c4d5e01","name":"Room","output":"window","look":{"translation":false}},
+            {"id":"6f0e1c52-8d1e-4d39-9f38-1a2b3c4d5e02","name":"Stream","output":{"ndi":"Church"},
+             "look":{"slides":true,"media":false,"props":true,"messages":true,"announcements":true,
+                     "voxlive":false,"translation":false,
+                     "color":{"r":0,"g":0,"b":0,"a":255},"mask":[0.0,0.0,0.0,0.0]}}]}"#;
+        let screens = from_json(saved).expect("the file opens");
+        assert!(screens[0].look.is_default(), "the tick alone leaves the look as usual");
+        assert_eq!(screens[1].look, Look { media: false, voxlive: false, ..Look::default() }, "the rest is kept");
+        // Saved again, the tick is gone from the file.
+        let text = to_json(&screens);
+        assert!(!text.contains("translation"), "{text}");
+        assert_eq!(from_json(&text), Ok(screens));
+    }
+
+    #[test]
     fn voxlives_live_display_is_wanted_only_while_a_screen_going_out_would_show_the_captions() {
         let main = Screen::new("Main".to_owned(), Output::Window);
         let stream = Screen {
@@ -1561,6 +1659,29 @@ mod tests {
         assert_eq!(saved["screens"][0]["look"]["see_through"], "premultiplied", "{text}");
         assert!(out.get("id").is_none(), "a device without an id is saved without one: {text}");
         assert_eq!(from_json(&text), Ok(vec![keyed]));
+    }
+
+    #[test]
+    fn the_backdrop_shows_on_solid_audience_screens_with_media_and_nowhere_else() {
+        let plain = Screen::new("Main".to_owned(), Output::Window);
+        assert_eq!(shows_backdrop(plain.kind, &plain.look), Ok(()));
+        let room = room_look(std::slice::from_ref(&plain));
+        assert_eq!(shows_backdrop(Kind::Audience, &room), Ok(()), "the Program preview");
+        let stage = Screen::stage("Band".to_owned(), Output::Window);
+        assert_eq!(shows_backdrop(stage.kind, &stage.look), Err(NoBackdrop::Stage));
+        let stream = Look { see_through: Some(Alpha::Straight), ..Look::default() };
+        assert_eq!(shows_backdrop(Kind::Audience, &stream), Err(NoBackdrop::SeeThrough));
+        let lobby = Look { media: false, ..Look::default() };
+        assert_eq!(shows_backdrop(Kind::Audience, &lobby), Err(NoBackdrop::NoMedia));
+        let key = Look { key_of: Some(plain.id), ..Look::default() };
+        assert_eq!(shows_backdrop(Kind::Audience, &key), Err(NoBackdrop::Key));
+        // A screen its DeckLink card keys is see-through, so never has it.
+        let mut keyed = Screen::new("Key".to_owned(), decklink("DeckLink Duo (1)", Some(1)));
+        keyed.set_keyer(Keyer::External, None);
+        assert!(keyed.keyed());
+        assert_eq!(shows_backdrop(keyed.kind, &keyed.look), Err(NoBackdrop::SeeThrough));
+        keyed.set_keyer(Keyer::Off, None);
+        assert_eq!(shows_backdrop(keyed.kind, &keyed.look), Ok(()));
     }
 
     #[test]

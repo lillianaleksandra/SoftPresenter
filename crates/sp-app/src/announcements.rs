@@ -5,8 +5,9 @@
 //! - a song, its slides in turn (each for its Go to Next time, or 8 seconds), round to the first;
 //! - a picture from the media bin, which stays;
 //! - a video from the media bin, which loops;
-//! - a media playlist, its pictures (8 seconds each) and videos (to their end) in turn, round
-//!   and round; one video alone loops.
+//! - a media playlist, its pictures (each for its time: its own in the playlist, the playlist's,
+//!   or 8 seconds) and videos (to their end) in turn, round and round, past any item switched
+//!   off in it; one video alone loops.
 //!
 //! A picture or a video is a slide of one box filling the screen, drawn as its media bin item
 //! is set to fill it (on black, which covers what is under the layer). A video's pictures are
@@ -23,11 +24,24 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sp_model::{Slide, Theme, Uuid};
+use sp_model::{MediaItem, Slide, Theme, Uuid, VideoEnd};
 use sp_video::Lend;
 
 use crate::i18n::t;
 use crate::output::{Announcement, OutputMsg};
+
+fn announcement_end_action(item: &MediaItem) -> VideoEnd {
+    item.video.end_action.unwrap_or(VideoEnd::Loop)
+}
+
+fn announcement_video_player(item: &MediaItem, looping: bool, with_ffmpeg: bool) -> Result<sp_video::Player, String> {
+    let begin = sp_video::Begin { looping, range: crate::video_range(item.video) };
+    if with_ffmpeg {
+        sp_video::Player::open_with_ffmpeg(&item.path, Lend::Planes, begin)
+    } else {
+        sp_video::Player::open(&item.path, Lend::Planes, begin)
+    }
+}
 
 /// Something asked to play on the Announcements layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,8 +54,8 @@ pub enum Announce {
     MediaPlaylist(Uuid),
 }
 
-/// How long an announcement slide, or a picture in a media playlist, stays up when nothing
-/// says otherwise.
+/// How long an announcement slide stays up when nothing says otherwise (a picture in a media
+/// playlist: `media::PICTURE_SECONDS`, the same).
 pub const SECONDS: f32 = 8.0;
 
 /// What plays on the Announcements layer now.
@@ -55,8 +69,13 @@ pub struct Announcing {
     pub shown: Announcement,
     /// The video playing, when the item shown is one.
     pub video: Option<sp_video::Player>,
+    /// The wait for that video's first picture, while it is on (see `video_wait`): the layer
+    /// shows the video's still meanwhile, and past the limit the operator is told.
+    pub first_picture: Option<crate::video_wait::FirstPicture>,
     /// False once a slide has gone on screen (see the module's notes).
     pub on_slide_screens: bool,
+    /// How long the video has played toward a time of its own in its media playlist.
+    pub video_time: crate::media::VideoTime,
 }
 
 /// The picture or video the layer shows, as the window shows it.
@@ -127,6 +146,9 @@ fn of_media(
     playlists: &[crate::media::Playlist],
     canva: &Path,
 ) -> Option<(Announce, Option<Uuid>)> {
+    if item.ndi.is_some() {
+        return None;
+    }
     let holds = |id: Uuid| playlists.iter().any(|playlist| playlist.id == id && playlist.has(&item.path));
     chosen(last, macros, playlists, canva)
         .find(|what| match what {
@@ -195,6 +217,19 @@ pub fn lobby_screen(screens: &[crate::screens::Screen]) -> bool {
 /// Said once a run, the first time a slide takes the announcements off.
 static OFF_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// A song's slide as the layer shows it: the slide itself, never the media it puts on screen
+/// (the layer runs no slide's actions). One that is only media (`Slide::media_alone`) is here
+/// the empty slide it is without it, so it names the layout its theme gives a slide of words:
+/// the theme's background still covers what is under the layer, as an announcement takes the
+/// screen. (Left to the theme, it would get Blank, which is for where its media is shown.)
+fn song_slide(slide: &Slide, theme: &Theme) -> Slide {
+    let mut shown = slide.clone();
+    if shown.template.is_none() && shown.media_alone() {
+        shown.template = theme.template_for_words(slide).map(|template| template.id);
+    }
+    shown
+}
+
 /// The theme pictures and videos are drawn with on the layer: black behind them, so a picture
 /// fitted inside the screen has black bars, not the slides showing through.
 fn media_theme() -> Arc<Theme> {
@@ -205,7 +240,7 @@ fn media_theme() -> Arc<Theme> {
 pub fn media_slide(file: &str, name: &str, fit: sp_model::ImageFit) -> Slide {
     let mut object = sp_model::Object::image(file.to_owned(), name.to_owned(), 16, 9);
     object.frame = Some(sp_model::WHOLE_SLIDE);
-    object.kind = sp_model::ObjectKind::Image { file: file.to_owned(), fit };
+    object.kind = sp_model::ObjectKind::Image { file: file.to_owned(), file_name: None, fit };
     Slide::new(vec![object])
 }
 
@@ -230,6 +265,17 @@ impl crate::App {
         }
     }
 
+    pub(crate) fn announcement_playlist_media(&self, id: Uuid, all: bool) -> Vec<usize> {
+        let mut items = if all { self.playlist_media_all(id) } else { self.playlist_media(id) };
+        items.retain(|&at| self.show.media()[at].ndi.is_none());
+        items
+    }
+
+    fn announcement_playlist_has_others(&self, id: Uuid, shown: usize) -> bool {
+        let (items, all) = (self.announcement_playlist_media(id, false), self.announcement_playlist_media(id, true));
+        crate::media::Round { items: &items, all: &all, at: 0, shown }.others()
+    }
+
     /// Plays on the layer what a click on a picture, video or media playlist that belongs to the
     /// announcements asked for (a media playlist from the item clicked, when one was), unless the
     /// layer shows it already.
@@ -240,9 +286,15 @@ impl crate::App {
         }
         let start_at = match (what, from) {
             (Announce::MediaPlaylist(id), Some(item)) => {
-                let items = self.playlist_media(id);
+                let (items, all) =
+                    (self.announcement_playlist_media(id, false), self.announcement_playlist_media(id, true));
                 let index = self.show.media().iter().position(|have| have.id == item);
-                index.and_then(|index| items.iter().position(|at| *at == index).map(|at| (at, index)))
+                // One switched off in the playlist is shown when it is clicked, as any of its
+                // items is; the playlist then goes on past it.
+                let place = |index: usize| {
+                    items.iter().position(|at| *at == index).or_else(|| all.contains(&index).then_some(0))
+                };
+                index.and_then(|index| place(index).map(|at| (at, index)))
             }
             _ => None,
         };
@@ -265,18 +317,26 @@ impl crate::App {
                     self.show_announcement_slide(song, first);
                     None
                 }
-                None => Some(t("tools.announce.no_slide", "That song has no slide that is on.").to_owned()),
+                None => Some(t("tools.announce.no_slide", "That presentation has no slide that is on.").to_owned()),
             },
             Announce::Media(id) => match self.show.media().iter().position(|item| item.id == id) {
                 Some(index) => {
-                    self.show_media_announcement(what, 0, index);
-                    None
+                    // One missing, or that can't be read, isn't shown: said, as a click on it is.
+                    let refused = self
+                        .running
+                        .as_ref()
+                        .and_then(|running| running.home_state.media_unavailable.get(&id))
+                        .map(|why| why.refusal(&self.show.media()[index].name));
+                    if refused.is_none() {
+                        self.show_media_announcement(what, 0, index);
+                    }
+                    refused
                 }
                 None => Some(
                     t("tools.announce.media_gone", "That picture or video isn't in the media bin any more.").to_owned(),
                 ),
             },
-            Announce::MediaPlaylist(id) => match self.playlist_media(id).first() {
+            Announce::MediaPlaylist(id) => match self.announcement_playlist_media(id, false).first() {
                 Some(first) => {
                     self.show_media_announcement(what, 0, *first);
                     None
@@ -312,7 +372,7 @@ impl crate::App {
         };
         let theme = self.theme_of(song).clone();
         let on_slide_screens = self.still_on_slide_screens(Announce::Song(song));
-        let shown = Announcement { slide: Arc::new(shown.clone()), theme, video: None, on_slide_screens };
+        let shown = Announcement { slide: Arc::new(song_slide(shown, &theme)), theme, video: None, on_slide_screens };
         let title = self.show.presentations().get(song).map_or_else(String::new, |s| s.title.clone());
         if self.announcing.as_ref().is_none_or(|was| was.what != Announce::Song(song)) {
             crate::applog::event("announcements", &format!("playing {title}"));
@@ -325,7 +385,9 @@ impl crate::App {
             since: Instant::now(),
             shown,
             video: None,
+            first_picture: None,
             on_slide_screens,
+            video_time: crate::media::VideoTime::default(),
         });
         self.refresh_preview(false);
     }
@@ -334,23 +396,37 @@ impl crate::App {
     /// layer, for `what` (the item itself, or a media playlist at its place `at`). A video
     /// plays, looping unless a media playlist of several items goes on after it.
     pub(crate) fn show_media_announcement(&mut self, what: Announce, at: usize, index: usize) {
-        let Some(item) = self.show.media().get(index).cloned() else {
+        let Some(item) = self.show.media().get(index).filter(|item| item.ndi.is_none()).cloned() else {
             self.announcing = None;
             return;
         };
         let name = shown_name(&item.path);
         let slide = Arc::new(media_slide(&name, &item.name, item.fit));
         let many = match what {
-            Announce::MediaPlaylist(id) => self.playlist_media(id).len() > 1,
+            Announce::MediaPlaylist(id) => self.announcement_playlist_has_others(id, index),
             Announce::Song(_) | Announce::Media(_) => false,
         };
         let mut video = None;
+        let asked = Instant::now();
         if crate::media::is_video(&item.path) {
-            // Its still stands in until the video's first picture comes.
-            if let Some(still) = self.bin_pictures.small(item.id) {
-                sp_render::show_picture(&name, still.clone());
+            // Its still stands in until the video's first picture comes. On a Mac, use black
+            // if the media bin has no still yet, as when macOS is waiting for permission to
+            // read Documents. On other systems, the preview and the screens can ask their
+            // picture loaders for a still when the bin has none.
+            let still = self.bin_pictures.small(item.id).cloned().or_else(|| {
+                cfg!(target_os = "macos").then(|| sp_render::Picture::from_rgba(1, 1, vec![0, 0, 0, 255])).flatten()
+            });
+            if let Some(still) = still {
+                sp_render::show_picture(&name, still);
             }
-            match self.open_announcement_video(&item.path, !many, false) {
+            // Never waited for here: the player opens it on a thread of its own (see
+            // `sp_video::Player::open`), and the layer shows the still until it has.
+            let loops = if matches!(what, Announce::MediaPlaylist(_)) {
+                !many
+            } else {
+                announcement_end_action(&item) == VideoEnd::Loop
+            };
+            match self.open_announcement_video(&item, loops, false) {
                 Ok(player) => video = Some(player),
                 Err(problem) => {
                     crate::applog::problem("announcements", &problem);
@@ -381,8 +457,24 @@ impl crate::App {
             crate::applog::event("announcements", &format!("playing {title}"));
         }
         self.send_announcement(what, &shown, title);
-        self.announcing =
-            Some(Announcing { what, at, item: Some(item.id), since: Instant::now(), shown, video, on_slide_screens });
+        // The wait for the video's first picture, counted from when it was asked for: on a
+        // Mac, where the system's player can be kept waiting on the file (elsewhere the layer
+        // shows its still until the first picture, with nothing said, as before).
+        let first_picture = video
+            .as_ref()
+            .filter(|player| cfg!(target_os = "macos") && !player.ready())
+            .map(|_| crate::video_wait::FirstPicture::new(asked, crate::video_wait::limit()));
+        self.announcing = Some(Announcing {
+            what,
+            at,
+            item: Some(item.id),
+            since: Instant::now(),
+            shown,
+            video,
+            first_picture,
+            on_slide_screens,
+            video_time: crate::media::VideoTime::default(),
+        });
         self.refresh_preview(false);
         self.read_ahead_on_layer();
     }
@@ -450,19 +542,13 @@ impl crate::App {
     /// Opens a video for the layer: playing, looping or not, silent on a quiet run (a test).
     fn open_announcement_video(
         &self,
-        path: &std::path::Path,
+        item: &MediaItem,
         looping: bool,
         with_ffmpeg: bool,
     ) -> Result<sp_video::Player, String> {
-        let mut player = if with_ffmpeg {
-            sp_video::Player::open_with_ffmpeg(path, Lend::Rows)
-        } else {
-            sp_video::Player::open(path, Lend::Rows)
-        }?;
-        player.set_looping(looping);
-        if self.quiet() {
-            player.set_volume(0.0);
-        }
+        let path = &item.path;
+        let mut player = announcement_video_player(item, looping, with_ffmpeg)?;
+        crate::set_video_volume(&mut player, self.video_level(), self.quiet());
         player.play();
         crate::applog::event(
             "announcements",
@@ -492,12 +578,16 @@ impl crate::App {
     fn read_ahead_on_layer(&mut self) {
         let Some(Announce::MediaPlaylist(id)) = self.announcing.as_ref().map(|on| on.what) else { return };
         let Some((at, shown)) = self.announcing.as_ref().map(|on| (on.at, on.item)) else { return };
-        let items = self.playlist_media(id);
-        if items.len() < 2 {
+        let (items, all) = (self.announcement_playlist_media(id, false), self.announcement_playlist_media(id, true));
+        if items.is_empty() {
             return;
         }
         let shown = shown.and_then(|item| self.show.media().iter().position(|have| have.id == item));
-        let next = shown.map_or((at + 1) % items.len(), |shown| crate::media::next_in_cycle(&items, at, shown));
+        let next = shown
+            .map_or((at + 1) % items.len(), |shown| crate::media::Round { items: &items, all: &all, at, shown }.next());
+        if shown == Some(items[next]) {
+            return;
+        }
         if let Some(item) = self.show.media().get(items[next])
             && !crate::media::is_video(&item.path)
         {
@@ -532,24 +622,35 @@ impl crate::App {
                 self.announcing.as_ref().map(|_| Instant::now() + Duration::from_millis(50))
             }
             Announce::Media(id) => {
-                // A picture or video that has left the media bin leaves the layer.
-                if !self.show.media().iter().any(|have| have.id == id) {
+                // A picture or video that has left the media bin leaves the layer, as does one
+                // found missing or unreadable (put there by a macro at the start, before its file
+                // was found not to be there).
+                let unavailable =
+                    self.running.as_ref().is_some_and(|running| running.home_state.media_unavailable.contains_key(&id));
+                if unavailable || !self.show.media().iter().any(|have| have.id == id) {
                     self.apply(vec![sp_engine::Command::Clear(sp_engine::Layer::Announcements)]);
                     return None;
                 }
                 self.tick_announcement_video()
             }
             Announce::MediaPlaylist(id) => {
-                let items = self.playlist_media(id);
+                let (items, all) =
+                    (self.announcement_playlist_media(id, false), self.announcement_playlist_media(id, true));
                 let index = item.and_then(|item| self.show.media().iter().position(|have| have.id == item));
+                // One switched off in the playlist while it is on screen is still in it: it has
+                // its time, then the playlist goes on past it.
+                let off = index.is_some_and(|index| all.contains(&index) && !items.contains(&index));
                 // The file on screen has left the folder the playlist follows: what goes on next,
                 // and when, is worked out with the folder's files (`tick_followed`), which holds
                 // the last picture rather than clearing while a new file may be on its way.
-                if index.is_some_and(|index| !items.contains(&index)) && self.follows_folder(id) {
+                if index.is_some_and(|index| !items.contains(&index)) && !off && self.follows_folder(id) {
                     let soon = Instant::now() + Duration::from_millis(250);
                     return Some(self.tick_announcement_video().map_or(soon, |at| at.min(soon)));
                 }
-                if items.is_empty() {
+                // Nothing left in it to play clears the layer; but the item shown, switched off
+                // while it is up (or clicked while every item is off), stays, as the last item
+                // that is on does: with nothing to go on to, it is never done.
+                if items.is_empty() && !off {
                     self.apply(vec![sp_engine::Command::Clear(sp_engine::Layer::Announcements)]);
                     return None;
                 }
@@ -557,28 +658,50 @@ impl crate::App {
                     .and_then(|index| self.show.media().get(index))
                     .is_some_and(|i| crate::media::is_video(&i.path));
                 let ended = self.announcing.as_ref().and_then(|on| on.video.as_ref()).is_some_and(|v| v.ended());
+                let round = index.map(|shown| crate::media::Round { items: &items, all: &all, at, shown });
+                let seconds =
+                    index.map_or(crate::media::PICTURE_SECONDS, |index| self.playlist_picture_seconds(id, index));
+                // A video with a time of its own in the playlist gives way after it, or at its
+                // end if that comes first; without one it plays to its end.
+                let video_seconds = index.filter(|_| is_video).and_then(|index| self.playlist_video_seconds(id, index));
+                // Its time counts while it is seen playing: from its first picture on the
+                // screens, not while paused, and only with another item to go on to.
+                let has_others = round.is_some_and(|round| round.others());
+                let played = self.announcing.as_mut().map_or(Duration::ZERO, |on| {
+                    let plays = on
+                        .video
+                        .as_ref()
+                        .is_some_and(|video| video.ready() && video.playing() && video.problem().is_none());
+                    on.video_time.look(Instant::now(), is_video && plays && has_others)
+                });
+                let timed = crate::media::video_timed(played, video_seconds);
                 // The item shown has gone from the playlist, or has had its time: the next one.
-                let done = match index {
-                    Some(index) if items.contains(&index) => {
-                        if is_video {
-                            items.len() > 1 && ended
-                        } else {
-                            items.len() > 1 && since.elapsed() >= Duration::from_secs_f32(SECONDS)
-                        }
-                    }
-                    _ => true,
+                let done = match round {
+                    // Taken out of the playlist (or gone missing) while it is up: at once.
+                    Some(round) if !round.listed() => true,
+                    Some(round) if is_video => round.others() && (ended || timed),
+                    Some(round) => round.picture_done(since.elapsed(), seconds),
+                    None => true,
                 };
                 if done {
                     // After the one shown, wherever it is now (the playlist may have been
-                    // reordered while it played); if it was taken out, the one in its place.
-                    let next_at =
-                        index.map_or(at % items.len(), |index| crate::media::next_in_cycle(&items, at, index));
+                    // reordered while it played); if it was switched off, the next that is on;
+                    // if it was taken out, the one in its place.
+                    let next_at = round.map_or(at % items.len(), |round| round.next());
                     self.show_media_announcement(what, next_at, items[next_at]);
                     return Some(Instant::now() + Duration::from_millis(50));
                 }
+                // A video loops while nothing else in the playlist is on, and plays to its end
+                // once something is (an item switched on again while it loops).
+                if is_video {
+                    self.loop_as_playlist_asks(crate::followed::OnLayer::Announcements);
+                }
                 let video_due = self.tick_announcement_video();
-                let picture_due = (!is_video && items.len() > 1).then(|| since + Duration::from_secs_f32(SECONDS));
-                [video_due, picture_due].into_iter().flatten().min()
+                let others = round.is_some_and(|round| round.others());
+                let picture_due = (!is_video && others).then(|| since + Duration::from_secs(u64::from(seconds)));
+                // A video with a time of its own is looked at often enough to count it.
+                let timed_due = video_seconds.filter(|_| others).map(|_| Instant::now() + Duration::from_millis(200));
+                [video_due, picture_due, timed_due].into_iter().flatten().min()
             }
         }
     }
@@ -590,6 +713,17 @@ impl crate::App {
         let what = on.what;
         let player = on.video.as_mut()?;
         let wait = player.tick();
+        // What happens at the end is done once, as it comes: one chosen after is for the next.
+        // Here only CLEAR does anything: NEXT stops, as STOP does, so the show behind the layer
+        // isn't moved by it (see `then`).
+        if player.take_ended()
+            && let Announce::Media(id) = what
+            && let Some(item) = self.show.media().iter().find(|item| item.id == id)
+            && announcement_end_action(item) == VideoEnd::Clear
+        {
+            self.video_finished(sp_engine::Layer::Announcements, VideoEnd::Clear, id);
+            return self.announcing.is_some().then(Instant::now);
+        }
         if let Some(note) = player.take_note() {
             crate::applog::event("announcements", &note);
         }
@@ -621,21 +755,36 @@ impl crate::App {
             None => {}
         }
         let Some(problem) = problem else {
-            return Some(Instant::now() + wait);
+            let first_picture = self.look_at_announcement_first_picture();
+            return [Some(Instant::now() + wait), first_picture].into_iter().flatten().min();
         };
         let on = self.announcing.as_mut()?;
         let player = on.video.as_mut()?;
         crate::applog::problem("announcements", &problem);
         let uses_ffmpeg = player.uses_ffmpeg();
-        let looping = !matches!(what, Announce::MediaPlaylist(_)) || self.announcing_items() <= 1;
-        let path = self
+        let item = self
             .announcing
             .as_ref()
             .and_then(|on| on.item)
-            .and_then(|id| self.show.media().iter().find(|item| item.id == id))
-            .map(|item| item.path.clone());
-        let fallback = match path {
-            Some(path) if !uses_ffmpeg => self.open_announcement_video(&path, looping, true),
+            .and_then(|id| self.show.media().iter().find(|item| item.id == id));
+        let fallback = match item {
+            Some(item) if !uses_ffmpeg => {
+                let looping = if matches!(what, Announce::MediaPlaylist(_)) {
+                    !self.announcement_has_others()
+                } else {
+                    announcement_end_action(item) == VideoEnd::Loop
+                };
+                self.open_announcement_video(item, looping, true).map(|mut player| {
+                    let muted = self
+                        .running
+                        .as_ref()
+                        .and_then(|r| r.home_state.announcement_media.as_ref())
+                        .and_then(|shown| shown.video.as_ref())
+                        .is_some_and(|live| live.muted);
+                    crate::set_video_volume(&mut player, self.video_level(), self.quiet() || muted);
+                    player
+                })
+            }
             _ => Err(problem),
         };
         let on = self.announcing.as_mut()?;
@@ -654,6 +803,8 @@ impl crate::App {
             }
             Err(problem) => {
                 on.video = None;
+                // What was said of it not having started is over (`show_announcement_in_window`).
+                on.first_picture = None;
                 if let Some(running) = self.running.as_mut() {
                     running.home_state.notices.trouble(problem);
                 }
@@ -662,11 +813,72 @@ impl crate::App {
         }
     }
 
+    /// Looks again whether the video on the layer has given its first picture (see
+    /// `video_wait`). Nothing waits for it meanwhile: the layer shows its still. Past the limit
+    /// with none, the log says so and the operator is told once, naming the file; the video
+    /// goes on opening (a slow computer's FFmpeg has taken 15 s and more), and a picture that
+    /// comes after takes the notice back. Says when to look again.
+    fn look_at_announcement_first_picture(&mut self) -> Option<Instant> {
+        use crate::video_wait::Change;
+        let on = self.announcing.as_mut()?;
+        let player = on.video.as_ref()?;
+        let wait = on.first_picture.as_mut()?;
+        let now = Instant::now();
+        let change = wait.look(player.ready(), now);
+        let name = crate::file_name(player.path());
+        let waited = format!("{:.1} s", wait.waited(now).as_secs_f64());
+        match change {
+            Change::GaveUp => {
+                crate::applog::event(
+                    "announcements",
+                    &format!(
+                        "no picture of {name} came in {waited}, the most a video's first picture is waited for: the \
+                         layer goes on showing its still, and its pictures go on screen if they come"
+                    ),
+                );
+                let text = crate::video_wait::not_started(&name, wait.limit());
+                wait.notice = Some(text.clone());
+                self.announcement_not_started = Some(text.clone());
+                if let Some(running) = self.running.as_mut() {
+                    running.home_state.notices.trouble(text);
+                }
+            }
+            Change::CameLate => {
+                crate::applog::event(
+                    "announcements",
+                    &format!("the first picture of {name} came {waited} after it was asked for, after the limit"),
+                );
+                if let Some(text) = wait.notice.take() {
+                    self.announcement_not_started = None;
+                    if let Some(running) = self.running.as_mut() {
+                        running.home_state.notices.withdraw(&text);
+                    }
+                }
+            }
+            Change::Came | Change::Nothing => {}
+        }
+        self.announcing.as_ref()?.first_picture.as_ref()?.due(now)
+    }
+
     /// Tells the window which picture or video the layer shows and how its video plays. Run on
     /// every pass of the event loop, so the window follows the layer however it changed (cleared,
     /// taken off by a slide, on to a media playlist's next item, FFmpeg taking over a video); it
     /// is drawn again only when what it shows changes (the time left, by whole seconds).
     pub(crate) fn show_announcement_in_window(&mut self) {
+        // What was said of a video on the layer that hadn't started is taken back once it is no
+        // longer true: the layer has gone on to something else (another item, Clear, a slide).
+        if let Some(text) = self.announcement_not_started.as_ref() {
+            let said_of = self.announcing.as_ref().and_then(|on| on.first_picture.as_ref()?.notice.as_ref());
+            if said_of != Some(text) {
+                crate::applog::event(
+                    "announcements",
+                    "the video the notice said hadn't started is no longer on the layer: the notice is taken back",
+                );
+                if let (Some(text), Some(running)) = (self.announcement_not_started.take(), self.running.as_mut()) {
+                    running.home_state.notices.withdraw(&text);
+                }
+            }
+        }
         let Some(running) = self.running.as_mut() else { return };
         let was = running.home_state.announcement_media.take();
         let now = self.announcing.as_ref().and_then(|on| {
@@ -675,28 +887,35 @@ impl crate::App {
                 // The player doesn't say whether it is muted: the window remembers, for the same
                 // video.
                 let muted = was.as_ref().filter(|was| was.item == item).and_then(|was| was.video.as_ref());
+                let media = self.show.media().iter().find(|have| have.id == item);
                 crate::home::VideoLive {
-                    name: self
-                        .show
-                        .media()
-                        .iter()
-                        .find(|have| have.id == item)
-                        .map(|have| have.name.clone())
-                        .unwrap_or_default(),
+                    name: media.map(|have| have.name.clone()).unwrap_or_default(),
                     position: player.position(),
                     duration: player.duration(),
                     playing: player.playing(),
                     looping: player.looping(),
                     muted: muted.is_some_and(|video| video.muted),
+                    end_action: media.map_or(VideoEnd::Loop, announcement_end_action),
+                    in_playlist: matches!(on.what, Announce::MediaPlaylist(_)),
+                    settings: media.map_or_else(Default::default, |have| have.video),
                 }
             });
             Some(Shown { item, video, over_slides: on.on_slide_screens })
         });
-        // The window shows whole seconds.
+        let sound = |shown: &Option<Shown>| {
+            shown
+                .as_ref()
+                .and_then(|shown| shown.video.as_ref().map(|video| (shown.item, shown.over_slides, video.muted)))
+        };
+        if sound(&was) != sound(&now) {
+            crate::redraw_video_sound(running);
+        }
+        // Only the Program preview's readout shows the position, in whole seconds.
+        let shows_position = running.home_state.preview_painted && !running.home_occluded;
         let drawn = |shown: &Option<Shown>| {
             shown.clone().map(|mut shown| {
                 if let Some(video) = shown.video.as_mut() {
-                    video.position = video.position.floor();
+                    video.position = if shows_position { video.position.floor() } else { 0.0 };
                 }
                 shown
             })
@@ -710,13 +929,53 @@ impl crate::App {
     /// Carries out what the operator asked of the video on the layer, from the keys under the
     /// preview.
     pub(crate) fn handle_announcement_video(&mut self) {
+        let quiet = self.quiet();
         let Some(running) = self.running.as_mut() else { return };
         let Some(request) = running.home_state.announcement_video_request.take() else { return };
-        let player = self.announcing.as_mut().and_then(|on| on.video.as_mut());
-        let shown = running.home_state.announcement_media.as_mut().and_then(|shown| shown.video.as_mut());
-        let (Some(player), Some(shown)) = (player, shown) else { return };
-        crate::ask_of_video(player, shown, request);
+        let Some(on) = self.announcing.as_mut() else { return };
+        let Some(id) = on.item else { return };
+        let shown = running
+            .home_state
+            .announcement_media
+            .as_mut()
+            .filter(|shown| shown.item == id)
+            .and_then(|shown| shown.video.as_mut());
+        let (Some(player), Some(shown)) = (on.video.as_mut(), shown) else { return };
+        let settings = crate::ask_of_video(player, shown, request, (running.home_state.video_level, quiet));
         running.home_window.request_redraw();
+        crate::redraw_video_sound(running);
+        // Started over in a media playlist going round: the time it has of its own starts again.
+        if request == crate::home::VideoRequest::Restart {
+            on.video_time.start_over();
+        }
+        if let Some(settings) = settings {
+            self.keep_video_settings(id, settings);
+        }
+        self.remote.stir();
+    }
+
+    pub(crate) fn sync_announcement_video_settings(&mut self) {
+        let quiet = self.quiet();
+        let level = self.video_level();
+        let has_others = self.announcement_has_others();
+        let Some(on) = self.announcing.as_mut() else { return };
+        let Some(item) = on.item.and_then(|id| self.show.media().iter().find(|item| item.id == id)) else { return };
+        let Some(player) = on.video.as_mut() else { return };
+        let muted = self
+            .running
+            .as_ref()
+            .and_then(|r| r.home_state.announcement_media.as_ref())
+            .filter(|shown| shown.item == item.id)
+            .and_then(|shown| shown.video.as_ref())
+            .is_some_and(|live| live.muted);
+        let loops = if matches!(on.what, Announce::MediaPlaylist(_)) {
+            !has_others
+        } else {
+            announcement_end_action(item) == VideoEnd::Loop
+        };
+        player.set_looping(loops);
+        player.set_playback_range(crate::video_range(item.video));
+        crate::set_video_volume(player, level, quiet || muted);
     }
 
     /// The video of a media bin item playing on the layer has a new file: it is opened now and
@@ -725,7 +984,7 @@ impl crate::App {
     /// opens the new file next time round).
     pub(crate) fn play_next_on_layer(&mut self, id: Uuid, path: &std::path::Path) -> Result<(), String> {
         let one_of_many = matches!(self.announcing.as_ref().map(|on| on.what), Some(Announce::MediaPlaylist(_)))
-            && self.announcing_items() > 1;
+            && self.announcement_has_others();
         let Some(on) = self.announcing.as_mut().filter(|on| on.item == Some(id)) else { return Ok(()) };
         let Some(player) = on.video.as_mut().filter(|_| !one_of_many) else { return Ok(()) };
         player.play_next(path)?;
@@ -733,11 +992,15 @@ impl crate::App {
         Ok(())
     }
 
-    /// How many items the media playlist on the layer has (none for anything else).
-    pub(crate) fn announcing_items(&self) -> usize {
-        match self.announcing.as_ref().map(|on| on.what) {
-            Some(Announce::MediaPlaylist(id)) => self.playlist_media(id).len(),
-            _ => 0,
+    /// Whether the media playlist on the layer has an item that is on other than the one shown:
+    /// something to go on to (never for anything else on the layer).
+    pub(crate) fn announcement_has_others(&self) -> bool {
+        let Some((Announce::MediaPlaylist(id), item)) = self.announcing.as_ref().map(|on| (on.what, on.item)) else {
+            return false;
+        };
+        match item.and_then(|item| self.show.media().iter().position(|have| have.id == item)) {
+            Some(shown) => self.announcement_playlist_has_others(id, shown),
+            None => self.announcement_playlist_media(id, false).len() > 1,
         }
     }
 
@@ -748,7 +1011,11 @@ impl crate::App {
         let Some(on) = self.announcing.as_ref() else { return Vec::new() };
         let mut items: Vec<Uuid> = on.item.into_iter().collect();
         if let Announce::MediaPlaylist(id) = on.what {
-            items.extend(self.playlist_media(id).into_iter().filter_map(|at| self.show.media().get(at).map(|i| i.id)));
+            items.extend(
+                self.announcement_playlist_media(id, false)
+                    .into_iter()
+                    .filter_map(|at| self.show.media().get(at).map(|i| i.id)),
+            );
         }
         items
     }
@@ -779,6 +1046,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn announcement_video_lends_planes_and_keeps_alpha_rows() {
+        crate::tests::assert_box_video_formats("announcements", |path, with_ffmpeg| {
+            let item = MediaItem::new("Notices".to_owned(), path.to_owned());
+            announcement_video_player(&item, true, with_ffmpeg)
+        });
+    }
+
+    /// A song's slide that is only media (a video dragged into the song) is drawn with Blank
+    /// where its media is shown, but the layer shows the slide without it: there it stays the
+    /// empty slide of its theme it always was, with the theme's layout for words, whose
+    /// background covers what is under the layer. Any other slide is shown as it is.
+    #[test]
+    fn a_songs_slide_that_is_only_media_stays_an_empty_slide_of_its_theme_on_the_layer() {
+        let theme = Theme::builtin();
+        let video =
+            Slide { actions: vec![sp_model::ShowAction::Media { id: Uuid::new_v4() }], ..Slide::new(Vec::new()) };
+        assert!(theme.template_for(&video).is_some_and(|template| template.free_form), "Blank, with its media");
+        let shown = song_slide(&video, &theme);
+        let on_layer = theme.template_for(&shown).expect("a layout");
+        assert!(!on_layer.free_form, "drawn with {}", on_layer.name);
+        assert_eq!(Some(on_layer.id), theme.template_for(&Slide::new(Vec::new())).map(|template| template.id));
+        assert_eq!(Slide { template: None, ..shown }, video, "nothing else of it changes");
+        let words = Slide::new(vec![sp_model::Object::text(sp_model::Role::primary(), "Welcome")]);
+        assert_eq!(song_slide(&words, &theme), words);
+    }
+
+    #[test]
     fn a_picture_or_video_on_the_layer_is_one_box_filling_the_screen_as_its_item_is_set() {
         let slide = media_slide("/media/notices.mp4", "notices.mp4", sp_model::ImageFit::Fit);
         assert_eq!(slide.objects.len(), 1);
@@ -786,7 +1080,7 @@ mod tests {
         assert_eq!(object.frame, Some(sp_model::WHOLE_SLIDE));
         assert!(matches!(
             &object.kind,
-            sp_model::ObjectKind::Image { file, fit: sp_model::ImageFit::Fit } if file == "/media/notices.mp4"
+            sp_model::ObjectKind::Image { file, fit: sp_model::ImageFit::Fit, .. } if file == "/media/notices.mp4"
         ));
         assert!(object.fill.is_none() && object.stroke.is_none(), "nothing drawn around it");
         assert_eq!(media_theme().background, Some(sp_model::Rgba::BLACK), "black covers what is under the layer");

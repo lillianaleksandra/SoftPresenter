@@ -4,7 +4,7 @@
 //! and for what a stage object shows.
 
 use egui::{FontId, vec2};
-use sp_model::{Object, ObjectKind, Role, SlideRect, TextStyle};
+use sp_model::{Object, ObjectKind, Role, SlideRect};
 
 use crate::editor::EditDraft;
 use crate::home::HomeState;
@@ -12,7 +12,7 @@ use crate::i18n::{t, tf};
 use crate::live_tabs::StagePictures;
 use crate::quick_help::Hint;
 use crate::stage::STAGE_SLOT;
-use crate::studio::{ListKey, ListPicture, TEXT, TEXT_DIM, TEXT_FAINT, Thumb};
+use crate::studio::{ListKey, ListPicture, TEXT, TEXT_FAINT, Thumb};
 
 /// What the list of layouts asked for. It is carried out once the frame's change to the open
 /// layout has gone back into it, so a layout added or deleted in front of it never takes it.
@@ -225,8 +225,8 @@ pub fn list(
     let open = open_layout(state);
     let mut asked = None;
     let list = egui::Id::unique("stage layout pictures");
-    egui::ScrollArea::vertical().id_salt("stage layouts").auto_shrink([false, false]).show(ui, |ui| {
-        let side = egui::Margin { left: 20, right: 20, top: crate::studio::LIST_TOP as i8, bottom: 12 };
+    let side = egui::Margin { left: 20, right: 20, top: crate::studio::LIST_TOP as i8, bottom: 12 };
+    crate::studio::picture_list(ui, "stage layouts", side, state.stage_layouts.len(), open).show(ui, |ui| {
         egui::Frame::new().inner_margin(side).show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, crate::studio::LIST_BETWEEN);
             let only_one = state.stage_layouts.len() <= 1;
@@ -369,16 +369,36 @@ pub fn screen_object_name(screen: Option<sp_model::Uuid>, screens: &[(sp_model::
     }
 }
 
-/// A new object showing one of the stage's items, in the middle of the stage, with the plain
-/// stage look at 72 points.
+/// A new object showing one of the stage's items, in the middle of the stage, with the item's
+/// own look ([`crate::stage::starting_look`]).
 pub fn item_object(role: &str) -> Object {
-    let rect = SlideRect { x: 560.0, y: 440.0, w: 800.0, h: 200.0 };
     let role = Role(role.to_owned());
     let mut object = Object::text(role.clone(), crate::stage::item_sample(&role));
     object.name = crate::stage::item_name(&role).to_owned();
-    object.frame = Some(rect);
+    // What it shows is its link's, as a linked box's is; a new clock follows the computer.
+    object.link = match role.0.as_str() {
+        crate::stage::CLOCK => Some(sp_model::TextLink::CLOCK),
+        item => crate::stage::item_link(item, &sp_model::StageShows::default()),
+    };
+    placed_as_item(object)
+}
+
+/// A new text box on a stage linked to what no item shows (the date, the slide's label, the
+/// copyright line), named `name`, saying what it is linked to: placed and sized as an item is,
+/// with the plain stage look at 72 points.
+pub fn linked_object(link: sp_model::TextLink, name: String) -> Object {
+    let mut object = Object::text(Role::primary(), crate::links::placeholder(link));
+    (object.role, object.name, object.link) = (None, name, Some(link));
+    placed_as_item(object)
+}
+
+/// A new stage object in the middle of the stage, 800 by 200, with the look its kind starts
+/// with ([`crate::stage::starting_look`]): an item's own, or the plain stage look at 72 points.
+fn placed_as_item(mut object: Object) -> Object {
+    object.frame = Some(SlideRect { x: 560.0, y: 440.0, w: 800.0, h: 200.0 });
+    let look = crate::stage::starting_look(crate::stage::item_of(&object), object.link.is_some());
     if let ObjectKind::Text { style, .. } = &mut object.kind {
-        *style = TextStyle { size: Some(72.0), ..TextStyle::default() };
+        *style = look;
     }
     object
 }
@@ -404,8 +424,7 @@ pub fn layout_panel(ui: &mut egui::Ui, state: &mut HomeState) {
         ui.label(egui::RichText::new(t("editor.layout.name", "Name")).size(12.5).strong().color(TEXT));
         // A layout always has a name: emptied, it keeps the one it had, as a theme's does.
         let before = layout.name.clone();
-        let field = ui
-            .add(egui::TextEdit::singleline(&mut layout.name).desired_width(f32::INFINITY))
+        let field = crate::inspector::text_field(ui, f32::INFINITY, egui::TextEdit::singleline(&mut layout.name))
             .hint(t("quickhelp.stage.name", "This stage layout\u{2019}s name, as the Stage tab lists it."));
         if field.changed() {
             if layout.name.trim().is_empty() {
@@ -434,108 +453,9 @@ pub fn layout_panel(ui: &mut egui::Ui, state: &mut HomeState) {
     ui.label(egui::RichText::new(screens).size(12.0).color(TEXT_FAINT));
 }
 
-/// The settings of the item a stage object shows, at the head of the inspector's Text tab:
-/// which timer, the clock's form, how many lines of the notes.
-pub fn item_settings(ui: &mut egui::Ui, object: &mut Object, timers: &[(sp_model::Uuid, String)]) {
-    let Some(item) = crate::stage::item_of(object) else { return };
-    let role = Role(item.to_owned());
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(t("editor.item.shows", "SHOWS"))
-                .font(crate::studio::fixed_semibold(11.0))
-                .color(TEXT_FAINT),
-        );
-        ui.label(egui::RichText::new(crate::stage::item_name(&role)).size(13.0).strong().color(TEXT));
-    });
-    let shows = &mut object.shows;
-    match item {
-        "timer" => {
-            let chosen = shows.timer.and_then(|id| timers.iter().find(|(have, _)| *have == id));
-            let shown = match (shows.timer, chosen) {
-                (None, _) => t("editor.item.timer.first", "The first one running").to_owned(),
-                (Some(_), Some((_, name))) => name.clone(),
-                (Some(_), None) => t("editor.item.timer.gone", "(a timer that has gone)").to_owned(),
-            };
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(t("editor.item.timer", "Timer")).size(12.5).color(TEXT_DIM));
-                egui::ComboBox::from_id_salt("stage timer")
-                    .selected_text(shown)
-                    .width(ui.available_width())
-                    .show_ui(ui, |ui| {
-                        let first = t("editor.item.timer.first", "The first one running");
-                        if ui.add(egui::Button::selectable(shows.timer.is_none(), first)).clicked() {
-                            shows.timer = None;
-                        }
-                        for (id, name) in timers {
-                            if ui.add(egui::Button::selectable(shows.timer == Some(*id), name.as_str())).clicked() {
-                                shows.timer = Some(*id);
-                            }
-                        }
-                    })
-                    .response
-                    .hint(t("quickhelp.stage.timer", "Which timer this box shows."));
-            });
-            let note = if shows.timer.is_some() {
-                t("editor.item.timer.this", "Shows this timer's name and time, running or not.")
-            } else {
-                t(
-                    "editor.item.timer.first.about",
-                    "Shows the name and time of the first timer that is running, and nothing while none is.",
-                )
-            };
-            ui.label(egui::RichText::new(note).size(11.5).color(TEXT_FAINT));
-        }
-        "clock" => {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(t("editor.item.clock", "Clock")).size(12.5).color(TEXT_DIM));
-                if ui
-                    .add(egui::Button::selectable(!shows.hours_24, t("editor.item.clock.12", "12-hour")))
-                    .hint(t("quickhelp.stage.clock12", "Show the time on a 12-hour clock."))
-                    .clicked()
-                {
-                    shows.hours_24 = false;
-                }
-                if ui
-                    .add(egui::Button::selectable(shows.hours_24, t("editor.item.clock.24", "24-hour")))
-                    .hint(t("quickhelp.stage.clock24", "Show the time on a 24-hour clock."))
-                    .clicked()
-                {
-                    shows.hours_24 = true;
-                }
-                ui.checkbox(&mut shows.seconds, t("editor.item.clock.seconds", "Seconds"))
-                    .hint(t("quickhelp.stage.seconds", "Show the seconds too."));
-            });
-        }
-        "notes" => {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(t("editor.item.notes.lines", "Lines")).size(12.5).color(TEXT_DIM));
-                ui.add(egui::DragValue::new(&mut shows.lines).range(0..=40))
-                    .hint(t("quickhelp.stage.lines", "How many lines of the notes show; 0 shows them all."));
-                let said = if shows.lines == 0 {
-                    t("editor.item.notes.all", "all of them")
-                } else {
-                    t("editor.item.notes.top", "from the top")
-                };
-                ui.label(egui::RichText::new(said).size(11.5).color(TEXT_FAINT));
-            });
-        }
-        other => {
-            let said = match other {
-                "now" => t("editor.item.now", "The words of the slide on screen, every box's."),
-                "next" => t("editor.item.next", "The words of the slide that Next would show."),
-                "next-label" => t("editor.item.next_label", "NEXT, while there is a next slide."),
-                "song-title" => t("editor.item.song_title", "The title of the song on screen."),
-                "group" => t("editor.item.group", "The group of the slide on screen."),
-                _ => t("editor.item.message", "The stage message, while it is showing; red unless its box has a fill."),
-            };
-            ui.label(egui::RichText::new(said).size(11.5).color(TEXT_FAINT));
-        }
-    }
-    ui.add_space(4.0);
-}
-
-/// A screen picture's settings, on the inspector's Screen tab: which screen it shows
-/// (the main audience screen, or one by name, kept by its id), its corners and its label.
+/// The head of a screen picture's settings, on the inspector's Screen tab: which screen it shows
+/// (the main audience screen, or one by name, kept by its id), and a line saying what it shows.
+/// Its Corners and Label rows follow, as the inspector's rows.
 pub fn screen_settings(ui: &mut egui::Ui, object: &mut Object, screens: &[crate::screens::Screen]) {
     let listed: Vec<(sp_model::Uuid, String)> = screens
         .iter()
@@ -544,7 +464,7 @@ pub fn screen_settings(ui: &mut egui::Ui, object: &mut Object, screens: &[crate:
         .collect();
     let auto_name = |screen: Option<sp_model::Uuid>| screen_object_name(screen, &listed);
     let name_before = object.name.clone();
-    let ObjectKind::Screen { screen, corner, label } = &mut object.kind else { return };
+    let ObjectKind::Screen { screen, .. } = &mut object.kind else { return };
     let was = *screen;
     let (_, fell_back) = crate::stage::source_screen(*screen, screens);
     let shown = match screen.and_then(|id| listed.iter().find(|(have, _)| *have == id)) {
@@ -554,10 +474,12 @@ pub fn screen_settings(ui: &mut egui::Ui, object: &mut Object, screens: &[crate:
     ui.label(
         egui::RichText::new(t("editor.screen", "SCREEN")).font(crate::studio::fixed_semibold(11.0)).color(TEXT_FAINT),
     );
-    egui::ComboBox::from_id_salt("screen picture source")
-        .selected_text(shown)
-        .width(ui.available_width())
-        .show_ui(ui, |ui| {
+    let width = ui.available_width();
+    crate::inspector::dropdown(
+        ui,
+        width,
+        egui::ComboBox::from_id_salt("screen picture source").selected_text(shown),
+        |ui| {
             if ui.add(egui::Button::selectable(screen.is_none(), main_screen())).clicked() {
                 *screen = None;
             }
@@ -566,9 +488,9 @@ pub fn screen_settings(ui: &mut egui::Ui, object: &mut Object, screens: &[crate:
                     *screen = Some(*id);
                 }
             }
-        })
-        .response
-        .hint(t("quickhelp.stage.screen", "Which screen this box shows, live."));
+        },
+    )
+    .hint(t("quickhelp.stage.screen", "Which screen this box shows, live."));
     let main_name = listed.first().map(|(_, name)| name.as_str());
     let said = match (fell_back, main_name) {
         (true, Some(main)) => {
@@ -606,16 +528,6 @@ pub fn screen_settings(ui: &mut egui::Ui, object: &mut Object, screens: &[crate:
     };
     ui.label(said.size(11.5));
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(t("editor.screen.corners", "Corners")).size(12.5).color(TEXT_DIM));
-        ui.add(egui::DragValue::new(corner).range(0.0..=200.0).speed(0.5).max_decimals(0))
-            .hint(t("quickhelp.stage.corners", "How round the picture\u{2019}s corners are."));
-        ui.add_space(12.0);
-        ui.label(egui::RichText::new(t("editor.screen.label", "Label")).size(12.5).color(TEXT_DIM));
-        let none = t("editor.screen.label.none", "None");
-        ui.add(egui::TextEdit::singleline(label).hint_text(none).desired_width(f32::INFINITY))
-            .hint(t("quickhelp.stage.label", "Words over the picture, saying which screen it is."));
-    });
     // A name that said which screen it showed follows the new choice.
     if *screen != was && name_before == auto_name(was) {
         object.name = auto_name(object_screen(object));

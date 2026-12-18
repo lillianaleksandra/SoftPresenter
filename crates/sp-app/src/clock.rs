@@ -2,13 +2,58 @@
 //! 12-hour or a 24-hour clock, with which words for morning and afternoon, and where they go.
 //!
 //! The computer's own setting is read, not only its language's habit. Reading it means running
-//! one of the system's small programs, so it is done on a thread of its own: once when the
-//! window opens, then at most every ten minutes, and when the window comes to the front again. The
+//! one of the system's small programs on a Mac and on Linux (on Windows, a read of the user's
+//! settings, with no program started), so it is done on a thread of its own: once at startup,
+//! then at most every ten minutes, and when the window comes to the front again. The
 //! clock is drawn with what was last read; nothing waits for the reading.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use sp_model::{ClockFormat, ClockHours};
+
+/// A time of day and the computer's choice of 12- or 24-hour time for linked clocks.
+#[derive(Clone, Copy, Debug)]
+pub struct Reading {
+    pub time: jiff::civil::Time,
+    pub twelve: bool,
+}
+
+impl Default for Reading {
+    fn default() -> Self {
+        Self::now(true)
+    }
+}
+
+impl Reading {
+    pub fn now(twelve: bool) -> Self {
+        Self { time: jiff::ZonedDateTime::now().time(), twelve }
+    }
+
+    pub fn sample(twelve: bool) -> Self {
+        Self { time: jiff::civil::time(22, 42, 15, 0), twelve }
+    }
+
+    pub fn text(self, format: Option<ClockFormat>) -> String {
+        let format = format.unwrap_or(ClockFormat::LEGACY);
+        let pattern = match (uses_twelve_hours(format.hours, self.twelve), format.seconds) {
+            (true, false) => "%-I:%M",
+            (true, true) => "%-I:%M:%S",
+            (false, false) => "%H:%M",
+            (false, true) => "%H:%M:%S",
+        };
+        self.time.strftime(pattern).to_string()
+    }
+}
+
+pub fn uses_twelve_hours(hours: ClockHours, system_twelve: bool) -> bool {
+    match hours {
+        ClockHours::Automatic => system_twelve,
+        ClockHours::TwelveHour => true,
+        ClockHours::TwentyFourHour => false,
+    }
+}
 
 /// How a time of day is written.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,7 +72,7 @@ pub struct TimeForm {
 }
 
 impl Default for TimeForm {
-    /// A 24-hour clock, until the computer's setting has been read (or where it can't be).
+    /// The base form for interpreting the computer's settings.
     fn default() -> TimeForm {
         TimeForm {
             twelve: false,
@@ -60,6 +105,81 @@ impl TimeForm {
     pub fn hours_minutes(&self, hour: u32, minute: u32) -> String {
         let figures = self.figures(hour, minute, 0);
         figures.rsplit_once(self.separator.as_str()).map_or(figures.clone(), |(kept, _)| kept.to_owned())
+    }
+
+    /// A time of day with a morning or afternoon marker when the clock uses one.
+    pub fn time_of_day(&self, hour: u8, minute: u8, second: u8) -> String {
+        let (h, m, s) = (u32::from(hour), u32::from(minute), u32::from(second));
+        let figures = if s == 0 { self.hours_minutes(h, m) } else { self.figures(h, m, s) };
+        if !self.twelve {
+            return figures;
+        }
+        let marker = if hour < 12 { &self.am } else { &self.pm };
+        if self.marker_first { format!("{marker} {figures}") } else { format!("{figures} {marker}") }
+    }
+
+    /// Reads the computer's time format, or a colon-separated time with optional AM/PM.
+    /// A 12-hour editor supplies the selected half of the day for an unmarked hour from 1 to 12.
+    pub fn parse_time_of_day(&self, typed: &str, selected_pm: Option<bool>) -> Option<(u8, u8, u8)> {
+        let lower = typed.trim().to_lowercase();
+        let mut figures = lower.as_str();
+        let mut marked_pm = None;
+        for (marker, pm) in [(&self.am[..], false), (&self.pm[..], true), ("AM", false), ("PM", true)] {
+            let marker = marker.to_lowercase();
+            if let Some(rest) = figures.strip_prefix(marker.as_str()).or_else(|| figures.strip_suffix(marker.as_str()))
+                && rest.trim().starts_with(|c: char| c.is_ascii_digit())
+            {
+                figures = rest.trim();
+                marked_pm = Some(pm);
+                break;
+            }
+        }
+        let separator = if figures.contains(':') { ":" } else { self.separator.as_str() };
+        let mut parts = figures.split(separator);
+        let mut read = || parts.next().map(|part| part.trim().parse::<u8>());
+        let mut hour = read()?.ok()?;
+        let minute = read().transpose().ok()?.unwrap_or(0);
+        let second = read().transpose().ok()?.unwrap_or(0);
+        if parts.next().is_some() || hour > 23 || minute > 59 || second > 59 {
+            return None;
+        }
+        let twelve_hour = (1..=12).contains(&hour);
+        if marked_pm.is_some() && !twelve_hour {
+            return None;
+        }
+        if let Some(pm) = marked_pm.or(selected_pm.filter(|_| twelve_hour)) {
+            hour = hour % 12 + if pm { 12 } else { 0 };
+        }
+        Some((hour, minute, second))
+    }
+
+    /// Also reads the short forms accepted by the timer field, keeping its current half of
+    /// the day for an unmarked 12-hour time.
+    pub fn parse_timer_time(&self, typed: &str, current_hour: u8) -> Option<(u8, u8, u8)> {
+        let selected_pm = self.twelve.then_some(current_hour >= 12);
+        let lower = typed.trim().to_ascii_lowercase();
+        let figures = lower.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '.').trim_end();
+        let marker = lower[figures.len()..].trim_start();
+        let period = match marker {
+            "" => Some(""),
+            "a" | "a." | "am" | "am." | "a.m" | "a.m." => Some(" am"),
+            "p" | "p." | "pm" | "pm." | "p.m" | "p.m." => Some(" pm"),
+            _ => None,
+        };
+        if let Some(period) = period {
+            let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+            let (hour, minute) = if let Some((hour, minute)) = figures.split_once([':', '.']) {
+                (hour, minute)
+            } else if (3..=4).contains(&figures.len()) && digits(figures) {
+                figures.split_at(figures.len() - 2)
+            } else {
+                (figures, "00")
+            };
+            if (1..=2).contains(&hour.len()) && minute.len() == 2 && digits(hour) && digits(minute) {
+                return self.parse_time_of_day(&format!("{hour}:{minute}{period}"), selected_pm);
+            }
+        }
+        self.parse_time_of_day(typed, selected_pm)
     }
 }
 
@@ -114,7 +234,7 @@ pub fn from_written(night: &str, afternoon: &str) -> Option<TimeForm> {
 /// the words for morning and afternoon.
 #[cfg(any(test, target_os = "macos"))]
 pub fn on_a_mac(force_24: bool, force_12: bool, written: Option<TimeForm>) -> TimeForm {
-    let mut form = written.unwrap_or_default();
+    let mut form = written.unwrap_or_else(initial_form);
     if force_24 && form.twelve {
         form.twelve = false;
         form.pad_hour = true;
@@ -125,25 +245,20 @@ pub fn on_a_mac(force_24: bool, force_12: bool, written: Option<TimeForm>) -> Ti
     form
 }
 
-/// Windows' way of writing the time, from what `reg query` prints of the user's
-/// `Control Panel\International` key: `sTimeFormat` (a picture such as `h:mm:ss tt` or
-/// `HH:mm:ss`), with `s1159` and `s2359` for the words; without a picture, the older `iTime`
-/// (0 for a 12-hour clock) and `iTLZero`. `None` when neither is there.
+/// Windows' way of writing the time, from the user's `Control Panel\International` settings
+/// (`value` gives each by its name, as the registry holds it): `sTimeFormat` (a picture such as
+/// `h:mm:ss tt` or `HH:mm:ss`), with `s1159` and `s2359` for the words; without a picture, the
+/// older `iTime` (0 for a 12-hour clock) and `iTLZero`. `None` when neither is there.
 #[cfg(any(test, target_os = "windows"))]
-pub fn on_windows(printed: &str) -> Option<TimeForm> {
-    let value = |name: &str| {
-        printed.lines().find_map(|line| {
-            let mut words = line.split_whitespace();
-            (words.next()? == name && words.next()?.starts_with("REG_")).then(|| {
-                let at = line.find("REG_").unwrap_or(0);
-                line[at..].split_once(char::is_whitespace).map_or("", |(_, value)| value).trim().to_owned()
-            })
-        })
-    };
+pub fn on_windows(value: impl Fn(&str) -> Option<String>) -> Option<TimeForm> {
+    let value = |name: &str| value(name).map(|value| value.trim().to_owned());
     let usual = TimeForm::default();
-    // A word that came through whole; one in letters the program could not print is left out.
+    // A word in plain letters (ASCII); others are left out, as when these settings were read
+    // through `reg query`, which could print no others whole: the clock stays as it was.
     let word = |name: &str, otherwise: &str| {
-        value(name).filter(|word| !word.is_empty() && !word.contains(['\u{fffd}', '?'])).unwrap_or(otherwise.to_owned())
+        value(name)
+            .filter(|word| !word.is_empty() && word.is_ascii() && !word.contains('?'))
+            .unwrap_or(otherwise.to_owned())
     };
     let (am, pm) = (word("s1159", &usual.am), word("s2359", &usual.pm));
     if let Some(picture) = value("sTimeFormat").filter(|picture| picture.contains(['h', 'H'])) {
@@ -215,6 +330,7 @@ pub fn from_locale(printed: &str) -> Option<TimeForm> {
 }
 
 /// What a small program of the system's prints, or `None` when it can't be run or fails.
+#[cfg(not(target_os = "windows"))]
 fn printed(mut command: std::process::Command) -> Option<String> {
     let output = command.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
@@ -254,12 +370,10 @@ fn read_system() -> Option<TimeForm> {
 
 #[cfg(target_os = "windows")]
 fn read_system() -> Option<TimeForm> {
-    use std::os::windows::process::CommandExt;
-    // Run without a console window flashing up.
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut command = std::process::Command::new("reg");
-    command.args(["query", r"HKCU\Control Panel\International"]).creation_flags(CREATE_NO_WINDOW);
-    on_windows(&printed(command)?)
+    // Read straight from the user's settings (RegGetValueW on HKEY_CURRENT_USER, through
+    // sp-winapi), the values `reg query HKCU\Control Panel\International` printed before: no
+    // program is started, so none can flash up or be held by a virus scanner.
+    on_windows(|name| sp_winapi::user_text(r"Control Panel\International", name))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -276,7 +390,7 @@ const READ_AGAIN: Duration = Duration::from_secs(600);
 const NOT_SOONER: Duration = Duration::from_secs(5);
 
 /// The clock's way of writing the time, kept up with the computer's setting.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct SystemClock {
     form: TimeForm,
     /// What a reading found, until the window takes it.
@@ -285,6 +399,17 @@ pub struct SystemClock {
     reading: Arc<AtomicBool>,
     asked: Option<Instant>,
     in_front: bool,
+}
+
+/// A 12-hour clock until the computer's setting is known.
+fn initial_form() -> TimeForm {
+    TimeForm { twelve: true, pad_hour: false, ..TimeForm::default() }
+}
+
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self { form: initial_form(), read: Arc::default(), reading: Arc::default(), asked: None, in_front: false }
+    }
 }
 
 impl SystemClock {
@@ -375,36 +500,56 @@ mod tests {
         assert_eq!((forced.twelve, forced.figures(15, 4, 5)), (false, "15:04:05".to_owned()));
         let forced = on_a_mac(false, true, day.clone());
         assert_eq!((forced.twelve, forced.figures(15, 4, 5)), (true, "3:04:05".to_owned()));
-        // A switch that agrees with what was written changes nothing; nothing read is 24 hours.
+        // A switch that agrees with what was written changes nothing. With neither source,
+        // the clock uses the 12-hour startup form.
         assert_eq!(on_a_mac(true, false, day.clone()), day.clone().unwrap_or_default());
         assert_eq!(on_a_mac(false, true, twelve.clone()), twelve.unwrap_or_default());
-        assert_eq!(on_a_mac(false, false, None), TimeForm::default());
+        assert_eq!(on_a_mac(false, false, None), initial_form());
+        assert!(!on_a_mac(true, false, None).twelve);
         assert!(on_a_mac(false, true, None).twelve);
+    }
+
+    /// The user's `Control Panel\International` values, as the registry holds them (what
+    /// `RegGetValueW` gives), by name.
+    fn registry(values: &[(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        let values = values.to_vec();
+        move |name| values.iter().find(|(held, _)| *held == name).map(|(_, value)| (*value).to_owned())
     }
 
     #[test]
     fn windows_time_picture_says_which_clock() {
-        let printed = "\r\nHKEY_CURRENT_USER\\Control Panel\\International\r\n    iTime    REG_SZ    0\r\n    \
-                       s1159    REG_SZ    AM\r\n    s2359    REG_SZ    PM\r\n    sTime    REG_SZ    :\r\n    \
-                       sTimeFormat    REG_SZ    h:mm:ss tt\r\n    sShortTime    REG_SZ    h:mm tt\r\n";
-        let american = on_windows(printed).expect("read");
+        // As a US English Windows holds them.
+        let american = on_windows(registry(&[
+            ("iTime", "0"),
+            ("s1159", "AM"),
+            ("s2359", "PM"),
+            ("sTime", ":"),
+            ("sTimeFormat", "h:mm:ss tt"),
+            ("sShortTime", "h:mm tt"),
+        ]))
+        .expect("read");
         assert!(american.twelve && !american.pad_hour && !american.marker_first);
         assert_eq!(american.figures(15, 4, 5), "3:04:05");
-        let day = on_windows("    sTimeFormat    REG_SZ    HH:mm:ss\r\n    s1159    REG_SZ    \r\n").expect("read");
+        let day = on_windows(registry(&[("sTimeFormat", "HH:mm:ss"), ("s1159", "")])).expect("read");
         assert!(!day.twelve && day.pad_hour);
         assert_eq!(day.am, "AM", "an empty word is replaced");
-        let before =
-            on_windows("    sTimeFormat    REG_SZ    tt hh.mm.ss\n    s1159    REG_SZ    vorm.\n").expect("read");
+        let before = on_windows(registry(&[("sTimeFormat", "tt hh.mm.ss"), ("s1159", "vorm.")])).expect("read");
         assert!(before.twelve && before.pad_hour && before.marker_first);
         assert_eq!((before.separator.as_str(), before.am.as_str()), (".", "vorm."));
         // Quoted words in the picture are not the picture.
-        let quoted = on_windows("    sTimeFormat    REG_SZ    'the hour' H:mm:ss\n").expect("read");
+        let quoted = on_windows(registry(&[("sTimeFormat", "'the hour' H:mm:ss")])).expect("read");
         assert!(!quoted.twelve && !quoted.pad_hour);
         // Without a picture, the older values.
-        let older = on_windows("    iTime    REG_SZ    0\n    iTLZero    REG_SZ    0\n").expect("read");
+        let older = on_windows(registry(&[("iTime", "0"), ("iTLZero", "0")])).expect("read");
         assert!(older.twelve && !older.pad_hour);
-        assert!(!on_windows("    iTime    REG_SZ    1\n").expect("read").twelve);
-        assert_eq!(on_windows("ERROR: The system was unable to find the specified registry key or value.\n"), None);
+        assert!(!on_windows(registry(&[("iTime", "1")])).expect("read").twelve);
+        assert_eq!(on_windows(registry(&[])), None, "nothing there");
+        // Words in other letters (a Korean Windows' 오전 and 오후) stay the usual ones, as when
+        // `reg query` could not print them.
+        let korean =
+            on_windows(registry(&[("sTimeFormat", "tt h:mm:ss"), ("s1159", "오전"), ("s2359", "오후")])).expect("read");
+        assert!(korean.twelve && korean.marker_first);
+        assert_eq!((korean.am.as_str(), korean.pm.as_str()), ("AM", "PM"));
     }
 
     #[test]
@@ -429,10 +574,10 @@ mod tests {
     #[test]
     fn drawing_never_reads_the_computer_in_a_test() {
         let mut clock = SystemClock::default();
-        assert_eq!(clock.form(true), &TimeForm::default());
+        assert_eq!(clock.form(true).figures(15, 4, 5), "3:04:05");
         assert!(clock.asked.is_none() && !clock.reading.load(Ordering::SeqCst));
         // What a reading found is taken up the next time the clock is drawn.
-        let found = TimeForm { twelve: true, ..TimeForm::default() };
+        let found = TimeForm::default();
         *clock.read.lock().expect("lock") = Some(found.clone());
         assert_eq!(clock.form(true), &found);
     }

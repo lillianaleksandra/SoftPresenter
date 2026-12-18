@@ -5,6 +5,8 @@
 //! Many controls are placeholders for parts that are not built yet. They are drawn in their
 //! final positions so the layout is settled, they are dim, and they say "not built yet".
 
+use std::sync::Arc;
+
 use egui::{Align, Align2, Color32, FontId, Frame, Layout, Rect, Sense, Stroke, StrokeKind, TextureId, pos2, vec2};
 use sp_engine::{Command, Show, SlideRef};
 use sp_model::{Rgba, Slide, SlideRect, Theme};
@@ -19,18 +21,26 @@ use crate::screens::{Kind, Output, Screen};
 use crate::icons::{self, Icon};
 use crate::quick_help::Hint;
 
-mod import_sheet;
+pub(crate) mod backdrop_sheet;
+mod new_sheet;
 pub(crate) mod settings;
 mod slides;
-pub use import_sheet::{AskImport, ImportAnswer, SlidesChoice};
-pub use settings::{Pane, settings_ui};
+pub(crate) use new_sheet::playlist_listed;
+pub use new_sheet::{NewFiles, NewStart, SlidesChoice};
+mod song_report_sheet;
+pub use settings::Pane;
+#[cfg(test)]
+pub use settings::settings_ui;
 pub use slides::{arrangement_name, chorus_after_name};
-use slides::{slide_area, slide_grid};
+use slides::{found_grid, slide_area, slide_grid};
+pub use song_report_sheet::SongReportSheet;
 
 /// The pills that hold toolbar items, and text fields.
 const FIELD: Color32 = crate::studio::CARD;
 /// The outline of what is chosen.
 const CHOSEN_LINE: Color32 = crate::studio::ACCENT;
+/// The thin dark edge outside a picked box's white line on the Edit view's slide.
+const PICK_EDGE: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 200);
 const CANVAS: Color32 = crate::studio::PANEL;
 const ON: Color32 = Color32::from_rgb(50, 208, 116);
 const DIM: Color32 = crate::studio::TEXT_DIM;
@@ -192,10 +202,78 @@ pub enum EditKind {
 /// passage put in may take a frame or two to be made, and change its height when it is.
 pub const SLIDES_HOLD_PASSES: u8 = 6;
 
+/// Words typed in Edit Words for a song and left there (`HomeState::words_left`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WordsLeft {
+    pub song: usize,
+    /// The words as typed.
+    pub typed: String,
+    /// The song's words Edit Words opened with, which they were typed over (`None` when not
+    /// known).
+    pub from: Option<String>,
+}
+
+impl WordsLeft {
+    /// Whether they may still be put in their song, whose words are now `song_now`: unless the
+    /// song's words were changed some other way since Edit Words opened on them, which these
+    /// would undo.
+    pub fn fits(&self, song_now: &str) -> bool {
+        self.from.as_deref().is_none_or(|from| from == song_now)
+    }
+}
+
+/// The full selection stays in the app. The system clipboard carries its words, or a label
+/// when there are no words, so it can deliver a Paste event for a picture or shape too.
+pub(crate) struct ObjectClipboard {
+    objects: Vec<sp_model::Object>,
+    text: String,
+    last_draft: u64,
+    offset: f32,
+}
+
+impl ObjectClipboard {
+    fn copy(ctx: &egui::Context, draft: &EditDraft, theme: &Theme) -> Option<Self> {
+        let mut objects = draft.copied(theme);
+        if objects.is_empty() {
+            return None;
+        }
+        // A copied text box keeps its look when it loses its role or goes to another theme.
+        // Media references already resolve in the same library for every draft.
+        for object in &mut objects {
+            if let Some(look) =
+                object.text_style().and_then(|own| theme.text_style_on(&draft.slide, object.role.as_ref(), own))
+                && let Some(style) = object.text_style_mut()
+            {
+                *style = sp_model::TextStyle::all(&look);
+            }
+        }
+        let words: Vec<&str> = objects.iter().filter_map(sp_model::Object::as_text).collect();
+        let words = words.join("\n").replace("\r\n", "\n");
+        let text = if words.trim().is_empty() { t("edit.clip.objects", "Slide objects").to_owned() } else { words };
+        ctx.copy_text(text.clone());
+        Some(Self { objects, text, last_draft: draft.serial, offset: 0.0 })
+    }
+
+    fn paste(&mut self, draft: &mut EditDraft) {
+        let offset = if self.last_draft == draft.serial { self.offset + crate::editor::PASTE_OFFSET } else { 0.0 };
+        if draft.paste_at_offset(&self.objects, offset) {
+            self.last_draft = draft.serial;
+            self.offset = offset;
+        }
+    }
+}
+
 pub struct HomeState {
     /// How slides are laid out, and how many fit across the grid (2 to 7).
     pub slide_view: SlideView,
     pub columns: usize,
+    /// The slide tiles' width chosen in View › Size (see `media_row::SLIDE_SIZES`): as many
+    /// stand in a row as fit at that width, each stretched to fill it. None until one is
+    /// chosen, and then `columns` says how many go across, as a list from before says it.
+    pub slide_size: Option<u16>,
+    /// How wide the slide tiles were last drawn: with no size chosen, View › Size ticks the
+    /// step nearest to it.
+    pub slide_tile_wide: f32,
     /// The slide picked out without being shown, by a right-click.
     pub selected_slide: Option<SlideRef>,
     /// Whether one slide fades into the next, and over how many seconds.
@@ -227,9 +305,7 @@ pub struct HomeState {
 
     /// The song a new slide has just been asked for, at its end. The app adds it.
     pub add_slide: Option<usize>,
-    /// Objects copied in the editor, and the words that went to the system clipboard with them.
-    pub object_clip: Vec<sp_model::Object>,
-    pub object_clip_text: String,
+    pub(crate) object_clip: Option<ObjectClipboard>,
     /// The running orders, and the one in front.
     pub services: crate::service::Services,
     /// For each presentation, the name its song is found by again in a service.
@@ -242,6 +318,8 @@ pub struct HomeState {
     pub filter: String,
     /// Set by the app when the output has stopped drawing, so the operator is told.
     pub output_stopped: bool,
+    /// How many times the screens have taken off what they could not draw, as last told.
+    pub output_taken_off: u32,
     /// Displayed media thumbnail width in points.
     /// True while a file is being dragged over the window.
     pub drop_hover: bool,
@@ -252,9 +330,14 @@ pub struct HomeState {
     /// bar, with the questions waiting for an answer (a song or theme changed outside
     /// SoftPresenter), and the cue of the last refusal (see `notices`).
     pub notices: crate::notices::Notices,
+    /// The web boxes whose opening refusals are shown in Notices and in their settings.
+    pub(crate) web_notices: crate::web_notices::WebNotices,
     /// Reload (true) or Keep mine, chosen for something changed outside SoftPresenter, in the
     /// list or in the strip under the song's title bar.
     pub waiting_choice: Option<(crate::outside::Waiting, bool)>,
+    /// Songs dropped on a playlist, counted by drop: those of a drop of more than
+    /// [`crate::file_drop::ASK_OVER`] held back until the operator says Add or Library Only.
+    pub dropped_songs: crate::file_drop::DroppedSongs,
     /// Export…, chosen on a song's or a playlist's right-click menu.
     pub export_request: Option<ExportRequest>,
     /// The slide being edited. While this is set the window shows the Edit view.
@@ -266,6 +349,9 @@ pub struct HomeState {
     pub live_edit: bool,
     /// The font families installed on this computer, for the editor's font list.
     pub fonts: std::sync::Arc<Vec<String>>,
+    /// The fonts chosen last in the editor's Font menu, the newest first (`recent_fonts`); kept
+    /// with the settings, and listed at the top of the menu.
+    pub recent_fonts: Vec<String>,
     /// True while the Bible page is showing in place of the slide grid.
     pub bible_open: bool,
     /// A slide cut or copied from its menu, for Paste.
@@ -323,7 +409,7 @@ pub struct HomeState {
     pub song_transition_request: Option<(usize, Option<sp_model::Transition>)>,
     /// A theme chosen for a song from its menu: the song, and the theme by its place (`None`
     /// puts it back on the songs theme).
-    pub song_theme_request: Option<(usize, Option<usize>)>,
+    pub song_theme_request: Option<(usize, Option<sp_model::Uuid>)>,
     /// The id of each theme, in the order of `theme_names`.
     pub theme_ids: Vec<sp_model::Uuid>,
     /// How each theme draws the end of a song's mark, in the order of `theme_names`.
@@ -349,6 +435,26 @@ pub struct HomeState {
     pub picked_media: Vec<usize>,
     /// How long each video of the media bin is, in seconds, once read (for its tile).
     pub media_lengths: std::collections::HashMap<sp_model::Uuid, f64>,
+    /// The library's song files that couldn't be read at start: listed after the songs, marked
+    /// "can't be read", never dropped, and never written over (`load::Unreadable`).
+    pub unreadable_songs: Vec<crate::load::Unreadable>,
+    /// The media bin's items that can't be shown now (missing, or can't be read), by id: their
+    /// tiles say so, with Locate…. Worked out at each start, never saved.
+    pub media_unavailable: std::collections::HashMap<sp_model::Uuid, crate::media::Unavailable>,
+    /// NDI items whose tiles can be seen in the strip.
+    pub ndi_media_tiles: Vec<sp_model::Uuid>,
+    /// The window that chooses a video input, while it is open.
+    pub choosing_input: Option<crate::video_inputs::Choosing>,
+    /// Cameras whose cards are in sight in Add Video Input.
+    pub visible_capture_cards: Vec<String>,
+    /// The video input on the Media layer, for the rows under the preview.
+    pub input_live: Option<crate::video_inputs::Live>,
+    /// Its stats box is open under the preview: folded at first, then as it was left.
+    pub input_stats_open: bool,
+    /// A tile just added to the strip, which scrolls to it once.
+    pub media_scroll_to: Option<sp_model::Uuid>,
+    /// The open media strip has NDI items, or an NDI source menu is open.
+    pub ndi_media_discovery: bool,
     pub media_anchor: Option<usize>,
     /// The items of the playlist in front picked out (several with Command or Shift).
     pub item_picks: ItemPicks,
@@ -358,8 +464,9 @@ pub struct HomeState {
     pub picking: Picking,
     /// A drag across a list picking things out, while it lasts.
     pub sweep: Option<Sweep>,
-    /// A playlist item just opened (a click on its row, ↑ or ↓): the slides are scrolled so
-    /// that it is at the top, once.
+    /// A playlist item just opened (a click on its row, ↑ or ↓, or a presentation just made
+    /// into the playlist listed: New Presentation, slides made from a file dropped on it): the
+    /// slides are scrolled so that it is at the top, once.
     pub slides_jump_to: Option<usize>,
     /// The playlist item at the top of the slides, and how far into it the view is, as they
     /// were last drawn; for a few passes after a result of the find box is dropped into the
@@ -382,6 +489,10 @@ pub struct HomeState {
     /// The playlist item whose slide went on screen last (a click on it, or a key starting
     /// it), so a song the playlist holds twice is known to be on screen from the right place.
     pub live_item: Option<usize>,
+    /// The source named by the next live command, if it explicitly starts from an item or the library.
+    pub song_report_from: Option<Option<usize>>,
+    pub song_report_sheet: Option<SongReportSheet>,
+    pub song_report_save: Option<crate::song_report::Range>,
     /// What Next will put on screen, in words, for the line under the preview (`studio::next_line`);
     /// worked out by the app when what it depends on changes (`App::next_up`). `None` says nothing.
     pub next_line: Option<String>,
@@ -389,6 +500,9 @@ pub struct HomeState {
     /// drawn; and for how many more frames the view may still be brought to it (the song may
     /// first have to be shown).
     pub spotlight: Option<(SlideRef, Option<f64>)>,
+    /// The slides just made from media dragged into a song, by their ids, and when they were
+    /// first drawn (set then): each is ringed for a moment ([`landed_ring`]).
+    pub slides_landed: Option<(Vec<sp_model::Uuid>, Option<f64>)>,
     pub spotlight_scroll: u8,
     /// The slide picked to go on screen next by Enter (see `running` and [`HomeState::pick`]),
     /// and for how many more frames the view may still be brought to it.
@@ -433,30 +547,18 @@ pub struct HomeState {
     /// Settings › Screens' Details: a technical line on every screen's card (kept with the
     /// preferences).
     pub screens_details: bool,
-    /// The Screens window is asked to come in front (a card in Settings › Screens was clicked
-    /// while it was open behind).
-    pub screens_to_front: bool,
-    /// The presentation file the sheet asks about: as slides or as pictures.
-    pub ask_import: Option<AskImport>,
-    /// The answer: the file, and how it is to come in. Taken by the app.
-    pub import_answer: Option<ImportAnswer>,
     /// Slides of a deck whose pictures are still being drawn, with the number of the page each
     /// shows: their strips say "Page 3…" until it is.
     pub pages_waiting: std::collections::HashMap<sp_model::Uuid, usize>,
-    /// The sheet Import › Slides… opens is showing.
-    pub slides_sheet: bool,
-    /// What it was answered with. Taken by the app.
+    /// Files chosen from the New window, with the name and playlist it used.
     pub slides_choice: Option<SlidesChoice>,
-    /// How each kind of presentation file was last brought in, by kind (`pptx`) and then
-    /// `slides` or `pictures`; kept in the settings.
-    pub import_as: std::collections::BTreeMap<String, String>,
+    pub new_files: Option<NewFiles>,
+    pub song_scroll_to: Option<usize>,
     pub key_tags_for_capture: bool,
     /// The list of every key is open.
     pub key_sheet: bool,
     /// The What's new window, over the Settings window (`whats_new.rs`).
     pub whats_new: crate::whats_new::View,
-    /// File › Import… was chosen: the import menu over the left column opens (once it is drawn).
-    pub import_menu_request: bool,
     /// Open the menu of the slide on screen, as its "more" button does (modifier-O): the frame
     /// it was asked in, as the slide may first need to be scrolled into view.
     pub live_menu: Option<u64>,
@@ -466,11 +568,20 @@ pub struct HomeState {
     pub rows: slides::RowHeights,
     /// The Reflow editor, while it is open: the song being reflowed and its words as text.
     pub reflow: Option<(usize, String)>,
+    /// The song's words Edit Words opened with, while it is open (`None` when not known).
+    pub reflow_from: Option<String>,
     /// Words finished in the Reflow editor, for the app to rebuild the song from.
     pub reflow_done: Option<(usize, String)>,
+    /// Words typed in Edit Words and left there, neither Done nor Cancel, as something else
+    /// opened in its place: not put in their songs, but shown again when a song's Edit Words
+    /// opens again, and kept at quit as Done keeps them (`HomeState::leave_words`).
+    pub words_left: Vec<WordsLeft>,
     /// The library search pop-up (Command-F), while it is open: what is typed, and the row
     /// picked out with the arrow keys.
     pub library_search: Option<(String, usize)>,
+    pub song_finder: SongFinder,
+    pub find_results: FindResults,
+    pub find_return: Option<FindReturn>,
     /// The search is open but its box has given the keyboard back (a result was dropped in the
     /// left column): its words and what they found stay, and the keys run the show, until a
     /// click on the box, `/` or Command-F gives it the keyboard again (`HomeState::open_find`).
@@ -486,11 +597,25 @@ pub struct HomeState {
     pub updates_key: Option<Rect>,
     /// Where the Updates row's bar was drawn last, while a version comes down (for tests).
     pub updates_bar: Option<Rect>,
+    /// The running timer the top bar was clicked to, while several run (`studio::top_bar_timer`):
+    /// it stays shown while it runs. None: the bar picks (one on screen, then the least time left).
+    pub top_timer: Option<sp_model::Uuid>,
     /// Where each tile of the media strip was drawn last, in the strip's order (for tests, and to
     /// aim a testing aid's drag).
     pub media_tiles: Vec<Rect>,
+    /// How many whole rows of tiles the media section shows, with half of the next: one unless
+    /// its top edge was dragged, up to three. Remembered on this computer.
+    pub media_rows: u8,
+    /// The most rows the window has room for, leaving the slides theirs, as last laid out: the
+    /// section shows the fewer of this and `media_rows`.
+    pub media_rows_fit: u8,
+    /// The media section's top edge being dragged: the pointer's height and the rows it showed
+    /// when the drag began.
+    pub media_grip: Option<(f32, u8)>,
+    /// Where that edge's grip was drawn last (for tests).
+    pub media_grip_place: Option<Rect>,
     /// The media bin's places changed since the last frame, so a tile being carried by the
-    /// pointer ([`MediaDrag`], which holds a place) is let go at the next one.
+    /// pointer ([`MediaDrag`], which holds bin places) is let go at the next one.
     pub media_carry_stale: bool,
     /// Where the list under the find box was drawn last, its foot line included (for tests).
     pub find_list: Option<Rect>,
@@ -502,6 +627,24 @@ pub struct HomeState {
     pub clock: crate::clock::SystemClock,
     /// A change to the media bin asked for.
     pub media_request: Option<MediaRequest>,
+    /// The Backdrop: the one picture that stands where the audience screens would be black, if
+    /// one is set (`backdrop.rs`). Its Size and Always Stays Up are changed here; the picture
+    /// itself through `backdrop_request`, as it is copied.
+    pub backdrop: Option<crate::backdrop::Backdrop>,
+    /// True when the backdrop's own copy is gone or can't be read: the screens are black, and
+    /// its card says so.
+    pub backdrop_missing: bool,
+    /// A change of the backdrop's picture asked for.
+    pub backdrop_request: Option<crate::backdrop::Request>,
+    /// The Choose a Backdrop window, while it is open (`home/backdrop_sheet.rs`).
+    pub backdrop_choosing: Option<backdrop_sheet::Choosing>,
+    /// On a Mac, the offer to move the app into the Applications folder, while it waits for an
+    /// answer or the move goes on (`move_app.rs`).
+    pub move_offer: Option<crate::move_app::Offer>,
+    /// The backdrop's small picture once it is read (by the backdrop's id), and the picture
+    /// the window draws of it on its card in Settings, made when first drawn.
+    pub backdrop_small: Option<(sp_model::Uuid, sp_render::Picture)>,
+    pub backdrop_texture: Option<(sp_model::Uuid, egui::TextureHandle)>,
     /// Songs taken out of the library this run, by their place in the show.
     pub removed_songs: Vec<usize>,
     /// The copies made this run with Duplicate, each with its original, by their places in the
@@ -515,13 +658,19 @@ pub struct HomeState {
     /// True when a picture is to be chosen for the slide being edited; the picture chosen, copied
     /// into the Images folder, waiting to be put on the slide.
     pub picture_request: bool,
+    /// The picture or video box for which the inspector is asking for another file.
+    pub replace_picture_request: Option<(u64, sp_model::Uuid)>,
+    /// The media bin item asked for from the Add toolbar.
+    pub bin_picture_request: Option<sp_model::Uuid>,
+    /// The draft, box and replacement returned by the chooser.
+    pub picture_to_replace: Option<(u64, sp_model::Uuid, crate::images::Imported)>,
     /// True when a picture is to be chosen for the theme being edited.
     pub theme_picture_request: bool,
     pub picture_to_add: Vec<crate::images::Imported>,
     /// A view asked for from the menu bar: 0 Show, 1 Edit, 2 Bible, 3 Themes. The toolbar
     /// takes it as if its tab had been clicked.
     pub view_request: Option<usize>,
-    /// True while the Settings window is open, and which of its panes is showing.
+    /// Settings covers the current view while preserving its state.
     pub preferences_open: bool,
     pub preferences_pane: Pane,
     /// Settings › Integrations: VoxLive's state, and what is asked of it.
@@ -538,8 +687,11 @@ pub struct HomeState {
     /// Where the VoxLive item is among the presentations.
     pub voxlive_slot: Option<usize>,
     /// A VoxLive screen chosen in the VoxLive tab, by its slide in the VoxLive item, to put on
-    /// screen.
-    pub voxlive_go: Option<usize>,
+    /// screen, and how it was chosen (for the log).
+    pub voxlive_go: Option<(usize, crate::voxlive::PutOnBy)>,
+    /// Off Screen was pressed in the VoxLive tab: the captions on screen come off (the slide
+    /// layer cleared). Only that button takes them off; a click on a card puts them on.
+    pub voxlive_off: bool,
     /// When a song's copyright line is shown, and the church's CCLI licence number.
     pub copyright_show: crate::service::CopyrightShow,
     pub ccli_licence: String,
@@ -547,10 +699,17 @@ pub struct HomeState {
     pub lists: crate::kept::Lists,
     /// The media playlist playing item after item on the media layer, if one is.
     pub media_playing: Option<sp_model::Uuid>,
+    /// When the item on the media layer will give way, in the playlist's own view.
+    pub media_countdown: Option<crate::media::Countdown>,
+    /// The last countdown wake set for a tile, keyed by its media id.
+    pub media_countdown_wake: Option<(sp_model::Uuid, std::time::Instant)>,
+    /// Where the media playlist playing has got to, for the preview's readout; the app works it
+    /// out as it draws.
+    pub media_turn: Option<crate::media_readout::MediaTurn>,
     /// New copyright details for a song, from its Info pop-over.
     pub copyright_request: Option<(usize, sp_model::Copyright)>,
-    /// True while the Screens window is open.
-    pub settings_open: bool,
+    /// Settings › Screens is showing the editor for the selected screen.
+    pub screen_details_open: bool,
     /// The displays connected now, kept up to date by the app.
     pub displays: Vec<DisplayInfo>,
     /// The displays the operator works on (the home window's and the main one), by their
@@ -573,6 +732,9 @@ pub struct HomeState {
     pub chooser_open: bool,
     /// The order a library's songs are listed in.
     pub song_order: crate::kept::SongOrder,
+    /// Which of a library's presentations are listed: all, the songs, or the others. Chosen
+    /// in the left column's foot, and for this run only.
+    pub list_kind: crate::kept::ListKind,
     /// The item of the playlist in front that was on screen when the left column last looked:
     /// its row is brought into view once, when that changes.
     pub live_row_seen: Option<usize>,
@@ -586,6 +748,8 @@ pub struct HomeState {
     pub renaming_library: Option<(sp_model::Uuid, String)>,
     /// Next at the end of a song goes on to the next song in the service.
     pub continuous: bool,
+    /// The daily check for a newer version is on (Settings › About).
+    pub updates_daily: bool,
     /// The end of a song is marked on the audience screens (`end_mark`).
     pub end_mark: bool,
     /// A test pattern shown on the audience screens in place of everything else.
@@ -596,14 +760,20 @@ pub struct HomeState {
     pub props: Vec<crate::props::Prop>,
     pub props_changed: bool,
     /// The props on screen, in the order they were put on, and since when.
-    pub props_live: Vec<(sp_model::Uuid, std::time::Instant)>,
-    /// A prop being renamed, and its name as typed so far.
+    pub props_live: Vec<(crate::props::Prop, std::time::Instant)>,
+    /// The prop whose settings are folded out in the Props tab.
+    pub prop_open: Option<sp_model::Uuid>,
+    /// Give a newly made prop's name field the keyboard on the next drawing.
+    pub prop_name_focus: bool,
+    /// A prop being renamed in the Edit view, and its name as typed so far.
     pub prop_rename: Option<(sp_model::Uuid, String)>,
     /// The macros, and true when they have changed and are to be saved.
     pub macros: Vec<crate::macros::Macro>,
     pub macros_changed: bool,
-    /// A macro being renamed, and its name as typed so far.
-    pub macro_rename: Option<(sp_model::Uuid, String)>,
+    /// The macro whose settings are folded out in the Macros tab.
+    pub macro_open: Option<sp_model::Uuid>,
+    /// Give the open macro's name field the keyboard on the next drawing.
+    pub macro_name_focus: bool,
     /// Actions to carry out, from a macro that was clicked. The app does them.
     pub actions_to_run: Vec<sp_model::ShowAction>,
     /// How far along a chain of slides' actions the waiting actions are: 0 for a macro or a
@@ -616,7 +786,12 @@ pub struct HomeState {
     pub audio_request: Option<AudioRequest>,
     /// The video on screen, as the operator sees it, and what they asked of it.
     pub video_live: Option<VideoLive>,
+    pub video_controls_open: bool,
     pub video_request: Option<VideoRequest>,
+    /// How loud every video plays, 0 to 100 ([`HomeState::set_video_level`]), and true once it
+    /// has been moved, until the app has given it to the videos playing.
+    pub video_level: u8,
+    pub video_level_moved: bool,
     pub audio_playing: crate::audio::Playing,
     pub audio_volume: f32,
     /// While muted, the level the sound comes back to: one place for the Audio tab's Mute and
@@ -669,11 +844,14 @@ pub struct HomeState {
     /// The one screen the Program preview looks at (the small arrow in its head), drawn as that
     /// screen draws it; `None` for what the room (or the stage) sees.
     pub preview_screen: Option<sp_model::Uuid>,
-    /// A message cut or copied, to paste; and one being renamed in its row, with its name so far.
-    pub message_clip: Option<crate::messages::Message>,
-    pub message_rename: Option<(sp_model::Uuid, String)>,
+    /// The typed message's destination and the unsent words for each place.
+    pub message_to_stage: bool,
+    pub message_draft: Option<String>,
+    pub stage_message_draft: Option<String>,
+    /// The open saved message's name should take the keyboard with its text selected.
+    pub message_name_focus: bool,
     /// The message showing over the slides, and since when.
-    pub message_live: Option<(sp_model::Uuid, std::time::Instant)>,
+    pub message_live: Option<(crate::messages::Message, std::time::Instant)>,
     /// The note for the people on stage, and whether it is showing on the stage screens.
     pub stage_message: String,
     pub stage_message_live: bool,
@@ -717,9 +895,9 @@ pub struct HomeState {
     pub ndi_download: crate::ndi_download::NdiDownload,
     /// True while NDI's page is open in Settings › Integrations.
     pub ndi_card_open: bool,
-    /// Request an Integration (the last card of Settings › Integrations): its window, what is
-    /// typed in it, and the request on its way.
-    pub integration_request: crate::integration_request::IntegrationRequest,
+    /// Report a Problem or Ask for Something (Settings' Report or Request…, About's row, the last
+    /// card of Integrations): its window, what is typed in it, and the request on its way.
+    pub report_request: crate::report_request::ReportRequest,
     /// The DeckLink devices found, and how the driver stands (no devices without it).
     pub decklink: sp_decklink::Found,
     /// The Edit view's right-hand panel.
@@ -730,7 +908,7 @@ pub struct HomeState {
     pub theme_names: Vec<String>,
     /// The places in the list of the themes that can't be deleted: the two built in.
     pub themes_kept: Vec<usize>,
-    /// What each theme calls its two templates, the one for two languages first.
+    /// What each theme calls its templates, in picker order.
     pub template_names: Vec<Vec<(sp_model::Uuid, String)>>,
     /// Every version a theme has, for the menus that switch to one (see `versions`).
     pub versions: Vec<sp_model::Version>,
@@ -744,11 +922,17 @@ pub struct HomeState {
     /// inspector's Group row: set before the inspector is drawn (the group is the song's, not
     /// the slide's, so the draft doesn't have it).
     pub edited_slide_group: Option<(String, Rgba)>,
+    /// What the template open in the Theme Editor leaves off the screens drawn with its theme
+    /// (`left_out::of`), worked out by the Edit view for its inspector to say.
+    pub template_left_out: Vec<crate::left_out::LeftOut>,
+    /// The Theme Editor's Real song: whether the canvas shows a song from the library as the
+    /// screens draw it, and which.
+    pub theme_preview: crate::theme_preview::ThemePreview,
     /// The template being renamed in the Theme Editor, and its name as typed so far.
     pub renaming_template: Option<(usize, String)>,
-    /// Each theme's two layouts as boxes, for the pictures in the theme picker.
+    /// Each theme's layouts as boxes, for the pictures in the theme picker.
     pub theme_layouts: Vec<Vec<Vec<(sp_model::Role, SlideRect)>>>,
-    /// Which layout of its theme Bible slides use.
+    /// The position of the Bible template in the picker.
     pub bible_layout: usize,
     pub theme_for_songs: usize,
     pub theme_for_bible: usize,
@@ -844,6 +1028,14 @@ pub enum BibleView {
     Slides,
 }
 
+/// What the Bible page's own search opened, with room to centre it in either view.
+#[derive(Clone, Copy, Debug)]
+pub struct BibleSearchCentre {
+    pub slide: usize,
+    pub verse: Option<sp_bible::VerseRef>,
+    pub shown_in: Option<BibleView>,
+}
+
 /// What one of the Bible page's two places was given: the title of the slides made (what they
 /// were made from: the passage, or the whole chapter round it), the passage asked for (as the
 /// first translation names it: what a playlist keeps and the history notes), and the place of
@@ -883,6 +1075,13 @@ pub enum SlidesOf {
     /// As the page makes any passage (its whole chapter, with a slide a verse): for opening it
     /// on the Bible page to read round it.
     Page,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BibleLookup {
+    Named,
+    Typed,
+    Command,
 }
 
 /// The Bible page: what is typed, the translations chosen, and the passage being shown.
@@ -944,6 +1143,9 @@ pub struct BiblePage {
     pub message: Option<String>,
     /// Verses found by the last search.
     pub found: Vec<crate::bible::FoundVerse>,
+    /// The slide each verse found makes, by what is looked up for it, for the search's verses
+    /// under Slides ([`BiblePage::found_slide`]), and the choices they were made with.
+    pub found_slides: (String, std::collections::HashMap<String, Option<Slide>>),
     /// The words typed in the reference field whose verses are listed now, if any.
     pub live_words: Option<String>,
     /// When Scripture Lookup was last typed in: its passage is made a moment after typing
@@ -989,10 +1191,18 @@ pub struct BiblePage {
     /// the verse on screen in sight as it changes).
     pub page: crate::bible_page::PageCache,
     pub page_live_seen: Option<SlideRef>,
+    pub search_centre: Option<BibleSearchCentre>,
     /// The Bibles in use as a thread of their own reads them when the app starts (see
     /// `read_ahead`), each with its id, for the shelf to keep as it comes.
     pub read_ahead: Option<std::sync::mpsc::Receiver<(String, std::sync::Arc<sp_bible::Bible>)>>,
+    /// This computer had a Bible page saved when the app started (read or not): it has been set
+    /// up, so the first-time setup's Skip on Bibles leaves it alone.
+    pub set_up_before: bool,
 }
+
+/// The Bibles a new install's Bible page shows, top first: the Russian Synodal and the King James
+/// Version, as the built-in Bible theme lays them out.
+pub const NEW_INSTALL_BIBLES: [&str; 2] = ["syn", "kjv"];
 
 impl Default for BiblePage {
     fn default() -> BiblePage {
@@ -1005,12 +1215,12 @@ impl Default for BiblePage {
             // the Russian Synodal on top, the King James Version below, each with its reference.
             rows: vec![
                 BibleRow {
-                    bible: Some(place("syn")),
+                    bible: Some(place(NEW_INSTALL_BIBLES[0])),
                     verse: Some(sp_model::Role::primary()),
                     reference: Some(sp_model::Role::reference()),
                 },
                 BibleRow {
-                    bible: Some(place("kjv")),
+                    bible: Some(place(NEW_INSTALL_BIBLES[1])),
                     verse: Some(sp_model::Role::translation()),
                     reference: Some(sp_model::Role::translation_reference()),
                 },
@@ -1035,6 +1245,7 @@ impl Default for BiblePage {
             pending: None,
             message: None,
             found: Vec::new(),
+            found_slides: Default::default(),
             live_words: None,
             typed_at: None,
             focus_lookup: false,
@@ -1056,8 +1267,25 @@ impl Default for BiblePage {
             open_read_in: false,
             page: crate::bible_page::PageCache::default(),
             page_live_seen: None,
+            search_centre: None,
             read_ahead: None,
+            set_up_before: false,
         }
+    }
+}
+
+/// SoftPresenter's own language as the Bible view reads it, when the Bible view follows it:
+/// German, Spanish, Russian or Ukrainian, whose book names and references a church running the
+/// app in that language types, on a computer set to any language (see
+/// `BiblePage::session_language`). In a test, the language the test runs in
+/// (`i18n::with_language`), else English.
+fn apps_bible_language() -> Option<&'static str> {
+    match crate::i18n::current_settled() {
+        crate::i18n::Language::German => Some("de"),
+        crate::i18n::Language::Spanish => Some("es"),
+        crate::i18n::Language::Russian => Some("ru"),
+        crate::i18n::Language::Ukrainian => Some("uk"),
+        crate::i18n::Language::English => None,
     }
 }
 
@@ -1199,7 +1427,7 @@ impl BiblePage {
         self.typed_at = None;
         self.lookup = saved.lookup.clone();
         let numbering = saved.numbering.as_deref().and_then(sp_bible::Numbering::from_name);
-        self.make(live, false, false, slides == SlidesOf::Page, Keep::As(saved.lookup.clone(), numbering));
+        self.make(live, false, BibleLookup::Named, slides == SlidesOf::Page, Keep::As(saved.lookup.clone(), numbering));
         if !missing.is_empty() && self.message.is_none() {
             let names = missing.join(", ");
             self.message =
@@ -1333,13 +1561,27 @@ impl BiblePage {
     /// in, and the session goes on in that language.
     pub fn look_up(&mut self, live: Option<usize>) {
         self.typed_at = None;
-        self.make(live, false, true, true, Keep::Lead);
+        if self.live_words.take().is_some() {
+            self.found.clear();
+            self.message = None;
+        }
+        self.make(live, false, BibleLookup::Typed, true, Keep::Lead);
+    }
+
+    /// Looks up a command's reference after the command has checked its bounds.
+    pub fn look_up_from_control(&mut self, live: Option<usize>) {
+        self.typed_at = None;
+        self.make(live, false, BibleLookup::Command, true, Keep::Lead);
     }
 
     /// The same while typing: the slides follow what is typed, but the field is left as
     /// typed and a reference not yet finished says nothing.
     pub fn preview(&mut self, live: Option<usize>) {
-        self.make(live, true, true, true, Keep::Lead);
+        self.make(live, true, BibleLookup::Typed, true, Keep::Lead);
+    }
+
+    pub fn centre_search(&mut self, slide: usize, verse: Option<sp_bible::VerseRef>) {
+        self.search_centre = Some(BibleSearchCentre { slide, verse, shown_in: None });
     }
 
     /// Looks up a passage the operator did not type, named as the first translation names and
@@ -1351,7 +1593,7 @@ impl BiblePage {
         self.typed_at = None;
         self.lookup = kept;
         let keep = language.filter(|language| !language.is_empty()).map_or(Keep::Lead, Keep::In);
-        self.make(live, false, false, true, keep);
+        self.make(live, false, BibleLookup::Named, true, keep);
     }
 
     /// Looks up a passage as it was kept (the history's): `kept` named in the numbering given,
@@ -1359,7 +1601,7 @@ impl BiblePage {
     pub fn open_kept(&mut self, kept: String, numbering: Option<sp_bible::Numbering>, live: Option<usize>) {
         self.typed_at = None;
         self.lookup = kept.clone();
-        self.make(live, false, false, true, Keep::As(kept, numbering));
+        self.make(live, false, BibleLookup::Named, true, Keep::As(kept, numbering));
     }
 
     /// Makes the passage shown again (other translations, boxes or options), kept as it was.
@@ -1367,7 +1609,7 @@ impl BiblePage {
         self.typed_at = None;
         self.lookup = self.shown.clone();
         let keep = self.keep.clone();
-        self.make(live, false, false, true, keep);
+        self.make(live, false, BibleLookup::Named, true, keep);
     }
 
     /// The Bibles in use, read, the first translation first.
@@ -1493,10 +1735,14 @@ impl BiblePage {
     }
 
     /// The language the operator reads in when nothing typed says: the one a reference was
-    /// last typed in this session, or else the computer's, or else English.
+    /// last typed in this session; or else SoftPresenter's own language when it is German,
+    /// Spanish, Russian or Ukrainian (its Language setting, or the computer's when the setting is
+    /// left to it), so a church running the app in that language reads book names and references
+    /// in it; or else the computer's, or else English.
     pub fn session_language(&self) -> String {
         self.language
             .clone()
+            .or_else(|| apps_bible_language().map(str::to_owned))
             .or_else(|| self.system_language.get().map(str::to_owned))
             .unwrap_or_else(|| "en".to_owned())
     }
@@ -1577,9 +1823,18 @@ impl BiblePage {
     /// Bibles in use is in it, else the first Bible's. Books are named in it in the keypad and
     /// the lists.
     pub fn names_language(&self) -> String {
+        self.reading_languages().0
+    }
+
+    /// The language the page reads in and the languages of the Bibles in use, in row order.
+    fn reading_languages(&self) -> (String, Vec<String>) {
         let (_, languages) = self.in_use();
         let reading = self.reading();
-        languages.get(crate::bible_language::reading_untyped(&reading, &languages)).cloned().unwrap_or(reading.session)
+        let preferred = languages
+            .get(crate::bible_language::reading_untyped(&reading, &languages))
+            .cloned()
+            .unwrap_or(reading.session);
+        (preferred, languages)
     }
 
     /// The language Auto would read in now, for the Аа menu's first choice.
@@ -1675,7 +1930,7 @@ impl BiblePage {
     /// the translations chosen whatever the language typed; with `around`, as the page makes a
     /// passage (its whole chapter, with a slide a verse: see `bible::page_deck`), else the
     /// passage's own. What the operator reads is named in the language it was typed in
-    /// (`typed`), or the session's, and the field then says it (unless `quiet`, while typing).
+    /// or the session's, and the field then says it (unless `quiet`, while typing).
     ///
     /// Chapter and verse numbers follow the language (the owner's rule, 2026-11-22): what is
     /// typed is read in the numbering of the language typed ("Psalm 23" in English is the
@@ -1683,7 +1938,8 @@ impl BiblePage {
     /// operator reads is numbered as its language numbers. A passage kept (`keep: As`) is read in
     /// the numbering it was kept in. Inside, everything is numbered as the first translation
     /// numbers it. See `bible::numbering_of`.
-    fn make(&mut self, live: Option<usize>, quiet: bool, typed: bool, around: bool, keep: Keep) {
+    fn make(&mut self, live: Option<usize>, quiet: bool, input: BibleLookup, around: bool, keep: Keep) {
+        use crate::bible::HeldReference;
         let Some(slots) = self.slots else { return };
         let rows = match self.row_choices() {
             Ok(rows) => rows,
@@ -1702,25 +1958,67 @@ impl BiblePage {
         let reading = self.reading();
         // Typed: the languages its book's name was typed in, and the one it was typed in (what
         // the session goes on in, whatever the language chosen), whose numbering it is read in.
-        let said = if typed {
-            sp_bible::read_reference(&self.lookup, &in_use[0].info.language)
-                .map(|reference| reference.languages)
-                .unwrap_or_default()
+        let typed = input != BibleLookup::Named;
+        let reference =
+            if typed { sp_bible::read_reference(&self.lookup, &in_use[0].info.language).ok() } else { None };
+        let said = reference.as_ref().map_or(&[][..], |reference| reference.languages.as_slice());
+        let (reader, typed_in) = if typed {
+            crate::bible_language::reading_typed(said, &reading, &languages)
         } else {
-            Vec::new()
+            (crate::bible_language::reading_untyped(&reading, &languages), None)
         };
-        let typed_in = crate::bible_language::typed_bible(&said, &reading.session, &languages).1.filter(|_| typed);
-        let lookup = match (&typed_in, &keep) {
-            (Some(language), _) => {
-                crate::bible::renumbered(&self.lookup, crate::bible::numbering_of(language, &in_use), &in_use)
+        let from =
+            typed_in.as_deref().map_or(first_numbering, |language| crate::bible::numbering_of(language, &in_use));
+        let mut message = None;
+        let held = if input == BibleLookup::Typed
+            && let Some(reference) = reference
+        {
+            let book = sp_bible::book_name(reference.range.start.book, &languages[reader]);
+            let count = |n| crate::i18n::count(u64::from(n));
+            match crate::bible::hold_reference(reference.range, from, &in_use) {
+                HeldReference::Valid(_) => None,
+                HeldReference::Shortened { range, chapter, verses } => {
+                    if !quiet {
+                        message = Some(tf(
+                            "biblepage.lookup.verse_limit",
+                            "{book} {chapter} has {verses} verses.",
+                            &[("book", book), ("chapter", &count(chapter)), ("verses", &count(verses))],
+                        ));
+                    }
+                    Some(range)
+                }
+                HeldReference::MissingChapter { chapters } => {
+                    if !quiet {
+                        self.pending = None;
+                        self.message = Some(tf(
+                            "biblepage.lookup.chapter_limit",
+                            "{book} has {chapters} chapters.",
+                            &[("book", book), ("chapters", &count(chapters))],
+                        ));
+                    }
+                    return;
+                }
             }
-            (None, Keep::As(name, numbering)) => {
-                crate::bible::renumbered(name, numbering.unwrap_or(first_numbering), &in_use)
-            }
-            _ => self.lookup.clone(),
+        } else {
+            None
+        };
+        let asked = if let Some(range) = held {
+            // Build the converted range directly so a missing verse in the lead Bible
+            // cannot fall back to the numbers typed.
+            let range = crate::bible::renumber(range, from, first_numbering, &in_use);
+            crate::bible::build_range(range, &rows, &self.options, self.template)
+        } else {
+            let lookup = match (&typed_in, &keep) {
+                (Some(_), _) => crate::bible::renumbered(&self.lookup, from, &in_use),
+                (None, Keep::As(name, numbering)) => {
+                    crate::bible::renumbered(name, numbering.unwrap_or(first_numbering), &in_use)
+                }
+                _ => self.lookup.clone(),
+            };
+            crate::bible::build_passage(&lookup, &rows, &self.options, self.template)
         };
         let keep = typed_in.clone().map_or(keep, Keep::In);
-        match crate::bible::build_passage(&lookup, &rows, &self.options, self.template) {
+        match asked {
             Ok(asked) => {
                 let passage_name = asked.title.clone();
                 let (passage, slides) = if around {
@@ -1750,23 +2048,18 @@ impl BiblePage {
                 };
                 self.keep = keep;
                 self.pending = Some((slots[self.showing], passage));
+                self.search_centre = None;
                 self.shown = passage_name.clone();
                 self.made_with = self.choices();
-                self.message = None;
+                self.message = message;
                 // The Bible the operator reads it in: the one in use of the language typed, or of
                 // the session's when nothing was typed; the first Bible when that language has
                 // none. Typing in a language makes it the session's. A language chosen with the
                 // Аа button holds, while a Bible in use is in it; the session still goes on in
                 // the language typed. The name is numbered as its language numbers.
-                let reader = if typed {
-                    let (reader, goes_on) = crate::bible_language::reading_typed(&said, &reading, &languages);
-                    if goes_on.is_some() {
-                        self.language = goes_on;
-                    }
-                    reader
-                } else {
-                    crate::bible_language::reading_untyped(&reading, &languages)
-                };
+                if typed_in.is_some() {
+                    self.language = typed_in;
+                }
                 self.reading =
                     crate::bible::name_for_operator(&passage_name, &in_use, &languages[reader.min(rows.len() - 1)]);
                 // The lists open on the passage, wherever it came from.
@@ -1785,12 +2078,12 @@ impl BiblePage {
 
     /// Notes a passage that has just gone on screen, at the top of the history. One already
     /// there moves up; the same passage again (its next verse, say) changes nothing.
-    pub fn note_shown(&mut self, passage: &str, numbering: Option<sp_bible::Numbering>, at: chrono::NaiveDateTime) {
+    pub fn note_shown(&mut self, passage: &str, numbering: Option<sp_bible::Numbering>, at: jiff::civil::DateTime) {
         if passage.is_empty() || self.history.first().is_some_and(|newest| newest.passage == passage) {
             return;
         }
         self.history.retain(|entry| entry.passage != passage);
-        let at = at.format("%Y-%m-%dT%H:%M:%S").to_string();
+        let at = at.strftime("%Y-%m-%dT%H:%M:%S").to_string();
         let numbering = numbering.map(|numbering| numbering.name().to_owned());
         self.history.insert(0, crate::service::HistoryEntry { passage: passage.to_owned(), at, numbering });
         self.history.truncate(HISTORY_LENGTH);
@@ -1811,7 +2104,7 @@ impl BiblePage {
             };
             self.typed_at = None;
             self.lookup = bible.label(longer.start, longer.end);
-            self.make(live, false, false, true, keep);
+            self.make(live, false, BibleLookup::Named, true, keep);
         }
     }
 
@@ -1840,6 +2133,27 @@ impl BiblePage {
         Ok(found.verses)
     }
 
+    /// The slide a verse found makes (its first, should it make several), as the page would make
+    /// it now: in the translations chosen, with the options and the template of the moment. Made
+    /// once and kept while those stay as they are, so its picture is drawn once however the
+    /// words typed go on; `None` when the verse makes no slide.
+    pub fn found_slide(&mut self, kept: &str) -> Option<&Slide> {
+        /// How many are kept before they are all made afresh.
+        const KEPT: usize = 4 * crate::find::PAGE_VERSES;
+        let made_with = format!("{} {:?}", self.choices(), self.template);
+        if self.found_slides.0 != made_with || self.found_slides.1.len() >= KEPT {
+            self.found_slides = (made_with, Default::default());
+        }
+        if !self.found_slides.1.contains_key(kept) {
+            let slide = self.row_choices().ok().and_then(|rows| {
+                let passage = crate::bible::build_passage(kept, &rows, &self.options, self.template).ok()?;
+                passage.slide(0).map(|(_, slide)| slide.clone())
+            });
+            self.found_slides.1.insert(kept.to_owned(), slide);
+        }
+        self.found_slides.1.get(kept).and_then(Option::as_ref)
+    }
+
     /// Lists verses Search found (in place of the slides), or says why there are none.
     pub fn show_found(&mut self, found: crate::find::PageFound) {
         self.found = found.verses;
@@ -1856,6 +2170,25 @@ impl BiblePage {
         }
         let kept = if chapter { found.kept_chapter.clone() } else { found.kept.clone() };
         self.open_in(kept, Some(found.language.clone()), live);
+        self.log_opened("the verses found on the Bible page");
+    }
+
+    /// Says in the log which view a passage just opened in and why, for a report of one opened
+    /// in the other: the Bible view's own setting (Page or Slides, kept with the preferences)
+    /// decides, unless verses found are still listed over it. Never the passage or its words.
+    pub fn log_opened(&self, from: &str) {
+        crate::applog::event("bible", &self.opened_line(from));
+    }
+
+    /// The words of [`log_opened`](Self::log_opened).
+    fn opened_line(&self, from: &str) -> String {
+        let view = match self.view {
+            BibleView::Page => "Page",
+            BibleView::Slides => "Slides",
+        };
+        let made = if self.pending.is_some() { "made" } else { "not made" };
+        let over = if self.found.is_empty() { "" } else { "; the verses found are still listed over it" };
+        format!("a passage from {from} opened in the {view} view (the view's setting), its slides {made}{over}")
     }
 
     /// Removes a translation row, always leaving one. Returns true if one was removed.
@@ -1867,6 +2200,8 @@ impl BiblePage {
         true
     }
 }
+
+type ThemePicture = (Option<String>, Option<String>);
 
 /// The Theme Editor's working copy of a theme.
 #[derive(Clone, Debug)]
@@ -1882,11 +2217,38 @@ pub struct ThemeEdit {
     pub changed: bool,
     /// Set when the operator asks to go back to the Service view.
     pub leave: bool,
+    picture_undo: Vec<ThemePicture>,
+    picture_redo: Vec<ThemePicture>,
 }
 
 impl ThemeEdit {
     pub fn of(index: usize, theme: Theme) -> ThemeEdit {
-        ThemeEdit { index, theme, version: None, template: 0, changed: false, leave: false }
+        ThemeEdit {
+            index,
+            theme,
+            version: None,
+            template: 0,
+            changed: false,
+            leave: false,
+            picture_undo: Vec::new(),
+            picture_redo: Vec::new(),
+        }
+    }
+
+    fn swap_picture(&mut self, (file, name): ThemePicture) -> ThemePicture {
+        self.changed = true;
+        (
+            std::mem::replace(&mut self.theme.background_picture, file),
+            std::mem::replace(&mut self.theme.background_picture_name, name),
+        )
+    }
+
+    fn step_picture(&mut self, redo: bool) {
+        let picture = if redo { self.picture_redo.pop() } else { self.picture_undo.pop() };
+        if let Some(picture) = picture {
+            let previous = self.swap_picture(picture);
+            if redo { self.picture_undo.push(previous) } else { self.picture_redo.push(previous) }
+        }
     }
 
     /// The templates shown: the usual ones, or the version's.
@@ -1917,8 +2279,7 @@ impl ThemeEdit {
 /// How the Theme Editor was left ([`HomeState::leave_theme_editor`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditorLeft {
-    /// By its own way out, or by another view asked for: the theme is finished with, so the
-    /// audience is shown it at once.
+    /// By its own way out, or by another view asked for.
     Asked,
     /// Its draft was put away to show something else: the theme is saved, and reaches the
     /// screens with the next slide, never by drawing the slide that is up again with a theme
@@ -1975,6 +2336,9 @@ pub enum ThumbOf<'a> {
     InVersion(Option<usize>, &'a Slide, sp_model::Uuid),
     /// A media item, by its index in the show.
     Media(usize),
+    /// A video input's live picture, by its source's name: a card of the window that chooses
+    /// one.
+    Input(&'a str),
     /// A slide drawn with a theme of its own (a prop's, a stage layout's), kept under the
     /// slide's id; `true` draws it again first, for when what it shows has changed.
     Own(&'a Slide, &'a sp_model::Theme, bool),
@@ -1985,6 +2349,8 @@ impl Default for HomeState {
         HomeState {
             slide_view: SlideView::Grid,
             columns: 4,
+            slide_size: None,
+            slide_tile_wide: 0.0,
             selected_slide: None,
             transition: sp_model::Transition::default(),
             media_transition: sp_model::Transition::default(),
@@ -2001,24 +2367,27 @@ impl Default for HomeState {
             renaming_theme: None,
 
             add_slide: None,
-            object_clip: Vec::new(),
-            object_clip_text: String::new(),
+            object_clip: None,
             services: crate::service::Services::default(),
             song_keys: Vec::new(),
             renaming_service: None,
             filter: String::new(),
             output_stopped: false,
+            output_taken_off: 0,
             drop_hover: false,
             file_drag: crate::file_drop::FileDrag::default(),
             notices: crate::notices::Notices::default(),
+            web_notices: crate::web_notices::WebNotices::default(),
             waiting_choice: None,
+            dropped_songs: crate::file_drop::DroppedSongs::default(),
             export_request: None,
             editing: None,
             pending_edit: None,
             live_edit: false,
             fonts: std::sync::Arc::default(),
+            recent_fonts: Vec::new(),
             bible_open: false,
-            settings_open: false,
+            screen_details_open: false,
             displays: Vec::new(),
             operator_displays: Vec::new(),
             view_request: None,
@@ -2031,14 +2400,21 @@ impl Default for HomeState {
             mirror: Default::default(),
             voxlive_slot: None,
             voxlive_go: None,
+            voxlive_off: false,
             copyright_show: crate::service::CopyrightShow::Never,
             ccli_licence: String::new(),
             lists: crate::kept::Lists::default(),
             media_playing: None,
+            media_countdown: None,
+            media_countdown_wake: None,
+            media_turn: None,
             copyright_request: None,
             edit_request: None,
             menu_asked: None,
             picture_request: false,
+            replace_picture_request: None,
+            bin_picture_request: None,
+            picture_to_replace: None,
             theme_picture_request: false,
             picture_to_add: Vec::new(),
             slide_clip: Vec::new(),
@@ -2076,6 +2452,16 @@ impl Default for HomeState {
             song_anchor: None,
             picked_media: Vec::new(),
             media_lengths: std::collections::HashMap::new(),
+            unreadable_songs: Vec::new(),
+            media_unavailable: std::collections::HashMap::new(),
+            ndi_media_tiles: Vec::new(),
+            choosing_input: None,
+            move_offer: None,
+            visible_capture_cards: Vec::new(),
+            input_live: None,
+            input_stats_open: false,
+            media_scroll_to: None,
+            ndi_media_discovery: false,
             media_anchor: None,
             item_picks: ItemPicks::default(),
             removed: Vec::new(),
@@ -2093,7 +2479,16 @@ impl Default for HomeState {
             removed_songs: Vec::new(),
             copies: Vec::new(),
             media_request: None,
+            backdrop: None,
+            backdrop_missing: false,
+            backdrop_request: None,
+            backdrop_choosing: None,
+            backdrop_small: None,
+            backdrop_texture: None,
             library_search: None,
+            song_finder: SongFinder::default(),
+            find_results: FindResults::default(),
+            find_return: None,
             search_resting: false,
             find_rect: None,
             find_rows: Vec::new(),
@@ -2102,7 +2497,9 @@ impl Default for HomeState {
             page_finder: crate::find::Finder::new(crate::find::search_page),
             clock: crate::clock::SystemClock::default(),
             reflow: None,
+            reflow_from: None,
             reflow_done: None,
+            words_left: Vec::new(),
             screens: crate::screens::starting(None),
             screens_changed: false,
             screen_status: Vec::new(),
@@ -2112,10 +2509,15 @@ impl Default for HomeState {
             playlist_open: false,
             chooser_open: false,
             song_order: crate::kept::SongOrder::Listed,
+            list_kind: crate::kept::ListKind::All,
             live_row_seen: None,
             live_item: None,
+            song_report_from: None,
+            song_report_sheet: None,
+            song_report_save: None,
             next_line: None,
             spotlight: None,
+            slides_landed: None,
             spotlight_scroll: 0,
             picked: None,
             pick_scroll: 0,
@@ -2131,20 +2533,21 @@ impl Default for HomeState {
             zoom_now: 1.0,
             show_interface_size: false,
             screens_details: false,
-            screens_to_front: false,
-            ask_import: None,
-            import_answer: None,
             pages_waiting: std::collections::HashMap::new(),
-            slides_sheet: false,
             slides_choice: None,
-            import_as: std::collections::BTreeMap::new(),
+            new_files: None,
+            song_scroll_to: None,
             key_tags_for_capture: false,
             key_sheet: false,
             whats_new: crate::whats_new::View::default(),
-            import_menu_request: false,
             live_menu: None,
 
+            top_timer: None,
             media_tiles: Vec::new(),
+            media_rows: 1,
+            media_rows_fit: *crate::studio::MEDIA_ROWS.end(),
+            media_grip: None,
+            media_grip_place: None,
             media_carry_stale: false,
             updates_key: None,
             updates_bar: None,
@@ -2154,6 +2557,7 @@ impl Default for HomeState {
             renaming_library: None,
             renaming_header: None,
             continuous: false,
+            updates_daily: true,
             end_mark: false,
             test_pattern: None,
             props: Vec::new(),
@@ -2163,15 +2567,21 @@ impl Default for HomeState {
             audio_changed: false,
             audio_request: None,
             video_live: None,
+            video_controls_open: false,
+            video_level: 100,
+            video_level_moved: false,
             video_request: None,
             audio_playing: crate::audio::Playing::default(),
             audio_volume: 1.0,
             audio_muted_from: None,
             macros_changed: false,
-            macro_rename: None,
+            macro_open: None,
+            macro_name_focus: false,
             actions_to_run: Vec::new(),
             actions_depth: 0,
             props_live: Vec::new(),
+            prop_open: None,
+            prop_name_focus: false,
             prop_rename: None,
             live_tab: 0,
             timers: Vec::new(),
@@ -2196,8 +2606,10 @@ impl Default for HomeState {
             preview_stage: false,
             preview_painted: true,
             preview_screen: None,
-            message_clip: None,
-            message_rename: None,
+            message_to_stage: false,
+            message_draft: None,
+            stage_message_draft: None,
+            message_name_focus: false,
             message_live: None,
             stage_message: String::new(),
             stage_message_live: false,
@@ -2220,7 +2632,7 @@ impl Default for HomeState {
             ndi: crate::ndi_in::NdiView::default(),
             ndi_download: crate::ndi_download::NdiDownload::default(),
             ndi_card_open: false,
-            integration_request: crate::integration_request::IntegrationRequest::default(),
+            report_request: crate::report_request::ReportRequest::default(),
             decklink: sp_decklink::Found { driver: sp_decklink::Driver::Looking, devices: Vec::new() },
             inspector: crate::inspector::InspectorState::default(),
             theme_edit: None,
@@ -2234,6 +2646,8 @@ impl Default for HomeState {
             version_asks: Vec::new(),
             song_templates: Vec::new(),
             edited_slide_group: None,
+            template_left_out: Vec::new(),
+            theme_preview: crate::theme_preview::ThemePreview::default(),
             renaming_template: None,
             theme_layouts: Vec::new(),
             bible_layout: 0,
@@ -2265,6 +2679,61 @@ impl HomeState {
         (0..self.theme_names.len()).filter_map(|at| self.theme_shown(at)).collect()
     }
 
+    pub fn screens_settings_open(&self) -> bool {
+        self.preferences_open && self.preferences_pane == Pane::Screens
+    }
+
+    pub fn open_settings_at(&mut self, pane: Pane) {
+        if self.preferences_open && pane != self.preferences_pane {
+            self.leave_settings_page();
+        }
+        self.preferences_pane = pane;
+        self.preferences_open = true;
+    }
+
+    /// Opens the selected screen in Settings. With no new selection, keep the last one.
+    pub fn configure_screens(&mut self, selected: Option<usize>) {
+        self.open_settings_at(Pane::Screens);
+        if let Some(selected) = selected {
+            self.screen_selected = selected;
+            self.ndi_draft = None;
+        }
+        self.screen_details_open = true;
+    }
+
+    pub fn close_settings(&mut self) {
+        if self.preferences_open {
+            self.preferences_open = false;
+            self.leave_settings_page();
+        }
+    }
+
+    fn leave_settings_page(&mut self) {
+        if self.preferences_pane == Pane::Screens {
+            self.identify = false;
+            self.screen_details_open = false;
+        }
+        self.keys_card.stop();
+        self.backdrop_choosing = None;
+        self.whats_new.close();
+        crate::end_look::settings_closed(self);
+        if self.report_request.shown_in(crate::report_request::Place::Settings) {
+            self.report_request.close();
+        }
+        if matches!(self.ndi_download.shown_in(), Some(crate::ndi_download::Place::Settings)) {
+            self.ndi_download.hide();
+        }
+    }
+
+    pub fn settings_dialog_open(&self) -> bool {
+        self.preferences_open
+            && (self.whats_new.is_open()
+                || self.report_request.shown
+                || self.ndi_download.shown_in().is_some()
+                || self.backdrop_choosing.is_some()
+                || self.end_look.is_some_and(|open| open.door == crate::end_look::Door::Settings))
+    }
+
     /// Which kind of the Edit view is open, if it is: the one answer to "is the editor open".
     pub fn edit_kind(&self) -> Option<EditKind> {
         // The Theme Editor is open while it has its draft: with the draft put away to show
@@ -2294,8 +2763,24 @@ impl HomeState {
         }
         let Some(draft) = self.editing.as_ref() else { return false };
         let steps = if redo { &self.edit_redo } else { &self.edit_steps };
-        matches!(steps.last(), Some(EditStep::Song | EditStep::Deleted))
+        matches!(steps.last(), Some(EditStep::Song | EditStep::Deleted | EditStep::ThemePicture))
             || if redo { draft.can_redo() } else { draft.can_undo() }
+    }
+
+    /// Changes the theme's background picture as one step in the editor's undo order.
+    pub fn set_theme_picture(&mut self, picture: Option<crate::images::Imported>) {
+        let Some(edit) = self.theme_edit.as_mut() else { return };
+        let picture = picture.map_or((None, None), |picture| (Some(picture.file), picture.file_name));
+        let previous = edit.swap_picture(picture);
+        edit.picture_undo.push(previous);
+        edit.picture_redo.clear();
+        if let Some(draft) = self.editing.as_mut() {
+            draft.clear_redo();
+            draft.break_run();
+        }
+        self.edit_steps.push(EditStep::ThemePicture);
+        self.edit_redo.clear();
+        self.clear_song_redo = true;
     }
 
     /// True for a presentation the app makes itself (a Bible passage, the VoxLive item, a song
@@ -2306,12 +2791,103 @@ impl HomeState {
             || self.catalog.holds(presentation)
     }
 
+    /// Closes Edit Words, if it is open, for whatever takes its place (a song or passage found,
+    /// a catalog song, a prop or another song opened to edit): what is typed there is left
+    /// (`words_left`), not put in the song, which may be on screen, and comes back when the
+    /// song's Edit Words opens again; at quit it is kept as Done keeps it (`words_to_keep`).
+    /// Words left as they were opened, with nothing typed, are not kept. Only Cancel and Escape
+    /// throw words away.
+    pub fn leave_words(&mut self) {
+        let from = self.reflow_from.take();
+        let Some((song, typed)) = self.reflow.take() else { return };
+        self.words_left.retain(|left| left.song != song);
+        if from.as_deref() != Some(typed.as_str()) {
+            self.words_left.push(WordsLeft { song, typed, from });
+        }
+    }
+
+    /// For a quit: the words open in Edit Words (put in the song whatever happened to it, as
+    /// Done would) and those left there for other songs (`leave_words`), all taken.
+    pub fn words_to_keep(&mut self) -> Vec<WordsLeft> {
+        let mut kept: Vec<WordsLeft> = Vec::new();
+        self.reflow_from = None;
+        if let Some((song, typed)) = self.reflow.take() {
+            kept.push(WordsLeft { song, typed, from: None });
+        }
+        kept.append(&mut self.words_left);
+        kept
+    }
+
+    /// Keeps a playlist's or a library's name being retyped in the list, as Return does, for a
+    /// quit. A header's and a song's are left: what they name isn't kept with them (a header's
+    /// place is in whichever playlist is in front, a song's is the song chosen), so if that
+    /// changed without the field seeing it the name would go to the wrong one.
+    pub fn finish_renames(&mut self) {
+        if let Some((at, typed)) = self.renaming_service.take() {
+            self.services.rename_at(at, &typed);
+        }
+        if let Some((id, typed)) = self.renaming_library.take() {
+            let typed = typed.trim();
+            if let Some(library) = self.libraries.iter_mut().find(|library| library.id == id)
+                && !typed.is_empty()
+                && library.name != typed
+            {
+                typed.clone_into(&mut library.name);
+                self.libraries_changed = true;
+            }
+        }
+    }
+
+    /// Opens Edit Words on a song, with its words as `words` gives them. Words being typed there
+    /// for another song are left first (`leave_words`); for this same song they stay as typed,
+    /// and words left for it before come back, instead of the song's saved words taking their
+    /// place.
+    pub fn open_words(&mut self, song: usize, words: impl FnOnce() -> String) {
+        if self.reflow.as_ref().is_some_and(|(open, _)| *open == song) {
+            return;
+        }
+        self.leave_words();
+        match self.words_left.iter().position(|left| left.song == song) {
+            Some(at) => {
+                let left = self.words_left.remove(at);
+                self.reflow = Some((song, left.typed));
+                self.reflow_from = left.from;
+            }
+            None => {
+                let words = words();
+                self.reflow_from = Some(words.clone());
+                self.reflow = Some((song, words));
+            }
+        }
+    }
+
     /// Puts a song's copy (Duplicate) beside it: next in the song list, just after it in each
     /// library it is in, and, made from a playlist's item (`item`, its place in the playlist in
-    /// front), as a new item just after it, which becomes the open one, so the left column stays
-    /// on the playlist. `copy` and `key` are the copy's place in the show and the name a
-    /// playlist knows it by.
-    pub fn copy_beside(&mut self, original: usize, copy: usize, key: &str, item: Option<usize>, title: &str) {
+    /// front), as a new item just after it, in the same theme version as the item. Returns
+    /// whether the copy is to be opened.
+    ///
+    /// - From an item that isn't on screen, the copy's item becomes the open one, so the left
+    ///   column stays on the playlist and the copy's slides are the ones worked on.
+    /// - From the item on screen (`on_screen`: its song is), the item stays the open one, and
+    ///   the copy goes in after it unopened: Next then goes on in the song on screen, never
+    ///   jumping to the copy's first slide.
+    ///
+    /// Put in as every add puts an item in ([`crate::studio::add_items`]): the items picked out
+    /// are let go, so Delete takes the open item, and everything that names an item by its place
+    /// moves down past it ([`HomeState::item_put_in`]), so the item on screen below is still
+    /// known as itself. Made from a library (no item), the copy opens and is the song picked out
+    /// there, alone, the songs being the list last clicked, as a click on its row leaves it, so
+    /// Delete and Command-D act on the copy. `copy` and `key` are the copy's place in the show
+    /// and the name a playlist knows it by.
+    pub fn copy_beside(
+        &mut self,
+        original: usize,
+        copy: usize,
+        key: &str,
+        item: Option<usize>,
+        title: &str,
+        on_screen: bool,
+    ) -> bool {
         self.copies.push((copy, original));
         if let Some(of) = self.song_keys.get(original).cloned() {
             for library in &mut self.libraries {
@@ -2321,10 +2897,25 @@ impl HomeState {
                 }
             }
         }
-        if let Some(item) = item {
+        let Some(item) = item else {
+            self.picked_songs = vec![copy];
+            self.song_anchor = Some(copy);
+            self.picking = Picking::Songs;
+            return true;
+        };
+        let at = (item + 1).min(self.services.front().items.len());
+        let show_with = self.services.front().items.get(item).and_then(crate::service::Item::show_with);
+        let made = crate::service::Item::Song { key: key.to_owned(), title: title.to_owned(), show_with };
+        let went = if on_screen {
+            let at = self.services.put_at(at, made);
+            Some(at..at + 1)
+        } else {
             let front = self.services.front_at();
-            self.services.put_in(front, Some(item), vec![crate::service::Item::song(key, title)]);
-        }
+            self.services.put_in(front, Some(item), vec![made])
+        };
+        self.item_picks.check(&self.services);
+        went.into_iter().flatten().for_each(|at| self.item_put_in(at));
+        !on_screen
     }
 
     /// The presentations kept out of the song lists: the Bible page's two, the VoxLive item
@@ -2465,6 +3056,42 @@ impl HomeState {
         })
     }
 
+    /// The slide picked (`at`) goes on screen, by Enter, Show Selected or Space. Picked in an item
+    /// of the playlist in front (the pick opened it), it goes on screen from that item: of a song
+    /// or passage the playlist has twice, the copy it was picked in ([`HomeState::item_on_screen`]),
+    /// though the other may be on screen now.
+    pub fn pick_taken(&mut self, show: &Show, at: SlideRef) {
+        self.song_report_from = Some(None);
+        if !self.playlist_open || self.bible_open {
+            return;
+        }
+        let Some(open) = self.services.chosen else { return };
+        let holds = match self.services.front().items.get(open) {
+            Some(crate::service::Item::Song { key, .. }) => {
+                crate::studio::playlist_song(show, self, key) == Some(at.presentation)
+            }
+            Some(crate::service::Item::Passage(saved)) => {
+                self.bible.slots.is_some_and(|slots| slots.contains(&at.presentation))
+                    && show
+                        .presentations()
+                        .get(at.presentation)
+                        .is_some_and(|up| self.bible.holds_kept(at.presentation, &up.title, &saved.lookup))
+            }
+            _ => false,
+        };
+        if holds {
+            self.show_from_item(Some(open));
+        }
+    }
+
+    /// Marks a show command as coming from this item, or directly from the library.
+    pub fn show_from_item(&mut self, item: Option<usize>) {
+        self.song_report_from = Some(item);
+        if item.is_some() {
+            self.live_item = item;
+        }
+    }
+
     /// What the slide picked is, for the refusal's cue that says Enter puts it on screen.
     pub fn picked_word(&self, show: &Show) -> Option<&'static str> {
         self.pick(show)?;
@@ -2531,6 +3158,9 @@ impl HomeState {
         if shows_it && crate::messages::rename_timer(&mut self.messages, &was, name) {
             self.messages_changed = true;
         }
+        if shows_it && let Some((message, _)) = self.message_live.as_mut() {
+            crate::messages::rename_timer(std::slice::from_mut(message), &was, name);
+        }
         self.timers[index].name = name.to_owned();
         self.timers_changed = true;
         Ok(was)
@@ -2546,14 +3176,29 @@ impl HomeState {
         self.output_stopped = true;
     }
 
+    /// The screens' thread says how many times it has taken off what was on screen because it
+    /// could not draw it (`output::Restarts`): said in the notices, as trouble, each time the
+    /// count goes up. True when it has gone up: the app then clears the same layers itself, so
+    /// the window and the screens agree.
+    pub fn output_took_off(&mut self, times: u32) -> bool {
+        let again = times > self.output_taken_off;
+        if again {
+            self.notices.trouble(t(
+                "right.preview.taken_off",
+                "The screens could not draw what was on them, so it was taken off. Show a slide to go on.",
+            ));
+        }
+        self.output_taken_off = times;
+        again
+    }
+
     /// True while a question asking whether to delete something is open: then no key reaches
     /// the show (Space, the arrows and Escape answer it or wait).
     pub fn alert_open(&self) -> bool {
         !self.confirm_delete_songs.is_empty()
             || !self.confirm_delete_media.is_empty()
             || self.confirm_delete_theme.is_some()
-            || self.ask_import.is_some()
-            || self.slides_sheet
+            || self.song_report_sheet.is_some()
     }
 
     /// Whether the Theme Editor is to be closed now: it was asked to leave (its own way out, or
@@ -2574,6 +3219,8 @@ impl HomeState {
     pub fn leave_theme_editor(&mut self) -> Option<EditorLeft> {
         let asked = self.theme_edit.as_ref().filter(|_| self.theme_editor_is_left())?.leave;
         self.theme_edit = None;
+        self.edit_steps.retain(|step| *step != EditStep::ThemePicture);
+        self.edit_redo.retain(|step| *step != EditStep::ThemePicture);
         self.editing = None;
         crate::end_look::editor_left(self);
         Some(if asked { EditorLeft::Asked } else { EditorLeft::DraftGone })
@@ -2608,6 +3255,14 @@ impl HomeState {
     /// `/`, Command-F or Find in the menu: the find box takes the keyboard, empty; or, with a
     /// search left open after a drop gave the keys back, with its words still there.
     pub fn open_find(&mut self) {
+        // Not under New Presentation: the page behind it is dimmed and takes nothing, and the
+        // find box asking for the keyboard there would take it from the window's own fields.
+        // Nor under the window that chooses a video input: the box would open behind the dim,
+        // unseen, and hold the show's keys once the window closed.
+        if self.new_song_sheet.is_some() || self.choosing_input.is_some() || self.move_offer.is_some() {
+            return;
+        }
+        self.close_settings();
         if !self.search_resting || self.library_search.is_none() {
             self.library_search = Some((String::new(), 0));
         }
@@ -2626,28 +3281,106 @@ impl HomeState {
     /// (`version_switch`). The open item itself (`services.chosen`) is moved by what put the
     /// item in ([`crate::service::Services::put_at`]).
     pub fn item_put_in(&mut self, at: usize) {
-        let down = |place: &mut usize| {
-            if *place >= at {
-                *place += 1;
-            }
-        };
         self.item_picks.kept_across(Some(at), &self.services);
-        let places =
-            [&mut self.live_item, &mut self.live_row_seen, &mut self.slides_jump_to, &mut self.playlist_scroll_to];
-        places.into_iter().flatten().for_each(down);
+        self.items_moved(|place| Some(if place >= at { place + 1 } else { place }));
+    }
+
+    /// Changes the chooser's playlist order while keeping the open playlist and its picks.
+    pub fn move_playlist(&mut self, from: usize, to: usize) {
+        self.item_picks.check(&self.services);
+        if self.services.move_playlist(from, to) {
+            if let Some((at, _)) = self.item_picks.of.as_mut() {
+                *at = self.services.current;
+            }
+            if let Some((at, _)) = self.renaming_service.as_mut() {
+                *at = crate::service::moved_place(*at, from, to);
+            }
+            if let Some(ExportRequest::Playlist(at)) = self.export_request.as_mut() {
+                *at = crate::service::moved_place(*at, from, to);
+            }
+        }
+    }
+
+    /// Changes the chooser's library order. The open library is kept by its id.
+    pub fn move_library(&mut self, from: usize, to: usize) {
+        if from != to && from < self.libraries.len() && to < self.libraries.len() {
+            let library = self.libraries.remove(from);
+            self.libraries.insert(to, library);
+            self.libraries_changed = true;
+        }
+    }
+
+    /// The items of the playlist in front changed places: some were taken out, moved, or put
+    /// back by Undo. `now` says where the item at a place is now (`None` for one taken out), and
+    /// everything that names an item by its place follows it, as for an item put in
+    /// ([`HomeState::item_put_in`]): so a song the playlist has twice is still known as the copy
+    /// it is, on screen, in a theme version, or at the top of the slides. One that names an item
+    /// taken out names none. The open item and the items picked out are kept by what moved them.
+    pub fn items_moved(&mut self, now: impl Fn(usize) -> Option<usize>) {
+        for place in
+            [&mut self.live_item, &mut self.live_row_seen, &mut self.slides_jump_to, &mut self.playlist_scroll_to]
+        {
+            *place = place.and_then(&now);
+        }
         if let Some((_, open, _)) = self.open_seen.as_mut() {
-            open.iter_mut().for_each(down);
+            *open = open.and_then(&now);
         }
-        if let Some((top, _)) = self.slides_top.as_mut() {
-            down(top);
+        self.slides_top = self.slides_top.and_then(|(top, into)| Some((now(top)?, into)));
+        self.slides_hold = self.slides_hold.and_then(|(top, into, passes)| Some((now(top)?, into, passes)));
+        self.renaming_header = self.renaming_header.take().and_then(|(place, name)| Some((now(place)?, name)));
+        self.version_switch.items_moved(&now);
+    }
+
+    /// Moves items of the playlist in front with `change` (a drag, Move Up or Down, `sp playlist
+    /// move`), and keeps everything that names one of its items by its place with that item
+    /// ([`HomeState::items_moved`]), by the items' ids, which go wherever their items go: so the
+    /// copy of a song on screen is still known as itself when it, or its other copy, moves.
+    pub fn move_items_with<R>(&mut self, change: impl FnOnce(&mut crate::service::Services) -> R) -> R {
+        let (front, before) = (self.services.front_at(), self.services.front().uids());
+        let said = change(&mut self.services);
+        if self.services.front_at() == front {
+            let after = self.services.front().uids();
+            self.items_moved(|place| before.get(place).and_then(|uid| after.iter().position(|have| have == uid)));
         }
-        if let Some((top, ..)) = self.slides_hold.as_mut() {
-            down(top);
+        said
+    }
+
+    /// Which of the items of the playlist in front that show what is on screen (`holds`, their
+    /// places: the items of its song, or of its Bible passage) it is from. A song the playlist
+    /// has twice is two items, and only one of them is on screen: the one it was put on screen
+    /// from (`live_item`: a click on its slide, a key or `sp` starting it), else the open one,
+    /// else the first. The keys, the line under the preview, the playlist's mark, the slides'
+    /// orange and `sp status` all go by this.
+    pub fn item_on_screen(&self, holds: &[usize]) -> Option<usize> {
+        [self.live_item, self.services.chosen]
+            .into_iter()
+            .flatten()
+            .find(|item| holds.contains(item))
+            .or_else(|| holds.first().copied())
+    }
+
+    /// The first/last and group keys can start the song opened in the Service view.
+    pub fn report_from_open_playlist_item(&mut self, show: &Show, presentation: usize) {
+        if self.edit_kind().is_some() || self.bible_open {
+            return;
         }
-        if let Some((place, _)) = self.renaming_header.as_mut() {
-            down(place);
-        }
-        self.version_switch.item_put_in(at);
+        let item = self
+            .services
+            .chosen
+            .filter(|&item| self.playlist_open && self.song_at_playlist_item(show, presentation, item).is_some());
+        self.song_report_from = Some(item);
+    }
+
+    /// The playlist and its song's key if this item holds the presentation.
+    pub fn song_at_playlist_item(
+        &self,
+        show: &Show,
+        presentation: usize,
+        item: usize,
+    ) -> Option<(&crate::service::Service, &str)> {
+        let front = self.services.front();
+        let crate::service::Item::Song { key, .. } = front.items.get(item)? else { return None };
+        (crate::studio::playlist_song(show, self, key) == Some(presentation)).then_some((front, key.as_str()))
     }
 
     /// Whether an Escape pressed now belongs to something over the window (a menu, a question,
@@ -2667,6 +3400,8 @@ impl HomeState {
             || crate::end_look::over_the_operators_window(self)
             || self.alert_open()
             || self.new_song_sheet.is_some()
+            || self.choosing_input.is_some()
+            || self.move_offer.is_some()
             || self.setup.is_some()
             || !self.bible.options.details.is_empty()
             || self.free_songbooks.open
@@ -2752,6 +3487,7 @@ impl HomeState {
             transition: Some(self.transition),
             media_transition: Some(self.media_transition),
             columns: self.columns,
+            slide_size: self.slide_size,
             slide_view: match self.slide_view {
                 SlideView::Grid => "grid",
                 SlideView::Easy => "easy",
@@ -2760,6 +3496,7 @@ impl HomeState {
             .to_owned(),
 
             continuous: self.continuous,
+            updates_daily: self.updates_daily,
             end_mark: self.end_mark,
             copyright_show: self.copyright_show,
             ccli_licence: self.ccli_licence.clone(),
@@ -2784,14 +3521,27 @@ impl HomeState {
             song_order: self.song_order.name().to_owned(),
             keys_on_buttons: self.keys_on_buttons,
             quick_help: self.quick_help,
+            media_rows: self.media_rows,
+            video_level: self.video_level,
             keys: self.keys.clone(),
             slide_click: self.slide_click_chosen.map_or_else(String::new, |click| click.code().to_owned()),
             screens_details: self.screens_details,
             edit_backdrop: self.edit_backdrop.code().to_owned(),
             language: crate::i18n::choice().code().to_owned(),
-            import_as: self.import_as.clone(),
             interface_size: self.interface_size.code(),
+            recent_fonts: self.recent_fonts.clone(),
+            backdrop: self.backdrop.clone(),
             ..crate::service::Prefs::default()
+        }
+    }
+
+    /// Sets how loud every video plays (VOLUME under the preview, Settings › Sound): the app
+    /// gives it to the videos playing, and saves it with the settings.
+    pub fn set_video_level(&mut self, level: u8) {
+        let level = level.min(100);
+        if level != self.video_level {
+            self.video_level = level;
+            self.video_level_moved = true;
         }
     }
 
@@ -2806,6 +3556,7 @@ impl HomeState {
         });
         self.media_transition = prefs.media_transition.unwrap_or_default();
         self.columns = prefs.columns.clamp(2, 7);
+        self.slide_size = prefs.slide_size;
         self.slide_view = match prefs.slide_view.as_str() {
             "easy" => SlideView::Easy,
             "table" => SlideView::Table,
@@ -2813,6 +3564,7 @@ impl HomeState {
         };
 
         self.continuous = prefs.continuous;
+        self.updates_daily = prefs.updates_daily;
         self.end_mark = prefs.end_mark;
         self.copyright_show = prefs.copyright_show;
         self.ccli_licence = prefs.ccli_licence.clone();
@@ -2825,20 +3577,27 @@ impl HomeState {
         self.bible.view = if prefs.bible_view == "slides" { BibleView::Slides } else { BibleView::Page };
         self.bible.books = if prefs.bible_books == "lists" { BookPicker::Lists } else { BookPicker::Keypad };
         self.bible.read_in = match prefs.bible_language.as_str() {
-            language @ ("en" | "ru" | "uk" | "de") => Some(language.to_owned()),
+            language @ ("en" | "ru" | "uk" | "de" | "es") => Some(language.to_owned()),
             _ => None,
         };
         self.playlist_open = prefs.playlist_in_front;
         self.song_order = crate::kept::SongOrder::named(&prefs.song_order);
         self.keys_on_buttons = prefs.keys_on_buttons;
         self.quick_help = prefs.quick_help;
+        // (A file from before the rows has none: a row and a half.)
+        self.media_rows = prefs.media_rows.clamp(*crate::studio::MEDIA_ROWS.start(), *crate::studio::MEDIA_ROWS.end());
+        self.video_level = prefs.video_level.min(100);
         self.keys = prefs.keys.clone();
         self.slide_click_chosen = crate::key_table::SlideClick::from_code(&prefs.slide_click);
         self.screens_details = prefs.screens_details;
         self.edit_backdrop = EditBackdrop::from_code(&prefs.edit_backdrop);
         crate::i18n::set_choice(crate::i18n::Choice::from_code(&prefs.language));
-        self.import_as = prefs.import_as.clone();
         self.interface_size = crate::interface_size::InterfaceSize::from_code(&prefs.interface_size);
+        self.recent_fonts = prefs.recent_fonts.clone();
+        // With Always Stays Up off it went when the app quit; a copy that never got to quit
+        // (a crash, the power) forgets it here.
+        self.backdrop = crate::backdrop::at_next_start(prefs.backdrop.clone());
+        self.backdrop_missing = false;
     }
 
     /// What puts a slide on screen with the pointer (Settings › Keys' Show a slide with): the
@@ -2888,10 +3647,105 @@ pub fn color32(c: Rgba) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a)
 }
 
-/// True when a title matches what was typed in the filter box (case-insensitive, any part).
+/// True when a title matches what was typed in the filter box: any part of it, folded as the
+/// library's search folds (case, ё and е, accents, punctuation; `catalog::fold_for_search`). What
+/// folds to nothing (only punctuation) is looked for as it was typed.
 pub fn matches_filter(title: &str, filter: &str) -> bool {
-    let filter = filter.trim();
-    filter.is_empty() || title.to_lowercase().contains(&filter.to_lowercase())
+    TitleFilter::new(filter).matches(title)
+}
+
+/// What was typed in a filter box, folded once, for every title it is tried on.
+pub struct TitleFilter {
+    typed: String,
+    folded: String,
+}
+
+impl TitleFilter {
+    pub fn new(filter: &str) -> TitleFilter {
+        let typed = filter.trim().to_lowercase();
+        let folded = crate::catalog::fold_for_search(&typed);
+        TitleFilter { typed, folded }
+    }
+
+    /// As [`matches_filter`].
+    pub fn matches(&self, title: &str) -> bool {
+        if self.typed.is_empty() {
+            return true;
+        }
+        if self.folded.is_empty() {
+            return title.to_lowercase().contains(&self.typed);
+        }
+        crate::catalog::fold_for_search(title).contains(&self.folded)
+    }
+}
+
+/// The number of a song in a numbered hymnal, as its title starts with it: digits followed by
+/// ".", ")", "-", ":" or a space, or the whole title ("105. The first Noel", "105 The first
+/// Noel", "105"), without zeros in front. Only the title is read: a CCLI number is never a
+/// song's number.
+pub fn song_number(title: &str) -> Option<&str> {
+    let title = title.trim_start();
+    let end = title.find(|c: char| !c.is_ascii_digit()).unwrap_or(title.len());
+    let (digits, rest) = title.split_at(end);
+    let ended = rest.chars().next().is_none_or(|c| c.is_whitespace() || matches!(c, '.' | ')' | '-' | ':'));
+    (!digits.is_empty() && ended).then(|| without_zeros_in_front(digits))
+}
+
+/// Digits without the zeros in front of them ("007" is "7"); "0" for zeros alone.
+fn without_zeros_in_front(digits: &str) -> &str {
+    let bare = digits.trim_start_matches('0');
+    if bare.is_empty() { &digits[digits.len() - 1..] } else { bare }
+}
+
+/// A song number typed to find a song by: only digits, with a "." or ")" after them allowed
+/// ("105", "105."). Every place songs are searched (the find box, the library's filter, the
+/// song picker of Fill from the Library, `sp search` and so the assistants' `search_songs`)
+/// lists first the songs whose number is the one typed, then those whose number begins with
+/// it, in number order (typed "10": 10, then 100, 101 … 109, then 1000 …), each number's song
+/// in the library in front before the same number's in other libraries; then the other
+/// matches, as for any words.
+pub struct NumberTyped {
+    digits: String,
+}
+
+/// Where a song found by its number goes: by its number's length and then its digits (which is
+/// number order), then the library in front's first.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NumberPlace {
+    length: usize,
+    digits: String,
+    elsewhere: bool,
+}
+
+impl NumberTyped {
+    /// What was typed, when it is a number.
+    pub fn new(typed: &str) -> Option<NumberTyped> {
+        let typed = typed.trim();
+        let digits = typed.strip_suffix(['.', ')']).unwrap_or(typed);
+        let number = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+        number.then(|| NumberTyped { digits: without_zeros_in_front(digits).to_owned() })
+    }
+
+    /// Where a song of this title goes, when its number is the one typed or begins with it;
+    /// `in_front` says whether it is in the library in front.
+    pub fn place(&self, title: &str, in_front: bool) -> Option<NumberPlace> {
+        let number = song_number(title)?;
+        number.starts_with(&self.digits).then(|| NumberPlace {
+            length: number.len(),
+            digits: number.to_owned(),
+            elsewhere: !in_front,
+        })
+    }
+
+    /// Songs found, put in order: those this number finds first, by their places, then the
+    /// others in the order they were in. `place` gives a song's place (from [`Self::place`]);
+    /// it is worked out once for each song.
+    pub fn order<T>(found: &mut [T], place: impl Fn(&T) -> Option<NumberPlace>) {
+        found.sort_by_cached_key(|song| {
+            let place = place(song);
+            (place.is_none(), place)
+        });
+    }
 }
 
 /// True when this frame has a press of `key` with Command (and Shift, exactly when `shift`).
@@ -2901,6 +3755,26 @@ pub fn command_key(input: &egui::InputState, key: egui::Key, shift: bool) -> boo
     input.events.iter().any(|event| {
         matches!(event, egui::Event::Key { key: pressed_key, pressed: true, modifiers, .. }
             if *pressed_key == key && modifiers.command && modifiers.shift == shift)
+    })
+}
+
+/// As [`command_key`] without Shift, for the key's first press only: a key held down, which
+/// goes on repeating, counts once. Command-D on slides and songs makes one copy for one press.
+pub fn command_key_once(input: &egui::InputState, key: egui::Key) -> bool {
+    input.events.iter().any(|event| {
+        matches!(event, egui::Event::Key { key: pressed_key, pressed: true, repeat: false, modifiers, .. }
+            if *pressed_key == key && modifiers.command && !modifiers.shift)
+    })
+}
+
+/// Whether Command-Option-1, Screens › Configure Screens…'s key, was pressed (at 1's place, on any
+/// layout). On a Mac only (`mac`): elsewhere Ctrl and Alt together are AltGr on many keyboards,
+/// which types a letter at that place.
+fn configure_screens_pressed(input: &egui::InputState, mac: bool) -> bool {
+    mac && input.events.iter().any(|event| {
+        matches!(event, egui::Event::Key { key, physical_key, pressed: true, repeat: false, modifiers }
+            if (*key == egui::Key::Num1 || *physical_key == Some(egui::Key::Num1))
+                && modifiers.command && modifiers.alt && !modifiers.shift)
     })
 }
 
@@ -2935,7 +3809,28 @@ pub fn home_ui(
         egui::DragAndDrop::clear_payload(ui.ctx());
     }
     crate::quick_help::set_on(ui.ctx(), state.quick_help);
+    state.ndi_media_tiles.clear();
+    state.visible_capture_cards.clear();
+    state.ndi_media_discovery = false;
     let commands = home_view(ui, show, state, theme, thumb, preview, canvas);
+    // Pictures or videos carried from the media strip and let go where nothing takes them
+    // (whatever takes them takes them off the pointer): said in the log, with where, so that a
+    // drop that seemed to do nothing can be told from one that went somewhere else.
+    if ui.input(|input| input.pointer.any_released())
+        && let Some(carried) = egui::DragAndDrop::payload::<MediaDrag>(ui.ctx())
+    {
+        let at = ui
+            .input(|input| input.pointer.interact_pos())
+            .map_or_else(String::new, |at| format!(" at {:.0}, {:.0} (window points)", at.x, at.y));
+        let listed = if state.playlist_open { "a playlist" } else { "a song by itself" };
+        crate::applog::event(
+            "media",
+            &format!(
+                "{} carried from the media strip let go{at} where nothing takes them; the middle shows {listed}",
+                carried.items.len()
+            ),
+        );
+    }
     // A key's ask that no field took (it went before it drew) is let go of, never carried out
     // later.
     state.typed_key = None;
@@ -2969,6 +3864,38 @@ fn home_view(
     state.lists.songs.check(show, &state.song_keys, hidden, &state.removed_songs);
     // Text boxes are dark wells in the lighter side columns.
     ui.visuals_mut().extreme_bg_color = FIELD;
+    let settings_id = egui::Id::unique("settings visible");
+    let (settings_was_open, settings_was_typing) =
+        ui.data(|data| data.get_temp::<(bool, bool)>(settings_id)).unwrap_or_default();
+    if ui.input(|input| command_key_once(input, egui::Key::Comma)) {
+        state.preferences_open = true;
+    }
+    if ui.input(|input| configure_screens_pressed(input, cfg!(target_os = "macos"))) {
+        state.configure_screens(None);
+    }
+    if state.preferences_open && !settings_was_open {
+        ui.memory_mut(|memory| {
+            if let Some(focused) = memory.focused() {
+                memory.surrender_focus(focused);
+            }
+        });
+    }
+    if state.preferences_open
+        && !settings_was_typing
+        && !ui.ctx().text_edit_focused()
+        && !egui::Popup::is_any_open(ui.ctx())
+        && !state.key_sheet
+        && !state.settings_dialog_open()
+        && !state.alert_open()
+        && state.new_song_sheet.is_none()
+        && state.choosing_input.is_none()
+        && state.move_offer.is_none()
+        && state.setup.is_none()
+        && !removing_screen(ui.ctx(), state)
+        && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        state.close_settings();
+    }
     // The keys for getting around: the views, the tool tabs and their numbers, the screens.
     let voxlive =
         state.voxlive_slot.and_then(|slot| show.presentations().get(slot)).is_some_and(|v| v.slide_count() > 0);
@@ -2990,6 +3917,9 @@ fn home_view(
     // A press that ends on a slider or a menu leaves the keyboard to the show again.
     release_focus(ui.ctx());
     crate::studio::toolbar(ui, show, state, &mut commands);
+    if !state.screens_settings_open() || !state.screen_details_open {
+        ui.data_mut(|data| data.remove::<sp_model::Uuid>(removing_screen_id()));
+    }
     // The Install NDI window, opened from the setup's Screens step or from an NDI Source box,
     // stands in the setup's place while it is shown; left, the setup is back at its step.
     let installing_ndi = state.ndi_download.shown_in() == Some(crate::ndi_download::Place::Home);
@@ -2997,9 +3927,8 @@ fn home_view(
         crate::setup::setup_ui(ui.ctx(), show, state, &mut commands);
     }
     crate::ndi_download::window::window(ui.ctx(), &mut state.ndi_download, crate::ndi_download::Place::Home);
-    if ui.input(|input| command_key(input, egui::Key::Comma, false)) {
-        state.preferences_open = true;
-    }
+    // The report window, when it was opened over this window rather than Settings.
+    crate::report_request::window(ui.ctx(), &mut state.report_request, crate::report_request::Place::Home);
     // Command-F searches the library (on the Mac the menu bar's Find does this).
     if ui.input(|input| command_key(input, egui::Key::F, false)) {
         state.open_find();
@@ -3008,18 +3937,24 @@ fn home_view(
     if !ui.ctx().text_edit_focused() && ui.input(|input| command_key(input, egui::Key::N, false)) {
         state.new_song = true;
     }
-    // New Song, from anywhere, opens the sheet that asks for the song's title, theme and words.
-    if std::mem::take(&mut state.new_song) {
+    // New Song, from anywhere, opens the sheet that asks for the song's title, theme and words;
+    // not over the window that chooses a video input, where the asking is dropped (never kept
+    // for when that window closes).
+    if std::mem::take(&mut state.new_song) && state.choosing_input.is_none() {
         let taken = |name: &str| show.presentations().iter().any(|song| song.title == name);
-        let base = t("dialogs.new_song.name", "New Song");
+        let base = t("dialogs.new.untitled", "New Presentation");
         let title = std::iter::once(base.to_owned())
             .chain((2..).map(|n| format!("{base} {n}")))
             .find(|name| !taken(name))
             .unwrap_or_default();
         state.new_song_sheet = Some(NewSong { title, focus: true, ..NewSong::default() });
     }
-    new_song_sheet(ui, state);
-    // The Free Songbooks window, from the import menu (its downloads go on when it is closed).
+    new_sheet::new_sheet(ui, state);
+    // The window that chooses a video input, from the Add Video Input tile or a tile's menu.
+    crate::video_inputs::window(ui, show, state, &mut *thumb);
+    // Choose a Backdrop, from the Backdrop's card in Settings › Screens.
+    backdrop_sheet::window(ui, show, state, &mut *thumb);
+    // The Free Songbooks window, from the File menu (its downloads go on when it is closed).
     if state.free_songbooks.open {
         crate::free_songbooks::window(ui.ctx(), &mut state.free_songbooks);
     }
@@ -3057,8 +3992,24 @@ fn home_view(
     version_sheet(ui, state);
     confirm_delete_song(ui, show, state);
     confirm_delete_media(ui, show, state);
-    import_sheet::ask_import_sheet(ui, state);
-    import_sheet::slides_sheet(ui, state);
+    song_report_sheet::show(ui, state);
+    // The offer to move into the Applications folder, over everything else (the setup too).
+    crate::move_app::sheet(ui, &mut state.move_offer);
+    if state.preferences_open {
+        settings::sidebar(ui, state, show);
+        crate::studio::right_column(ui, show, state, preview, &mut commands, |ui, state| {
+            crate::live_tabs::live_tabs(ui, show, state, &mut *thumb);
+        });
+        settings::middle(ui, state, show, &mut commands);
+        crate::keys::key_sheet(ui.ctx(), state);
+        if !settings_was_open {
+            ui.ctx().request_repaint();
+        }
+        let typing = ui.ctx().text_edit_focused();
+        ui.data_mut(|data| data.insert_temp(settings_id, (true, typing)));
+        return commands;
+    }
+    ui.data_mut(|data| data.remove::<(bool, bool)>(settings_id));
     // Delete (or Backspace) deletes what is picked out in the list last clicked: what Undo
     // brings back at once (slides, playlist items), the rest after asking; with neither list
     // last clicked, the slide picked out by a right-click.
@@ -3130,6 +4081,14 @@ fn home_view(
             // Themes are deleted in the Theme Editor, where the list is.
             Picking::Themes | Picking::Items => {}
         }
+    }
+    // Command-D duplicates what is picked out in the list last clicked, as Delete deletes it
+    // (the editor reads it itself, for its objects and slides), once for a key held down.
+    if ui.input(|input| command_key_once(input, egui::Key::D))
+        && crate::studio::list_keys_work(ui, state)
+        && !state.alert_open()
+    {
+        duplicate_key(show, state);
     }
     // After the view asked for has opened, and before the find box can pick something new.
     state.let_go_of_old_pick(show);
@@ -3286,6 +4245,10 @@ fn edit_view(
         }
         state.edit_redo.clear();
         state.edit_steps_draft = draft.serial;
+        if let Some(edit) = state.theme_edit.as_mut() {
+            edit.picture_undo.clear();
+            edit.picture_redo.clear();
+        }
     }
     let depth_before = state.editing.as_ref().map(EditDraft::undo_depth);
     let before = state.editing.as_ref().map(|draft| draft.slide.clone());
@@ -3294,6 +4257,11 @@ fn edit_view(
     // delete a prop, a stage layout, a template or slides): then Delete, the arrows and the
     // other keys never reach the slide, its objects or the list behind the question.
     let keys_taken = ui.ctx().text_edit_focused() || state.alert_open();
+    // Words typed on the slide are the slide's own, so Undo and Redo while they are typed take
+    // the editor's steps (a run of typing is one), as they do with a box picked.
+    let typing_on_slide = !state.alert_open()
+        && state.editing.as_ref().is_some_and(|draft| draft.typing.is_some())
+        && ui.ctx().memory(|memory| memory.has_focus(crate::type_on_slide::field_id()));
     // A web page box just added hands its address field the keyboard, so the address can be
     // typed at once. Until something is typed there or the field is clicked, Delete, Backspace
     // and Undo are still the box's (the field has nothing to take back); every other key is
@@ -3347,7 +4315,7 @@ fn edit_view(
     }
     // Copy, paste, duplicate and select all act on objects unless a field is being typed in.
     if !keys_taken {
-        let (copy, cut, pasted, duplicate, all) = ui.input(|input| {
+        let (copy, cut, pasted, duplicate, all, duplicate_once) = ui.input(|input| {
             let has = |wanted: fn(&egui::Event) -> bool| input.events.iter().any(wanted);
             let pasted = input.events.iter().find_map(|event| match event {
                 egui::Event::Paste(text) => Some(text.clone()),
@@ -3359,31 +4327,27 @@ fn edit_view(
                 pasted,
                 command_key(input, egui::Key::D, false),
                 command_key(input, egui::Key::A, false),
+                command_key_once(input, egui::Key::D),
             )
         });
+        // Command-D with no object selected, on a song's slide: the slides, as the Duplicate
+        // over them and on their menus has it (after the frame's borrow of the draft).
+        let mut duplicate_slides_of = None;
         if let Some(draft) = state.editing.as_mut() {
             if (copy || cut || duplicate) && draft.selected.is_some() {
-                let copies = draft.copied(theme);
                 if duplicate {
-                    draft.paste(&copies);
-                } else {
-                    // The words also go to the system clipboard, so they can be pasted
-                    // elsewhere, and so a paste here can tell these are the objects meant.
-                    let words: Vec<&str> = copies.iter().filter_map(sp_model::Object::as_text).collect();
-                    state.object_clip_text = words.join("\n");
-                    ui.ctx().copy_text(state.object_clip_text.clone());
-                    state.object_clip = copies;
+                    draft.paste(&draft.copied(theme));
+                } else if let Some(clip) = ObjectClipboard::copy(ui.ctx(), draft, theme) {
+                    state.object_clip = Some(clip);
+                    state.slide_clip_text.clear();
                     if cut {
                         draft.delete_selected();
                     }
                 }
             } else if let Some(text) = pasted.as_ref()
-                && !state.object_clip.is_empty()
-                && *text == state.object_clip_text
+                && let Some(clip) = state.object_clip.as_mut().filter(|clip| clip.text == *text)
             {
-                draft.paste(&state.object_clip);
-                // Pasting again lands further on, not on top of the last copy.
-                state.object_clip = draft.copied(theme);
+                clip.paste(draft);
             } else if copy && draft.selected.is_none() && !theme_mode && !prop_mode && !stage_mode {
                 // With no object selected, Copy takes the slides picked out in the list, or the
                 // slide itself, as it now is.
@@ -3411,9 +4375,18 @@ fn edit_view(
             {
                 // Slides copied go just after the one being edited.
                 state.slide_request = Some((draft.at, SlideRequest::PasteAfter(state.slide_clip.clone())));
+            } else if duplicate_once && draft.selected.is_none() && !theme_mode && !prop_mode && !stage_mode {
+                duplicate_slides_of = Some(draft.at);
             } else if all {
                 draft.select_all();
             }
+        }
+        // Copies of the slides picked out in the list (or of the slide open, as the editor has it
+        // now) just after the last of them, the first copy opening: a slide the app makes has
+        // no Duplicate.
+        if let Some(open) = duplicate_slides_of.filter(|open| !state.app_made(open.presentation)) {
+            let these = slides_to_act_on(state, open);
+            act_on_slides(show, state, open, &these, crate::studio::ListKey::Copy);
         }
     }
     // In the editor (a song's or a theme's), a letter adds an object: T a text box, and each
@@ -3438,8 +4411,14 @@ fn edit_view(
     // A picture or video chosen for the slide (or the theme's layout), put on it now so the
     // change is saved like any other.
     let pictures = std::mem::take(&mut state.picture_to_add);
+    let replacement = state.picture_to_replace.take();
     if let Some(draft) = state.editing.as_mut() {
         draft.add_images(&pictures);
+        if let Some((serial, object, picture)) = replacement
+            && serial == draft.serial
+        {
+            draft.replace_image(object, picture);
+        }
     }
     // Command-B, I and U change the selected objects' text (the typing field has its own, above).
     if !keys_taken && state.editing.is_some() && state.edit_request.is_none() {
@@ -3567,8 +4546,14 @@ fn edit_view(
         // deleted), or something deleted from the list (a template, prop, layout or version).
         // `HomeState::can_undo` says the same, for the buttons that are greyed without one.
         let apps = |step: Option<&EditStep>| matches!(step, Some(EditStep::Song | EditStep::Deleted));
-        if undo && (!keys_taken || undo_new_box) {
-            if apps(state.edit_steps.last()) {
+        if undo && (!keys_taken || undo_new_box || typing_on_slide) {
+            if state.edit_steps.last() == Some(&EditStep::ThemePicture)
+                && let Some(edit) = state.theme_edit.as_mut()
+            {
+                edit.step_picture(false);
+                state.edit_steps.pop();
+                state.edit_redo.push(EditStep::ThemePicture);
+            } else if apps(state.edit_steps.last()) {
                 let step = state.edit_steps.pop().unwrap_or(EditStep::Song);
                 state.edit_redo.push(step);
                 state.song_undo = Some(false);
@@ -3578,8 +4563,14 @@ fn edit_view(
                 }
                 state.edit_redo.push(EditStep::Slide);
             }
-        } else if redo && !keys_taken {
-            if apps(state.edit_redo.last()) {
+        } else if redo && (!keys_taken || typing_on_slide) {
+            if state.edit_redo.last() == Some(&EditStep::ThemePicture)
+                && let Some(edit) = state.theme_edit.as_mut()
+            {
+                edit.step_picture(true);
+                state.edit_redo.pop();
+                state.edit_steps.push(EditStep::ThemePicture);
+            } else if apps(state.edit_redo.last()) {
                 let step = state.edit_redo.pop().unwrap_or(EditStep::Song);
                 state.edit_steps.push(step);
                 state.song_undo = Some(true);
@@ -3630,7 +4621,7 @@ fn edit_view(
         } else {
             None
         };
-        // The list brings the slide opened into sight by itself (see `list_picture`).
+        // The list brings the slide opened into sight by itself (see `picture_list`).
         if let Some(slide) = to {
             chosen = Some(SlideRef { slide, ..at });
             state.picked_slides.clear();
@@ -3959,9 +4950,11 @@ fn edit_view(
             let song = show.presentations().get(draft.at.presentation)?;
             song.slide(draft.at.slide).map(|(group, _)| (group.name.clone(), group.color))
         });
+    // And what the template open leaves off its screens.
+    state.template_left_out = crate::left_out::of(state, show);
     let mut leave = false;
     crate::studio::edit_column(ui, state, |ui, state| {
-        leave = crate::inspector::inspector(ui, state, theme);
+        leave = crate::inspector::inspector(ui, state, theme, show.media());
     });
 
     // Middle: the canvas.
@@ -3982,16 +4975,26 @@ fn edit_view(
                     .editing
                     .as_ref()
                     .and_then(|draft| draft.selected_object().map(|object| object_frame(&draft.slide, object, theme)));
-                for (name, value) in [
+                // In the Theme Editor the keys at the right are more (Real song and its menu): in
+                // a narrow window the numbers keep to the room the keys leave, cut at its end,
+                // and never run under them.
+                let menu = real_song_menu_width(ui.available_width());
+                let numbers_from = ui.cursor().min;
+                let texts: Vec<String> = [
                     ("X", frame.map(|f| f.x)),
                     ("Y", frame.map(|f| f.y)),
                     (t("edit.status.w", "W"), frame.map(|f| f.w)),
                     (t("edit.status.h", "H"), frame.map(|f| f.h)),
-                ] {
-                    let text = value.map_or_else(|| format!("{name}: ----"), |v| format!("{name}: {v:.0}"));
-                    ui.label(egui::RichText::new(text).size(11.5).color(Color32::from_gray(200)));
+                ]
+                .into_iter()
+                .map(|(name, value)| value.map_or_else(|| format!("{name}: ----"), |v| format!("{name}: {v:.0}")))
+                .collect();
+                if !theme_mode {
+                    for text in &texts {
+                        ui.label(egui::RichText::new(text).size(11.5).color(Color32::from_gray(200)));
+                    }
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let keys = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     // How large the slide is shown: fitted to the window, or a size of its own.
                     let shown = if state.edit_zoom <= 0.0 {
@@ -4031,9 +5034,39 @@ fn edit_view(
                         state.edit_grid = !state.edit_grid;
                     }
                     backdrop_key(ui, state);
+                    if theme_mode {
+                        real_song_keys(ui, show, state, menu);
+                    }
+                    ui.min_rect()
                 });
+                if theme_mode {
+                    // Painted in the room the keys leave, each 16 points after the last.
+                    let ink = Color32::from_gray(200);
+                    let keys = keys.inner;
+                    let room = Rect::from_min_max(
+                        pos2(numbers_from.x, keys.min.y),
+                        pos2((keys.min.x - 10.0).max(numbers_from.x), keys.max.y),
+                    );
+                    let painter = ui.painter().with_clip_rect(room.intersect(ui.clip_rect()));
+                    let mut left = room.min.x;
+                    for text in texts {
+                        let galley = painter.layout_no_wrap(text, FontId::proportional(11.5), ink);
+                        let wide = galley.size().x;
+                        painter.galley(pos2(left, room.center().y - galley.size().y / 2.0), galley, ink);
+                        left += wide + 16.0;
+                    }
+                }
             });
         });
+        // In the Theme Editor, a line of its own over the status line, always there: what the
+        // open template leaves off the screens, in plain words, with the key that mends it.
+        if theme_mode {
+            egui::Panel::bottom("theme line")
+                .resizable(false)
+                .exact_size(THEME_LINE_TALL)
+                .frame(panel_frame(EDIT_SURROUND, 0).inner_margin(egui::Margin::symmetric(12, 0)))
+                .show(ui, |ui| theme_line(ui, show, state));
+        }
         let area = ui.available_rect_before_wrap();
         let ruler = 16.0;
         // Fitted, the slide and the Add toolbar over it fill the room, centred together;
@@ -4149,6 +5182,8 @@ fn edit_view(
         if response.drag_started() || response.clicked() || response.secondary_clicked() {
             state.picking = Picking::Nothing;
         }
+        // Where a double click that starts typing was, so the caret starts there.
+        let mut typing_pressed = None;
         if let Some(draft) = state.editing.as_mut() {
             // A press anywhere on the canvas ends typing; the field itself is in front of the
             // canvas, so presses inside it never reach here.
@@ -4173,14 +5208,17 @@ fn edit_view(
                 // A stage item shows what it shows, not words typed in it.
                 let shows_item =
                     stage_mode && draft.selected_object().is_some_and(|o| crate::stage::item_of(o).is_some());
+                // A template's fixed text has words of its own, typed there as on a slide.
+                let fixed_text = draft.selected_object().is_some_and(sp_model::ThemeTemplate::is_fixed_text);
                 if response.double_clicked()
-                    && !for_theme
+                    && (!for_theme || fixed_text)
                     && !shows_item
                     && draft.selected.is_some()
                     && draft.also.is_empty()
                 {
                     draft.typing = draft.selected;
                     draft.typing_started = true;
+                    typing_pressed = Some(pointer);
                 }
                 if response.dragged() {
                     let keep_shape = ui.input(|input| input.modifiers.shift);
@@ -4277,6 +5315,28 @@ fn edit_view(
                 } else {
                     Stroke::new(1.0, Color32::from_white_alpha(45))
                 };
+                // A picked box's white line has a thin dark edge just outside it, always, so it
+                // reads on a light backdrop or a light slide as it does on black.
+                if selected {
+                    let out = rect.expand(1.0);
+                    let edge: Vec<egui::Pos2> =
+                        [out.left_top(), out.right_top(), out.right_bottom(), out.left_bottom()]
+                            .into_iter()
+                            .map(|c| {
+                                let d = c - centre;
+                                centre + vec2(d.x * cos - d.y * sin, d.x * sin + d.y * cos)
+                            })
+                            .collect();
+                    ui.painter().add(egui::Shape::closed_line(edge, Stroke::new(1.0, PICK_EDGE)));
+                }
+                // In the Theme Editor, each text box says what it holds: a small tag inside its
+                // top left corner (the box's own corner, when it is turned). It is painted by the
+                // window over the slide's picture, so it is never on a screen or in a thumbnail,
+                // and it takes no clicks.
+                if for_theme && matches!(object.kind, sp_model::ObjectKind::Text { .. }) && !object.hidden {
+                    let at = corners[0] + vec2(HOLDS_TAG_INSET, HOLDS_TAG_INSET + 10.0);
+                    slides::pill(ui, ui.painter(), at, &crate::editor::holds_label(object));
+                }
                 ui.painter().add(egui::Shape::closed_line(corners, stroke));
                 if selected && draft.also.is_empty() && object.rotation == 0.0 && draft.typing != Some(object.id) {
                     for handle in crate::editor::Handle::ALL {
@@ -4314,104 +5374,55 @@ fn edit_view(
             }
         }
 
-        // Typing on the slide: a field over the box being edited, in the box's own place.
+        // Typing on the slide: the words stay where they are and as the slide's picture draws
+        // them, and get a caret, a selection and a thin frame (`type_on_slide`).
         let mut shortcut: Option<EditRequest> = None;
+        let on_canvas = crate::type_on_slide::OnCanvas { corner: slide.min, scale };
+        // For the tests that press on the words: where the slide's picture is.
+        #[cfg(test)]
+        ui.data_mut(|data| data.insert_temp(crate::type_on_slide::field_id(), on_canvas));
+        let lyrics = state.edit_kind() == Some(EditKind::Slides);
         if let Some(draft) = state.editing.as_mut()
-            && let Some(id) = draft.typing
+            && draft.typing.is_some()
         {
             let started = std::mem::take(&mut draft.typing_started);
-            // Only a text object can be typed in.
-            let placed = draft.slide.objects.iter().find(|o| o.id == id).and_then(|object| {
-                let look = theme.text_style(object.role.as_ref(), object.text_style()?);
-                Some((to_screen(object_frame(&draft.slide, object, theme)), look))
-            });
-            let object = draft.slide.objects.iter_mut().find(|o| o.id == id);
-            match (placed, object) {
-                (Some((rect, look)), Some(object)) if object.as_text().is_some() => {
-                    let mut typed = object.as_text().unwrap_or_default().to_owned();
-                    // The box is covered while it is typed in, so only the words being typed
-                    // are read; the slide shows them in its own look as soon as typing ends.
-                    ui.painter().rect_filled(rect, 4.0, Color32::from_rgb(8, 9, 11));
-                    ui.painter().rect_stroke(rect, 4.0, Stroke::new(1.5, crate::studio::ACCENT), StrokeKind::Outside);
-                    let size = look.as_ref().map_or(20.0, |look| (look.size * scale).clamp(13.0, 34.0));
-                    let field_id = ui.scope_id().with(("typing on the slide", id));
-                    if started {
-                        draft.typing_range = None;
-                        draft.typing_backup =
-                            Some((object.as_text().unwrap_or_default().to_owned(), object.spans().to_vec()));
-                    }
-                    // After a control in the inspector took the keyboard to style words, the
-                    // field takes it back with the same words selected.
-                    let refocus =
-                        std::mem::take(&mut draft.typing_refocus) | std::mem::take(&mut state.inspector.refocus_typing);
-                    if refocus && let Some((from, to)) = draft.typing_range {
-                        let mut edit = egui::text_edit::TextEditState::load(ui.ctx(), field_id).unwrap_or_default();
-                        edit.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                            egui::text::CCursor::new(from),
-                            egui::text::CCursor::new(to),
-                        )));
-                        edit.store(ui.ctx(), field_id);
-                    }
-                    // The words show their styles as they are typed: the look a box has by
-                    // itself is not shown (the field is dark), the words styled one by one are.
-                    let styled = look.clone().map(|look| (look, object.spans().to_vec()));
-                    let picked = draft.typing_range.filter(|_| !ui.memory(|m| m.has_focus(field_id)));
-                    let mut layouter = |ui: &egui::Ui, words: &dyn egui::TextBuffer, wrap: f32| {
-                        let job = typing_job(words.as_str(), styled.as_ref(), size, wrap, picked);
-                        ui.fonts_mut(|fonts| fonts.layout_job(job))
-                    };
-                    let field = egui::TextEdit::multiline(&mut typed)
-                        .id(field_id)
-                        .layouter(&mut layouter)
-                        .frame(Frame::NONE)
-                        .font(FontId::proportional(size))
-                        .align(Align2::CENTER_TOP)
-                        .desired_width(rect.width() - 16.0);
-                    let field = ui
-                        .put(rect.shrink(8.0), field)
-                        .hint(t("quickhelp.edit.typing", "The box\u{2019}s words, typed here on the slide."));
-                    if started || refocus {
-                        field.request_focus();
-                    }
-                    if field.has_focus()
-                        && let Some(range) = egui::text_edit::TextEditState::load(ui.ctx(), field_id)
-                            .and_then(|edit| edit.cursor.char_range())
-                    {
-                        let (a, b) = (usize::from(range.primary.index), usize::from(range.secondary.index));
-                        draft.typing_range = Some((a.min(b), a.max(b)));
-                    }
-                    // What was typed goes in as an edit, so words styled one by one keep their
-                    // looks.
-                    object.set_text(&typed);
-                    // Command-B, I and U change the words typed in (no menu bar takes them).
-                    if field.has_focus() {
-                        let key = ui.input(|input| {
-                            [
-                                (egui::Key::B, EditRequest::Bold),
-                                (egui::Key::I, EditRequest::Italic),
-                                (egui::Key::U, EditRequest::Underline),
-                            ]
-                            .into_iter()
-                            .find(|(key, _)| input.modifiers.command && input.key_pressed(*key))
-                        });
-                        if let Some((_, request)) = key {
-                            shortcut = Some(request);
-                        }
-                    }
-                    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-                        // The words and their looks go back as they were when typing began, as
-                        // Undo would put them (the one place the words are set whole).
-                        if let (Some((words, saved)), sp_model::ObjectKind::Text { text, spans, .. }) =
-                            (draft.typing_backup.take(), &mut object.kind)
-                        {
-                            *text = words;
-                            *spans = saved;
-                        }
-                        draft.typing = None;
+            // After a control in the inspector took the keyboard to style words, the field
+            // takes it back with the same words selected.
+            let refocus =
+                std::mem::take(&mut draft.typing_refocus) | std::mem::take(&mut state.inspector.refocus_typing);
+            let field =
+                crate::type_on_slide::show(ui, draft, theme, on_canvas, (started, refocus, typing_pressed), lyrics);
+            if let Some(field) = field {
+                field.hint(t("quickhelp.edit.typing", "The box\u{2019}s words, typed here on the slide."));
+                // Command-B, I and U change the words typed in (no menu bar takes them), whenever
+                // the box holds the keyboard, as the keys typed are: not only while the toolkit
+                // says the window is in front, which on a Mac it can deny while it is (winit #4371).
+                if ui.memory(|memory| memory.has_focus(crate::type_on_slide::field_id())) {
+                    let key = ui.input(|input| {
+                        [
+                            (egui::Key::B, EditRequest::Bold),
+                            (egui::Key::I, EditRequest::Italic),
+                            (egui::Key::U, EditRequest::Underline),
+                        ]
+                        .into_iter()
+                        .find(|(key, _)| input.modifiers.command && input.key_pressed(*key))
+                    });
+                    if let Some((_, request)) = key {
+                        shortcut = Some(request);
                     }
                 }
-                // The object went away while it was being typed in.
-                _ => draft.typing = None,
+                if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    // The words and their looks go back as they were when typing began, as
+                    // Undo would put them (the one place the words are set whole).
+                    let object = draft.typing.and_then(|id| draft.slide.objects.iter_mut().find(|o| o.id == id));
+                    if let (Some((words, saved)), Some(sp_model::ObjectKind::Text { text, spans, .. })) =
+                        (draft.typing_backup.take(), object.map(|object| &mut object.kind))
+                    {
+                        *text = words;
+                        *spans = saved;
+                    }
+                    draft.typing = None;
+                }
             }
         }
 
@@ -4436,15 +5447,23 @@ fn edit_view(
         } else {
             fitted_bar
         });
-        crate::add_bar::show(ui, state, editor, &bar);
+        crate::add_bar::show(ui, state, editor, &bar, show.media());
     });
     crate::studio::round_corners(ui, middle);
 
     // Whatever changed this frame (a drag, typing, a button) is handed to the app, and typing
     // or dragging numbers is gathered into single undo steps.
+    let song_slide = state.edit_kind() == Some(EditKind::Slides);
     if let (Some(draft), Some(before)) = (state.editing.as_mut(), before)
         && draft.slide != before
     {
+        // A song's slide that starts a timer one of its boxes showed: once that box is deleted
+        // or shows something else, the slide's Start action goes with it, or follows the box to
+        // the timer it shows now (the inspector's Start when the slide is shown). Undo and Redo
+        // put back what was, action and all.
+        if song_slide && !draft.stepped {
+            draft.slide.follow_timer_boxes(&before);
+        }
         // A box just put on the slide (by a tool, a key, the menu bar, a paste or a drop) is
         // picked: Delete and the other keys act on it, as after a press on the slide, and not
         // on a theme picked in the Theme Editor's list.
@@ -4455,29 +5474,33 @@ fn edit_view(
             draft.break_run();
         }
         if draft.drag.is_none() && !draft.stepped {
-            draft.record_run(before, now);
+            draft.record_run(before.clone(), now);
         }
         match state.theme_edit.as_mut() {
             // A theme's layout: the theme is remade from it, and the app takes the theme.
             Some(edit) => {
-                // A box added in the editor is given a role of its own once, so renaming it
-                // later does not turn it into a different box.
-                let mut taken: Vec<sp_model::Role> =
-                    draft.slide.objects.iter().filter_map(|o| o.role.clone()).collect();
                 if let Some(template) = edit.open_template_mut() {
-                    let is_text = |o: &sp_model::Object| matches!(o.kind, sp_model::ObjectKind::Text { .. });
-                    for object in draft.slide.objects.iter_mut().filter(|o| o.role.is_none() && is_text(o)) {
-                        let role = template.unused_role(&object.name, &taken);
-                        taken.push(role.clone());
-                        object.role = Some(role);
-                    }
-                    // A layout's shapes, pictures and videos are drawn behind the words on its
-                    // slides or in front of them, so the editor keeps each behind all its text
-                    // boxes or in front of them all; a new one starts behind them. Undo and Redo
-                    // put back what was.
+                    // What a box added in the editor holds is settled once, here, and never
+                    // from its name: Main or Reference when the template has room, or else
+                    // fixed text. Undo and Redo put back what was, settled as it was then.
                     let stepped = draft.stepped;
+                    if !stepped {
+                        crate::editor::settle_boxes(template, &before, &mut draft.slide);
+                    }
+                    // A layout's shapes, pictures, videos and fixed text are drawn behind the
+                    // words on its slides or in front of them, so the editor keeps each behind
+                    // all its boxes for words or in front of them all; a new one starts behind
+                    // them, but for fixed text, which starts in front (behind them it could not
+                    // be picked on the slide). Undo and Redo put back what was.
                     let known: Vec<sp_model::Uuid> = template.objects.iter().map(|object| object.id).collect();
-                    draft.keep_layers(|id| !stepped && !known.contains(&id));
+                    let fixed_text: Vec<sp_model::Uuid> = draft
+                        .slide
+                        .objects
+                        .iter()
+                        .filter(|object| sp_model::ThemeTemplate::is_fixed_text(object))
+                        .map(|object| object.id)
+                        .collect();
+                    draft.keep_layers(|id| !stepped && !known.contains(&id) && !fixed_text.contains(&id));
                     *template = template.with_slide(&draft.slide);
                     edit.changed = true;
                 }
@@ -4508,6 +5531,9 @@ fn edit_view(
             state.edit_steps.push(EditStep::Slide);
         }
         state.edit_redo.clear();
+        if let Some(edit) = state.theme_edit.as_mut() {
+            edit.picture_redo.clear();
+        }
         state.clear_song_redo = true;
     }
     if let Some(draft) = state.editing.as_mut() {
@@ -4530,6 +5556,229 @@ fn edit_view(
         apply_prop_ask(state, ask);
     } else if let Some(request) = stage_request {
         crate::stage_editor::apply(state, request);
+    }
+}
+
+/// How far inside a text box's top left corner its tag sits in the Theme Editor (what it holds).
+const HOLDS_TAG_INSET: f32 = 5.0;
+
+/// How tall the Theme Editor's line over the status line is, with words or without.
+const THEME_LINE_TALL: f32 = 28.0;
+/// How wide the Real song menu is, whatever the song's title: in a status line with room, and
+/// in a narrow one.
+const REAL_SONG_MENU: (f32, f32) = (130.0, 84.0);
+/// How wide the Real song menu is in a status line this wide.
+fn real_song_menu_width(status_line: f32) -> f32 {
+    if status_line >= 560.0 { REAL_SONG_MENU.0 } else { REAL_SONG_MENU.1 }
+}
+
+/// What the Theme Editor's line says, whether it is something to take care of (amber) or only
+/// to know (dim), and the key at its right end.
+struct ThemeLine {
+    words: String,
+    care: bool,
+    key: Option<(String, &'static str, ThemeLineKey)>,
+}
+
+/// What the key at the end of the Theme Editor's line does.
+enum ThemeLineKey {
+    /// Adds a box for these words, named so (the Add toolbar's A Box for Words).
+    AddBox(sp_model::Role, String),
+    /// Makes the box with this role the Main box.
+    MakeMain(sp_model::Role),
+}
+
+/// What the Theme Editor's line says of the template open: that songs' main words are left
+/// off, first; then, with Real song on, that the song is drawn with another template; then what
+/// a version's template leaves out that the usual one shows. `None` when there is nothing to say.
+fn theme_line_of(state: &HomeState, show: &Show) -> Option<ThemeLine> {
+    use crate::left_out::Warning;
+    let main = sp_model::Role::primary;
+    let warning = crate::left_out::warning(state);
+    let bible = state.theme_edit.as_ref().and_then(ThemeEdit::open_template).is_some_and(|open| open.bible);
+    match warning {
+        Some(Warning::NoMain { own }) => {
+            // A box called as the Main box is, is offered to be made it; with none, one is added.
+            let key = match own {
+                Some((role, name)) => (!bible).then(|| {
+                    (
+                        tf(
+                            "edit.theme_line.make_box_main",
+                            "Make {box} the Main Box",
+                            &[("box", &crate::i18n::quoted(&name))],
+                        ),
+                        t(
+                            "edit.theme_line.make_main.hint",
+                            "Make that box the one that holds a song\u{2019}s main words",
+                        ),
+                        ThemeLineKey::MakeMain(role),
+                    )
+                }),
+                None => Some((
+                    t("edit.theme_line.add_main", "Add a Main Box").to_owned(),
+                    t(
+                        "edit.theme_line.add_main.hint",
+                        "Add a box that holds a song\u{2019}s main words to this template",
+                    ),
+                    ThemeLineKey::AddBox(main(), main().label()),
+                )),
+            };
+            return Some(ThemeLine {
+                words: t(
+                    "edit.theme_line.no_main",
+                    "No Main box: songs shown with this template won\u{2019}t show their main words.",
+                )
+                .to_owned(),
+                care: true,
+                key,
+            });
+        }
+        Some(Warning::MainElsewhere { role, name }) => {
+            return Some(ThemeLine {
+                words: tf(
+                    "edit.theme_line.main_elsewhere",
+                    "No Main box: songs\u{2019} main words go in {box}. A version would leave them out.",
+                    &[("box", &crate::i18n::quoted(&name))],
+                ),
+                care: true,
+                key: (!bible).then(|| {
+                    (
+                        t("edit.theme_line.make_main", "Make It Main").to_owned(),
+                        t(
+                            "edit.theme_line.make_main.hint",
+                            "Make that box the one that holds a song\u{2019}s main words",
+                        ),
+                        ThemeLineKey::MakeMain(role),
+                    )
+                }),
+            });
+        }
+        _ => {}
+    }
+    if let Some(elsewhere) = real_song_elsewhere(state, show) {
+        return Some(ThemeLine { words: elsewhere, care: false, key: None });
+    }
+    let Some(Warning::VersionLeavesOut(words)) = warning else { return None };
+    let first = words.first()?.clone();
+    let names: Vec<&str> = words.iter().map(|words| words.name.as_str()).collect();
+    Some(ThemeLine {
+        words: tf(
+            "edit.theme_line.version_leaves_out",
+            "This version leaves out {words}, which the usual template shows.",
+            &[("words", &names.join(", "))],
+        ),
+        care: false,
+        key: Some((
+            t("edit.theme_line.add_box", "Add a Box").to_owned(),
+            t("edit.theme_line.add_box.hint", "Add a box for those words to this template of the version"),
+            ThemeLineKey::AddBox(first.role, first.box_name),
+        )),
+    })
+}
+
+/// With Real song on and a template for songs open: what to say when the canvas can't show the
+/// song, because the screens draw its slides with another template, or there is no song.
+fn real_song_elsewhere(state: &HomeState, show: &Show) -> Option<String> {
+    use crate::theme_preview::Found;
+    let edit = state.theme_edit.as_ref().filter(|_| state.theme_preview.on)?;
+    let open = edit.open_template().filter(|open| open.songs)?;
+    let Some(song) = crate::theme_preview::song(state, show).and_then(|at| show.presentations().get(at)) else {
+        return Some(t("edit.theme_line.no_song", "There is no song in the library to show yet.").to_owned());
+    };
+    match crate::theme_preview::find(&edit.theme, edit.version, open.id, song) {
+        Found::Slide(_) => None,
+        Found::Elsewhere(Some(with)) => Some(tf(
+            "edit.theme_line.elsewhere",
+            "{song} is drawn with the template {template}, not this one.",
+            &[
+                ("song", &crate::i18n::quoted(&song.title)),
+                ("template", &crate::i18n::quoted(&crate::theme_store::shown_name(with))),
+            ],
+        )),
+        Found::Elsewhere(None) => {
+            Some(t("edit.theme_line.no_slides", "This song has no slide this template draws.").to_owned())
+        }
+    }
+}
+
+/// The Theme Editor's line over the status line: its words at the left, cut short where they
+/// don't fit (and said whole under the pointer), and its key at the right end.
+fn theme_line(ui: &mut egui::Ui, show: &Show, state: &mut HomeState) {
+    let Some(line) = theme_line_of(state, show) else { return };
+    let mut pressed = None;
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if let Some((words, hint, key)) = line.key
+                && ui.add(egui::Button::new(egui::RichText::new(words).size(11.5))).hint(hint).clicked()
+            {
+                pressed = Some(key);
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                if line.care {
+                    let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 4.0, crate::studio::CARE);
+                }
+                let ink = if line.care { crate::studio::TEXT } else { crate::studio::TEXT_DIM };
+                let words = egui::RichText::new(&line.words).size(12.0).color(ink);
+                ui.add(egui::Label::new(words).truncate()).full_name(&line.words);
+            });
+        });
+    });
+    let Some(draft) = state.editing.as_mut() else { return };
+    match pressed {
+        Some(ThemeLineKey::AddBox(role, name)) => crate::add_bar::add_words_box(draft, role, name),
+        Some(ThemeLineKey::MakeMain(role)) => {
+            let main = sp_model::Role::primary();
+            if let Some(object) = draft.slide.objects.iter_mut().find(|object| object.role.as_ref() == Some(&role)) {
+                // A box still named after what it held is named after what it holds now.
+                if object.name == role.label() {
+                    object.name = main.label();
+                }
+                object.role = Some(main);
+            }
+        }
+        None => {}
+    }
+}
+
+/// The status line's Real song keys, in the Theme Editor: the key that shows a song from the
+/// library on the canvas as the screens draw it, and after it the menu that chooses the song,
+/// as wide whatever the title. Both are always there: greyed, saying why, on a template songs
+/// are not drawn with; the menu greyed too while Real song is off. (Laid out right to left: the
+/// menu first.)
+fn real_song_keys(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, menu_wide: f32) {
+    let for_songs = state.theme_edit.as_ref().and_then(|edit| edit.open_template()).is_some_and(|open| open.songs);
+    let not_songs = (!for_songs).then(|| t("edit.real_song.not_songs", "Songs are not drawn with this template"));
+    let on = state.theme_preview.on && for_songs;
+    let song = crate::theme_preview::song(state, show);
+    let title = song.and_then(|at| show.presentations().get(at)).map(|song| song.title.clone());
+    let shown = title.unwrap_or_else(|| t("edit.real_song.none", "No song").to_owned());
+    let words = egui::RichText::new(&shown).size(11.5);
+    let menu = egui::Button::new(words).truncate();
+    let menu = ui.add_enabled_ui(on, |ui| ui.add_sized(vec2(menu_wide, ui.spacing().interact_size.y), menu)).inner;
+    let why = not_songs.or_else(|| (!on).then(|| t("edit.real_song.off", "Switch Real song on first")));
+    let menu = match why {
+        Some(why) => menu.greyed(why),
+        None => {
+            menu.full_name_and_hint(t("edit.real_song.song.hint", "Choose the song the canvas shows"), Some(&shown))
+        }
+    };
+    let mut picked = None;
+    egui::Popup::from_toggle_button_response(&menu)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| picked = crate::studio::song_picker(ui, show, state));
+    if let Some(key) = picked.and_then(|at| state.song_keys.get(at).cloned()) {
+        state.theme_preview.song = Some(key);
+        egui::Popup::close_all(ui.ctx());
+    }
+    let key = egui::Button::selectable(on, egui::RichText::new(t("edit.real_song", "Real song")).size(11.5));
+    let hint = t(
+        "edit.real_song.hint",
+        "Show a song from the library on the canvas, drawn exactly as the screens draw it with this template",
+    );
+    if ui.add_enabled(for_songs, key).hint_or_greyed(hint, not_songs).clicked() {
+        state.theme_preview.on = !state.theme_preview.on;
     }
 }
 
@@ -4691,16 +5940,26 @@ fn slide_list_head(
     let songs = songs_to_edit(show, state, at.presentation);
     let mut open = None;
     Frame::new().inner_margin(egui::Margin::symmetric(10, 0)).show(ui, |ui| {
-        crate::studio::list_heading(ui, t("edit.list.song", "Song"));
+        crate::studio::list_heading(ui, t("edit.list.song", "Presentation"));
         // A long list scrolls; it is scrolled to the song open when that changes.
-        let mut area =
-            egui::ScrollArea::vertical().id_salt("edit songs").max_height(EDIT_SONGS_TALL).auto_shrink([false, true]);
-        let scrolled = egui::Id::unique("edit songs scrolled to");
-        if ui.data(|data| data.get_temp::<usize>(scrolled)) != Some(at.presentation) {
-            ui.data_mut(|data| data.insert_temp(scrolled, at.presentation));
-            if let Some(place) = songs.iter().position(|song| *song == at.presentation) {
-                area = area.vertical_scroll_offset((place as f32 - 1.0).max(0.0) * PLAIN_ROW);
-            }
+        let mut area = egui::ScrollArea::vertical()
+            .id_salt("edit songs")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .max_height(EDIT_SONGS_TALL)
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, true]);
+        let id = ui.make_persistent_id(egui::IdSalt::new("edit songs"));
+        let scrolled = id.with("open song");
+        if let Some(place) = songs.iter().position(|song| *song == at.presentation)
+            && ui.data(|data| data.get_temp::<(usize, usize)>(scrolled)) != Some((at.presentation, place))
+        {
+            ui.data_mut(|data| data.insert_temp(scrolled, (at.presentation, place)));
+            let spacing = ui.spacing().item_spacing.y;
+            let step = PLAIN_ROW + spacing;
+            let total = songs.len() as f32 * step - spacing;
+            let height = ui.available_height().min(EDIT_SONGS_TALL);
+            let offset = (place.saturating_sub(1) as f32 * step).min((total - height).max(0.0));
+            area = crate::studio::scroll_at(ui, id, area, offset);
         }
         area.show_rows(ui, PLAIN_ROW, songs.len(), |ui, shown| {
             for song in &songs[shown] {
@@ -4715,7 +5974,7 @@ fn slide_list_head(
                 let row = if greyed {
                     row.greyed(no_slides_yet(title))
                 } else {
-                    row.hint(t("quickhelp.edit.song", "Edit this song\u{2019}s slides."))
+                    row.hint(t("quickhelp.edit.song", "Edit this presentation\u{2019}s slides."))
                 };
                 if row.clicked() && !is_open {
                     open = Some(SlideRef { presentation: *song, slide: 0 });
@@ -4861,10 +6120,9 @@ fn slide_list(
     });
     let list = egui::Id::unique(("edit slide pictures", song.id));
     let mut open = None;
-    egui::ScrollArea::vertical().id_salt(("edit slide list", song.id)).auto_shrink([false, false]).show(ui, |ui| {
-        // 10 in from the column's sides, as the design's slides view has it, and 4 further
-        // under the keys than the props' pictures are.
-        let side = egui::Margin { left: 10, right: 10, top: (crate::studio::LIST_TOP + 4.0) as i8, bottom: 12 };
+    // 10 in from the column's sides, and 4 further under the keys than the props' pictures.
+    let side = egui::Margin { left: 10, right: 10, top: (crate::studio::LIST_TOP + 4.0) as i8, bottom: 12 };
+    crate::studio::picture_list(ui, ("edit slide list", song.id), side, count, Some(at.slide)).show(ui, |ui| {
         Frame::new().inner_margin(side).show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, crate::studio::LIST_BETWEEN);
             let mut rows: Vec<Rect> = Vec::with_capacity(count);
@@ -4885,7 +6143,7 @@ fn slide_list(
                     open: index == at.slide,
                     live: live == Some(index),
                     renaming: renaming_on == Some(index),
-                    hint: t("quickhelp.edit.slide", "Edit this slide. Drag it to another place in the song."),
+                    hint: t("quickhelp.edit.slide", "Edit this slide. Drag it to another place in the presentation."),
                 };
                 let (response, places) = crate::studio::list_picture(ui, list, index, &look);
                 rows.push(response.rect);
@@ -4947,22 +6205,27 @@ fn slide_list(
                 let mut chose = None;
                 response.context_menu(|ui| {
                     // Greyed, a choice says why when hovered.
-                    let mut item = |ui: &mut egui::Ui, words: &str, can: bool, why: &str, choice: SlideChoice| {
-                        if ui.add_enabled(can, egui::Button::new(words)).reason(why).clicked() {
-                            chose = Some(choice);
-                            ui.close();
-                        }
-                    };
-                    item(ui, t("edit.slide.rename_group", "Rename Group"), true, "", SlideChoice::RenameGroup);
+                    let mut item =
+                        |ui: &mut egui::Ui, button: egui::Button<'_>, can: bool, why: &str, choice: SlideChoice| {
+                            if ui.add_enabled(can, button).reason(why).clicked() {
+                                chose = Some(choice);
+                                ui.close();
+                            }
+                        };
+                    let rename = egui::Button::new(t("edit.slide.rename_group", "Rename Group"));
+                    item(ui, rename, true, "", SlideChoice::RenameGroup);
                     ui.separator();
-                    item(ui, t("edit.slide.duplicate", "Duplicate"), true, "", SlideChoice::Key(ListKey::Copy));
-                    let delete = t("edit.slide.delete", "Delete");
+                    // Command-D does the same, with no object picked on the slide.
+                    let duplicate = egui::Button::new(t("edit.slide.duplicate", "Duplicate"))
+                        .shortcut_text(crate::keys::with_modifier("D"));
+                    item(ui, duplicate, true, "", SlideChoice::Key(ListKey::Copy));
+                    let delete = egui::Button::new(t("edit.slide.delete", "Delete"));
                     item(ui, delete, these.len() < count, one_slide(), SlideChoice::Key(ListKey::Delete));
                     ui.separator();
-                    let up = t("edit.slide.up", "Move Up");
+                    let up = egui::Button::new(t("edit.slide.up", "Move Up"));
                     item(ui, up, first > 0, crate::studio::at_top(), SlideChoice::Key(ListKey::Up));
                     let down = last + 1 < count;
-                    let down_words = t("edit.slide.down", "Move Down");
+                    let down_words = egui::Button::new(t("edit.slide.down", "Move Down"));
                     item(ui, down_words, down, crate::studio::at_bottom(), SlideChoice::Key(ListKey::Down));
                 });
                 match chose {
@@ -5092,8 +6355,8 @@ fn prop_list(ui: &mut egui::Ui, state: &mut HomeState, thumb: &mut crate::studio
     let open = state.editing.as_ref().map(|draft| draft.at.slide);
     let mut asked = None;
     let list = egui::Id::unique("prop pictures");
-    egui::ScrollArea::vertical().id_salt("edit props").auto_shrink([false, false]).show(ui, |ui| {
-        let side = egui::Margin { left: 20, right: 20, top: crate::studio::LIST_TOP as i8, bottom: 12 };
+    let side = egui::Margin { left: 20, right: 20, top: crate::studio::LIST_TOP as i8, bottom: 12 };
+    crate::studio::picture_list(ui, "edit props", side, state.props.len(), open).show(ui, |ui| {
         Frame::new().inner_margin(side).show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, crate::studio::LIST_BETWEEN);
             let mut renamed: Option<Option<(sp_model::Uuid, String)>> = None;
@@ -5107,7 +6370,7 @@ fn prop_list(ui: &mut egui::Ui, state: &mut HomeState, thumb: &mut crate::studio
                     kind: None,
                     dot: None,
                     open: open == Some(index),
-                    live: state.props_live.iter().any(|(live, _)| *live == prop.id),
+                    live: state.props_live.iter().any(|(live, _)| live.id == prop.id),
                     renaming,
                     hint: t("quickhelp.edit.prop", "Edit this prop. Its menu is on a right-click."),
                 };
@@ -5139,7 +6402,7 @@ fn prop_list(ui: &mut egui::Ui, state: &mut HomeState, thumb: &mut crate::studio
                 }
                 let auto_clear = prop.auto_clear;
                 let mut chose = None;
-                response.context_menu(|ui| chose = crate::live_tabs::prop_menu(ui, auto_clear, true).or(chose));
+                response.context_menu(|ui| chose = crate::live_tabs::prop_menu(ui, auto_clear).or(chose));
                 if response.double_clicked() {
                     chose = Some(crate::live_tabs::PropAsk::Rename);
                 }
@@ -5272,81 +6535,6 @@ fn output_choices(
     choices
 }
 
-/// The words of a box as the field typed in shows them: each span's look over the box's (bold,
-/// slanted, underlined, struck through, bigger or smaller in proportion, its own colour).
-/// A font of a span's own is not shown here, only on the slide. `picked` (characters) are
-/// drawn with a soft blue behind them, for when the field has lost the keyboard to a control
-/// in the inspector and the words are still the ones being styled.
-fn typing_job(
-    words: &str,
-    styled: Option<&(sp_model::BoxStyle, Vec<sp_model::TextSpan>)>,
-    size: f32,
-    wrap: f32,
-    picked: Option<(usize, usize)>,
-) -> egui::text::LayoutJob {
-    let ink = Color32::from_gray(230);
-    let plain = egui::TextFormat { font_id: FontId::proportional(size), color: ink, ..Default::default() };
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = wrap;
-    job.keep_trailing_whitespace = true;
-    let mut pieces: Vec<(std::ops::Range<usize>, egui::TextFormat)> = Vec::new();
-    match styled {
-        Some((look, spans)) if !spans.is_empty() => {
-            let format_of = |own: &sp_model::SpanStyle| {
-                let on = own.over_box(look);
-                let this = (on.size / look.size.max(1.0) * size).clamp(8.0, 80.0);
-                let font_id = if on.weight >= 600 { crate::studio::semibold(this) } else { FontId::proportional(this) };
-                let stroke = |wanted: bool| if wanted { Stroke::new(1.0, ink) } else { Stroke::NONE };
-                egui::TextFormat {
-                    font_id,
-                    color: own.fill.map_or(ink, |c| Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a)),
-                    italics: on.italic,
-                    underline: stroke(on.underline),
-                    strikethrough: stroke(on.strike),
-                    ..Default::default()
-                }
-            };
-            let base = format_of(&sp_model::SpanStyle::default());
-            let mut at = 0;
-            for (range, own) in sp_model::byte_ranges(words, spans) {
-                if range.start < at || range.start >= range.end {
-                    continue;
-                }
-                if range.start > at {
-                    pieces.push((at..range.start, base.clone()));
-                }
-                at = range.end;
-                pieces.push((range, format_of(own)));
-            }
-            if at < words.len() {
-                pieces.push((at..words.len(), base));
-            }
-        }
-        _ => pieces.push((0..words.len(), plain)),
-    }
-    let marked = picked.filter(|(a, b)| a < b).map(|(a, b)| {
-        let byte = |c: usize| words.char_indices().nth(c).map_or(words.len(), |(i, _)| i);
-        (byte(a), byte(b))
-    });
-    let blue = Color32::from_rgba_unmultiplied(80, 140, 255, 90);
-    for (range, format) in pieces {
-        let Some((from, to)) = marked else {
-            job.append(&words[range], 0.0, format);
-            continue;
-        };
-        let cuts = [range.start, from.clamp(range.start, range.end), to.clamp(range.start, range.end), range.end];
-        for pair in cuts.windows(2) {
-            if pair[0] < pair[1] {
-                let inside = pair[0] >= from && pair[1] <= to;
-                let format =
-                    egui::TextFormat { background: if inside { blue } else { format.background }, ..format.clone() };
-                job.append(&words[pair[0]..pair[1]], 0.0, format);
-            }
-        }
-    }
-    job
-}
-
 /// A change the menu bar asks the editor to make to the selected objects. The editor makes it
 /// during its own frame, so it can be undone and is saved like any other edit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5402,6 +6590,8 @@ fn capitalize(text: &str) -> String {
 pub enum EditStep {
     /// A change to the slide being edited, which its draft undoes.
     Slide,
+    /// The background picture behind all of a theme's templates.
+    ThemePicture,
     /// A change to the song's slides (moved, pasted, deleted), which the app undoes.
     Song,
     /// Something deleted from one of the Edit view's lists (a template, a prop, a stage layout,
@@ -5422,7 +6612,7 @@ pub fn drop_slide_steps(steps: &mut Vec<EditStep>) -> bool {
     if changed_after {
         steps.retain(|step| *step == EditStep::Deleted);
     } else {
-        steps.retain(|step| *step != EditStep::Slide);
+        steps.retain(|step| !matches!(step, EditStep::Slide | EditStep::ThemePicture));
     }
     changed_after
 }
@@ -5437,6 +6627,8 @@ pub enum SlideRequest {
     DeleteMany(Vec<usize>),
     /// Put these slides, in order, just after this one.
     PasteAfter(Vec<Slide>),
+    /// Make one slide per media bin item beside the target slide, in the order given.
+    InsertMedia { items: Vec<usize>, after: bool },
     /// Put these slides, in order, just after this one, and open the first of them in the Edit
     /// view: its Add and Copy.
     AddAfter(Vec<Slide>),
@@ -5474,15 +6666,31 @@ pub fn edited_slide_place(song: &sp_model::Presentation, id: sp_model::Uuid, ins
     song.slide_count().checked_sub(1).map(|last| (instead.min(last), false))
 }
 
-/// A new song as the New Song sheet describes it: its title, its theme by its place (`None`
+/// A new song as the New Song sheet describes it: its title, its theme by id (`None`
 /// for the theme songs use), and its words in the song text format, if any were given.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NewSong {
     pub title: String,
-    pub theme: Option<usize>,
+    pub theme: Option<sp_model::Uuid>,
     pub words: String,
+    /// How it starts: from the words, as blank slides, or from files.
+    pub start: NewStart,
+    /// The operator picked a theme, so changing the start keeps their choice.
+    pub theme_set: bool,
+    /// Blank slides: the template of the theme the first slide is drawn with, by its id
+    /// (`None` for the first the theme offers, Blank).
+    pub template: Option<sp_model::Uuid>,
+    /// Files: a name for the presentation made from them, if one is typed.
+    pub file_name: String,
+    /// A song's details, asked for once there are words: who wrote it, and its CCLI number.
+    pub author: String,
+    pub ccli: String,
     /// True until the title field has been given the keyboard.
     pub focus: bool,
+    /// The playlist it goes into too: the one the left column listed when Create was pressed,
+    /// after its open item, as a file dropped below that item's row goes. `None` when a library
+    /// was listed, and from `sp song new`, which makes the song in the library only.
+    pub playlist: Option<crate::PlaylistSpot>,
 }
 
 /// The video on screen: its name, how far in it is, and how it plays.
@@ -5494,6 +6702,31 @@ pub struct VideoLive {
     pub playing: bool,
     pub looping: bool,
     pub muted: bool,
+    pub end_action: sp_model::VideoEnd,
+    pub in_playlist: bool,
+    pub settings: sp_model::VideoSettings,
+}
+
+impl VideoLive {
+    pub fn bounds(&self) -> (f64, Option<f64>) {
+        crate::video_range(self.settings).bounds(self.duration)
+    }
+
+    pub fn clamp(&self, position: f64) -> f64 {
+        crate::video_range(self.settings).clamp(position, self.duration)
+    }
+
+    /// Its end action, its points and `level`, how loud every video plays
+    /// ([`HomeState::video_level`]), for `sp` and the phone.
+    pub fn points_json(&self, level: u8) -> serde_json::Value {
+        let (start, end) = self.bounds();
+        serde_json::json!({
+            "end_action": (!self.in_playlist).then_some(self.end_action.code()),
+            "starts_at": start,
+            "ends_at": end,
+            "volume": level.min(100),
+        })
+    }
 }
 
 /// What the operator asked of the video on screen.
@@ -5501,7 +6734,13 @@ pub struct VideoLive {
 pub enum VideoRequest {
     TogglePause,
     Restart,
-    Looping(bool),
+    EndAction(sp_model::VideoEnd),
+    StartsAt(Option<f64>),
+    EndsAt(Option<f64>),
+    MarkStart,
+    MarkEnd,
+    ResetPoints,
+    Volume(u8),
     Muted(bool),
     /// Go to this many seconds in.
     Seek(f64),
@@ -5531,6 +6770,15 @@ pub enum AudioRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MediaRequest {
     Choose,
+    /// A tile for this video input (an NDI source, as NDI names it), added to the strip.
+    AddInput(String),
+    NdiSource(sp_model::Uuid, String),
+    NdiMute(sp_model::Uuid, bool),
+    /// The name typed for a video input's tile.
+    Rename(sp_model::Uuid, String),
+    /// Locate…: choose where this item's file is now (by its id): one missing or that can't be
+    /// read.
+    Locate(sp_model::Uuid),
     /// Add the sample backgrounds the bin hasn't got, in a media playlist of their own.
     AddSamples,
     /// Take these items out of the bin (the files stay where they are).
@@ -5542,15 +6790,29 @@ pub enum MediaRequest {
     AddAsSlide(usize),
     /// How an item fills the screen, and whether a video loops.
     Look(usize, sp_model::ImageFit, bool),
+    /// What a video (by its id) does at its end, wherever it plays.
+    AtEnd(sp_model::Uuid, sp_model::VideoEnd),
     /// Play a media playlist item after item on the media layer, or stop (`None`).
     PlayPlaylist(Option<sp_model::Uuid>),
     /// Choose a folder for a media playlist to follow, or stop following one (`false`).
     WatchFolder(sp_model::Uuid, bool),
 }
 
-/// A media bin item being dragged, by its place in the bin.
-#[derive(Clone, Copy)]
-pub struct MediaDrag(pub usize);
+/// Media carried from the bin, by bin position. Single-item targets use the tile grabbed.
+pub struct MediaDrag {
+    pub primary: usize,
+    pub items: Vec<usize>,
+}
+
+/// Ask to add the media at the end of a song, including a song with no slides yet.
+pub fn append_media_slides(state: &mut HomeState, show: &Show, song: usize, drag: &MediaDrag) {
+    if let Some(deck) = show.presentations().get(song) {
+        let last = deck.slide_count().checked_sub(1);
+        let at = SlideRef { presentation: song, slide: last.unwrap_or(0) };
+        state.slide_request =
+            Some((at, SlideRequest::InsertMedia { items: drag.items.clone(), after: last.is_some() }));
+    }
+}
 
 /// A result of the find box being carried to the left column (see `library_search`): what a
 /// playlist keeps for it (a song, or a Bible passage or verse with the Bible view's
@@ -5593,6 +6855,25 @@ pub struct SlideDrag {
     pub slides: Vec<usize>,
 }
 
+/// A macro's or a timer's card carried from its tab to a slide, by the id of what it is (never
+/// its place in the list, which may change under it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardDrag {
+    Macro(sp_model::Uuid),
+    Timer(sp_model::Uuid),
+}
+
+/// The slide once a card is dropped on it: it runs the macro, or starts the timer, when it
+/// goes on screen, its words and the rest kept. `None` when it did so already.
+pub fn slide_with_card(slide: &Slide, card: CardDrag) -> Option<Slide> {
+    let mut tagged = slide.clone();
+    let new = match card {
+        CardDrag::Macro(id) => tagged.add_macro(id),
+        CardDrag::Timer(id) => tagged.set_starts_timer(id, true),
+    };
+    new.then_some(tagged)
+}
+
 /// A slide that shows a media item when it goes on screen (or none), its words and the rest
 /// kept: its Show Media action is the item.
 pub fn slide_with_media(slide: &Slide, media: Option<sp_model::Uuid>) -> Slide {
@@ -5600,6 +6881,24 @@ pub fn slide_with_media(slide: &Slide, media: Option<sp_model::Uuid>) -> Slide {
         slide.actions.iter().filter(|action| !matches!(action, sp_model::ShowAction::Media { .. })).cloned().collect();
     actions.extend(media.map(|id| sp_model::ShowAction::Media { id }));
     Slide { actions, ..slide.clone() }
+}
+
+/// A slide of its own that shows a media bin item when it goes on screen, named after its file:
+/// the item plays as the bin has it, looping or not and fitted as it is set to there (Add to
+/// Song as Slide, and a video dragged from the bin into a song).
+pub fn linked_media_slide(item: &sp_model::MediaItem) -> Slide {
+    Slide { label: Some(media_slide_label(item)), ..slide_with_media(&Slide::new(Vec::new()), Some(item.id)) }
+}
+
+/// The label of a slide made from a media bin item: the item's name as the bin has it, without
+/// its file's ending (a video input's name is kept whole).
+pub fn media_slide_label(item: &sp_model::MediaItem) -> String {
+    if item.ndi.is_some() {
+        return item.name.clone();
+    }
+    std::path::Path::new(&item.name)
+        .file_stem()
+        .map_or_else(|| item.name.clone(), |stem| stem.to_string_lossy().into_owned())
 }
 
 /// The media item a slide shows when it goes on screen, if it has one.
@@ -5881,6 +7180,9 @@ fn reflow_editor(ui: &mut egui::Ui, title: &str, state: &mut HomeState) {
     });
     egui::ScrollArea::vertical().id_salt("reflow").auto_shrink([false, false]).show(ui, |ui| {
         Frame::new().inner_margin(egui::Margin::symmetric(20, 8)).show(ui, |ui| {
+            if ui.memory(|memory| memory.has_focus(field_id)) {
+                ui.input_mut(|input| crate::type_on_slide::decode_pastes(&mut input.events));
+            }
             ui.add(
                 egui::TextEdit::multiline(text)
                     .id(field_id)
@@ -5898,41 +7200,208 @@ fn reflow_editor(ui: &mut egui::Ui, title: &str, state: &mut HomeState) {
     match done {
         Some(true) => {
             state.reflow_done = state.reflow.take().map(|(_, text)| (index, text));
+            state.reflow_from = None;
         }
-        Some(false) => state.reflow = None,
+        Some(false) => {
+            state.reflow = None;
+            state.reflow_from = None;
+        }
         None => {}
     }
 }
 
 /// The songs a library search finds, best first: titles that hold the words, then songs whose
-/// lyrics do, with the line that matched. Songs not listed in the library are left out.
-fn search_songs(show: &Show, listed: impl Fn(usize) -> bool, query: &str) -> Vec<(usize, usize, Option<String>)> {
-    let query = query.trim().to_lowercase();
-    if query.is_empty() {
+/// lyrics do, with the line that matched. Songs not listed in the library are left out. Titles
+/// and words are compared folded (`catalog::fold_for_search`: case, ё and е, accents and
+/// punctuation make no difference); what folds to nothing (only punctuation) is looked for as
+/// it was typed. A number typed lists first the songs it finds by their number
+/// ([`NumberTyped`]; `in_front` says which songs are in the library in front), each once.
+fn search_songs(
+    songs: &[Arc<sp_model::Presentation>],
+    listed: impl Fn(usize) -> bool,
+    in_front: impl Fn(usize) -> bool,
+    query: &str,
+) -> SongMatches {
+    let typed = query.trim().to_lowercase();
+    if typed.is_empty() {
         return Vec::new();
     }
+    let folded = crate::catalog::fold_for_search(&typed);
+    let holds = |text: &str| {
+        if folded.is_empty() {
+            text.to_lowercase().contains(&typed)
+        } else {
+            crate::catalog::fold_for_search(text).contains(&folded)
+        }
+    };
+    let number = NumberTyped::new(&typed);
+    let mut by_number = Vec::new();
     let mut by_title = Vec::new();
     let mut by_words = Vec::new();
-    for (index, song) in show.presentations().iter().enumerate().filter(|(index, _)| listed(*index)) {
+    for (index, song) in songs.iter().enumerate() {
+        #[cfg(test)]
+        SONGS_EXAMINED.with(|examined| examined.set(examined.get() + 1));
+        if !listed(index) {
+            continue;
+        }
+        // Found by its number: the song once, at its first slide.
+        if let Some(place) = number.as_ref().and_then(|number| number.place(&song.title, in_front(index))) {
+            by_number.push((place, index));
+            continue;
+        }
         // A title found: the song once, at its first slide.
-        if song.title.to_lowercase().contains(&query) {
+        if holds(&song.title) {
             by_title.push((index, 0, None));
             continue;
         }
         // Words found: each slide that has them, with the line.
         for (slide, (_, one)) in song.slides().enumerate() {
-            let line = one
-                .texts()
-                .into_iter()
-                .flat_map(|(_, text)| text.lines().map(str::to_owned).collect::<Vec<_>>())
-                .find(|line| line.to_lowercase().contains(&query));
+            let line =
+                one.objects.iter().filter_map(sp_model::Object::as_text).flat_map(str::lines).find(|line| holds(line));
             if let Some(line) = line {
-                by_words.push((index, slide, Some(line)));
+                by_words.push((index, slide, Some(line.to_owned())));
             }
         }
     }
-    by_title.extend(by_words);
-    by_title
+    // By their places; songs with the same place in the order the songs are in.
+    by_number.sort();
+    let mut found: SongMatches = by_number.into_iter().map(|(_, index)| (index, 0, None)).collect();
+    found.extend(by_title);
+    found.extend(by_words);
+    found
+}
+
+#[cfg(test)]
+thread_local! {
+    static SONGS_EXAMINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The place of each song and slide found, with the original line when it matched by its words.
+type SongMatch = (usize, usize, Option<String>);
+type SongMatches = Vec<SongMatch>;
+
+/// The rows last shown, which can stay on screen while the next song search runs.
+#[derive(Default)]
+pub struct FindResults {
+    epoch: u64,
+    songs: SongMatches,
+    bibles: Vec<crate::find::BibleRow>,
+    catalog: Vec<crate::catalog_songs::Row>,
+}
+
+struct SearchLibrary {
+    songs: Vec<Arc<sp_model::Presentation>>,
+    excluded: std::collections::HashSet<usize>,
+    /// The songs in the library in front, by their places: of songs found by the same number,
+    /// its come first.
+    front: std::collections::HashSet<usize>,
+}
+
+/// The songs as the find box's searches see them, taken once for the songs' epoch and the
+/// library in front.
+struct Snapshot {
+    epoch: u64,
+    /// The library in front when it was taken: its id and its songs, so another library put in
+    /// front, or a song put in or taken out of it, is noticed.
+    front: Option<(sp_model::Uuid, Vec<String>)>,
+    /// Which snapshot this is (never the same twice): the searches asked of it carry it.
+    number: u64,
+    library: Arc<SearchLibrary>,
+}
+
+/// The library's part of the find box, with a snapshot shared by searches in the same epoch
+/// with the same library in front.
+pub struct SongFinder {
+    /// Searches by the snapshot they look in, and the words.
+    asker: crate::find::Asker<(u64, String), SongMatches>,
+    library: Option<Snapshot>,
+    /// How many snapshots have been taken.
+    snapshots: u64,
+}
+
+impl Default for SongFinder {
+    fn default() -> Self {
+        Self { asker: crate::find::Asker::new("find library songs"), library: None, snapshots: 0 }
+    }
+}
+
+impl SongFinder {
+    #[allow(clippy::too_many_arguments)]
+    fn rows(
+        &mut self,
+        typed: &str,
+        epoch: u64,
+        show: &Show,
+        hidden: [usize; 5],
+        removed: &[usize],
+        front: Option<&crate::libraries::Library>,
+        keys: &[String],
+        wake: &egui::Context,
+    ) -> Result<Option<&[SongMatch]>, crate::find::SearchFailed> {
+        if typed.is_empty() {
+            self.asker.clear();
+            return Ok(Some(&[]));
+        }
+        let same_front = |taken: &Option<(sp_model::Uuid, Vec<String>)>| match (taken, front) {
+            (None, None) => true,
+            (Some((id, songs)), Some(front)) => *id == front.id && *songs == front.songs,
+            _ => false,
+        };
+        if self.library.as_ref().is_none_or(|taken| taken.epoch != epoch || !same_front(&taken.front)) {
+            let excluded = hidden.into_iter().chain(removed.iter().copied()).collect();
+            let in_front = front.map_or_else(Default::default, |front| {
+                let songs: std::collections::HashSet<&str> = front.songs.iter().map(String::as_str).collect();
+                keys.iter().enumerate().filter(|(_, key)| songs.contains(key.as_str())).map(|(at, _)| at).collect()
+            });
+            let songs = show.presentations().to_vec();
+            self.snapshots += 1;
+            self.library = Some(Snapshot {
+                epoch,
+                front: front.map(|front| (front.id, front.songs.clone())),
+                number: self.snapshots,
+                library: Arc::new(SearchLibrary { songs, excluded, front: in_front }),
+            });
+        }
+        let Snapshot { number, library, .. } = self.library.as_ref().expect("the library snapshot was made");
+        let current = |asked: &(u64, String)| asked.0 == *number && asked.1 == typed;
+        let ask = || {
+            let library = Arc::clone(library);
+            let query = typed.to_owned();
+            let work = move || {
+                let listed = |index| !library.excluded.contains(&index);
+                let mut found = search_songs(&library.songs, listed, |index| library.front.contains(&index), &query);
+                found.truncate(SONGS_LISTED);
+                found
+            };
+            ((*number, typed.to_owned()), Box::new(work) as crate::find::Work<SongMatches>)
+        };
+        self.asker.answer(current, ask, wake).map(|rows| rows.map(|rows| rows.as_slice()))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FindAction {
+    Open,
+    Add,
+    AddKey,
+    Show,
+}
+
+/// The row highlighted when a key was pressed, even if its place changes.
+#[derive(PartialEq, Eq)]
+enum FindTarget {
+    Song(String, usize),
+    Bible(String, String, sp_bible::Numbering),
+    Catalog(String),
+}
+
+/// A Return or F-row action waiting for these words to be answered.
+pub struct FindReturn {
+    epoch: u64,
+    typed: String,
+    /// Return can be pressed before the list has shown its first row.
+    target: Option<FindTarget>,
+    action: FindAction,
 }
 
 /// How many songs the find box lists.
@@ -6030,11 +7499,13 @@ fn resting_foot(ui: &egui::Ui, width: f32) -> RestingFoot {
 
 /// Testing aid: SOFTPRESENTER_FIND_RETURN=WORDS types the words in the find box when the window
 /// first draws, and presses Return once something is listed and the Bibles have answered, as an
-/// operator would after `/`; for a quiet copy, which takes no keyboard, in any run (not only a
-/// capture run), so `sp` can be tried on what it opens.
+/// operator would after `/`; for a quiet copy, which takes no keyboard, in any test copy (not
+/// only a capture run), so `sp` can be tried on what it opens.
 fn find_return_words() -> Option<&'static str> {
     static WORDS: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    WORDS.get_or_init(|| std::env::var("SOFTPRESENTER_FIND_RETURN").ok().filter(|words| !words.is_empty())).as_deref()
+    WORDS
+        .get_or_init(|| crate::testing_aids::var("SOFTPRESENTER_FIND_RETURN").filter(|words| !words.is_empty()))
+        .as_deref()
 }
 
 /// Testing aid: SOFTPRESENTER_FIND_DRAG=WORDS@X,Y types the words in the find box and, once
@@ -6050,7 +7521,7 @@ pub fn find_drag_events(ctx: &egui::Context, state: &mut HomeState) -> Vec<egui:
         static ASKED: std::sync::OnceLock<Option<(String, egui::Pos2, bool)>> = std::sync::OnceLock::new();
         ASKED
             .get_or_init(|| {
-                let asked = std::env::var("SOFTPRESENTER_FIND_DRAG").ok()?;
+                let asked = crate::testing_aids::var("SOFTPRESENTER_FIND_DRAG")?;
                 let (words, place) = asked.rsplit_once('@')?;
                 let mut numbers = place.split(',');
                 let x = numbers.next()?.trim().parse().ok()?;
@@ -6115,7 +7586,7 @@ pub fn pointer_drag_events(ctx: &egui::Context) -> Vec<egui::Event> {
     fn asked() -> &'static Asked {
         static ASKED: std::sync::OnceLock<Asked> = std::sync::OnceLock::new();
         ASKED.get_or_init(|| {
-            let asked = std::env::var("SOFTPRESENTER_POINTER_DRAG").ok()?;
+            let asked = crate::testing_aids::var("SOFTPRESENTER_POINTER_DRAG")?;
             let (from, rest) = asked.split_once('@')?;
             if rest == "hover" {
                 let (x, y) = from.split_once(',')?;
@@ -6204,27 +7675,20 @@ fn library_search(
     // An F row's key is the find box's only while it is typed in: with the search resting, one
     // pressed in Scripture Lookup is left for Scripture Lookup.
     let asked = if typing { state.typed_key.take() } else { None };
-    // Worked out again only when what is typed, or the songs, change: not on every frame the
-    // list is open (the cursor blinking, the mouse moving).
     let epoch = state.lists.songs.epoch();
-    let songs = match state.lists.search.get(|(made_in, typed)| *made_in == epoch && typed == query) {
-        Some(found) => found,
-        None => {
-            let removed = &state.removed_songs;
-            let found = search_songs(show, |index| !hidden.contains(&index) && !removed.contains(&index), query);
-            state.lists.search.keep((epoch, query.clone()), found)
-        }
-    };
-    let songs = &songs[..songs.len().min(SONGS_LISTED)];
-    // The Bibles' part is found on a thread of its own and comes when it is ready; until then
-    // the songs are listed without it.
     let typed = query.trim();
+    let removed = &state.removed_songs;
+    let front = state.library_shown.and_then(|id| state.libraries.iter().find(|library| library.id == id));
+    let songs = state.song_finder.rows(typed, epoch, show, hidden, removed, front, &state.song_keys, ui.ctx());
+    let songs_waiting = matches!(songs, Ok(None));
+    let songs_failed = songs.is_err();
+    let current_songs = matches!(songs, Ok(Some(_)));
     // What the words say nothing of a language for is read in the session's (or the language
     // chosen on the Bible page).
     let reading = state.bible.reading();
     let (shelf, rows) = (&state.bible.shelf, &state.bible.rows);
     let bible_rows = if typed.is_empty() {
-        Some(&[][..])
+        Ok(Some(&[][..]))
     } else {
         let in_use: Vec<String> =
             rows.iter().filter_map(|row| Some(shelf.bibles.get(row.bible?)?.id.clone())).collect();
@@ -6233,7 +7697,6 @@ fn library_search(
     };
     // The song catalog's part comes the same way, from a thread of its own; the catalog's songs
     // the library has already are left out.
-    let removed = &state.removed_songs;
     let skip = || {
         crate::catalog_songs::copies(show.presentations(), |at| hidden.contains(&at) || removed.contains(&at))
             .into_iter()
@@ -6241,25 +7704,50 @@ fn library_search(
             .collect()
     };
     let catalog_rows = state.catalog.found(typed, &state.songbooks.known.installed, epoch, skip, ui.ctx());
-    let (bibles_answered, catalog_answered) = (bible_rows.is_some(), catalog_rows.is_some());
-    let answered = bibles_answered && catalog_answered;
-    let bible_rows = bible_rows.unwrap_or(&[]);
-    // As many as there is room for under the church's own songs, and always a few.
-    let catalog_rows = catalog_rows.unwrap_or(&[]);
-    let room = SONGS_LISTED.saturating_sub(songs.len()).max(CATALOG_LEAST);
-    let catalog_rows = &catalog_rows[..catalog_rows.len().min(room)];
+    let bibles_waiting = matches!(bible_rows, Ok(None));
+    let catalog_waiting = matches!(catalog_rows, Ok(None));
+    let bibles_failed = bible_rows.is_err();
+    let catalog_failed = catalog_rows.is_err();
+    let waiting = songs_waiting || bibles_waiting || catalog_waiting;
+    let current_bibles = matches!(bible_rows, Ok(Some(_)));
+    let current_catalog = matches!(catalog_rows, Ok(Some(_)));
+    let results = &mut state.find_results;
+    // Song places only refer to the library they were found in.
+    if results.epoch != epoch {
+        results.epoch = epoch;
+        results.songs.clear();
+    }
+    if let Ok(Some(rows)) = songs {
+        rows.clone_into(&mut results.songs);
+    }
+    if let Ok(Some(rows)) = bible_rows {
+        rows.clone_into(&mut results.bibles);
+    }
+    if let Ok(Some(rows)) = catalog_rows {
+        // As many as there is room for under the church's own songs, and always a few.
+        let room = SONGS_LISTED.saturating_sub(results.songs.len()).max(CATALOG_LEAST);
+        rows[..rows.len().min(room)].clone_into(&mut results.catalog);
+    }
+    let songs = results.songs.as_slice();
+    let catalog_rows = results.catalog.as_slice();
     // A passage stands before the songs; verses found by their words after them.
-    let (passage, verses) = match bible_rows.first() {
-        Some(first) if first.passage => (bible_rows, &[][..]),
-        _ => (&[][..], bible_rows),
+    let bible_rows = results.bibles.as_slice();
+    let (passage, verses) = if bible_rows.first().is_some_and(|first| first.passage) {
+        (bible_rows, &[][..])
+    } else {
+        (&[][..], bible_rows)
     };
     let total = passage.len() + songs.len() + catalog_rows.len() + verses.len();
     *picked = (*picked).min(total.saturating_sub(1));
-    let (up, down, enter, command, escape) = ui.input(|input| {
+    let (up, down, enter, fresh_enter, command, escape) = ui.input(|input| {
         (
             typing && input.key_pressed(egui::Key::ArrowUp),
             typing && input.key_pressed(egui::Key::ArrowDown),
             typing && input.key_pressed(egui::Key::Enter),
+            typing
+                && input.events.iter().any(|event| {
+                    matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. })
+                }),
             input.modifiers.command,
             // Not when a menu or a sheet over the list takes it: one Escape closes one thing.
             !escape_above && input.key_pressed(egui::Key::Escape),
@@ -6267,14 +7755,18 @@ fn library_search(
     });
     // Testing aid (see `find_return_words`): Return, once, when something is listed.
     static RETURNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let test_return = answered
+    let test_return = current_songs
+        && current_bibles
+        && current_catalog
         && total > 0
         && find_return_words().is_some()
         && !RETURNED.swap(true, std::sync::atomic::Ordering::Relaxed);
-    let enter = enter || test_return || asked.is_some();
-    let command = match asked {
-        Some(action) => action == KeyAction::AddToPlaylist,
-        None => command,
+    let request = match asked {
+        Some(KeyAction::ShowSelected) => Some(FindAction::Show),
+        Some(KeyAction::AddToPlaylist) => Some(FindAction::AddKey),
+        _ if enter && command => Some(FindAction::Add),
+        _ if enter || test_return => Some(FindAction::Open),
+        _ => None,
     };
     if up {
         *picked = picked.saturating_sub(1);
@@ -6282,9 +7774,9 @@ fn library_search(
     if down && *picked + 1 < total {
         *picked += 1;
     }
-    let picked = *picked;
     // What a place in the list holds: a song by its place and the slide found (and whether it
     // was found by its title), a song of the song catalog, or a Bible passage or verse.
+    #[derive(Clone, Copy)]
     enum Pick<'a> {
         Song(usize, usize, bool),
         Catalog(&'a crate::catalog_songs::Row),
@@ -6304,6 +7796,100 @@ fn library_search(
         }
         verses.get(place - catalog_rows.len()).map(Pick::Bible)
     };
+    let identity = |pick| match pick {
+        Pick::Song(index, slide, _) => state.song_keys.get(index).map(|key| FindTarget::Song(key.clone(), slide)),
+        Pick::Bible(row) => Some(FindTarget::Bible(row.lookup.clone(), row.kept.clone(), row.numbering)),
+        Pick::Catalog(row) => Some(FindTarget::Catalog(row.hit.key.clone())),
+    };
+    let current = |pick| match pick {
+        Pick::Song(..) => current_songs,
+        Pick::Bible(_) => current_bibles,
+        Pick::Catalog(_) => current_catalog,
+    };
+    let awaiting = |pick| match pick {
+        Pick::Song(..) => songs_waiting,
+        Pick::Bible(_) => bibles_waiting,
+        Pick::Catalog(_) => catalog_waiting,
+    };
+    let highlighted = at(*picked);
+    let pending = state
+        .find_return
+        .take()
+        .filter(|pending| !songs_failed && pending.epoch == epoch && pending.typed == typed)
+        .and_then(|mut pending| {
+            if let Some(request) = request.filter(|request| fresh_enter || !matches!(request, FindAction::Open)) {
+                let target = match highlighted {
+                    Some(pick) => Some(identity(pick)?),
+                    None => None,
+                };
+                pending.action = if target.is_some()
+                    && target == pending.target
+                    && matches!(pending.action, FindAction::Open | FindAction::Show)
+                    && matches!(request, FindAction::Open)
+                {
+                    // A second Return on the same row goes to the show once the first opens it.
+                    FindAction::Show
+                } else {
+                    request
+                };
+                pending.target = target;
+            }
+            Some(pending)
+        });
+    let mut action = None;
+    let mut requested_place = None;
+    if typing && !escape {
+        if let Some(pending) = pending {
+            let target_waiting = match &pending.target {
+                Some(FindTarget::Song(..)) => false,
+                Some(FindTarget::Bible(..)) => bibles_waiting,
+                Some(FindTarget::Catalog(_)) => catalog_waiting,
+                None => bibles_waiting || catalog_waiting,
+            };
+            if songs_waiting || target_waiting {
+                state.find_return = Some(pending);
+            } else {
+                let place = (0..total).find(|&place| {
+                    let Some(pick) = at(place) else { return false };
+                    current(pick)
+                        && pending.target.as_ref().is_none_or(|target| identity(pick).as_ref() == Some(target))
+                });
+                // The same song may now match on a different slide.
+                let place = place.or_else(|| {
+                    let Some(FindTarget::Song(key, _)) = &pending.target else { return None };
+                    songs
+                        .iter()
+                        .position(|(index, _, _)| state.song_keys.get(*index) == Some(key))
+                        .map(|place| passage.len() + place)
+                });
+                action = Some(pending.action);
+                requested_place = place;
+                if place.is_none() {
+                    *picked = 0;
+                }
+            }
+        } else if let Some(request) = request {
+            match highlighted {
+                Some(pick) if current(pick) => {
+                    action = Some(request);
+                    requested_place = Some(*picked);
+                }
+                Some(pick) if awaiting(pick) => {
+                    if let Some(target) = identity(pick) {
+                        state.find_return =
+                            Some(FindReturn { epoch, typed: typed.to_owned(), target: Some(target), action: request });
+                    }
+                }
+                None if waiting && !songs_failed => {
+                    state.find_return =
+                        Some(FindReturn { epoch, typed: typed.to_owned(), target: None, action: request });
+                }
+                _ if matches!(request, FindAction::AddKey) => action = Some(request),
+                _ => {}
+            }
+        }
+    }
+    let picked = *picked;
     let mut clicked = None;
     // A result can be dragged onto the left column (a playlist, or a library for a song): the
     // one being carried goes faint in the list, which stays open until it is dropped.
@@ -6402,7 +7988,9 @@ fn library_search(
                 // right ("SONG · CHORUS"), the line found under.
                 for (place, (index, slide, line)) in songs.iter().enumerate() {
                     let Some(song) = show.presentations().get(*index) else { continue };
+                    // A song says so; any other presentation (pictures, a PDF's pages) is slides.
                     let tag = match (line, song.slide(*slide)) {
+                        _ if !crate::kept::is_song(song) => t("find.tag.slides", "SLIDES").to_owned(),
                         (Some(_), Some((group, _))) => {
                             tf("find.tag.song_group", "SONG \u{b7} {group}", &[("group", &group.name.to_uppercase())])
                         }
@@ -6435,13 +8023,21 @@ fn library_search(
                     let faint = faint(Found::Bible(found.lookup.clone()));
                     row(ui, place, FoundKind::Bible, &found.title, &found.tag, Some(&found.line), faint);
                 }
-                if total == 0 {
-                    let words = if answered {
+                if total == 0 || songs_failed || bibles_failed || catalog_failed {
+                    let words = if songs_failed {
+                        t("find.failed.library", "Couldn't search the library")
+                    } else if bibles_failed {
+                        t("find.failed.bibles", "Couldn't search the Bibles")
+                    } else if catalog_failed {
+                        t("find.failed.songbooks", "Couldn't search the songbooks")
+                    } else if !waiting {
                         t("find.nothing", "Nothing found")
-                    } else if bibles_answered {
-                        t("find.looking.songbooks", "Looking in the songbooks…")
-                    } else {
+                    } else if songs_waiting {
+                        t("find.looking.library", "Looking in the library…")
+                    } else if bibles_waiting {
                         t("find.looking", "Looking in the Bibles…")
+                    } else {
+                        t("find.looking.songbooks", "Looking in the songbooks…")
                     };
                     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
                     ui.painter().text(
@@ -6528,10 +8124,27 @@ fn library_search(
         /// numbering.
         Passage(String, Option<String>, (String, sp_bible::Numbering)),
     }
-    let chosen = clicked.map(|place| (place, false)).or((enter && total > 0).then_some((picked, command)));
+    // A press anywhere but in the find box or the list ends the search (and does what it would
+    // have done anyway).
+    let pressed_outside = ui.input(|input| {
+        let at = input.pointer.interact_pos().filter(|_| input.pointer.any_pressed())?;
+        let inside = |rect: Option<Rect>| rect.is_some_and(|rect| rect.contains(at));
+        Some(!inside(state.find_rect) && !inside(list))
+    }) == Some(true);
+    if pressed_outside || clicked.is_some() {
+        state.find_return = None;
+        action = None;
+    }
+    let chosen = clicked
+        .map(|place| (place, false))
+        .or_else(|| Some((requested_place?, matches!(action?, FindAction::Add | FindAction::AddKey))));
     let chosen = chosen.and_then(|(place, add)| {
+        let pick = at(place)?;
+        if !current(pick) {
+            return None;
+        }
         Some((
-            match at(place)? {
+            match pick {
                 Pick::Song(index, slide, by_title) => Do::Song(index, slide, by_title),
                 Pick::Catalog(row) => Do::Catalog(row.song.clone()),
                 Pick::Bible(row) => {
@@ -6541,16 +8154,9 @@ fn library_search(
             add,
         ))
     });
-    // A press anywhere but in the find box or the list ends the search (and does what it would
-    // have done anyway).
-    let pressed_outside = ui.input(|input| {
-        let at = input.pointer.interact_pos().filter(|_| input.pointer.any_pressed())?;
-        let inside = |rect: Option<Rect>| rect.is_some_and(|rect| rect.contains(at));
-        Some(!inside(state.find_rect) && !inside(list))
-    }) == Some(true);
     let ended = chosen.is_some() || escape || pressed_outside;
-    let shows = asked == Some(KeyAction::ShowSelected) && chosen.is_some();
-    if asked == Some(KeyAction::AddToPlaylist) && chosen.is_none() {
+    let shows = matches!(action, Some(FindAction::Show)) && chosen.is_some();
+    if matches!(action, Some(FindAction::AddKey)) && chosen.is_none() {
         state.notices.refuse(nothing_to_add());
     }
     match chosen {
@@ -6572,7 +8178,7 @@ fn library_search(
         Some((Do::Catalog(song), false)) => {
             state.editing = None;
             state.bible_open = false;
-            state.reflow = None;
+            state.leave_words();
             state.catalog.look_at(show.live().map(|at| at.presentation), song);
         }
         // The song, with the view brought to the slide found, lit for a moment; nothing goes on
@@ -6582,7 +8188,7 @@ fn library_search(
             commands.push(Command::Select(index));
             state.editing = None;
             state.bible_open = false;
-            state.reflow = None;
+            state.leave_words();
             state.spotlight = Some((SlideRef { presentation: index, slide }, None));
             state.spotlight_scroll = 12;
             let first = |song: &sp_model::Presentation| {
@@ -6612,12 +8218,13 @@ fn library_search(
         // `bible::page_deck`).
         Some((Do::Passage(lookup, language, _), false)) => {
             state.view_request = Some(2);
-            state.reflow = None;
+            state.leave_words();
             if language.is_some() {
                 state.bible.language.clone_from(&language);
             }
             let live = show.live().map(|at| at.presentation);
             state.bible.open_in(lookup, language, live);
+            state.bible.log_opened("the find box");
             state.pick_passage(show);
         }
         None => {}
@@ -6634,7 +8241,7 @@ fn library_search(
 
 /// Why Add to Playlist's key added nothing (`keys.add.none`).
 pub(crate) fn nothing_to_add() -> &'static str {
-    t("keys.add.none", "Open a song in a library, or a passage in Bible, to add it to the playlist.")
+    t("keys.add.none", "Open a presentation in a library, or a passage in Bible, to add it to the playlist.")
 }
 
 /// Ends the find box's search: the list under it goes, and the box gives the keyboard back, so
@@ -6642,6 +8249,10 @@ pub(crate) fn nothing_to_add() -> &'static str {
 /// one (see [`rest_search`]).
 pub fn end_search(ctx: &egui::Context, state: &mut HomeState) {
     state.library_search = None;
+    state.find_return = None;
+    state.song_finder.asker.clear();
+    state.song_finder.library = None;
+    state.find_results = FindResults::default();
     state.search_resting = false;
     state.find_rows.clear();
     ctx.memory_mut(|memory| memory.surrender_focus(crate::studio::find_box_id()));
@@ -6657,7 +8268,7 @@ pub fn rest_search(ctx: &egui::Context, state: &mut HomeState) {
 }
 
 /// The key that adds each shape in the editor, in the order of `Shape::ALL`.
-pub const SHAPE_KEYS: [char; 10] = ['O', 'R', 'E', 'G', 'L', 'H', 'P', 'S', 'D', 'A'];
+pub const SHAPE_KEYS: [char; 10] = ['R', 'O', 'E', 'G', 'L', 'H', 'P', 'S', 'D', 'A'];
 
 /// The web pages the app points to: from Settings › About and the Help menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6740,17 +8351,29 @@ pub fn language_choice_name(choice: crate::i18n::Choice) -> String {
 
 pub(crate) fn switch(ui: &mut egui::Ui, on: bool, hint: &str) -> bool {
     let (rect, response) = ui.allocate_exact_size(vec2(34.0, 20.0), Sense::click());
-    let how_far = ui.ctx().animate_bool(response.id, on);
+    paint_switch(ui, rect, response.id, on);
+    response.hint(hint).clicked()
+}
+
+/// Paints a switch in `rect` (34 by 20): its track grey while it is off and green while it is
+/// `on`, the knob sliding across as it changes (`id` keeps how far it has gone).
+pub(crate) fn paint_switch(ui: &egui::Ui, rect: Rect, id: egui::Id, on: bool) {
+    let how_far = ui.ctx().animate_bool(id, on);
     let track = Color32::from_gray(70).lerp_to_gamma(ON, how_far);
     ui.painter().rect_filled(rect, 10.0, track);
     let knob = pos2(egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, how_far), rect.center().y);
     ui.painter().circle_filled(knob, 8.0, Color32::WHITE);
-    response.hint(hint).clicked()
 }
 
 /// Where the Screens window keeps the screen its − asked to remove, while the question is open.
 fn removing_screen_id() -> egui::Id {
     egui::Id::unique("removing screen")
+}
+
+pub fn removing_screen(ctx: &egui::Context, state: &HomeState) -> bool {
+    state.screens_settings_open()
+        && state.screen_details_open
+        && ctx.data(|data| data.get_temp::<sp_model::Uuid>(removing_screen_id()).is_some())
 }
 
 /// The question the Screens window's − asks, as Undo can't bring a screen back, and the removing
@@ -6794,9 +8417,12 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
     state.screen_selected = state.screen_selected.min(state.screens.len().saturating_sub(1));
 
     // The list of screens, with + and − under it, as Mac lists have.
-    egui::Panel::left("screen list")
-        .resizable(false)
-        .exact_size(214.0)
+    let list = if ui.available_width() >= 640.0 {
+        egui::Panel::left("screen list").exact_size(214.0)
+    } else {
+        egui::Panel::top("screen list above").exact_size(158.0)
+    };
+    list.resizable(false).show_separator_line(false)
         .frame(Frame::new().fill(PANEL).inner_margin(egui::Margin { left: 12, right: 12, top: 14, bottom: 12 }))
         .show(ui, |ui| {
             egui::Panel::bottom("screen list buttons").resizable(false).frame(Frame::new()).show(ui, |ui| {
@@ -6937,7 +8563,7 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
         let index = state.screen_selected;
         let Some(screen) = state.screens.get(index).cloned() else { return };
         let (status, shown) = state.screen_status.get(index).cloned().unwrap_or_default();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(screen.name.as_str()).font(crate::studio::semibold(18.0)).color(TEXT));
             let what = if screen.kind == Kind::Stage {
                 t("screens.detail.stage_size", "Stage  ·  1920 × 1080")
@@ -6964,6 +8590,7 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
             // The same words as the status of a screen that is off, so they aren't said twice.
             Output::Off => t("screens.status.off", "Off").to_owned(),
         };
+        let status_below = !shown && matches!(&screen.output, Output::DeckLink(_));
         let repeats = status.trim() == target.trim();
         ui.painter().text(
             frame_rect.center() - vec2(0.0, 10.0),
@@ -6973,7 +8600,7 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
             if shown { TEXT } else { TEXT_DIM },
         );
         // What the screen is doing, under where it goes, unless that says it already ("Off").
-        if !repeats {
+        if !repeats && !status_below {
             ui.painter().text(
                 frame_rect.center() + vec2(0.0, 14.0),
                 Align2::CENTER_CENTER,
@@ -6981,6 +8608,9 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
                 FontId::proportional(12.0),
                 if shown { ON } else { TEXT_DIM },
             );
+        }
+        if status_below && !repeats {
+            ui.add(egui::Label::new(egui::RichText::new(&status).size(12.0).color(TEXT_DIM)).wrap());
         }
         ui.add_space(16.0);
 
@@ -6991,7 +8621,11 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
                 ui.label(egui::RichText::new(t("screens.row.name", "Name")).color(TEXT_DIM));
                 let mut name = screen.name.clone();
                 if ui
-                    .add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY))
+                    .add(
+                        egui::TextEdit::singleline(&mut name)
+                            .id(egui::Id::unique(("screen name", screen.id)))
+                            .desired_width(f32::INFINITY),
+                    )
                     .hint(t("quickhelp.screens.name", "This screen\u{2019}s name, as the lists and Identify show it."))
                     .changed()
                 {
@@ -7156,7 +8790,7 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
                     );
                     ui.label(egui::RichText::new(words).size(11.5).color(Color32::from_rgb(255, 170, 120)));
                     if ui.small_button(crate::ndi_download::install_key()).clicked() {
-                        state.ndi_download.open(crate::ndi_download::Place::Screens);
+                        state.ndi_download.open(crate::ndi_download::Place::Settings);
                     }
                 }
                 ui.hyperlink_to(egui::RichText::new("ndi.video").size(11.5), sp_ndi::DOWNLOAD_URL)
@@ -7169,7 +8803,7 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
             crate::studio::caption(ui, &t("screens.look", "Look").to_uppercase());
             ui.add_space(4.0);
             // The theme its slides are drawn with: the main theme, or one of its own.
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(t("screens.look.theme", "Theme")).color(TEXT_DIM))
                     .hint(t("screens.look.theme.hover", "The same words, laid out by this theme on this screen"));
                 ui.add_space(8.0);
@@ -7209,15 +8843,22 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
             let captions_offered = state.voxlive.captions_offered();
             let look = &mut state.screens[index].look;
             let before = *look;
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(t("screens.look.shows", "Shows")).color(TEXT_DIM));
+            // Shows, and its ticks after it. Ticks that don't fit the width go on to the next line,
+            // under the first tick, so none is ever cut: Shows sits beside the first line (a line
+            // of its own, as tall as a line of ticks, and centred in it as they are).
+            ui.horizontal_top(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(t("screens.look.shows", "Shows")).color(TEXT_DIM));
+                });
                 ui.add_space(8.0);
-                let layer = t("quickhelp.screens.layer", "Show or hide this layer on this screen.");
-                ui.checkbox(&mut look.slides, t("screens.look.slides", "Slides")).hint(layer);
-                ui.checkbox(&mut look.media, t("screens.look.media", "Media")).hint(layer);
-                ui.checkbox(&mut look.props, t("screens.look.props", "Props")).hint(layer);
-                ui.checkbox(&mut look.messages, t("screens.look.messages", "Messages")).hint(layer);
-                ui.checkbox(&mut look.announcements, t("screens.look.announcements", "Announcements")).hint(layer);
+                ui.horizontal_wrapped(|ui| {
+                    let layer = t("quickhelp.screens.layer", "Show or hide this layer on this screen.");
+                    ui.checkbox(&mut look.slides, t("screens.look.slides", "Slides")).hint(layer);
+                    ui.checkbox(&mut look.media, t("screens.look.media", "Media")).hint(layer);
+                    ui.checkbox(&mut look.props, t("screens.look.props", "Props")).hint(layer);
+                    ui.checkbox(&mut look.messages, t("screens.look.messages", "Messages")).hint(layer);
+                    ui.checkbox(&mut look.announcements, t("screens.look.announcements", "Announcements")).hint(layer);
+                });
             });
             // VoxLive's captions, a line of its own under the layers, while VoxLive is connected
             // and has screens.
@@ -7226,7 +8867,7 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
                 voxlive_row(ui, &mut look.voxlive, index);
             }
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(t("screens.look.colour", "Colour")).color(TEXT_DIM)).hint(t(
                     "screens.look.colour.hover",
                     "Shown where nothing is drawn: around the slide, and when the screen is clear",
@@ -7246,7 +8887,7 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
                 }
             });
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(t("screens.look.edges", "Cover edges")).color(TEXT_DIM)).hint(t(
                     "screens.look.edges.hover",
                     "How much of each edge to cover, in the slide's pixels, for a screen that cuts them off",
@@ -7292,8 +8933,6 @@ pub fn screens_ui(ui: &mut egui::Ui, state: &mut HomeState, output_on: bool) -> 
         });
     });
     state.screens_changed |= changed;
-    // The Install NDI window, from a screen sent over NDI where NDI isn't installed.
-    crate::ndi_download::window::window(ui.ctx(), &mut state.ndi_download, crate::ndi_download::Place::Screens);
     commands
 }
 
@@ -7357,7 +8996,7 @@ fn missing_font_notice(ui: &mut egui::Ui, missing: &[String]) {
         ui.set_max_width(320.0);
         ui.label(t(
             "dialogs.font.about",
-            "This song uses fonts that are not installed on this computer. It is shown with a substitute until they are installed.",
+            "This presentation uses fonts that are not installed on this computer. It is shown with a substitute until they are installed.",
         ));
         ui.separator();
         for family in missing {
@@ -7377,130 +9016,11 @@ fn missing_font_notice(ui: &mut egui::Ui, missing: &[String]) {
     });
     notice.response.hint(t(
         "quickhelp.slides.missing_font",
-        "This song uses a font this computer doesn\u{2019}t have: where to find it.",
+        "This presentation uses a font this computer doesn\u{2019}t have: where to find it.",
     ));
 }
 
-/// Asks before a theme is deleted, since it cannot be brought back.
 /// Asks before taking a song out of the library.
-/// The New Song sheet: the song's title, its theme, and its words to paste in (the song text
-/// format: [Verse 1] and so on, a blank line between slides). Create makes it; Escape or Cancel
-/// closes the sheet.
-fn new_song_sheet(ui: &mut egui::Ui, state: &mut HomeState) {
-    let theme_names = state.themes_shown();
-    let Some(sheet) = state.new_song_sheet.as_mut() else { return };
-    let mut decided = None;
-    egui::Window::new("New Song")
-        .title_bar(false)
-        .collapsible(false)
-        .resizable(false)
-        .fade_in(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, -30.0])
-        .show(ui.ctx(), |ui| {
-            ui.set_width(460.0);
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new(t("dialogs.new_song", "New Song")).font(crate::studio::semibold(16.0)));
-            ui.add_space(8.0);
-            egui::Grid::new("new song").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
-                ui.label(egui::RichText::new(t("dialogs.new_song.title", "Title")).color(DIM));
-                let title = ui
-                    .add(egui::TextEdit::singleline(&mut sheet.title).desired_width(340.0))
-                    .hint(t("quickhelp.new_song.title", "The new song\u{2019}s title."));
-                if std::mem::take(&mut sheet.focus) {
-                    title.request_focus();
-                }
-                if title.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                    decided = Some(true);
-                }
-                ui.end_row();
-                ui.label(egui::RichText::new(t("dialogs.new_song.theme", "Theme")).color(DIM));
-                let main_theme = t("dialogs.new_song.main_theme", "Main Theme");
-                let shown = sheet.theme.and_then(|at| theme_names.get(at)).map_or(main_theme, String::as_str);
-                egui::ComboBox::from_id_salt("new song theme").selected_text(shown).width(340.0).show_ui(ui, |ui| {
-                    if ui.add(egui::Button::selectable(sheet.theme.is_none(), main_theme)).clicked() {
-                        sheet.theme = None;
-                    }
-                    for (at, name) in theme_names.iter().enumerate() {
-                        if ui.add(egui::Button::selectable(sheet.theme == Some(at), name.as_str())).clicked() {
-                            sheet.theme = Some(at);
-                        }
-                    }
-                })
-                .response
-                .hint(t("quickhelp.new_song.theme", "The theme the new song is drawn with."));
-                ui.end_row();
-            });
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new(t("dialogs.new_song.words", "Words (optional)")).color(DIM));
-            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut sheet.words)
-                        .desired_rows(8)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(t(
-                            "dialogs.new_song.words.example",
-                            "[Verse 1]\nThe first slide's lines\n\nThe next slide\n\n[Chorus]\n…",
-                        )),
-                )
-                .hint(t("quickhelp.new_song.words", "The song\u{2019}s words, if you have them: a blank line starts a new slide."));
-            });
-            ui.label(
-                egui::RichText::new(t(
-                    "dialogs.new_song.syntax",
-                    "A line in square brackets starts a group; a blank line starts a new slide; -- before a line starts its translation.",
-                ))
-                    .size(11.0)
-                    .color(DIM),
-            );
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let size = vec2(96.0, 30.0);
-                    let ready = !sheet.title.trim().is_empty();
-                    let emphasis = if ready { crate::studio::Emphasis::Plain } else { crate::studio::Emphasis::Idle };
-                    let create = t("dialogs.new_song.create", "Create");
-                    if crate::studio::block_button(ui, size, create, "", emphasis).clicked() {
-                        decided = Some(true);
-                    }
-                    let cancel = t("dialogs.new_song.cancel", "Cancel");
-                    if crate::studio::block_button(ui, size, cancel, "", crate::studio::Emphasis::Plain).clicked() {
-                        decided = Some(false);
-                    }
-                });
-            });
-            if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-                decided = Some(false);
-            }
-        });
-    match decided {
-        Some(true) if !sheet.title.trim().is_empty() => {
-            let mut made = state.new_song_sheet.take().unwrap_or_default();
-            made.title = made.title.trim().to_owned();
-            state.new_song_request = Some(made);
-        }
-        Some(false) => state.new_song_sheet = None,
-        _ => {}
-    }
-}
-
-impl HomeState {
-    /// How a kind of presentation file (`pptx`) came in last time; `None` if it never has.
-    pub fn kept_import(&self, kind: &str) -> Option<crate::deck::ImportAs> {
-        self.import_as.get(kind).and_then(|name| crate::deck::ImportAs::from_name(name))
-    }
-
-    /// How a kind of presentation file (`pptx`) was last brought in; slides until it has been
-    /// brought in as pictures.
-    pub fn import_choice(&self, kind: &str) -> crate::deck::ImportAs {
-        self.kept_import(kind).unwrap_or(crate::deck::ImportAs::Slides)
-    }
-
-    /// Remembers how a kind of presentation file was brought in.
-    pub fn remember_import(&mut self, kind: &str, how: crate::deck::ImportAs) {
-        self.import_as.insert(kind.to_owned(), how.name().to_owned());
-    }
-}
-
 fn confirm_delete_song(ui: &mut egui::Ui, show: &Show, state: &mut HomeState) {
     if state.confirm_delete_songs.is_empty() {
         return;
@@ -7514,17 +9034,19 @@ fn confirm_delete_song(ui: &mut egui::Ui, show: &Show, state: &mut HomeState) {
                 return;
             }
         },
-        many => tf("dialogs.delete_songs", "Delete {n} songs?", &[("n", &crate::i18n::count(many.len() as u64))]),
+        many => {
+            tf("dialogs.delete_songs", "Delete {n} presentations?", &[("n", &crate::i18n::count(many.len() as u64))])
+        }
     };
     let mut note = if songs.len() == 1 {
         t(
             "dialogs.delete_song.note",
-            "A song made in SoftPresenter goes to the Trash. One opened from elsewhere stays where it is on your Mac.",
+            "A presentation made in SoftPresenter goes to the Trash. One opened from elsewhere stays where it is on your Mac.",
         )
     } else {
         t(
             "dialogs.delete_songs.note",
-            "Songs made in SoftPresenter go to the Trash. Ones opened from elsewhere stay where they are on your Mac.",
+            "Presentations made in SoftPresenter go to the Trash. Ones opened from elsewhere stay where they are on your Mac.",
         )
     }
     .to_owned();
@@ -7579,6 +9101,64 @@ fn delete_slides_or_say(show: &Show, state: &mut HomeState, song: usize, slides:
     }
 }
 
+/// Command-D in the Service view, with nothing being typed: duplicates what is picked out in the
+/// list last clicked, as Delete deletes it there.
+/// - Slides picked out (those of one song, the song of the slide picked last), or with none the
+///   slide whose menu was opened, of a song the middle shows: copies just after the last of
+///   them, as their menu's Duplicate makes them ([`duplicate_slides`]), one step for Undo.
+/// - The song chosen in a library (or All Songs): a copy beside it, as its menu's Duplicate and
+///   `sp song duplicate` make it (`SongRequest::Duplicate`); with several picked out, still the
+///   song chosen, the one whose slides are shown, as the menu's Duplicate copies only the song
+///   it is the menu of.
+/// - The playlist's item open, when it is a song: as its menu's Duplicate (Song ▸ Duplicate)
+///   makes it, the copy goes into the library beside the song and into the playlist as a new
+///   item just after the item, which opens, so the left column stays on the playlist
+///   (`SongRequest::Duplicate` with the item's place; see [`HomeState::copy_beside`]). With
+///   several items picked out, still the one open, as the menu copies only its own.
+///
+/// Media, Bible passages, headers, placeholders and themes have nothing here. Nothing goes on
+/// screen, and what is on screen stays.
+fn duplicate_key(show: &Show, state: &mut HomeState) {
+    let slides = match state.picking {
+        Picking::Slides => picks_of_one_song(&state.picked_slides),
+        Picking::Nothing => state.selected_slide.map(|at| (at.presentation, vec![at.slide])),
+        _ => None,
+    };
+    // Only slides of a song the middle shows (as last drawn): picks left in a song since put
+    // away are not what the operator is looking at.
+    let shown = |song: usize| state.slide_rects.iter().any(|(at, _)| at.presentation == song);
+    if let Some((song, places)) = slides.filter(|(song, _)| !state.app_made(*song) && shown(*song))
+        && let Some(presentation) = show.presentations().get(song)
+        && let Some(asked) = duplicate_slides(presentation, song, &places)
+    {
+        state.slide_request = Some(asked);
+        return;
+    }
+    // The song, and the playlist item it was copied from (none from a library).
+    let song = match state.picking {
+        Picking::Songs if !state.playlist_open && !state.chooser_open => Some((show.selected(), None)),
+        Picking::Items if state.playlist_open && !state.chooser_open => {
+            let open = state.services.chosen;
+            match open.and_then(|at| state.services.front().items.get(at)) {
+                Some(crate::service::Item::Song { key, .. }) => {
+                    crate::studio::playlist_song(show, state, key).map(|song| (song, open))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let listed = |(song, _): &(usize, Option<usize>)| {
+        *song < show.presentations().len()
+            && !state.app_made(*song)
+            && !state.hidden_slots().contains(song)
+            && !state.removed_songs.contains(song)
+    };
+    if let Some((song, item)) = song.filter(listed) {
+        state.song_request = Some((song, SongRequest::Duplicate { item }));
+    }
+}
+
 /// Asks before taking items out of the media bin, and takes them out.
 fn confirm_delete_media(ui: &mut egui::Ui, show: &Show, state: &mut HomeState) {
     if state.confirm_delete_media.is_empty() {
@@ -7626,7 +9206,7 @@ fn confirm_delete_theme(ui: &mut egui::Ui, state: &mut HomeState) {
     let in_use = if state.theme_for_songs == index {
         t(
             "dialogs.delete_theme.main",
-            "It is the main theme: songs and Bible slides will use the built-in theme instead.",
+            "It is the main theme: presentations and Bible slides will use the built-in theme instead.",
         )
     } else {
         ""
@@ -7896,6 +9476,7 @@ fn version_switch(ui: &mut egui::Ui, state: &mut HomeState) {
         inset: 3.0,
         track: crate::studio::CARD,
         idle: crate::studio::TEXT_DIM,
+        edge: None,
     };
     let labels: Vec<&str> =
         std::iter::once(t("themes.usual", "Usual")).chain(versions.iter().map(|(_, name)| name.as_str())).collect();
@@ -8134,6 +9715,7 @@ fn template_pictures(
         })
         .collect();
     let (current, version) = (edit.template, edit.version);
+    let real_song = state.theme_preview.on;
     let can_delete = shown.len() > 1 || version.is_some();
     let mut chosen = None;
     let mut ask_delete = None;
@@ -8144,8 +9726,8 @@ fn template_pictures(
     let mut rename_started = std::mem::take(&mut state.rename_started);
     let mut moved = None;
     let list = egui::Id::unique(("theme template pictures", version));
-    egui::ScrollArea::vertical().id_salt("theme layout list").auto_shrink([false, false]).show(ui, |ui| {
-        let side = egui::Margin { left: 20, right: 20, top: crate::studio::LIST_TOP as i8, bottom: 12 };
+    let side = egui::Margin { left: 20, right: 20, top: crate::studio::LIST_TOP as i8, bottom: 12 };
+    crate::studio::picture_list(ui, ("theme layout list", version), side, shown.len(), Some(current)).show(ui, |ui| {
         Frame::new().inner_margin(side).show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, crate::studio::LIST_BETWEEN);
             let (mut rows, mut dragging, mut dropped) = (Vec::with_capacity(shown.len()), None, None);
@@ -8176,7 +9758,8 @@ fn template_pictures(
                 if ui.is_rect_visible(image) {
                     let corner = crate::studio::LIST_PICTURE_CORNER;
                     ui.painter().rect_filled(image, corner, Color32::BLACK);
-                    let picture = match canvas.filter(|_| open) {
+                    // (With Real song on, the canvas is a song's slide, not the template.)
+                    let picture = match canvas.filter(|_| open && !real_song) {
                         Some(texture) => Some(texture),
                         None => thumb(ThumbOf::Layout(index, slide)).map(|(texture, _)| texture),
                     };
@@ -8775,8 +10358,15 @@ fn bible_area(
             Frame::new().inner_margin(side(40, 0)).show(ui, |ui| crate::bible_page::paint_title(ui, &words, &pill));
         }
         Frame::new().inner_margin(side(28, 0)).show(ui, |ui| {
+            // What a search found takes the passage's place, in the view chosen: under Slides each
+            // verse found as its slide (as rows of words in the slides' words-only views, which
+            // show no pictures), on the page as a list to read.
             if !state.bible.found.is_empty() {
-                crate::bible_page::found_list(ui, show, state);
+                if slides && state.slide_view == SlideView::Grid {
+                    found_grid(ui, show, state, thumb);
+                } else {
+                    crate::bible_page::found_list(ui, show, state);
+                }
                 return;
             }
             match showing {
@@ -8824,6 +10414,7 @@ fn bible_switch_look() -> crate::studio::SwitchLook {
         inset: 3.0,
         track: crate::studio::CARD,
         idle: crate::studio::TEXT_DIM,
+        edge: None,
     }
 }
 
@@ -9016,12 +10607,15 @@ fn bible_read_in(ui: &mut egui::Ui, state: &mut HomeState, rect: Rect) {
                 chosen.is_none(),
                 tf("bible.read_in.auto_is", "Auto \u{b7} {language}", &[("language", &auto)]),
             ))
-            .hint(t("bible.read_in.auto.hint", "The language typed, else the last one typed, else the computer's"))
+            .hint(t(
+                "bible.read_in.auto.hint",
+                "The language typed, else the last one typed, else SoftPresenter's or the computer's",
+            ))
             .clicked()
         {
             picked = Some(None);
         }
-        for language in ["en", "ru", "uk", "de"] {
+        for language in ["en", "ru", "uk", "de", "es"] {
             let name = crate::bible::language_name(language);
             let has = in_use.iter().any(|have| have == language);
             let words = if has {
@@ -9136,8 +10730,8 @@ fn bible_add(ui: &mut egui::Ui, state: &mut HomeState, add: Rect, arrow: Rect) {
 /// Keeps the passage on the Bible page (`saved`, named `reading`) in a playlist, by its place,
 /// as every add does (see `studio::add_items`): in the playlist in front after the open item,
 /// which it becomes; and as the Bible page shows no playlist, an entry in the notices says where it went.
-/// The same passage in the same translations goes in once: then a refusal's cue says it is there
-/// already. With no playlist given, a new one is made with the passage in it and comes to the
+/// The same passage in the same translations goes in again (read again later), and the notice
+/// says so ("Added John 3:16 to Sunday again."). With no playlist given, a new one is made with the passage in it and comes to the
 /// front, its name ready to type in the chooser of the Service view, as a song's New Playlist…
 /// does (there to see, so nothing is said).
 pub(crate) fn add_passage(state: &mut HomeState, playlist: Option<usize>, saved: crate::service::SavedPassage) {
@@ -9156,11 +10750,12 @@ pub(crate) fn add_passage(state: &mut HomeState, playlist: Option<usize>, saved:
     crate::studio::add_items(state, at, vec![item]);
 }
 
-/// The reference field: a reference in English, Russian, Ukrainian or German (whole names or short
-/// forms), or words to find. The chapter follows what is typed a moment after typing stops;
+/// The reference field: a reference in English, Russian, Ukrainian, German or Spanish (whole
+/// names or short forms), or words to find. The chapter follows a moment after typing stops;
 /// Return picks the passage's first verse and gives the keyboard back, for Enter. While a
-/// book's name is typed, the books it could be are offered under it. An F row set to Show
-/// Selected or Add to Playlist, pressed while it has the keyboard (`HomeState::typed_key`), is
+/// book's name is typed, suggestions use the page's reading language and the Bibles in use.
+/// An F row set to Show Selected or Add to Playlist, pressed while the field has the keyboard
+/// (`HomeState::typed_key`), is
 /// Return, and then the app's Enter puts the verse on screen, or Bible's Add keeps the passage in
 /// the playlist in front; the reference stays in the field. With nothing looked up, Add's
 /// refusal says why.
@@ -9183,6 +10778,8 @@ fn bible_field(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, rect: Rect
         .and_then(|at| state.bible.shelf.get(at).ok())
         .map(|bible| bible.info.language.clone())
         .unwrap_or_default();
+    let (preferred, languages) = state.bible.reading_languages();
+    let allowed: Vec<&str> = languages.iter().map(String::as_str).collect();
     let field = egui::TextEdit::singleline(&mut state.bible.lookup)
         .hint_text(t("bible.field.example", "John 3:16 \u{b7} \u{41f}\u{441} 22 \u{b7} or words"))
         .font(crate::studio::semibold(13.0))
@@ -9197,7 +10794,7 @@ fn bible_field(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, rect: Rect
         .word_boundary(|_| false)
         .align(egui::RectAlign::BOTTOM_START)
         .max_height(240.0)
-        .show(&mut place, field, |query| book_suggestions(query.text, &language));
+        .show(&mut place, field, |query| book_suggestions(query.text, &preferred, &allowed));
     let lookup = completion.text_edit.response.response.clone().hint(tf(
         "bible.field.hint",
         "Type a reference, such as John 3:16, or words to find. Return picks its first verse, Enter puts it on screen; with nothing on screen the arrows pick another ({key} comes here)",
@@ -9225,6 +10822,7 @@ fn bible_field(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, rect: Rect
         }
     } else if returned {
         state.bible.look_up(live);
+        state.bible.log_opened("a reference typed");
         // Its first verse is picked and the keyboard goes back to the show, as from the find
         // box: Enter puts the verse on screen; with nothing on screen the arrows pick another (with
         // something on screen they go on with it; see `bible_pick_keys`). A reference not understood
@@ -9235,14 +10833,17 @@ fn bible_field(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, rect: Rect
             if asked == Some(KeyAction::AddToPlaylist) {
                 state.notices.refuse(nothing_to_add());
             }
-        } else if let Some(action) = asked {
-            // An F key, unlike Return, leaves the field the keyboard: it is given back here.
-            lookup.surrender_focus();
-            if action == KeyAction::ShowSelected {
-                state.enter_after = true;
-            } else if let Some(saved) = state.bible.saved() {
-                let front = state.services.front_at();
-                add_passage(state, Some(front), saved);
+        } else {
+            state.bible.centre_search(state.bible.passage_slides().start, None);
+            if let Some(action) = asked {
+                // An F key, unlike Return, leaves the field the keyboard: it is given back here.
+                lookup.surrender_focus();
+                if action == KeyAction::ShowSelected {
+                    state.enter_after = true;
+                } else if let Some(saved) = state.bible.saved() {
+                    let front = state.services.front_at();
+                    add_passage(state, Some(front), saved);
+                }
             }
         }
     } else if let Some(at) = state.bible.typed_at {
@@ -9252,6 +10853,9 @@ fn bible_field(ui: &mut egui::Ui, show: &Show, state: &mut HomeState, rect: Rect
             state.bible.typed_at = None;
             if has_chapter(&state.bible.lookup) {
                 state.bible.preview(live);
+                if state.bible.pending.is_some() {
+                    state.bible.centre_search(state.bible.passage_slides().start, None);
+                }
             }
         } else {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait));
@@ -9699,11 +11303,10 @@ const HISTORY_LENGTH: usize = 100;
 
 /// When a passage in the history was on screen: the time for today ("10:42 AM"), the day
 /// before that ("Sun 17 Nov").
-pub(crate) fn history_when(at: &str, today: chrono::NaiveDate) -> String {
-    match chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%dT%H:%M:%S") {
-        Ok(at) if at.date() == today => at.format("%-I:%M %p").to_string(),
+pub(crate) fn history_when(at: &str, today: jiff::civil::Date) -> String {
+    match jiff::civil::DateTime::strptime("%Y-%m-%dT%H:%M:%S", at) {
+        Ok(at) if at.date() == today => at.strftime("%-I:%M %p").to_string(),
         Ok(at) => {
-            use chrono::Datelike;
             let day = at.day().to_string();
             tf(
                 "bible.when.day",
@@ -9716,20 +11319,20 @@ pub(crate) fn history_when(at: &str, today: chrono::NaiveDate) -> String {
 }
 
 /// A day of the week in short, as the history writes it ("Tue").
-fn weekday_short(day: chrono::Weekday) -> &'static str {
+fn weekday_short(day: jiff::civil::Weekday) -> &'static str {
     match day {
-        chrono::Weekday::Mon => t("bible.day.mon", "Mon"),
-        chrono::Weekday::Tue => t("bible.day.tue", "Tue"),
-        chrono::Weekday::Wed => t("bible.day.wed", "Wed"),
-        chrono::Weekday::Thu => t("bible.day.thu", "Thu"),
-        chrono::Weekday::Fri => t("bible.day.fri", "Fri"),
-        chrono::Weekday::Sat => t("bible.day.sat", "Sat"),
-        chrono::Weekday::Sun => t("bible.day.sun", "Sun"),
+        jiff::civil::Weekday::Monday => t("bible.day.mon", "Mon"),
+        jiff::civil::Weekday::Tuesday => t("bible.day.tue", "Tue"),
+        jiff::civil::Weekday::Wednesday => t("bible.day.wed", "Wed"),
+        jiff::civil::Weekday::Thursday => t("bible.day.thu", "Thu"),
+        jiff::civil::Weekday::Friday => t("bible.day.fri", "Fri"),
+        jiff::civil::Weekday::Saturday => t("bible.day.sat", "Sat"),
+        jiff::civil::Weekday::Sunday => t("bible.day.sun", "Sun"),
     }
 }
 
 /// A month in short (1 is January), as the history writes it ("Nov").
-fn month_short(month: u32) -> &'static str {
+fn month_short(month: i8) -> &'static str {
     match month {
         1 => t("bible.month.jan", "Jan"),
         2 => t("bible.month.feb", "Feb"),
@@ -9797,10 +11400,11 @@ fn cursor_to_end(ctx: &egui::Context, id: egui::Id, text: &str) {
 /// translation's, which book names are read in first).
 fn lookup_words<'a>(typed: &'a str, language: &str) -> Option<&'a str> {
     let trimmed = typed.trim();
-    // A book's name, whole or begun, in any of the languages read, or a short form of one.
-    let book = !sp_bible::suggest_books(trimmed, language, 1).is_empty()
-        || sp_bible::read_reference(&format!("{trimmed} 1"), language).is_ok();
-    (trimmed.chars().count() >= 3 && !has_chapter(trimmed) && !trimmed.contains(':') && !book).then_some(trimmed)
+    (trimmed.chars().count() >= 3
+        && !has_chapter(trimmed)
+        && !trimmed.contains(':')
+        && sp_bible::find_book_in(trimmed, language).is_none())
+    .then_some(trimmed)
 }
 
 /// The Bible view's search as it is typed: the verses holding the words typed in the reference
@@ -9828,22 +11432,26 @@ fn bible_live_search(ctx: &egui::Context, state: &mut HomeState) {
     let (shelf, rows) = (&state.bible.shelf, &state.bible.rows);
     let in_use: Vec<String> = rows.iter().filter_map(|row| Some(shelf.bibles.get(row.bible?)?.id.clone())).collect();
     let readers = || rows.iter().filter_map(|row| shelf.reader(row.bible?)).collect();
-    if let Some(found) = state.page_finder.answer(&words, &in_use, &reading, readers, ctx).cloned() {
-        state.bible.message = None;
-        state.bible.show_found(found);
-        state.bible.live_words = Some(words);
+    match state.page_finder.answer(&words, &in_use, &reading, readers, ctx) {
+        Ok(Some(found)) => {
+            state.bible.message = None;
+            state.bible.show_found(found.clone());
+            state.bible.live_words = Some(words);
+        }
+        Ok(None) => {}
+        Err(_) => state.bible.live_words = Some(words),
     }
 }
 
 /// The books offered under Scripture Lookup for what is typed: only while a book's name is
 /// being typed (no chapter yet), and not when the one book offered is already what is typed.
-fn book_suggestions(typed: &str, language: &str) -> Vec<egui::Suggestion> {
+fn book_suggestions(typed: &str, preferred: &str, allowed: &[&str]) -> Vec<egui::Suggestion> {
     let trimmed = typed.trim();
     let name_onwards = trimmed.trim_start_matches(|c: char| c.is_ascii_digit() || c.is_whitespace());
     if name_onwards.is_empty() || has_chapter(trimmed) || trimmed.contains(':') {
         return Vec::new();
     }
-    let books = sp_bible::suggest_books(trimmed, language, 8);
+    let books = sp_bible::suggest_books(trimmed, preferred, allowed, 8);
     if let [(_, name)] = books.as_slice()
         && name.to_lowercase() == trimmed.to_lowercase()
     {
@@ -9961,6 +11569,20 @@ pub fn copy_slides(ctx: &egui::Context, state: &mut HomeState, song: &sp_model::
     copy_these_slides(ctx, state, slides);
 }
 
+/// Duplicate on slides of a song (`which`, its place among the songs; `these`, the slides' places
+/// in order): copies of them just after the last of them, one step for Undo, the slide on screen
+/// staying on screen. A slide's menu in the Service view and Command-D there both ask for it.
+pub fn duplicate_slides(
+    song: &sp_model::Presentation,
+    which: usize,
+    these: &[usize],
+) -> Option<(SlideRef, SlideRequest)> {
+    let last = *these.last()?;
+    let copies: Vec<Slide> = these.iter().filter_map(|at| song.slide(*at).map(|(_, one)| one.clone())).collect();
+    let at = SlideRef { presentation: which, slide: last };
+    (!copies.is_empty()).then_some((at, SlideRequest::PasteAfter(copies)))
+}
+
 /// Puts these slides where Paste finds them, and their words on the system clipboard.
 fn copy_these_slides(ctx: &egui::Context, state: &mut HomeState, slides: Vec<Slide>) {
     if slides.is_empty() {
@@ -9981,6 +11603,7 @@ fn copy_these_slides(ctx: &egui::Context, state: &mut HomeState, slides: Vec<Sli
     }
     state.slide_clip = slides;
     state.slide_clip_text = text.clone();
+    state.object_clip = None;
     ctx.copy_text(text);
 }
 
@@ -10121,7 +11744,7 @@ pub fn copy_a_style() -> &'static str {
 
 /// Why Delete is greyed on a song's only slide (or on all its slides picked together).
 pub fn one_slide() -> &'static str {
-    t("edit.why.one_slide", "A song always keeps one slide")
+    t("edit.why.one_slide", "A presentation always keeps one slide")
 }
 /// Why the keys over a Bible passage's or the captions' slides are greyed in the Edit view.
 pub fn app_made() -> &'static str {
@@ -10184,21 +11807,96 @@ fn drop_after(ui: &egui::Ui, rect: Rect, list: bool) -> bool {
     if list { pointer.y > rect.center().y } else { pointer.x > rect.center().x }
 }
 
-/// The line between two slides where dragged ones will go: beside a slide in a grid, above or
-/// below it in a list.
-fn paint_drop_line(ui: &egui::Ui, rect: Rect, after: bool, list: bool, gap: f32) {
+/// How wide the bar is that shows a place among the slides' tiles, and how round its ends are.
+const DROP_BAR: f32 = 3.0;
+const DROP_BAR_ROUND: f32 = 2.0;
+
+/// The bar that shows a place among the slides' tiles: beside a slide's `picture` (before it,
+/// or with `after` after it), as tall as the picture, its centre half the `gap` between two
+/// tiles outside the picture's edge. So between two slides it stands in the middle of the gap,
+/// and before a row's first slide and after its last the same way outside the tile.
+fn drop_bar(picture: Rect, after: bool, gap: f32) -> Rect {
+    let x = if after { picture.max.x + gap / 2.0 } else { picture.min.x - gap / 2.0 };
+    Rect::from_x_y_ranges(egui::Rangef::new(x - DROP_BAR / 2.0, x + DROP_BAR / 2.0), picture.y_range())
+}
+
+/// The mark of the place between two slides where what is dragged will go, and the only one:
+/// among a grid's tiles a bar beside the slide's picture (`rect`, see [`drop_bar`]); in a list
+/// a line above or below the slide's row (`rect`).
+/// Drawn over everything, inside `clip`: what of the slides shows, under their song's bar.
+fn paint_drop_line(ui: &egui::Ui, clip: Rect, rect: Rect, after: bool, list: bool, gap: f32) {
     let painter = ui
         .ctx()
         .layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("slide drop line")))
-        .with_clip_rect(ui.clip_rect());
-    let stroke = Stroke::new(2.0, DROP_LINE);
+        .with_clip_rect(clip);
     if list {
         let y = if after { rect.max.y + gap / 2.0 } else { rect.min.y - gap / 2.0 };
-        painter.hline(rect.x_range(), y, stroke);
+        painter.hline(rect.x_range(), y, Stroke::new(2.0, DROP_LINE));
     } else {
-        let x = if after { rect.max.x + gap / 2.0 } else { rect.min.x - gap / 2.0 };
-        painter.vline(x, rect.y_range(), stroke);
+        painter.rect_filled(drop_bar(rect, after, gap), DROP_BAR_ROUND, DROP_LINE);
     }
+}
+
+/// How much of a slide, from each of its edges, takes a picture or video carried from the media
+/// bin as a slide of its own beside it; the middle takes it behind the slide's words.
+const MEDIA_EDGE: f32 = 0.3;
+
+/// Where a picture or video carried from the media bin over a song's slides would go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MediaLanding {
+    /// In as a slide of its own beside the slide of this tile (by its place among the tiles
+    /// given): before it, or after it.
+    Beside { tile: usize, after: bool },
+    /// Behind the words of the slide of this tile.
+    Behind { tile: usize },
+}
+
+/// Where media carried to `at` lands among a song's slides (`tiles`: every tile of the grid, or
+/// every row of a list, in the order they stand).
+/// - On a slide: near its edge (the outer [`MEDIA_EDGE`] of its width in the grid, of its height
+///   in a list) beside it, on that side; on its middle, behind its words.
+/// - In the room between slides: beside the nearest, on the side of it the pointer is on (among
+///   tiles a row above or below counts three times as far, so the gap beside a tile is that
+///   tile's).
+/// - In the room after the last slide (right of it in its row, or below it): after the last.
+pub(crate) fn media_landing(tiles: &[Rect], list: bool, at: egui::Pos2) -> Option<MediaLanding> {
+    let last = tiles.len().checked_sub(1)?;
+    let along = |rect: &Rect| {
+        if list { (at.y - rect.min.y) / rect.height() } else { (at.x - rect.min.x) / rect.width() }
+    };
+    if let Some(tile) = tiles.iter().position(|rect| rect.contains(at)) {
+        let part = along(&tiles[tile]);
+        return Some(if part < MEDIA_EDGE || part > 1.0 - MEDIA_EDGE {
+            MediaLanding::Beside { tile, after: part > 0.5 }
+        } else {
+            MediaLanding::Behind { tile }
+        });
+    }
+    let end = tiles[last];
+    if at.y > end.max.y || (!list && at.y >= end.min.y && at.x > end.max.x) {
+        return Some(MediaLanding::Beside { tile: last, after: true });
+    }
+    let far = |rect: &Rect| {
+        let to = at - rect.center();
+        to.x.hypot(to.y * if list { 1.0 } else { 3.0 })
+    };
+    let tile = (0..tiles.len()).min_by(|a, b| far(&tiles[*a]).total_cmp(&far(&tiles[*b])))?;
+    Some(MediaLanding::Beside { tile, after: along(&tiles[tile]) > 0.5 })
+}
+
+/// How long a slide just made from media dragged into a song is ringed, and how much of that
+/// time the ring stays whole before it fades.
+pub(crate) const LANDED_FOR: f64 = 1.4;
+pub(crate) const LANDED_WHOLE: f64 = 0.4;
+
+/// How strong the ring round a slide that landed `age` seconds ago is, 0 to 1: whole at first,
+/// then fading away. `None` once it is over.
+pub(crate) fn landed_ring(age: f64) -> Option<f32> {
+    if !(0.0..LANDED_FOR).contains(&age) {
+        return None;
+    }
+    let part = ((age / LANDED_FOR - LANDED_WHOLE) / (1.0 - LANDED_WHOLE)).max(0.0);
+    Some(1.0 - crate::kit::Ease::Out.at(part as f32))
 }
 
 /// What follows the pointer while slides are dragged: the first of them, small, and how many
@@ -10451,7 +12149,7 @@ mod tests {
 
     #[test]
     fn the_history_keeps_each_passage_once_newest_first() {
-        let at = |h: u32| chrono::NaiveDate::from_ymd_opt(2026, 11, 19).unwrap().and_hms_opt(h, 0, 0).unwrap();
+        let at = |h: i8| jiff::civil::date(2026, 11, 19).at(h, 0, 0, 0);
         let mut page = BiblePage::default();
         page.note_shown("John 3:16", None, at(9));
         page.note_shown("John 3:16", None, at(10));
@@ -10465,7 +12163,7 @@ mod tests {
             page.note_shown(&format!("Psalm {n}"), None, at(13));
         }
         assert_eq!(page.history.len(), HISTORY_LENGTH);
-        let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 19).unwrap();
+        let today = jiff::civil::date(2026, 11, 19);
         assert_eq!(history_when("2026-11-19T10:42:05", today), "10:42 AM");
         assert_eq!(history_when("2026-11-17T09:30:00", today), "Tue 17 Nov");
     }
@@ -10770,6 +12468,135 @@ mod tests {
         assert_eq!(russian.typed_language("gen 99"), "en");
     }
 
+    /// The page with one Bible in use, made for a test in a language (words written for the
+    /// test, no Bible's), kept in a file of its own.
+    fn page_with_one_bible_in(language: &str) -> BiblePage {
+        let info = sp_bible::Info {
+            id: format!("test{language}"),
+            name: format!("Test Bible {language}"),
+            short: format!("T{}", language.to_uppercase()),
+            language: language.to_owned(),
+            terms: "Public domain".to_owned(),
+            credit: String::new(),
+            source: "made for a test".to_owned(),
+            numbering: sp_bible::Numbering::English,
+            loose: false,
+        };
+        let lines = "GEN 1:1 Words for a test.\nGEN 1:2 More words.\nJOH 3:16 Words for a test.\nJOH 3:17 More words.";
+        let bible = sp_bible::Bible::from_verse_lines(info.clone(), lines, str::to_owned);
+        let folder = std::env::temp_dir().join(format!("softpresenter-test-bible-{language}-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(format!("test{language}.spbible"));
+        std::fs::write(&path, bible.to_bytes()).unwrap();
+        let mut page = bible_page();
+        page.shelf.add_file(path, info);
+        let at = page.shelf.position(&format!("test{language}")).unwrap();
+        page.rows = vec![BibleRow { bible: Some(at), verse: Some(sp_model::Role::primary()), reference: None }];
+        page
+    }
+
+    #[test]
+    fn with_nothing_typed_the_session_follows_the_apps_language() {
+        use crate::i18n::{Language, with_language};
+        let page = |tag: &str| BiblePage {
+            system_language: crate::system_language::SystemLanguage::answered(tag),
+            ..bible_page()
+        };
+        // The app in German, Spanish, Russian or Ukrainian on a computer set to another language.
+        assert_eq!(with_language(Language::German, || page("en-US").session_language()), "de");
+        assert_eq!(with_language(Language::Spanish, || page("en-US").session_language()), "es");
+        assert_eq!(with_language(Language::Spanish, || page("ru-RU").session_language()), "es");
+        assert_eq!(with_language(Language::Russian, || page("en-US").session_language()), "ru");
+        assert_eq!(with_language(Language::Ukrainian, || page("es-ES").session_language()), "uk");
+        // In English the computer's, as before.
+        assert_eq!(with_language(Language::English, || page("de-DE").session_language()), "de");
+        // A reference typed still says which, whatever the app's language.
+        with_language(Language::Spanish, || {
+            let mut typed_in_english = page("en-US");
+            typed(&mut typed_in_english, "John 3:16");
+            assert_eq!(typed_in_english.session_language(), "en");
+        });
+        with_language(Language::Russian, || {
+            let mut typed_in_english = page("en-US");
+            typed(&mut typed_in_english, "John 3:16");
+            assert_eq!(typed_in_english.session_language(), "en");
+        });
+    }
+
+    #[test]
+    fn in_spanish_or_german_the_books_are_named_and_read_as_that_language_writes_them() {
+        use crate::i18n::{Language, with_language};
+        with_language(Language::Spanish, || {
+            let mut spanish = page_with_one_bible_in("es");
+            assert_eq!(spanish.names_language(), "es", "a Spanish Bible in use, the app in Spanish");
+            spanish.open_in("John 3:16".to_owned(), None, None);
+            assert_eq!(spanish.lookup, "Juan 3:16", "a verse clicked is named in Spanish");
+            assert_eq!(typed(&mut spanish, "Juan 3:16").0, "Juan 3:16");
+            assert_eq!(typed(&mut spanish, "Jn 3:16-17").0, "Juan 3:16-17");
+            assert_eq!(typed(&mut spanish, "Génesis 1:1").0, "Génesis 1:1");
+            assert_eq!(typed(&mut spanish, "John 3:17").1, "en", "typed in English, read in English");
+            assert_eq!(spanish.typed_language("Juan 3:16"), "es");
+        });
+        with_language(Language::German, || {
+            let mut german = page_with_one_bible_in("de");
+            assert_eq!(german.names_language(), "de");
+            assert_eq!(typed(&mut german, "1. Mose 1,1").0, "1. Mose 1,1");
+            assert_eq!(typed(&mut german, "1 Mose 1,2").0, "1. Mose 1,2");
+            assert_eq!(typed(&mut german, "Joh 3,16").0, "Johannes 3,16");
+            assert_eq!(german.typed_language("Joh 3,16"), "de");
+        });
+    }
+
+    #[test]
+    fn in_russian_or_ukrainian_the_books_follow_the_apps_language() {
+        use crate::i18n::{Language, with_language};
+        let genesis_ru = sp_bible::BOOKS[0].russian;
+        let genesis_uk = sp_bible::BOOKS[0].ukrainian;
+        // An English Bible first, with a Russian Bible in use, on an English computer.
+        with_language(Language::Russian, || {
+            let mut page = BiblePage {
+                system_language: crate::system_language::SystemLanguage::answered("en-US"),
+                ..bible_page()
+            };
+            let kjv = page.shelf.position("kjv").expect("shipped");
+            let syn = page.shelf.position("syn").expect("shipped");
+            page.rows = vec![
+                BibleRow { bible: Some(kjv), verse: Some(sp_model::Role::primary()), reference: None },
+                BibleRow { bible: Some(syn), verse: Some(sp_model::Role::translation()), reference: None },
+            ];
+            assert_eq!(page.session_language(), "ru");
+            assert_eq!(page.names_language(), "ru");
+            page.open_in("Genesis 1:1".to_owned(), None, None);
+            assert_eq!(page.lookup, format!("{genesis_ru} 1:1"));
+        });
+        // An English Bible first, with a Ukrainian Bible in use, on an English computer.
+        with_language(Language::Ukrainian, || {
+            let mut page = page_with_one_bible_in("uk");
+            page.system_language = crate::system_language::SystemLanguage::answered("en-US");
+            page.rows[0].verse = Some(sp_model::Role::translation());
+            let kjv = page.shelf.position("kjv").expect("shipped");
+            page.rows.insert(0, BibleRow { bible: Some(kjv), verse: Some(sp_model::Role::primary()), reference: None });
+            assert_eq!(page.session_language(), "uk");
+            assert_eq!(page.names_language(), "uk");
+            page.open_in("Genesis 1:1".to_owned(), None, None);
+            assert_eq!(page.lookup, format!("{genesis_uk} 1:1"));
+        });
+        // A Russian or Ukrainian Bible alone keeps its own names with the app in English.
+        with_language(Language::English, || {
+            let mut russian = bible_page();
+            let syn = russian.shelf.position("syn").expect("shipped");
+            russian.rows = vec![BibleRow { bible: Some(syn), verse: Some(sp_model::Role::primary()), reference: None }];
+            assert_eq!(russian.names_language(), "ru");
+            russian.open_in("Genesis 1:1".to_owned(), None, None);
+            assert_eq!(russian.lookup, format!("{genesis_ru} 1:1"));
+
+            let mut ukrainian = page_with_one_bible_in("uk");
+            assert_eq!(ukrainian.names_language(), "uk");
+            ukrainian.open_in("Genesis 1:1".to_owned(), None, None);
+            assert_eq!(ukrainian.lookup, format!("{genesis_uk} 1:1"));
+        });
+    }
+
     #[test]
     fn a_language_with_no_bible_in_use_falls_back_to_the_first_bible() {
         let only = |id: &str| {
@@ -11017,6 +12844,247 @@ mod tests {
         }
         assert_eq!(lookup_words("love one another", "ru"), Some("love one another"));
         assert_eq!(lookup_words("долиною смертной", "ru"), Some("долиною смертной"));
+    }
+
+    #[test]
+    fn words_that_begin_a_spanish_book_name_are_searched_for_unless_spanish_is_preferred() {
+        // "can" begins Cantares, "san" Santiago: words to search for in any other language.
+        for words in ["can", "san"] {
+            for language in ["en", "ru", "de", ""] {
+                assert_eq!(lookup_words(words, language), Some(words), "{words} ({language})");
+            }
+            assert_eq!(lookup_words(words, "es"), None, "{words} begins a book's name in Spanish");
+        }
+    }
+
+    /// A verse found by its words, opened from the page's list (the verse, or its Whole chapter),
+    /// from its slide among the verses found under Slides, or from the find box, opens in the
+    /// view chosen, Page or Slides, as a reference typed does.
+    #[test]
+    fn a_verse_found_by_its_words_opens_in_the_view_chosen() {
+        // Whether the page (not the slides) was drawn last: the found verse's row on it.
+        let verse_in_page =
+            |ctx: &egui::Context| ctx.read_response(egui::Id::unique(("bible page verse", 4u16))).is_some();
+        // A few frames, as the page's Bible is read off the window's thread: long enough for
+        // the page to be drawn, if it is to be.
+        let settle = |ctx: &egui::Context, show: &mut Show, state: &mut HomeState, from: f64| {
+            for step in 0..40 {
+                frame_then_app(ctx, show, state, vec![], from + 0.05 * f64::from(step));
+                if verse_in_page(ctx) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        for view in [BibleView::Slides, BibleView::Page] {
+            // Under Slides the verses found are slides, with no Whole chapter: a verse opened
+            // there stands among its chapter's slides already.
+            for chapter in [false, true].into_iter().filter(|chapter| !chapter || view == BibleView::Page) {
+                let ctx = egui::Context::default();
+                let mut show = service_with_bible_places();
+                let mut state = HomeState { bible_open: true, ..HomeState::default() };
+                state.bible.slots = Some([2, 3]);
+                state.bible.view = view;
+                frame_then_app(&ctx, &mut show, &mut state, vec![], 0.0);
+                state.bible.focus_lookup = true;
+                frame_then_app(&ctx, &mut show, &mut state, vec![], 0.1);
+                frame_then_app(&ctx, &mut show, &mut state, vec![Event::Text("valley of the shadow".to_owned())], 0.2);
+                frame_then_app(&ctx, &mut show, &mut state, vec![], 0.3);
+                assert!(!state.bible.found.is_empty(), "listed");
+                let at = if view == BibleView::Slides {
+                    ctx.read_response(egui::Id::unique(("bible found tile", 0usize))).expect("drawn").rect.center()
+                } else {
+                    let button =
+                        ctx.read_response(egui::Id::unique(("bible found chapter", 0usize))).expect("drawn").rect;
+                    if chapter { button.center() } else { pos2(button.min.x - 120.0, button.center().y) }
+                };
+                let press = |pressed| Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                for (events, time) in
+                    [(vec![Event::PointerMoved(at)], 0.4), (vec![press(true)], 0.45), (vec![press(false)], 0.5)]
+                {
+                    frame_then_app(&ctx, &mut show, &mut state, events, time);
+                }
+                settle(&ctx, &mut show, &mut state, 1.0);
+                let said = format!("{view:?}, chapter {chapter}");
+                assert!(state.bible.found.is_empty(), "{said}: the list gives way to the passage");
+                assert_eq!(state.bible.view, view, "{said}");
+                // Named as the first translation numbers it: the verse, or its whole chapter.
+                let asked = if chapter { "Псалтирь 22:1-6" } else { "Псалтирь 22:4" };
+                assert_eq!(state.bible.shown, asked, "{said}");
+                let slot = state.bible.slots.unwrap()[state.bible.showing];
+                assert!(show.presentations()[slot].slide_count() > 1, "{said}: its chapter's slides");
+                assert_eq!(verse_in_page(&ctx), view == BibleView::Page, "{said}: the page drawn only under Page");
+            }
+            // From the find box (not on the Bible page): its verse row, opened with Return.
+            let ctx = egui::Context::default();
+            let mut show = service_with_bible_places();
+            let mut state =
+                HomeState { library_search: Some(("valley of the shadow".to_owned(), 0)), ..HomeState::default() };
+            state.bible.slots = Some([2, 3]);
+            state.bible.view = view;
+            let mut time = 0.0;
+            for _ in 0..40 {
+                time += 0.05;
+                frame_then_app(&ctx, &mut show, &mut state, vec![], time);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let enter = Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            frame_then_app(&ctx, &mut show, &mut state, vec![enter], time + 0.1);
+            settle(&ctx, &mut show, &mut state, time + 0.2);
+            assert!(state.bible_open, "{view:?}: the find box's verse opens the Bible view");
+            assert!(state.bible.found.is_empty());
+            assert_eq!(state.bible.view, view);
+            assert!(!state.bible.shown.is_empty());
+            assert_eq!(verse_in_page(&ctx), view == BibleView::Page, "{view:?}: from the find box");
+        }
+    }
+
+    /// The owner's report of 29 November 2026: with Slides chosen, words typed in the Bible
+    /// page's own field ("in the beginning") listed their verses as rows of words to read, as the
+    /// page does. Under Slides each verse found is a slide; the page keeps its list.
+    #[test]
+    fn verses_found_by_words_are_slides_under_slides_and_a_list_on_the_page() {
+        let tile = |ctx: &egui::Context, at: usize| ctx.read_response(egui::Id::unique(("bible found tile", at)));
+        let row = |ctx: &egui::Context, at: usize| ctx.read_response(egui::Id::unique(("bible found chapter", at)));
+        // The view chosen, how the slides are shown (tiles, or rows of words with no pictures),
+        // and whether the verses found are then slides.
+        for (view, slide_view, as_slides) in [
+            (BibleView::Slides, SlideView::Grid, true),
+            (BibleView::Page, SlideView::Grid, false),
+            (BibleView::Slides, SlideView::Easy, false),
+        ] {
+            let said = format!("{view:?}, {slide_view:?}");
+            let ctx = egui::Context::default();
+            let mut show = service_with_bible_places();
+            let mut state = HomeState { bible_open: true, slide_view, ..HomeState::default() };
+            state.bible.slots = Some([2, 3]);
+            state.bible.view = view;
+            frame_then_app(&ctx, &mut show, &mut state, vec![], 0.0);
+            state.bible.focus_lookup = true;
+            frame_then_app(&ctx, &mut show, &mut state, vec![], 0.1);
+            frame_then_app(&ctx, &mut show, &mut state, vec![Event::Text("in the beginning".to_owned())], 0.2);
+            frame_then_app(&ctx, &mut show, &mut state, vec![], 0.3);
+            assert!(state.bible.found.len() > 2, "{said}: its verses are found without Return");
+            assert_eq!(state.bible.view, view, "{said}");
+            assert_eq!(tile(&ctx, 0).is_some(), as_slides, "{said}: the verses found as slides only under Slides");
+            assert_eq!(row(&ctx, 0).is_some(), !as_slides, "{said}: as the list to read only otherwise");
+            if !as_slides {
+                continue;
+            }
+            // Each is the slide its verse makes, made once: the same slide at every drawing.
+            let kept = state.bible.found[0].kept.clone();
+            let slide = state.bible.found_slide(&kept).map(|slide| slide.id).expect("the verse's slide");
+            frame_then_app(&ctx, &mut show, &mut state, vec![], 0.35);
+            assert_eq!(state.bible.found_slide(&kept).map(|slide| slide.id), Some(slide));
+            // Tiles of one size, none touching another.
+            let (first, second) = (tile(&ctx, 0).expect("drawn").rect, tile(&ctx, 1).expect("drawn").rect);
+            assert_eq!(first.size(), second.size());
+            assert!(first.max.x + 8.0 <= second.min.x || first.max.y + 8.0 <= second.min.y, "{first:?} {second:?}");
+            // A click on one opens its verse among its chapter's slides, picked for Enter: the
+            // view stays Slides, and nothing goes on screen.
+            let at = first.center();
+            let press = |pressed| Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let mut commands = Vec::new();
+            // (Two frames after the click: what was drawn is asked of the last two.)
+            for (events, time) in [
+                (vec![Event::PointerMoved(at)], 0.4),
+                (vec![press(true)], 0.45),
+                (vec![press(false)], 0.5),
+                (vec![], 0.6),
+                (vec![], 0.7),
+            ] {
+                commands.extend(frame_then_app(&ctx, &mut show, &mut state, events, time));
+            }
+            assert!(state.bible.found.is_empty(), "the verses found give way to the passage");
+            assert_eq!((state.bible.view, state.bible.shown.as_str()), (BibleView::Slides, kept.as_str()));
+            assert!(tile(&ctx, 0).is_none() && row(&ctx, 0).is_none());
+            let slot = state.bible.slots.unwrap()[state.bible.showing];
+            assert!(show.presentations()[slot].slide_count() > 1, "its chapter's slides");
+            assert_eq!(state.pick(&show).map(|at| at.presentation), Some(slot), "picked for Enter");
+            assert!(!goes_on_screen(&commands), "{commands:?}");
+            assert_eq!(show.live(), Some(SlideRef { presentation: 0, slide: 0 }));
+        }
+    }
+
+    /// The slide a verse found makes is made again when what makes it changes (the options, the
+    /// translations), and kept otherwise.
+    #[test]
+    fn a_found_verses_slide_follows_the_pages_choices() {
+        let mut page = bible_page();
+        let slide = page.found_slide("John 3:16").cloned().expect("a slide");
+        assert_eq!(page.found_slide("John 3:16").map(|slide| slide.id), Some(slide.id), "kept");
+        assert!(page.found_slide("Nothing 1:1").is_none(), "no such verse: no slide");
+        page.options.show_verse_numbers = !page.options.show_verse_numbers;
+        let again = page.found_slide("John 3:16").cloned().expect("a slide");
+        assert_ne!(again.id, slide.id, "made again with the options of the moment");
+    }
+
+    #[test]
+    fn the_log_says_which_view_a_passage_opened_in_and_why() {
+        let mut page = bible_page();
+        page.view = BibleView::Slides;
+        page.lookup = "John 3:16".to_owned();
+        page.look_up(None);
+        assert_eq!(
+            page.opened_line("a reference typed"),
+            "a passage from a reference typed opened in the Slides view (the view's setting), its slides made"
+        );
+        page.view = BibleView::Page;
+        page.found = page.verses_with("valley of the shadow").expect("found");
+        assert_eq!(
+            page.opened_line("the find box"),
+            "a passage from the find box opened in the Page view (the view's setting), its slides made; the verses \
+             found are still listed over it"
+        );
+    }
+
+    #[test]
+    fn the_lookup_opens_the_last_verse_and_reports_the_chapters_length() {
+        for (lead, expected) in [("syn", "Псалтирь 19:10"), ("kjv", "Psalms 20:9")] {
+            let mut page = bible_page();
+            if lead == "kjv" {
+                page.rows.swap(0, 1);
+            }
+            page.read_in = Some("en".to_owned());
+            page.lookup = "Psalm 20:11".to_owned();
+            page.preview(None);
+            assert_eq!(page.shown, expected);
+            assert_eq!(page.lookup, "Psalm 20:11");
+            assert_eq!(page.message, None);
+
+            page.live_words = Some("a previous search".to_owned());
+            page.look_up(None);
+            assert!(page.live_words.is_none());
+            assert_eq!(page.shown, expected);
+            assert_eq!(page.reading, "Psalm 20:9");
+            assert_eq!(page.message.as_deref(), Some("Psalms 20 has 9 verses."));
+            let (_, deck) = page.pending.take().expect("the passage was made");
+            let slides = page.passage_slides();
+            assert_eq!(slides.len(), 1);
+            assert_eq!(deck.slide(slides.start).unwrap().0.name, expected);
+
+            page.lookup = "Psalm 151".to_owned();
+            page.look_up(None);
+            assert_eq!(page.shown, expected);
+            assert!(page.pending.is_none());
+            assert_eq!(page.message.as_deref(), Some("Psalms has 150 chapters."));
+        }
     }
 
     #[test]
@@ -11417,6 +13485,369 @@ mod tests {
         assert!(state.slide_request.is_none());
     }
 
+    /// Command-D (Control-D off a Mac) pressed, or let go of, as the window hands it on.
+    fn command_d_key(pressed: bool) -> Event {
+        Event::Key { key: Key::D, physical_key: None, pressed, repeat: false, modifiers: Modifiers::COMMAND }
+    }
+
+    /// Command-D pressed and let go of.
+    fn command_d() -> Vec<Event> {
+        vec![command_d_key(true), command_d_key(false)]
+    }
+
+    /// The words of a song's slides, in order.
+    fn words_of(song: &sp_model::Presentation) -> Vec<String> {
+        song.slides().map(|(_, slide)| slide.texts().into_iter().map(|(_, words)| words).collect()).collect()
+    }
+
+    #[test]
+    fn command_d_puts_copies_of_the_slides_picked_out_just_after_them() {
+        let (ctx, show) = (egui::Context::default(), show(4));
+        let song = show.presentations()[0].clone();
+        // The second slide picked out, as a Command-click leaves it.
+        let mut state = HomeState {
+            picked_slides: vec![SlideRef { presentation: 0, slide: 1 }],
+            picking: Picking::Slides,
+            ..HomeState::default()
+        };
+        frame_commands(&ctx, &show, &mut state, vec![], 0.0);
+        let commands = frame_commands(&ctx, &show, &mut state, command_d(), 0.1);
+        assert!(commands.is_empty(), "nothing goes on screen: {commands:?}");
+        let (at, asked) = state.slide_request.take().expect("Duplicate asked for");
+        // What the slide's menu's Duplicate asks for, which the app makes as one step for Undo.
+        assert_eq!(Some((at, asked.clone())), duplicate_slides(&song, 0, &[1]));
+        assert_eq!(at, SlideRef { presentation: 0, slide: 1 });
+        let SlideRequest::PasteAfter(copies) = asked else { panic!("{asked:?}") };
+        // Made as the app makes it: the copy is the third slide, a slide of its own.
+        let made = song.with_slides_after(at.slide, &copies).expect("put in");
+        assert_eq!(words_of(&made), ["Slide 0", "Slide 1", "Slide 1", "Slide 2", "Slide 3"]);
+        assert_ne!(made.slide(2).map(|(_, slide)| slide.id), song.slide(1).map(|(_, slide)| slide.id));
+        // The second and third picked out (in any order): two copies, after the third.
+        state.picked_slides = vec![SlideRef { presentation: 0, slide: 2 }, SlideRef { presentation: 0, slide: 1 }];
+        frame_commands(&ctx, &show, &mut state, command_d(), 0.2);
+        let (at, asked) = state.slide_request.take().expect("Duplicate asked for");
+        assert_eq!(at, SlideRef { presentation: 0, slide: 2 }, "after the last of them");
+        let SlideRequest::PasteAfter(copies) = asked else { panic!("{asked:?}") };
+        let made = song.with_slides_after(at.slide, &copies).expect("put in");
+        assert_eq!(words_of(&made), ["Slide 0", "Slide 1", "Slide 2", "Slide 1", "Slide 2", "Slide 3"]);
+        // None picked out, the slide whose menu was opened: that one.
+        state.picked_slides.clear();
+        state.picking = Picking::Nothing;
+        state.selected_slide = Some(SlideRef { presentation: 0, slide: 3 });
+        frame_commands(&ctx, &show, &mut state, command_d(), 0.3);
+        assert_eq!(state.slide_request.take(), duplicate_slides(&song, 0, &[3]));
+        // Media picked out last: Command-D copies nothing (as Delete there deletes no slide).
+        state.picked_slides = vec![SlideRef { presentation: 0, slide: 1 }];
+        state.picking = Picking::Media;
+        frame_commands(&ctx, &show, &mut state, command_d(), 0.4);
+        assert_eq!((state.slide_request.take(), state.song_request), (None, None));
+    }
+
+    #[test]
+    fn command_d_in_the_editor_copies_the_object_picked_and_with_none_the_slide() {
+        let ctx = crate::studio::tests::styled();
+        let (show, mut state) = song_open(&[("Verse 1", 3)], 1);
+        let draft = state.editing.as_mut().expect("a slide open");
+        let objects = draft.slide.objects.len();
+        let first = draft.slide.objects.first().map(|object| object.id);
+        draft.select_only(first);
+        // An object picked: it is copied on the slide, as before, and the slides are left alone.
+        frame_commands(&ctx, &show, &mut state, vec![], 0.0);
+        frame_commands(&ctx, &show, &mut state, command_d(), 0.1);
+        let draft = state.editing.as_mut().expect("still open");
+        assert_eq!(draft.slide.objects.len(), objects + 1, "the object copied");
+        assert_eq!(state.slide_request, None, "no slide copied");
+        // None picked: the slide open, as the editor has it now, is copied just after it, as the
+        // Duplicate over the slides makes it (the copy then opens).
+        draft.select_only(None);
+        let open = draft.slide.clone();
+        frame_commands(&ctx, &show, &mut state, command_d(), 0.2);
+        let asked = state.slide_request.take();
+        assert_eq!(asked, Some((SlideRef { presentation: 0, slide: 1 }, SlideRequest::AddAfter(vec![open]))));
+        // A prop, with nothing picked on it: Command-D copies no slide and changes nothing.
+        let mut props = props_open(&["Welcome"], 0);
+        let before = props.props[0].slide.clone();
+        frame_commands(&ctx, &show, &mut props, vec![], 0.3);
+        frame_commands(&ctx, &show, &mut props, command_d(), 0.4);
+        assert_eq!((props.slide_request, &props.props[0].slide), (None, &before));
+    }
+
+    #[test]
+    fn command_d_copies_the_song_open_in_a_library_as_song_duplicate_does() {
+        let (ctx, mut show) = (egui::Context::default(), three_songs());
+        show.apply(Command::Select(1));
+        // Two, opened by a click on its row in a library.
+        let mut state = HomeState { picked_songs: vec![1], picking: Picking::Songs, ..HomeState::default() };
+        frame_commands(&ctx, &show, &mut state, vec![], 0.0);
+        let commands = frame_commands(&ctx, &show, &mut state, command_d(), 0.1);
+        assert!(commands.is_empty(), "nothing goes on screen: {commands:?}");
+        // What `sp song duplicate` asks for: a copy beside it, in the libraries it is in.
+        assert_eq!(state.song_request.take(), Some((1, SongRequest::Duplicate { item: None })));
+        assert_eq!(state.slide_request, None, "not its slides");
+        // Held down: one copy, however long the key repeats (a song's copy has no Undo).
+        frame_commands(&ctx, &show, &mut state, vec![command_d_key(true)], 0.11);
+        assert_eq!(state.song_request.take(), Some((1, SongRequest::Duplicate { item: None })));
+        for time in [0.12, 0.13] {
+            frame_commands(&ctx, &show, &mut state, vec![command_d_key(true)], time);
+            assert_eq!(state.song_request, None, "a repeat copies nothing more");
+        }
+        frame_commands(&ctx, &show, &mut state, vec![command_d_key(false)], 0.14);
+        // A slide picked out of One, which the middle no longer shows, and slides picked last:
+        // nothing of One is copied, nor Two; Two's own slide picked is.
+        state.picked_slides = vec![SlideRef { presentation: 0, slide: 0 }];
+        state.picking = Picking::Slides;
+        frame_commands(&ctx, &show, &mut state, command_d(), 0.15);
+        assert_eq!((&state.slide_request, &state.song_request), (&None, &None));
+        state.picked_slides = vec![SlideRef { presentation: 1, slide: 0 }];
+        frame_commands(&ctx, &show, &mut state, command_d(), 0.16);
+        let two = &show.presentations()[1];
+        assert_eq!(state.slide_request.take(), duplicate_slides(two, 1, &[0]));
+        state.picking = Picking::Songs;
+        // Several picked out: still the song open, the one whose slides are shown.
+        state.picked_songs = vec![0, 1, 2];
+        frame_commands(&ctx, &show, &mut state, command_d(), 0.2);
+        assert_eq!(state.song_request.take(), Some((1, SongRequest::Duplicate { item: None })));
+        // The playlist in front, Two's item open: the song is copied as the item's menu copies
+        // it, with a new item just after the item's place.
+        let mut state = HomeState {
+            playlist_open: true,
+            song_keys: ["One", "Two", "Three"].iter().map(|title| format!("title:{title}")).collect(),
+            ..HomeState::default()
+        };
+        state.services.add(crate::service::Item::song("title:Two".to_owned(), "Two".to_owned()));
+        state.services.chosen = Some(0);
+        state.picking = Picking::Items;
+        frame_commands(&ctx, &show, &mut state, vec![], 0.3);
+        frame_commands(&ctx, &show, &mut state, command_d(), 0.4);
+        assert_eq!(state.song_request.take(), Some((1, SongRequest::Duplicate { item: Some(0) })));
+        // The chooser over the list: what was picked isn't in sight, so nothing is copied.
+        state.chooser_open = true;
+        frame_commands(&ctx, &show, &mut state, command_d(), 0.5);
+        assert_eq!(state.song_request, None);
+        // The copy made as the app makes it (`handle_one_song_request`): its item is the open
+        // one, so the left column stays on the playlist.
+        state.chooser_open = false;
+        let (at, opens) = crate::duplicate_song(&mut show, Some(&mut state), 1, Some(0)).expect("copied");
+        assert!(opens, "Two isn't on screen, so its copy opens");
+        show.apply(Command::Select(at));
+        frame_commands(&ctx, &show, &mut state, vec![], 0.6);
+        frame_commands(&ctx, &show, &mut state, vec![], 0.7);
+        assert!(state.playlist_open, "the playlist, with the copy's item open");
+        let names: Vec<&str> = state.services.front().items.iter().map(crate::service::Item::title).collect();
+        assert_eq!(names, ["Two", "Two copy"]);
+        assert_eq!((state.services.chosen, show.selected()), (Some(1), at));
+        // A media item open: Command-D copies nothing.
+        let front = state.services.front_at();
+        state.services.list[front]
+            .items
+            .push(crate::service::Item::Media { id: sp_model::Uuid::new_v4(), name: "Bars.mp4".to_owned() });
+        state.services.chosen = Some(2);
+        frame_commands(&ctx, &show, &mut state, command_d(), 0.8);
+        assert_eq!(state.song_request, None);
+    }
+
+    #[test]
+    fn command_d_does_nothing_while_a_field_is_typed_in() {
+        let ctx = egui::Context::default();
+        let mut show = three_songs();
+        show.apply(Command::Select(1));
+        // The song's title being retyped over its slides, with a slide of it picked out.
+        let mut state = HomeState {
+            picked_slides: vec![SlideRef { presentation: 1, slide: 0 }],
+            picking: Picking::Slides,
+            renaming_song: Some("Two".to_owned()),
+            rename_started: true,
+            ..HomeState::default()
+        };
+        frame_commands(&ctx, &show, &mut state, vec![], 0.0);
+        frame_commands(&ctx, &show, &mut state, vec![], 0.1);
+        assert!(ctx.text_edit_focused(), "the title's field has the keyboard");
+        for picking in [Picking::Slides, Picking::Songs] {
+            state.picking = picking;
+            frame_commands(&ctx, &show, &mut state, command_d(), 0.2);
+            assert_eq!((&state.slide_request, &state.song_request), (&None, &None), "{picking:?}");
+        }
+        // The field put away and the keyboard let go of, the same key copies the song.
+        state.renaming_song = None;
+        ctx.memory_mut(|memory| memory.stop_text_input());
+        frame_commands(&ctx, &show, &mut state, vec![], 0.3);
+        assert!(!ctx.text_edit_focused());
+        frame_commands(&ctx, &show, &mut state, command_d(), 0.4);
+        assert_eq!(state.song_request, Some((1, SongRequest::Duplicate { item: None })));
+        // In the editor, a group's name being retyped: no slide is copied.
+        let ctx = crate::studio::tests::styled();
+        let (show, mut state) = song_open(&[("Verse 1", 2)], 0);
+        state.renaming_group = Some((0, "Verse 1".to_owned()));
+        state.rename_started = true;
+        frame_commands(&ctx, &show, &mut state, vec![], 0.0);
+        frame_commands(&ctx, &show, &mut state, vec![], 0.1);
+        assert!(ctx.text_edit_focused(), "the group's field has the keyboard");
+        frame_commands(&ctx, &show, &mut state, command_d(), 0.2);
+        assert_eq!(state.slide_request, None);
+    }
+
+    fn object_clipboard_frame(ctx: &egui::Context, show: &Show, state: &mut HomeState, event: Event) -> Option<String> {
+        let raw = RawInput { focused: true, events: vec![event], ..input(None) };
+        let output = ctx.run_ui(raw, |ui| {
+            home_ui(ui, show, state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
+        });
+        let copied = output.platform_output.commands.iter().find_map(|command| match command {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        });
+        output.drop_without_applying_deltas();
+        copied
+    }
+
+    #[test]
+    fn a_picture_pastes_between_songs_and_templates_with_its_file_and_look() {
+        use sp_model::{Build, BuildEffect, ImageFit, Object, ObjectKind, Uuid};
+
+        let path = std::env::temp_dir().join(format!("sp-clipboard-{}.png", Uuid::new_v4()));
+        image::RgbImage::from_pixel(16, 9, image::Rgb([30, 60, 90])).save(&path).unwrap();
+        let mut picture = Object::image(path.to_string_lossy().into_owned(), "Welcome".to_owned(), 16, 9);
+        if let ObjectKind::Image { file_name, fit, .. } = &mut picture.kind {
+            *file_name = Some("Welcome.png".to_owned());
+            *fit = ImageFit::Fill;
+        }
+        picture.frame = Some(SlideRect { x: 100.0, y: 120.0, w: 600.0, h: 150.0 });
+        picture.rotation = 12.0;
+        picture.opacity = 0.7;
+        picture.flip_h = true;
+        picture.build_in = Some(Build::of(BuildEffect::Dissolve));
+        let show = three_songs();
+        let ctx = crate::studio::tests::styled();
+        let mut state = add_bar_state(&show, crate::add_bar::Editor::Slide);
+        let draft = state.editing.as_mut().unwrap();
+        draft.add(picture.clone());
+        let text = object_clipboard_frame(&ctx, &show, &mut state, Event::Copy).expect("clipboard text");
+        assert!(!text.trim().is_empty(), "the system can deliver a paste for a picture");
+
+        let check = |pasted: &Object| {
+            assert_ne!(pasted.id, picture.id);
+            assert_eq!(pasted, &Object { id: pasted.id, ..picture.clone() });
+            let ObjectKind::Image { file, .. } = &pasted.kind else { panic!("a picture") };
+            assert_eq!(crate::images::resolve(file).as_deref(), Some(path.as_path()));
+            let loaded = crate::images::load(file).expect("the same picture loads in its new place");
+            assert_eq!((loaded.width(), loaded.height()), (16, 9));
+        };
+
+        state.editing = EditDraft::of(&show, SlideRef { presentation: 1, slide: 0 });
+        object_clipboard_frame(&ctx, &show, &mut state, Event::Paste(text.clone()));
+        let (at, changed) = state.pending_edit.take().expect("the other song's slide will be saved");
+        assert_eq!(at.presentation, 1);
+        check(changed.objects.last().unwrap());
+
+        let mut theme_edit = ThemeEdit::of(0, Theme::builtin());
+        state.editing = theme_edit.show(None, 0);
+        state.theme_edit = Some(theme_edit);
+        object_clipboard_frame(&ctx, &show, &mut state, Event::Paste(text));
+        let edit = state.theme_edit.as_mut().unwrap();
+        let saved = edit.open_template().unwrap().objects.last().expect("picture saved in the template");
+        check(saved);
+        let id = saved.id;
+
+        // Reopen the saved template before copying from it.
+        state.editing = edit.show(None, 0);
+        state.editing.as_mut().unwrap().select_only(Some(id));
+        let text = object_clipboard_frame(&ctx, &show, &mut state, Event::Copy).expect("clipboard text");
+        state.theme_edit.as_mut().unwrap().leave = true;
+        assert!(state.leave_theme_editor().is_some());
+        state.editing = EditDraft::of(&show, SlideRef { presentation: 2, slide: 0 });
+        object_clipboard_frame(&ctx, &show, &mut state, Event::Paste(text));
+        let (at, changed) = state.pending_edit.take().expect("the third song's slide will be saved");
+        assert_eq!(at.presentation, 2);
+        let pasted = changed.objects.last().unwrap();
+        assert_ne!(pasted.id, id);
+        check(pasted);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_mixed_object_paste_offsets_the_repeat_and_undo_removes_it_in_one_step() {
+        use sp_model::{Object, Role};
+
+        let show = three_songs();
+        let ctx = crate::studio::tests::styled();
+        let mut state = add_bar_state(&show, crate::add_bar::Editor::Slide);
+        let draft = state.editing.as_mut().unwrap();
+        let words = Object::text(Role::primary(), "Welcome\r\nFriends");
+        let picture = Object::image("welcome.png".to_owned(), "Welcome picture".to_owned(), 16, 9);
+        draft.add(words.clone());
+        draft.add(picture.clone());
+        draft.toggle_selected(words.id);
+        let text = object_clipboard_frame(&ctx, &show, &mut state, Event::Copy).expect("clipboard text");
+        assert_eq!(text, "Welcome\nFriends", "the words can also be pasted into a text field");
+
+        state.editing = EditDraft::of(&show, SlideRef { presentation: 1, slide: 0 });
+        let before = state.editing.as_ref().unwrap().slide.clone();
+        object_clipboard_frame(&ctx, &show, &mut state, Event::Paste("Something else".to_owned()));
+        assert_eq!(state.editing.as_ref().unwrap().slide, before);
+        object_clipboard_frame(&ctx, &show, &mut state, Event::Paste(text.clone()));
+        let first = state.editing.as_ref().unwrap().slide.clone();
+        let added = &first.objects[before.objects.len()..];
+        assert_eq!(added.len(), 2);
+        assert_eq!(added[0].as_text(), words.as_text());
+        assert_eq!(added[1].kind, picture.kind);
+        assert_eq!(added[1].frame, picture.frame);
+        object_clipboard_frame(&ctx, &show, &mut state, Event::Paste(text));
+        let second = &state.editing.as_ref().unwrap().slide;
+        assert_eq!(second.objects.len(), first.objects.len() + 2);
+        for (original, repeat) in added.iter().zip(&second.objects[first.objects.len()..]) {
+            let frame = original.frame.unwrap();
+            assert_eq!(repeat.frame, Some(SlideRect { x: frame.x + 40.0, y: frame.y + 40.0, ..frame }));
+        }
+
+        let undo = || Event::Key {
+            key: Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        object_clipboard_frame(&ctx, &show, &mut state, undo());
+        assert_eq!(state.editing.as_ref().unwrap().slide, first);
+        object_clipboard_frame(&ctx, &show, &mut state, undo());
+        assert_eq!(state.editing.as_ref().unwrap().slide, before);
+    }
+
+    #[test]
+    fn pasting_into_a_prop_keeps_media_and_leaves_screen_objects_for_stage_layouts() {
+        use sp_model::{Object, Shape};
+
+        let show = three_songs();
+        let ctx = crate::studio::tests::styled();
+        let mut state = props_open(&["Welcome"], 0);
+        state.stage_layouts = crate::stage::builtin_layouts();
+        state.editing = crate::stage_editor::draft(&state, 0);
+        let draft = state.editing.as_mut().unwrap();
+        let screen = Object::screen(None);
+        let video = Object::image("Media/welcome.mp4".to_owned(), "Welcome video".to_owned(), 16, 9);
+        let shape = Object::shape(Shape::Rectangle);
+        for object in [&screen, &video, &shape] {
+            draft.add(object.clone());
+        }
+        draft.toggle_selected(video.id);
+        draft.toggle_selected(screen.id);
+        let text = object_clipboard_frame(&ctx, &show, &mut state, Event::Copy).expect("clipboard text");
+
+        state.editing = crate::studio::prop_draft(&state, 0);
+        object_clipboard_frame(&ctx, &show, &mut state, Event::Paste(text.clone()));
+        let added = &state.props[0].slide.objects[1..];
+        assert_eq!(added.len(), 2);
+        assert_eq!(added[0].kind, video.kind);
+        assert_eq!(added[1].kind, shape.kind);
+
+        state.editing = crate::stage_editor::draft(&state, 1);
+        let count = state.editing.as_ref().unwrap().slide.objects.len();
+        object_clipboard_frame(&ctx, &show, &mut state, Event::Paste(text));
+        let added = &state.stage_layouts[1].objects[count..];
+        assert_eq!(added.len(), 3);
+        assert_eq!(added[0].kind, screen.kind);
+        assert_eq!(added[1].kind, video.kind);
+        assert_eq!(added[2].kind, shape.kind);
+    }
+
     #[test]
     fn undo_in_the_editor_takes_back_a_move_when_it_was_the_last_change() {
         let show = show(3);
@@ -11443,14 +13874,94 @@ mod tests {
     }
 
     #[test]
+    fn replacing_a_file_keeps_the_object_and_takes_one_undo() {
+        use sp_model::{ImageFit, ObjectKind};
+        let show = three_songs();
+        let ctx = crate::studio::tests::styled();
+        let mut state = add_bar_state(&show, crate::add_bar::Editor::Slide);
+        let draft = state.editing.as_mut().unwrap();
+        let mut picture = sp_model::Object::image("old.png".into(), "Welcome".into(), 1600, 900);
+        picture.kind =
+            ObjectKind::Image { file: "old.png".into(), file_name: Some("Morning.png".into()), fit: ImageFit::Fill };
+        picture.frame = Some(sp_model::WHOLE_SLIDE);
+        picture.rotation = 12.0;
+        picture.opacity = 0.6;
+        picture.flip_h = true;
+        draft.slide.objects.insert(0, picture.clone());
+        draft.select_only(Some(picture.id));
+        let serial = draft.serial;
+        frame_texts(&ctx, &show, &mut state, vec![], 0.1);
+        let before = state.editing.as_ref().unwrap().slide.clone();
+        state.picture_to_replace = Some((
+            serial,
+            picture.id,
+            crate::images::Imported {
+                file: "new.mp4".into(),
+                name: "Evening".into(),
+                file_name: Some("Evening.mp4".into()),
+                width: 640,
+                height: 480,
+            },
+        ));
+        frame_texts(&ctx, &show, &mut state, vec![], 0.2);
+        let mut after = before.clone();
+        after.objects[0].kind =
+            ObjectKind::Image { file: "new.mp4".into(), file_name: Some("Evening.mp4".into()), fit: ImageFit::Fill };
+        assert_eq!(state.editing.as_ref().unwrap().slide, after, "including the frame and cropping fit");
+        assert_eq!(state.edit_steps, [EditStep::Slide]);
+        frame_texts(&ctx, &show, &mut state, vec![command_z(false)], 0.3);
+        assert_eq!(state.editing.as_ref().unwrap().slide, before);
+        assert!(!state.can_undo(false));
+    }
+
+    #[test]
+    fn a_theme_background_file_and_name_are_undone_together() {
+        let show = three_songs();
+        let ctx = crate::studio::tests::styled();
+        let mut state = add_bar_state(&show, crate::add_bar::Editor::Template);
+        let theme = &mut state.theme_edit.as_mut().unwrap().theme;
+        theme.background_picture = Some("old.png".into());
+        theme.background_picture_name = Some("Morning.png".into());
+        let before = theme.clone();
+        frame_texts(&ctx, &show, &mut state, vec![], 0.1);
+        state.set_theme_picture(Some(crate::images::Imported {
+            file: "new.png".into(),
+            name: "Evening".into(),
+            file_name: Some("Evening.png".into()),
+            width: 640,
+            height: 480,
+        }));
+        let after = state.theme_edit.as_ref().unwrap().theme.clone();
+        assert_eq!(after.background_picture_name.as_deref(), Some("Evening.png"));
+        frame_texts(&ctx, &show, &mut state, vec![command_z(false)], 0.2);
+        assert_eq!(state.theme_edit.as_ref().unwrap().theme, before);
+        frame_texts(&ctx, &show, &mut state, vec![command_z(true)], 0.3);
+        assert_eq!(state.theme_edit.as_ref().unwrap().theme, after);
+    }
+
+    #[test]
     fn a_number_starting_a_books_name_is_not_its_chapter() {
         assert!(!has_chapter("1 ко"));
         assert!(!has_chapter("1 John"));
         assert!(has_chapter("1 John 3"));
         assert!(has_chapter("jn 3:16"));
-        assert!(book_suggestions("1 ко", "uk").iter().any(|s| s.insert == "1 до коринтян "));
-        assert!(book_suggestions("John 3", "en").is_empty());
-        assert!(book_suggestions("Job", "en").is_empty(), "nothing offered for a name already typed in full");
+        assert!(book_suggestions("1 ко", "uk", &["ru", "en"]).iter().any(|s| s.insert == "1 до коринтян "));
+        assert!(book_suggestions("John 3", "en", &["ru", "en"]).is_empty());
+        assert!(
+            book_suggestions("Job", "en", &["ru", "en"]).is_empty(),
+            "nothing offered for a name already typed in full"
+        );
+    }
+
+    #[test]
+    fn bible_page_suggests_books_in_the_languages_in_use() {
+        let page = BiblePage { read_in: Some("en".to_owned()), ..BiblePage::default() };
+        let (preferred, languages) = page.reading_languages();
+        assert_eq!(preferred, "en");
+        assert_eq!(languages, ["ru", "en"]);
+        let allowed: Vec<&str> = languages.iter().map(String::as_str).collect();
+        assert!(book_suggestions("K", &preferred, &allowed).is_empty());
+        assert!(book_suggestions("К", &preferred, &allowed).iter().any(|s| s.insert == "Колоссянам "));
     }
 
     #[test]
@@ -11472,6 +13983,14 @@ mod tests {
         assert!(matches_filter("Morning Song", "song"));
         assert!(matches_filter("Песня Утра", "утра"));
         assert!(!matches_filter("Morning Song", "evening"));
+        // Folded as the search folds: ё and е, accents, punctuation.
+        assert!(matches_filter("Ещё одна песня", "еще"));
+        assert!(matches_filter("Cristo, Jesús", "jesus"));
+        assert!(matches_filter("Großer Gott", "grosser"));
+        assert!(!matches_filter("Мои", "мой"));
+        // Only punctuation is looked for as typed.
+        assert!(matches_filter("Amen!", "!"));
+        assert!(!matches_filter("Amen", "!"));
     }
 
     /// Runs two frames and returns how many slide and media thumbnails the last one asked for.
@@ -11493,7 +14012,7 @@ mod tests {
                             | ThumbOf::BibleSlide(_)
                             | ThumbOf::Layout(..) => slides += 1,
                             ThumbOf::Media(_) => media += 1,
-                            ThumbOf::Own(..) => {}
+                            ThumbOf::Own(..) | ThumbOf::Input(_) => {}
                         }
                         None
                     },
@@ -11546,6 +14065,53 @@ mod tests {
         assert!((1..=4).contains(&slides), "{slides} of 40 pictures asked for");
     }
 
+    #[test]
+    fn edit_opens_with_the_selected_song_and_slide_in_view_on_the_first_frame() {
+        let words = (1..=40).map(|n| format!("Words for slide {n}")).collect::<Vec<_>>().join("\n\n");
+        let show = Show::new((0..12).map(|n| Arc::new(parse_song_text(&format!("Song {n:02}"), &words))).collect());
+        let at = SlideRef { presentation: 11, slide: 39 };
+        let song = &show.presentations()[at.presentation];
+        let picture = egui::Id::unique(("edit slide pictures", song.id)).with(("picture", at.slide));
+        for playlist_open in [false, true] {
+            let ctx = crate::studio::tests::styled();
+            let mut state = HomeState { editing: EditDraft::of(&show, at), playlist_open, ..HomeState::default() };
+            if playlist_open {
+                let current = state.services.current;
+                state.services.list[current].items = show
+                    .presentations()
+                    .iter()
+                    .map(|song| crate::service::Item::Song {
+                        key: song.id.to_string(),
+                        title: song.title.clone(),
+                        show_with: None,
+                    })
+                    .collect();
+            }
+            let mut draw = || {
+                let output = ctx.run_ui(input(None), |ui| {
+                    home_ui(ui, &show, &mut state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
+                });
+                let name = crate::studio::tests::place_of(&output, &song.title).expect("the selected song is drawn");
+                assert!(
+                    output.shapes.iter().any(|clipped| {
+                        matches!(&clipped.shape, egui::Shape::Rect(row)
+                        if row.fill == crate::studio::CARD && row.rect.contains(name)
+                        && clipped.clip_rect.expand(0.5).contains_rect(row.rect))
+                    }),
+                    "the selected song's row is in view"
+                );
+                let slide = ctx.read_response(picture).expect("the selected slide is drawn");
+                assert!(slide.interact_rect.contains(slide.rect.center()), "the selected slide's row is in view");
+                output.drop_without_applying_deltas();
+                (name, slide.rect)
+            };
+            let first = draw();
+            for _ in 0..3 {
+                assert_eq!(draw(), first, "the first position holds with no scroll animation");
+            }
+        }
+    }
+
     /// Runs one frame of the home view with `state`, pressing `key` if given.
     fn frame_with(ctx: &egui::Context, show: &Show, state: &mut HomeState, key: Option<Key>) {
         let output = ctx.run_ui(input(key), |ui| {
@@ -11556,6 +14122,37 @@ mod tests {
 
     fn three_songs() -> Show {
         Show::new(["One", "Two", "Three"].iter().map(|title| Arc::new(parse_song_text(title, "Words\n"))).collect())
+    }
+
+    /// In the Edit view, on a song's slide that starts the timer one of its boxes shows (the
+    /// inspector's Start when the slide is shown): Delete on that box takes the slide's Start
+    /// action with it, in the same step, and Undo puts both back. A timer the slide starts with
+    /// no box showing it (dragged onto the slide) is left alone.
+    #[test]
+    fn deleting_a_timer_box_in_the_edit_view_takes_the_slides_start_action_with_it() {
+        use sp_model::{ShowAction, TextLink, TimerDo, TimerFormat};
+        let (ctx, show) = (egui::Context::default(), three_songs());
+        let timer = crate::timers::Timer::new("Countdown".to_owned());
+        let (id, loose) = (timer.id, sp_model::Uuid::from_u128(9));
+        let mut draft = EditDraft::of(&show, SlideRef { presentation: 1, slide: 0 }).expect("the slide");
+        let object = draft.slide.objects[0].id;
+        draft.slide.objects[0].link = Some(TextLink::Timer { id: Some(id), format: TimerFormat::Automatic });
+        draft.slide.set_starts_timer(id, true);
+        draft.slide.set_starts_timer(loose, true);
+        draft.selected = Some(object);
+        let mut state = HomeState { editing: Some(draft), ..HomeState::default() };
+        state.timers.push(timer);
+        frame_with(&ctx, &show, &mut state, None);
+        let draft = state.editing.as_ref().expect("the Edit view");
+        assert!(draft.slide.starts_timer(id) && draft.slide.starts_timer(loose), "drawing it changes nothing");
+        frame_with(&ctx, &show, &mut state, Some(Key::Delete));
+        let draft = state.editing.as_mut().expect("the Edit view");
+        assert!(draft.slide.objects.iter().all(|have| have.id != object), "the box is deleted");
+        assert_eq!(draft.slide.actions, [ShowAction::Timer { id: loose, act: TimerDo::Start }]);
+        assert!(draft.undo());
+        assert!(draft.slide.objects.iter().any(|have| have.id == object), "Undo puts the box back");
+        assert!(draft.slide.starts_timer(id) && draft.slide.starts_timer(loose), "and its Start action");
+        assert!(!draft.can_undo(), "one step for both");
     }
 
     #[test]
@@ -11821,6 +14418,36 @@ mod tests {
         state.editing.as_ref().map(|draft| draft.slide.objects.clone()).unwrap_or_default()
     }
 
+    #[test]
+    fn the_media_add_menu_asks_for_the_chosen_bin_item() {
+        use crate::add_bar::{Editor, Kind};
+        let (ctx, mut show) = (crate::studio::tests::styled(), three_songs());
+        let item = sp_model::MediaItem::new("Sunday welcome".into(), "ab83.png".into());
+        let id = item.id;
+        show.add_media(item);
+        let mut state = add_bar_state(&show, Editor::Slide);
+        let window = vec2(1440.0, 900.0);
+        let mut time = 0.1;
+        let frame = add_bar_frame(&ctx, &show, &mut state, window, vec![], time);
+        let pos = frame.key(Kind::Picture).center();
+        let press = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        for events in [vec![Event::PointerMoved(pos)], vec![press(true)], vec![press(false)]] {
+            time += 0.1;
+            add_bar_frame(&ctx, &show, &mut state, window, events, time);
+        }
+        time += 0.1;
+        let open = add_bar_frame(&ctx, &show, &mut state, window, vec![], time);
+        let choice = open.place("Sunday welcome").expect("the bin item is offered by name");
+        add_bar_click(&ctx, &show, &mut state, window, choice.center(), &mut time);
+        assert_eq!(state.bin_picture_request, Some(id));
+        assert!(!state.picture_request);
+    }
+
     /// The Add toolbar over each editor shows its kinds by name, left to right, after its
     /// caption, and nothing of the Add menus it took the place of.
     #[test]
@@ -11859,6 +14486,53 @@ mod tests {
         }
     }
 
+    /// The owner, 7 December: "i tried adding a square rectangle but coundt find one". Shape ▾
+    /// lists every shape by name with the key that adds it, the plain rectangle first and the
+    /// rounded one after it, in every editor; the first choice adds a plain rectangle.
+    #[test]
+    fn the_shape_menu_lists_every_shape_with_its_key_the_plain_rectangle_first() {
+        use crate::add_bar::{Editor, Kind};
+        let (ctx, show) = (crate::studio::tests::styled(), three_songs());
+        let (window, mut time) = (vec2(1440.0, 900.0), 0.1);
+        for editor in [Editor::Slide, Editor::Template, Editor::Stage] {
+            time += 0.1;
+            let mut state = add_bar_state(&show, editor);
+            add_bar_frame(&ctx, &show, &mut state, window, vec![], time);
+            time += 0.1;
+            let frame = add_bar_frame(&ctx, &show, &mut state, window, vec![], time);
+            let before = drafted(&state).len();
+            let open = add_bar_click(&ctx, &show, &mut state, window, frame.key(Kind::Shape).center(), &mut time);
+            let rows: Vec<Rect> = sp_model::Shape::ALL
+                .into_iter()
+                .map(|shape| {
+                    open.place(crate::editor::shape_name(shape)).unwrap_or_else(|| panic!("{editor:?}: {shape:?}"))
+                })
+                .collect();
+            assert_eq!(sp_model::Shape::ALL[0], sp_model::Shape::Rectangle);
+            assert!(rows.windows(2).all(|pair| pair[0].max.y <= pair[1].min.y + 0.5), "{editor:?}: in order {rows:?}");
+            for (row, key) in rows.iter().zip(SHAPE_KEYS) {
+                // Its key, on its row, after its name; its picture has the room before the name.
+                let said = open.texts.iter().any(|(text, at)| {
+                    *text == key.to_string()
+                        && row.y_range().contains(at.center().y)
+                        && (row.max.x..row.max.x + 260.0).contains(&at.min.x)
+                });
+                assert!(said, "{editor:?}: {key} beside {row:?}");
+                assert!(row.min.x - rows[0].min.x < 0.5, "{editor:?}: the names line up");
+            }
+            assert_eq!(SHAPE_KEYS[..2], ['R', 'O'], "R is still the rectangle's key, O the rounded one's");
+            add_bar_click(&ctx, &show, &mut state, window, rows[0].center(), &mut time);
+            let added = drafted(&state);
+            assert_eq!(added.len(), before + 1, "{editor:?}");
+            // Picked, wherever it went (behind the words, in a template).
+            assert_eq!(
+                state.editing.as_ref().and_then(|draft| draft.selected_object()).map(|object| &object.kind),
+                Some(&sp_model::ObjectKind::Shape { shape: sp_model::Shape::Rectangle, corner: None }),
+                "{editor:?}"
+            );
+        }
+    }
+
     /// One click adds what needs no choice, selected, and Undo takes it away; a key marked ▾
     /// opens its choice under it, which adds what is chosen. Over a song's slide: Text, a
     /// shape, linked text; a picture or video asks for its file.
@@ -11888,14 +14562,14 @@ mod tests {
         add_bar_click(&ctx, &show, &mut state, window, star.center(), &mut time);
         assert!(matches!(
             drafted(&state).last().map(|o| &o.kind),
-            Some(sp_model::ObjectKind::Shape { shape: sp_model::Shape::Star })
+            Some(sp_model::ObjectKind::Shape { shape: sp_model::Shape::Star, corner: None })
         ));
         // Linked Text ▾: what it can show; the clock chosen is a text box linked to it.
         let open = add_bar_click(&ctx, &show, &mut state, window, frame.key(Kind::Linked).center(), &mut time);
         let clock = open.place("Clock").expect("what linked text shows is offered");
         add_bar_click(&ctx, &show, &mut state, window, clock.center(), &mut time);
         let linked = drafted(&state).last().cloned().expect("added");
-        assert_eq!((linked.link, linked.name.as_str()), (Some(sp_model::TextLink::Clock), "Clock"));
+        assert_eq!((linked.link, linked.name.as_str()), (Some(sp_model::TextLink::CLOCK), "Clock"));
         assert_eq!(drafted(&state).len(), before.len() + 2);
         // Undo takes them away in turn.
         for (n, left) in [(1, before.len() + 1), (2, before.len())] {
@@ -11936,16 +14610,25 @@ mod tests {
         let frame = add_bar_frame(&ctx, &show, &mut state, window, vec![], time + 0.05);
         let before = drafted(&state).len();
         let open = add_bar_click(&ctx, &show, &mut state, window, frame.key(Kind::Linked).center(), &mut time);
-        let timer = open.place("Timer").expect("the stage's items are offered");
+        let timer = open.place("Timer: The first one running").expect("the timers are offered, as in every editor");
         add_bar_click(&ctx, &show, &mut state, window, timer.center(), &mut time);
-        assert_eq!(drafted(&state).last().and_then(crate::stage::item_of), Some("timer"));
+        let added = drafted(&state).last().cloned().expect("added");
+        assert_eq!(crate::stage::item_of(&added), Some("timer"), "the stage's item for it");
+        assert_eq!(added.link, Some(sp_model::TextLink::FIRST_TIMER));
+        // What no item shows: a linked box, placed and sized as an item is.
+        let open = add_bar_click(&ctx, &show, &mut state, window, frame.key(Kind::Linked).center(), &mut time);
+        let date = open.place("Date").expect("the date is offered, as in every editor");
+        add_bar_click(&ctx, &show, &mut state, window, date.center(), &mut time);
+        let date = drafted(&state).last().cloned().expect("added");
+        assert_eq!((crate::stage::item_of(&date), date.link), (None, Some(sp_model::TextLink::Date)));
+        assert_eq!(date.frame, added.frame);
         let open = add_bar_click(&ctx, &show, &mut state, window, frame.key(Kind::Screen).center(), &mut time);
         let main = open.place(crate::stage_editor::main_screen()).expect("the screens are offered");
         add_bar_click(&ctx, &show, &mut state, window, main.center(), &mut time);
         assert!(matches!(drafted(&state).last().map(|o| &o.kind), Some(sp_model::ObjectKind::Screen { .. })));
-        assert_eq!(drafted(&state).len(), before + 2);
+        assert_eq!(drafted(&state).len(), before + 3);
         assert!(state.stage_layouts_changed, "the layout takes them");
-        for left in [before + 1, before] {
+        for left in [before + 2, before + 1, before] {
             time += 0.1;
             add_bar_frame(&ctx, &show, &mut state, window, vec![command_z(false)], time);
             assert_eq!(drafted(&state).len(), left);
@@ -12458,6 +15141,57 @@ mod tests {
         (columns, zoom, ctx.pixels_per_point(), texts)
     }
 
+    #[test]
+    fn the_settings_key_and_command_comma_open_settings_and_return_to_the_edit_draft() {
+        let (show, mut state) = song_open(&[("Verse 1", 3)], 1);
+        let ctx = crate::studio::tests::styled();
+        let before = state.editing.as_ref().expect("song open").at;
+        let key_id = egui::Id::unique("settings key");
+        let mut clock = 0.0;
+        let mut frame = |state: &mut HomeState, events| {
+            clock += 0.2;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 700.0))),
+                events,
+                time: Some(clock),
+                ..RawInput::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                home_ui(ui, &show, state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
+            });
+            assert_eq!(output.viewport_output.len(), 1);
+            let key = ctx.read_response(key_id).expect("the Settings key").rect;
+            let on = output.shapes.iter().any(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Rect(shape) if shape.rect == key && shape.fill == crate::kit::SEL)
+            });
+            output.drop_without_applying_deltas();
+            (key.center(), on)
+        };
+        let (gear, lit) = frame(&mut state, vec![]);
+        assert!(!lit);
+        let click = |pressed| Event::PointerButton {
+            pos: gear,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+
+        frame(&mut state, vec![Event::PointerMoved(gear), click(true)]);
+        frame(&mut state, vec![click(false)]);
+        assert!(state.preferences_open);
+        assert!(frame(&mut state, vec![]).1, "the Settings key is on");
+        frame(&mut state, vec![click(true)]);
+        frame(&mut state, vec![click(false)]);
+        assert!(!state.preferences_open);
+        assert_eq!(state.editing.as_ref().expect("returned to Edit").at, before);
+
+        frame(&mut state, pressed(Key::Comma, Modifiers::COMMAND));
+        assert!(state.preferences_open && frame(&mut state, vec![]).1);
+        frame(&mut state, pressed(Key::Escape, Modifiers::NONE));
+        assert!(!state.preferences_open);
+        assert_eq!(state.editing.as_ref().expect("returned to Edit").at, before);
+    }
+
     /// The owner, full screen on the church's Mac mini: "i think its too zoomed". At 80% and 90%
     /// a 1920 × 1080 window on a display of 1 pixel a point is laid out with more points than it
     /// has pixels (2400 × 1350 at 80%), and nothing is drawn past its edges: the same three
@@ -12646,6 +15380,103 @@ mod tests {
         // Resting after a drag, the search leaves it alone (it is Scripture Lookup's, if that
         // has the keyboard), and rests on.
         assert_eq!(taken(true), (false, true), "resting, the search takes no key");
+    }
+
+    #[test]
+    fn the_themes_own_rows_say_what_the_template_leaves_out_and_add_a_box_for_it() {
+        use sp_model::Role;
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let (ctx, show) = (egui::Context::default(), three_songs());
+            // A theme whose Bible template has boxes for one translation, while the Bible page
+            // has two (as it comes): the second one's words and reference have no box.
+            let mut theme = Theme::builtin();
+            let bible = theme.bible_template_index();
+            let gone = [Role::translation(), Role::translation_reference()];
+            theme.templates[bible].boxes.retain(|style| !gone.contains(&style.role));
+            let mut edit = ThemeEdit::of(0, theme.clone());
+            let draft = edit.show(None, bible);
+            let mut state = HomeState {
+                theme_names: vec![theme.name.clone()],
+                theme_ids: vec![theme.id],
+                theme_end_looks: vec![sp_model::EndLook::default()],
+                theme_edit: Some(edit),
+                editing: draft,
+                ..HomeState::default()
+            };
+            let time = std::cell::Cell::new(0.0);
+            let frame = |state: &mut HomeState, events: Vec<Event>| {
+                time.set(time.get() + 0.1);
+                frame_texts(&ctx, &show, state, events, time.get())
+            };
+            let has = |texts: &[(String, Rect)], words: &str| texts.iter().filter(|(said, _)| said == words).count();
+            let boxes = |state: &HomeState| -> Vec<Role> {
+                let edit = state.theme_edit.as_ref().expect("the Theme Editor");
+                edit.theme.templates[bible].boxes.iter().map(|style| style.role.clone()).collect()
+            };
+            let texts = frame(&mut state, Vec::new());
+            assert_eq!(has(&texts, "Not shown with this template"), 1, "{texts:?}");
+            assert_eq!(has(&texts, "Add a Box"), 2, "a key for each");
+            // Each kind of words by name, on the row of its key, left of it.
+            let keys: Vec<Rect> = texts.iter().filter(|(said, _)| said == "Add a Box").map(|(_, rect)| *rect).collect();
+            for (name, key) in ["Translation", "Translation reference"].into_iter().zip(&keys) {
+                let said = texts.iter().rfind(|(said, _)| said == name).map(|(_, rect)| *rect).expect(name);
+                assert!((said.center().y - key.center().y).abs() < 2.0 && said.max.x < key.min.x, "{name}");
+            }
+            assert!(keys[1].min.y > keys[0].max.y + 4.0, "the keys never touch");
+            // The last key adds a box for the reference: the template has it, picked, as the Add
+            // toolbar's A Box for Words leaves it.
+            let click = |state: &mut HomeState| {
+                let texts = frame(state, Vec::new());
+                let at = drawn_at(&texts, "Add a Box").expect("a key");
+                let press = |pressed| Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                for events in [vec![Event::PointerMoved(at)], vec![press(true)], vec![press(false)], vec![]] {
+                    frame(state, events);
+                }
+            };
+            click(&mut state);
+            assert!(boxes(&state).contains(&Role::translation_reference()), "{:?}", boxes(&state));
+            assert!(!boxes(&state).contains(&Role::translation()));
+            let picked =
+                state.editing.as_ref().and_then(|draft| draft.selected_object()).expect("the new box is picked");
+            assert_eq!(picked.role, Some(Role::translation_reference()));
+            assert_eq!(picked.name, Role::translation_reference().label(), "named for its role, in no language");
+            // With nothing picked again, the rows say what is still left out, and its key adds it.
+            state.editing.as_mut().expect("the template").selected = None;
+            let texts = frame(&mut state, Vec::new());
+            assert_eq!((has(&texts, "Not shown with this template"), has(&texts, "Add a Box")), (1, 1));
+            click(&mut state);
+            assert!(boxes(&state).contains(&Role::translation()));
+            // Nothing is left out now: the rows are gone, and Undo brings the last one back.
+            state.editing.as_mut().expect("the template").selected = None;
+            let texts = frame(&mut state, Vec::new());
+            assert_eq!((has(&texts, "Not shown with this template"), has(&texts, "Add a Box")), (0, 0));
+            frame(&mut state, vec![command_z(false)]);
+            assert!(!boxes(&state).contains(&Role::translation()), "one Undo step takes the box away");
+            state.editing.as_mut().expect("the template").selected = None;
+            let texts = frame(&mut state, Vec::new());
+            assert_eq!(has(&texts, "Add a Box"), 1, "{:?}", boxes(&state));
+            // The theme as it comes leaves nothing out, and says nothing.
+            let theme = Theme::builtin();
+            for at in 0..theme.templates.len() {
+                let mut edit = ThemeEdit::of(0, theme.clone());
+                let draft = edit.show(None, at);
+                let mut state = HomeState {
+                    theme_names: vec![theme.name.clone()],
+                    theme_ids: vec![theme.id],
+                    theme_end_looks: vec![sp_model::EndLook::default()],
+                    theme_edit: Some(edit),
+                    editing: draft,
+                    ..HomeState::default()
+                };
+                let texts = frame_texts(&egui::Context::default(), &show, &mut state, Vec::new(), 0.0);
+                assert_eq!(has(&texts, "Not shown with this template"), 0, "template {at}");
+            }
+        });
     }
 
     #[test]
@@ -12921,32 +15752,907 @@ mod tests {
         assert_eq!(show.live_media(), Some(1));
     }
 
-    #[test]
-    fn a_mouse_wheel_over_the_strip_scrolls_through_sixty_pictures_to_the_last() {
+    /// A show with so many pictures in its media bin.
+    fn show_with_pictures(count: usize) -> Show {
         let mut show = show(3);
-        for n in 0..60 {
+        for n in 0..count {
             let name = format!("{n}.png");
             show.add_media(sp_model::MediaItem::new(name.clone(), name.into()));
         }
-        let ctx = egui::Context::default();
-        let mut state = HomeState::default();
-        let mut clock = 0.0;
-        let mut run = |state: &mut HomeState, events: Vec<Event>| {
-            clock += 0.05;
-            let raw = RawInput { focused: true, time: Some(clock), events, ..input(None) };
-            let output = ctx.run_ui(raw, |ui| {
-                home_ui(ui, &show, state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
+        show
+    }
+
+    /// Runs frames of the home view in a window `wide` by 800, with the same context and clock.
+    struct MediaRun {
+        ctx: egui::Context,
+        clock: f64,
+        wide: f32,
+        high: f32,
+        /// What the last frame drew, groups of shapes taken apart.
+        drawn: Vec<egui::Shape>,
+    }
+
+    impl MediaRun {
+        fn new(wide: f32) -> MediaRun {
+            MediaRun::sized(wide, 800.0)
+        }
+
+        fn sized(wide: f32, high: f32) -> MediaRun {
+            MediaRun { ctx: egui::Context::default(), clock: 0.0, wide, high, drawn: Vec::new() }
+        }
+
+        fn frame(&mut self, show: &Show, state: &mut HomeState, events: Vec<Event>) {
+            self.clock += 0.05;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(self.wide, self.high))),
+                focused: true,
+                time: Some(self.clock),
+                events,
+                ..RawInput::default()
+            };
+            let output = self.ctx.run_ui(raw, |ui| {
+                home_ui(ui, show, state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
             });
+            fn apart(shape: &egui::Shape, into: &mut Vec<egui::Shape>) {
+                match shape {
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| apart(shape, into)),
+                    one => into.push(one.clone()),
+                }
+            }
+            self.drawn.clear();
+            output.shapes.iter().for_each(|clipped| apart(&clipped.shape, &mut self.drawn));
             output.drop_without_applying_deltas();
+        }
+
+        /// The boxes the last frame filled with this colour and no outline.
+        fn filled(&self, fill: Color32) -> Vec<Rect> {
+            let boxes = self.drawn.iter().filter_map(|shape| match shape {
+                egui::Shape::Rect(rect) if rect.fill == fill && rect.stroke.is_empty() => Some(rect.rect),
+                _ => None,
+            });
+            boxes.collect()
+        }
+
+        /// The boxes the last frame outlined in this colour without filling them: each with how
+        /// wide its line is.
+        fn outlined(&self, ink: Color32) -> Vec<(Rect, f32)> {
+            let boxes = self.drawn.iter().filter_map(|shape| match shape {
+                egui::Shape::Rect(rect) if rect.stroke.color == ink && rect.fill == Color32::TRANSPARENT => {
+                    Some((rect.rect, rect.stroke.width))
+                }
+                _ => None,
+            });
+            boxes.collect()
+        }
+
+        /// The words the last frame drew.
+        fn words(&self) -> Vec<String> {
+            let words = self.drawn.iter().filter_map(|shape| match shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            });
+            words.collect()
+        }
+
+        fn settle(&mut self, show: &Show, state: &mut HomeState) {
+            for _ in 0..3 {
+                self.frame(show, state, Vec::new());
+            }
+        }
+
+        /// Presses at `from`, drags to `to` over a few frames and holds there (`hold` frames),
+        /// letting go when `drop`.
+        fn drag(
+            &mut self,
+            show: &Show,
+            state: &mut HomeState,
+            from: egui::Pos2,
+            to: egui::Pos2,
+            hold: usize,
+            drop: bool,
+        ) {
+            let press = |pos, pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            self.frame(show, state, vec![Event::PointerMoved(from)]);
+            self.frame(show, state, vec![press(from, true)]);
+            for step in 1..=6 {
+                self.frame(show, state, vec![Event::PointerMoved(from + (to - from) * (step as f32 / 6.0))]);
+            }
+            for _ in 0..hold {
+                self.frame(show, state, vec![Event::PointerMoved(to)]);
+            }
+            if drop {
+                self.frame(show, state, vec![press(to, false)]);
+                self.frame(show, state, Vec::new());
+            }
+        }
+    }
+
+    /// A picture let go on a slide's middle, in every view: it is the media that slide shows,
+    /// behind its words. (The slides' own drop used to take whatever was carried as it was let
+    /// go over a slide, so nothing happened.)
+    #[test]
+    fn a_picture_dropped_on_a_slides_middle_goes_behind_its_words_in_every_view() {
+        let mut show = show(3);
+        show.add_media(sp_model::MediaItem::new("picture.png".into(), "picture.png".into()));
+        let picture = show.media()[0].id;
+        for view in [SlideView::Grid, SlideView::Easy, SlideView::Table] {
+            let mut state = HomeState { slide_view: view, ..HomeState::default() };
+            let mut run = MediaRun::new(1280.0);
+            run.settle(&show, &mut state);
+            let to = state.slide_rects[1].1.center();
+            let from = state.media_tiles[0].center();
+            run.drag(&show, &mut state, from, to, 2, true);
+            let (at, changed) = state.pending_edit.take().unwrap_or_else(|| panic!("{view:?}: the slide takes it"));
+            assert_eq!((at.slide, media_of(&changed)), (1, Some(picture)), "{view:?}");
+            assert_eq!(state.slide_request, None, "{view:?}: no slide is made");
+        }
+    }
+
+    /// Where media carried over a song's slides lands, by the place alone: the outer 30% of a
+    /// slide beside it, its middle behind it, the room between slides beside the nearest, the
+    /// room after the last slide after it.
+    #[test]
+    fn media_lands_beside_a_slide_near_its_edge_and_behind_it_on_its_middle() {
+        use MediaLanding::{Behind, Beside};
+        // Three tiles in a row and two under them, as the grid lays them: 14 apart, 16 between rows.
+        let (wide, high) = (200.0, 140.5);
+        let tile = |column: usize, row: usize| {
+            Rect::from_min_size(
+                pos2(20.0 + column as f32 * (wide + 14.0), 100.0 + row as f32 * (high + 16.0)),
+                vec2(wide, high),
+            )
         };
-        run(&mut state, Vec::new());
-        run(&mut state, Vec::new());
+        let tiles = [tile(0, 0), tile(1, 0), tile(2, 0), tile(0, 1), tile(1, 1)];
+        let on = |tile: usize, part: f32| {
+            let rect: Rect = tiles[tile];
+            media_landing(&tiles, false, pos2(rect.min.x + part * wide, rect.center().y))
+        };
+        // Its left edge, its middle, its right edge.
+        assert_eq!(on(1, 0.02), Some(Beside { tile: 1, after: false }));
+        assert_eq!(on(1, 0.29), Some(Beside { tile: 1, after: false }));
+        assert_eq!(on(1, 0.31), Some(Behind { tile: 1 }));
+        assert_eq!(on(1, 0.5), Some(Behind { tile: 1 }));
+        assert_eq!(on(1, 0.69), Some(Behind { tile: 1 }));
+        assert_eq!(on(1, 0.71), Some(Beside { tile: 1, after: true }));
+        assert_eq!(on(1, 0.98), Some(Beside { tile: 1, after: true }));
+        // The strip under its picture is the slide too.
+        let strip = pos2(tiles[0].min.x + 0.1 * wide, tiles[0].max.y - 4.0);
+        assert_eq!(media_landing(&tiles, false, strip), Some(Beside { tile: 0, after: false }));
+        // In the gap between two: after the one before, or before the one after, which is one place.
+        let gap = tiles[0].max.x + 7.0;
+        assert_eq!(media_landing(&tiles, false, pos2(gap - 3.0, 150.0)), Some(Beside { tile: 0, after: true }));
+        assert_eq!(media_landing(&tiles, false, pos2(gap + 3.0, 150.0)), Some(Beside { tile: 1, after: false }));
+        // Before the row's first slide, and between the two rows: beside the nearest, on the
+        // pointer's side of it.
+        assert_eq!(media_landing(&tiles, false, pos2(12.0, 150.0)), Some(Beside { tile: 0, after: false }));
+        let between = tiles[0].max.y + 5.0;
+        assert_eq!(
+            media_landing(&tiles, false, pos2(tiles[2].max.x - 20.0, between)),
+            Some(Beside { tile: 2, after: true })
+        );
+        assert_eq!(
+            media_landing(&tiles, false, pos2(tiles[1].min.x + 20.0, between + 8.0)),
+            Some(Beside { tile: 4, after: false })
+        );
+        // The room after the last slide: right of it in its row, and anywhere below the slides.
+        let last = Some(Beside { tile: 4, after: true });
+        assert_eq!(media_landing(&tiles, false, pos2(tiles[2].center().x, tiles[4].center().y)), last);
+        assert_eq!(media_landing(&tiles, false, pos2(tiles[4].max.x + 3.0, tiles[4].center().y)), last);
+        assert_eq!(media_landing(&tiles, false, pos2(tiles[0].center().x, tiles[4].max.y + 30.0)), last);
+        // A list's rows: the top and the bottom of a row, its middle, and under the last row.
+        let rows: Vec<Rect> =
+            (0..3).map(|row| Rect::from_min_size(pos2(20.0, 100.0 + 36.0 * row as f32), vec2(600.0, 34.0))).collect();
+        let on_row = |row: usize, part: f32| media_landing(&rows, true, pos2(300.0, rows[row].min.y + part * 34.0));
+        assert_eq!(on_row(1, 0.1), Some(Beside { tile: 1, after: false }));
+        assert_eq!(on_row(1, 0.5), Some(Behind { tile: 1 }));
+        assert_eq!(on_row(1, 0.9), Some(Beside { tile: 1, after: true }));
+        assert_eq!(media_landing(&rows, true, pos2(300.0, rows[0].max.y + 0.5)), Some(Beside { tile: 0, after: true }));
+        assert_eq!(
+            media_landing(&rows, true, pos2(300.0, rows[2].max.y + 40.0)),
+            Some(Beside { tile: 2, after: true })
+        );
+        // A song with no slides has no slide to land beside.
+        assert_eq!(media_landing(&[], false, pos2(0.0, 0.0)), None);
+    }
+
+    /// The one bar that marks a place among the tiles: 3 wide, as tall as the slides' pictures,
+    /// in the middle of the 14-point gap (7 from each slide), and the same 7 outside the first
+    /// and the last tile of a row.
+    #[test]
+    fn the_bar_between_two_tiles_stands_in_the_middle_of_their_gap() {
+        let first = Rect::from_min_size(pos2(20.0, 100.0), vec2(200.0, 112.5));
+        let second = first.translate(vec2(200.0 + 14.0, 0.0));
+        let after_first = drop_bar(first, true, 14.0);
+        assert_eq!(after_first, drop_bar(second, false, 14.0), "one place, one bar");
+        assert_eq!(after_first.width(), 3.0);
+        assert_eq!(after_first.y_range(), first.y_range());
+        assert_eq!(after_first.center().x - first.max.x, 7.0);
+        assert_eq!(second.min.x - after_first.center().x, 7.0);
+        assert_eq!(first.min.x - drop_bar(first, false, 14.0).center().x, 7.0, "before the row's first");
+        assert_eq!(drop_bar(second, true, 14.0).center().x - second.max.x, 7.0, "after the row's last");
+    }
+
+    /// Media carried over a song's tiles, as the window draws it and takes it.
+    /// - Near a slide's edge and in the gap: one ink bar in the gap's middle, as tall as the
+    ///   pictures, and no slide ringed; let go, the media becomes a slide there.
+    /// - On a slide's middle: that slide's picture ringed in ink, 3 points, with its label.
+    /// - In the room after the last slide: the bar after the last slide; it becomes the last.
+    #[test]
+    fn a_slides_lamp_is_lit_in_its_groups_colour_and_turns_red_as_the_slide_goes_on_screen() {
+        use crate::kit;
+        use crate::studio::{KEY_EDGE, TALLY};
+        let blue = Rgba { r: 0x3b, g: 0x82, b: 0xf6, a: 255 };
+        let mut song = parse_song_text("Song", "Slide 0\n\nSlide 1\n\nSlide 2\n");
+        // A group for each slide.
+        let slides = std::mem::take(&mut song.groups).into_iter().flat_map(|group| group.slides);
+        song.groups = slides
+            .map(|slide| sp_model::Group {
+                id: sp_model::Uuid::new_v4(),
+                name: "Verse".into(),
+                color: blue,
+                slides: vec![slide],
+            })
+            .collect();
+        assert_eq!(song.groups.len(), 3);
+        // The second slide is in no group.
+        song.groups[1].name.clear();
+        let mut show = Show::new(vec![Arc::new(song)]);
+        let mut state = HomeState::default();
+        assert!(state.transition.duration() > 0.0, "the usual transition is no cut");
+        let mut run = MediaRun::new(1280.0);
+        run.settle(&show, &mut state);
+        let tiles: Vec<Rect> = state.slide_rects.iter().map(|(_, rect)| *rect).collect();
+        assert_eq!(tiles.len(), 3);
+        // The discs drawn in a tile's strip, without the small dots of its "more" button: (how
+        // wide, the colour), the widest first.
+        let discs = |run: &MediaRun, tile: Rect| {
+            let strip = Rect::from_min_max(pos2(tile.min.x, tile.max.y - 28.0), tile.max);
+            let mut found: Vec<(f32, Color32)> = run
+                .drawn
+                .iter()
+                .filter_map(|shape| match shape {
+                    egui::Shape::Circle(disc) if strip.contains(disc.center) && disc.radius >= 3.0 => {
+                        Some((disc.radius * 2.0, disc.fill))
+                    }
+                    _ => None,
+                })
+                .collect();
+            found.sort_by(|a, b| b.0.total_cmp(&a.0));
+            found
+        };
+        let blue = color32(blue);
+        // In a group: 7 across in its colour, with a ring 3 wide round it at a quarter of its
+        // colour (the glow under the ring is no disc: the kit's tests look at it).
+        let lit = |colour: Color32, light: f32| vec![(13.0, colour.gamma_multiply(0.25 * light)), (7.0, colour)];
+        assert_eq!(discs(&run, tiles[0]), lit(blue, kit::SLIDE_LAMP_OWN));
+        assert_eq!(discs(&run, tiles[2]), lit(blue, kit::SLIDE_LAMP_OWN));
+        // In no group: dark, nothing round it.
+        assert_eq!(discs(&run, tiles[1]), vec![(7.0, KEY_EDGE)]);
+        // The first slide goes on screen: its lamp is on its way to red while the screens are on
+        // their way to the slide, then it is a lit layer key's lamp.
+        show.apply(Command::GoTo(SlideRef { presentation: 0, slide: 0 }));
+        run.frame(&show, &mut state, Vec::new());
+        run.frame(&show, &mut state, Vec::new());
+        let on_the_way = discs(&run, tiles[0]);
+        let lamp = on_the_way.last().expect("the lamp").1;
+        assert!(lamp != blue && lamp != TALLY, "between its group's colour and red: {lamp:?}");
+        for _ in 0..50 {
+            run.frame(&show, &mut state, Vec::new());
+        }
+        assert_eq!(discs(&run, tiles[0]), lit(TALLY, 1.0));
+        assert_eq!(discs(&run, tiles[2]), lit(blue, kit::SLIDE_LAMP_OWN), "the others stay as they were");
+        // It leaves the screen: back to its group's colour.
+        show.apply(Command::GoTo(SlideRef { presentation: 0, slide: 2 }));
+        for _ in 0..50 {
+            run.frame(&show, &mut state, Vec::new());
+        }
+        assert_eq!(discs(&run, tiles[0]), lit(blue, kit::SLIDE_LAMP_OWN));
+        assert_eq!(discs(&run, tiles[2]), lit(TALLY, 1.0));
+    }
+
+    #[test]
+    fn media_carried_over_the_tiles_shows_one_bar_or_rings_the_slide_it_goes_behind() {
+        use crate::studio::TEXT;
+        let mut show = show(3);
+        show.add_media(sp_model::MediaItem::new("picture.png".into(), "picture.png".into()));
+        let mut state = HomeState::default();
+        let mut run = MediaRun::new(1280.0);
+        run.settle(&show, &mut state);
+        let tiles: Vec<Rect> = state.slide_rects.iter().map(|(_, rect)| *rect).collect();
+        assert!(tiles[0].min.y == tiles[2].min.y, "three in a row at this width: {tiles:?}");
+        assert_eq!(tiles[1].min.x - tiles[0].max.x, 14.0, "the gap between two slides");
+        // A slide's picture: its tile without the strip under it.
+        let picture = |tile: usize| {
+            let tile: Rect = tiles[tile];
+            Rect::from_min_max(tile.min, pos2(tile.max.x, tile.max.y - 28.0))
+        };
+        // The rings drawn in ink on the slides' tiles.
+        let on_a_tile = |ring: &(Rect, f32)| tiles.iter().any(|tile| (tile.min - ring.0.min).length() < 1.0);
+        let from = state.media_tiles[0].center();
+        let request = |slide, after| {
+            Some((SlideRef { presentation: 0, slide }, SlideRequest::InsertMedia { items: vec![0], after }))
+        };
+        let gap = (tiles[0].max.x + tiles[1].min.x) / 2.0;
+        let y = tiles[1].center().y;
+        // (where it is held, the bar's middle, what letting go asks for)
+        let beside = [
+            ("the second slide's left edge", pos2(tiles[1].min.x + 0.15 * tiles[1].width(), y), gap, request(1, false)),
+            ("the first slide's right edge", pos2(tiles[0].max.x - 0.15 * tiles[0].width(), y), gap, request(0, true)),
+            ("the gap", pos2(gap + 1.0, y), gap, request(1, false)),
+            ("before the first slide", pos2(tiles[0].min.x + 4.0, y), tiles[0].min.x - 7.0, request(0, false)),
+            ("the room after the last slide", pos2(tiles[2].max.x + 5.0, y), tiles[2].max.x + 7.0, request(2, true)),
+            (
+                "the room under the slides",
+                pos2(tiles[0].center().x, tiles[0].max.y + 60.0),
+                tiles[2].max.x + 7.0,
+                request(2, true),
+            ),
+        ];
+        for (place, to, middle, asked) in beside {
+            run.drag(&show, &mut state, from, to, 2, false);
+            let bars = run.filled(TEXT);
+            let bars: Vec<&Rect> = bars.iter().filter(|bar| bar.width() == 3.0).collect();
+            let [bar] = bars.as_slice() else { panic!("{place}: one bar, not {bars:?}") };
+            assert!((bar.center().x - middle).abs() < 0.01, "{place}: the bar at {middle}, not {bar:?}");
+            assert!(
+                (bar.min.y - picture(0).min.y).abs() < 0.01 && (bar.height() - picture(0).height()).abs() < 0.01,
+                "{place}: as tall as the pictures ({:?}), not {bar:?}",
+                picture(0)
+            );
+            let ringed: Vec<(Rect, f32)> = run.outlined(TEXT).into_iter().filter(on_a_tile).collect();
+            assert!(ringed.is_empty(), "{place}: no slide is ringed, but {ringed:?}");
+            assert!(!run.words().iter().any(|words| words == "BEHIND THIS SLIDE"), "{place}");
+            run.frame(
+                &show,
+                &mut state,
+                vec![Event::PointerButton {
+                    pos: to,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            assert_eq!(state.slide_request.take(), asked, "{place}");
+            assert!(state.pending_edit.is_none(), "{place}");
+            run.settle(&show, &mut state);
+        }
+        // On the second slide's middle.
+        run.drag(&show, &mut state, from, tiles[1].center(), 2, false);
+        let ringed: Vec<(Rect, f32)> = run.outlined(TEXT).into_iter().filter(on_a_tile).collect();
+        let [(ring, width)] = ringed.as_slice() else { panic!("one ring, not {ringed:?}") };
+        assert_eq!(*width, 3.0);
+        assert!(
+            (ring.min - picture(1).min).length() < 0.01 && (ring.max - picture(1).max).length() < 0.01,
+            "round the slide's picture ({:?}), not {ring:?}",
+            picture(1)
+        );
+        assert!(run.words().iter().any(|words| words == "BEHIND THIS SLIDE"), "{:?}", run.words());
+        assert!(!run.filled(TEXT).iter().any(|bar| bar.width() == 3.0), "and no bar");
+    }
+
+    /// In the words and table views the place is a line between two rows: near a row's top or
+    /// bottom the media becomes a slide there, and under the last row the last slide.
+    #[test]
+    fn media_dropped_near_a_rows_top_or_bottom_becomes_a_slide_there() {
+        let mut show = show(3);
+        show.add_media(sp_model::MediaItem::new("picture.png".into(), "picture.png".into()));
+        for view in [SlideView::Easy, SlideView::Table] {
+            let mut state = HomeState { slide_view: view, ..HomeState::default() };
+            let mut run = MediaRun::new(1280.0);
+            run.settle(&show, &mut state);
+            let rows: Vec<Rect> = state.slide_rects.iter().map(|(_, rect)| *rect).collect();
+            let x = rows[1].center().x;
+            for (to, slide, after) in [
+                (pos2(x, rows[1].min.y + 0.15 * rows[1].height()), 1, false),
+                (pos2(x, rows[1].max.y - 0.15 * rows[1].height()), 1, true),
+                (pos2(x, rows[2].max.y + 30.0), 2, true),
+            ] {
+                let from = state.media_tiles[0].center();
+                run.drag(&show, &mut state, from, to, 2, true);
+                let asked = (SlideRef { presentation: 0, slide }, SlideRequest::InsertMedia { items: vec![0], after });
+                assert_eq!(state.slide_request.take(), Some(asked), "{view:?} at {to:?}");
+                assert!(state.pending_edit.is_none(), "{view:?} at {to:?}");
+                run.settle(&show, &mut state);
+            }
+        }
+    }
+
+    /// A slide made from media dragged in is ringed for 1.4 seconds: whole for the first 40% of
+    /// that, then fading away; the window then forgets it and is drawn no more for it.
+    #[test]
+    fn a_slide_that_landed_is_ringed_for_a_moment_then_left_alone() {
+        use crate::studio::TEXT;
+        assert_eq!(landed_ring(0.0), Some(1.0));
+        assert_eq!(landed_ring(0.55), Some(1.0));
+        let (early, late) = (landed_ring(0.7).unwrap(), landed_ring(1.3).unwrap());
+        assert!(early < 1.0 && late < early && late > 0.0, "{early} then {late}");
+        assert_eq!(landed_ring(1.4), None);
+        assert_eq!(landed_ring(-1.0), None);
+        // In the window: the slide's picture ringed in ink, 3 points, and after 1.4 seconds not.
+        let show = show(3);
+        let mut state = HomeState::default();
+        let mut run = MediaRun::new(1280.0);
+        run.settle(&show, &mut state);
+        let made = show.presentations()[0].slide(1).unwrap().1.id;
+        state.slides_landed = Some((vec![made], None));
+        run.frame(&show, &mut state, Vec::new());
+        let tile = state.slide_rects[1].1;
+        let on_the_tile = |run: &MediaRun| -> Vec<(Rect, f32)> {
+            run.outlined(TEXT).into_iter().filter(|(ring, _)| (ring.min - tile.min).length() < 1.0).collect()
+        };
+        let ringed = on_the_tile(&run);
+        let [(ring, width)] = ringed.as_slice() else { panic!("one ring, not {ringed:?}") };
+        assert_eq!(*width, 3.0);
+        assert!((ring.max.x - tile.max.x).abs() < 0.01, "{ring:?} on {tile:?}");
+        assert!((ring.max.y - (tile.max.y - 28.0)).abs() < 0.01, "round the picture, not the strip under it");
+        run.clock += LANDED_FOR;
+        run.frame(&show, &mut state, Vec::new());
+        assert!(state.slides_landed.is_none());
+        assert!(on_the_tile(&run).is_empty());
+    }
+
+    /// The media dropped beside a slide joins that slide's group, so an arrangement sings it
+    /// there: let go in the one gap between a verse's last slide and the chorus's first, it is
+    /// the verse's after the one, and the chorus's before the other.
+    #[test]
+    fn media_dropped_beside_a_slide_joins_that_slides_group() {
+        let song = parse_song_text("Song", "[Verse 1]\nOne\n\nTwo\n\n[Chorus]\nThree\n");
+        let media = linked_media_slide(&sp_model::MediaItem::new("clip.mp4".into(), "clip.mp4".into()));
+        let group_of = |song: &sp_model::Presentation, slide: usize| song.slide(slide).unwrap().0.name.clone();
+        assert_eq!((group_of(&song, 1), group_of(&song, 2)), ("Verse 1".to_owned(), "Chorus".to_owned()));
+        let after_verse = song.with_slides_beside(1, std::slice::from_ref(&media), true).unwrap();
+        let before_chorus = song.with_slides_beside(2, std::slice::from_ref(&media), false).unwrap();
+        for (changed, group) in [(&after_verse, "Verse 1"), (&before_chorus, "Chorus")] {
+            assert_eq!(changed.slide_count(), 4);
+            assert_eq!(group_of(changed, 2), group, "the new slide, third in the song");
+            assert_eq!(changed.slide(2).unwrap().1.label.as_deref(), Some("clip"));
+            assert_eq!(group_of(changed, 3), "Chorus");
+        }
+    }
+
+    #[test]
+    fn pictures_and_videos_drag_between_song_slides_in_media_order() {
+        let mut show = show(3);
+        for name in ["picture.png", "clip.mp4"] {
+            show.add_media(sp_model::MediaItem::new(name.into(), name.into()));
+        }
+        for (from, picked, items) in [(0, vec![], vec![0]), (1, vec![], vec![1]), (1, vec![1, 0], vec![0, 1])] {
+            let mut state = HomeState { picked_media: picked, ..HomeState::default() };
+            let mut run = MediaRun::new(1280.0);
+            run.settle(&show, &mut state);
+            let first = state.slide_rects[0].1;
+            let second = state.slide_rects[1].1;
+            // Just inside the second tile's half of the gap between the slides.
+            let to = pos2((first.max.x + second.min.x) / 2.0 + 1.0, second.center().y);
+            let from = state.media_tiles[from].center();
+            run.drag(&show, &mut state, from, to, 2, true);
+            assert_eq!(
+                state.slide_request,
+                Some((SlideRef { presentation: 0, slide: 1 }, SlideRequest::InsertMedia { items, after: false }))
+            );
+            assert!(state.pending_edit.is_none());
+        }
+    }
+
+    #[test]
+    fn dropping_media_on_a_playlist_song_appends_to_that_song() {
+        use crate::service::Item;
+        let songs = ["First song", "Second song"].map(|title| Arc::new(parse_song_text(title, "One\n\nTwo\n")));
+        let mut show = Show::new(songs.to_vec());
+        show.add_media(sp_model::MediaItem::new("picture.png".into(), "picture.png".into()));
+        let mut state = HomeState { playlist_open: true, drop_hover: true, ..HomeState::default() };
+        state.services.add(Item::song("title:First song".to_owned(), "First song".to_owned()));
+        state.services.add(Item::song("title:Second song".to_owned(), "Second song".to_owned()));
+        let mut run = MediaRun::new(1280.0);
+        run.settle(&show, &mut state);
+        let target = crate::file_drop::DropTarget::Playlist { index: 0, after: Some(1) };
+        let row = state.file_drag.places.iter().find(|place| place.target == target).unwrap().hit;
+        state.drop_hover = false;
+        let from = state.media_tiles[0].center();
+        run.drag(&show, &mut state, from, row.center(), 2, true);
+        assert_eq!(
+            state.slide_request,
+            Some((SlideRef { presentation: 1, slide: 1 }, SlideRequest::InsertMedia { items: vec![0], after: true }))
+        );
+        assert_eq!(state.services.front().items.len(), 2, "no playlist item was added");
+    }
+
+    /// A playlist with a Bible passage between two songs: a picture dragged from the media strip
+    /// between a song's slides goes into that song, there, whichever side of the passage the
+    /// song is on, whichever item is the open one, and whether the passage is only listed, has
+    /// been put in the Bible page's place and chosen (as a click on one of its verses does), or
+    /// is on screen.
+    #[test]
+    fn media_dragged_between_a_songs_slides_goes_in_with_a_bible_passage_in_the_playlist() {
+        use crate::service::{Item, SavedPassage};
+        for passage in ["listed", "chosen", "on screen"] {
+            for (open, song) in [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)] {
+                let songs = ["First song", "Second song"].map(|title| Arc::new(parse_song_text(title, "One\n\nTwo\n")));
+                let mut show = Show::new(songs.to_vec());
+                show.add_media(sp_model::MediaItem::new("picture.png".into(), "picture.png".into()));
+                let mut state = HomeState { playlist_open: true, drop_hover: true, ..HomeState::default() };
+                let place = || Arc::new(parse_song_text("", ""));
+                state.bible.slots = Some([show.add_presentation(place()), show.add_presentation(place())]);
+                let saved = SavedPassage { lookup: "John 3:16-18".to_owned(), ..state.bible.settings() };
+                state.services.add(Item::song("title:First song".to_owned(), "First song".to_owned()));
+                state.services.add(Item::Passage(saved.clone()));
+                state.services.add(Item::song("title:Second song".to_owned(), "Second song".to_owned()));
+                state.services.chosen = Some(open);
+                let mut run = MediaRun::sized(1280.0, 1400.0);
+                run.settle(&show, &mut state);
+                // The song's row in the playlist, where files held over the window would land:
+                // the second song is the third item.
+                let row = crate::file_drop::DropTarget::Playlist { index: 0, after: Some([0, 2][song]) };
+                let row = state.file_drag.places.iter().find(|place| place.target == row).expect("its row").hit;
+                state.drop_hover = false;
+                run.settle(&show, &mut state);
+                if passage != "listed" {
+                    // As the app carries out a click on one of the passage's verses.
+                    state.bible.open_saved(&saved, None, SlidesOf::Passage);
+                    let (slot, made) = state.bible.pending.take().expect("the passage was looked up");
+                    let asked = state.bible.asked_slides(slot);
+                    crate::place_passage(&mut show, slot, made, asked);
+                    show.apply(Command::Select(slot));
+                    if passage == "on screen" {
+                        show.apply(Command::GoTo(SlideRef { presentation: slot, slide: 0 }));
+                    }
+                    run.settle(&show, &mut state);
+                }
+                let what = format!("the passage {passage}, item {open} open, into song {song}");
+                assert!(state.playlist_open, "{what}: the playlist stays in the middle");
+                let rects = state.slide_rects.clone();
+                let rect_of = |presentation: usize, slide: usize| {
+                    let here = SlideRef { presentation, slide };
+                    let found = rects.iter().find(|(at, _)| *at == here).map(|(_, rect)| *rect);
+                    found.unwrap_or_else(|| panic!("{what}: slide {slide} of song {presentation} is laid out"))
+                };
+                let (first, second) = (rect_of(song, 0), rect_of(song, 1));
+                // Just inside the second tile's half of the gap between the slides.
+                let to = pos2((first.max.x + second.min.x) / 2.0 + 1.0, second.center().y);
+                let from = state.media_tiles[0].center();
+                run.drag(&show, &mut state, from, to, 2, true);
+                let asked = (
+                    SlideRef { presentation: song, slide: 1 },
+                    SlideRequest::InsertMedia { items: vec![0], after: false },
+                );
+                assert_eq!(state.slide_request, Some(asked), "{what}");
+                assert_eq!(state.services.front().items.len(), 3, "{what}: no playlist item was added");
+                // Let go on the song's bar over its slides, and on its row in the playlist: at
+                // that song's end.
+                let at_end = (
+                    SlideRef { presentation: song, slide: 1 },
+                    SlideRequest::InsertMedia { items: vec![0], after: true },
+                );
+                for (place, to) in [("bar", pos2(first.center().x, first.min.y - 25.0)), ("row", row.center())] {
+                    state.slide_request = None;
+                    run.settle(&show, &mut state);
+                    let from = state.media_tiles[0].center();
+                    run.drag(&show, &mut state, from, to, 2, true);
+                    assert_eq!(state.slide_request, Some(at_end.clone()), "{what}, on its {place}");
+                    assert_eq!(state.services.front().items.len(), 3, "{what}, on its {place}");
+                }
+                // Let go on the passage's own bar and on one of its verses, which the app makes:
+                // nothing is asked for, and nothing goes into the playlist.
+                let (above, below) = (rect_of(0, 0), rect_of(1, 0));
+                for (place, to) in [
+                    ("bar", pos2(above.center().x, above.max.y + 25.0)),
+                    ("verse", pos2(above.center().x, (above.max.y + below.min.y) / 2.0)),
+                ] {
+                    state.slide_request = None;
+                    run.settle(&show, &mut state);
+                    let from = state.media_tiles[0].center();
+                    run.drag(&show, &mut state, from, to, 2, true);
+                    assert_eq!(state.slide_request, None, "{what}: let go on the passage's {place}");
+                    assert!(state.pending_edit.is_none() && state.media_request.is_none(), "{what}: {place}");
+                    assert_eq!(state.services.front().items.len(), 3, "{what}: let go on the passage's {place}");
+                }
+            }
+        }
+    }
+
+    /// The tiles as rows: each row's tiles, top to bottom (a row's tiles share their top).
+    fn rows_of(tiles: &[Rect]) -> Vec<Vec<Rect>> {
+        let mut rows: Vec<Vec<Rect>> = Vec::new();
+        for tile in tiles {
+            match rows.last_mut() {
+                Some(row) if (row[0].min.y - tile.min.y).abs() < 0.5 => row.push(*tile),
+                _ => rows.push(vec![*tile]),
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn the_add_tile_is_as_big_as_a_tile_whatever_the_bin_shows() {
+        use crate::media_row::add_tile_id;
+        use crate::studio::{MEDIA_PICTURE, MEDIA_ROW, MEDIA_TILE};
+        // One, two and three and a half rows, in windows that hold different numbers in a row,
+        // with the Add tile beside the last picture and starting a row of its own.
+        for chosen in crate::studio::MEDIA_ROWS {
+            for (wide, high) in [(1280.0, 1000.0), (1000.0, 800.0), (1600.0, 620.0)] {
+                let columns = {
+                    let show = show_with_pictures(40);
+                    let (mut run, mut state) = (MediaRun::sized(wide, high), HomeState::default());
+                    run.settle(&show, &mut state);
+                    rows_of(&state.media_tiles)[0].len()
+                };
+                for count in [1, columns - 1, columns, columns + 2] {
+                    let show = show_with_pictures(count);
+                    let (mut run, mut state) =
+                        (MediaRun::sized(wide, high), HomeState { media_rows: chosen, ..HomeState::default() });
+                    run.settle(&show, &mut state);
+                    let add = run.ctx.read_response(add_tile_id()).expect("an Add tile").rect;
+                    let said = format!("{count} pictures, {chosen} rows, {wide} by {high}");
+                    let pictures: Vec<Rect> =
+                        state.media_tiles.iter().map(|tile| Rect::from_min_size(tile.min, MEDIA_PICTURE)).collect();
+                    assert_eq!(pictures.len(), count, "{said}");
+                    // A tile's size: its frame is a picture's, and its word is where a name is.
+                    assert!((add.size() - MEDIA_TILE).length() < 0.01, "as big as a tile: {said}");
+                    let (first, last) = (pictures[0], pictures[count - 1]);
+                    let place = if count % columns == 0 {
+                        pos2(first.min.x, last.min.y + MEDIA_ROW)
+                    } else {
+                        pos2(last.min.x + MEDIA_TILE.x + 10.0, last.min.y)
+                    };
+                    assert!((add.min - place).length() < 0.01, "{add:?}, not at {place:?}: {said}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn media_tiles_keep_their_size_and_wrap_into_rows_from_the_left() {
+        use crate::studio::{MEDIA_ROW, MEDIA_TILE};
+        let show = show_with_pictures(22);
+        let mut columns_seen = Vec::new();
+        for wide in [1280.0, 1000.0, 1600.0] {
+            let (mut run, mut state) = (MediaRun::new(wide), HomeState::default());
+            run.settle(&show, &mut state);
+            let tiles = state.media_tiles.clone();
+            assert_eq!(tiles.len(), 22);
+            let section = state.media_grip_place.expect("the section's top edge");
+            let rows = rows_of(&tiles);
+            assert!(rows.len() > 1, "22 pictures take more than one row at {wide}");
+            for tile in &tiles {
+                let off = tile.size() - MEDIA_TILE;
+                assert!(
+                    off.x.abs() < 0.01 && off.y.abs() < 0.01,
+                    "no tile is stretched or squeezed at {wide}: {tile:?}"
+                );
+                assert!(tile.min.x >= section.min.x && tile.max.x <= section.max.x, "{tile:?} in {section:?}");
+            }
+            let columns = rows[0].len();
+            for (at, row) in rows.iter().enumerate() {
+                // From the left, each its own width apart, every row starting at the same place.
+                assert_eq!(row[0].min.x, rows[0][0].min.x, "row {at} starts where the first does");
+                for pair in row.windows(2) {
+                    assert!((pair[1].min.x - pair[0].max.x - 10.0).abs() < 0.01, "10 apart in row {at}");
+                }
+                // Every row but the last is full, and the last isn't longer.
+                let last = at + 1 == rows.len();
+                assert!(if last { row.len() <= columns } else { row.len() == columns }, "row {at} of {wide}");
+                if at > 0 {
+                    let pitch = row[0].min.y - rows[at - 1][0].min.y;
+                    assert!((pitch - MEDIA_ROW).abs() < 0.01, "rows are {MEDIA_ROW} apart, not {pitch}");
+                }
+            }
+            // A row is as long as fits: one more tile would pass the section's edge, less the room
+            // kept round the rows.
+            let past = rows[0][columns - 1].max.x + 10.0 + MEDIA_TILE.x;
+            assert!(past > section.max.x - 40.0, "another tile would have fitted in a row at {wide}");
+            assert_eq!(columns, crate::studio::media_columns(section.width() - 34.0));
+            columns_seen.push(columns);
+        }
+        assert!(columns_seen[1] < columns_seen[0] && columns_seen[0] < columns_seen[2], "{columns_seen:?}");
+    }
+
+    #[test]
+    fn the_media_section_shows_a_row_and_a_half_and_its_top_edge_gives_whole_rows() {
+        use crate::studio::{MEDIA_ROW, media_bin_height, media_rows_dragged};
+        // The design's sizes: a row and a half is 148 where the one row was 100; a whole row more
+        // each time, and never more than three and a half.
+        assert_eq!((media_bin_height(1), media_bin_height(2), media_bin_height(3)), (148.0, 252.0, 356.0));
+        assert_eq!((media_bin_height(0), media_bin_height(9)), (148.0, 356.0));
+        assert_eq!(media_rows_dragged(1, MEDIA_ROW), 2);
+        assert_eq!(media_rows_dragged(1, 0.4 * MEDIA_ROW), 1, "less than half a row is no row");
+        assert_eq!(media_rows_dragged(1, 0.6 * MEDIA_ROW), 2);
+        assert_eq!(media_rows_dragged(1, 9.0 * MEDIA_ROW), 3, "never more than three and a half");
+        assert_eq!(media_rows_dragged(3, -9.0 * MEDIA_ROW), 1, "nor fewer than one and a half");
+        assert_eq!(media_rows_dragged(2, -MEDIA_ROW), 1);
+        let show = show_with_pictures(60);
+        let (mut run, mut state) = (MediaRun::new(1280.0), HomeState::default());
+        run.settle(&show, &mut state);
+        assert_eq!(state.media_rows, 1, "a row and a half unless changed");
+        // What is in sight: whole rows, and part of the next but not all of it.
+        let in_sight = |state: &HomeState| {
+            let rows = rows_of(&state.media_tiles);
+            let foot = rows[0][0].min.y - 3.0 + media_bin_height(state.media_rows);
+            let whole = rows.iter().filter(|row| row[0].max.y <= foot).count();
+            let part = rows.iter().filter(|row| row[0].min.y < foot && row[0].max.y > foot).count();
+            (whole, part)
+        };
+        assert_eq!(in_sight(&state), (1, 1), "one row, and part of the second");
+        let top = |state: &HomeState| state.media_grip_place.expect("the grip").min.y;
+        let first = top(&state);
+        // The top edge dragged up a row's height: a row more, a whole row taller.
+        let grip = state.media_grip_place.expect("the grip").center();
+        run.drag(&show, &mut state, grip, grip - vec2(0.0, MEDIA_ROW), 1, true);
+        run.settle(&show, &mut state);
+        assert_eq!(state.media_rows, 2);
+        assert!((first - top(&state) - MEDIA_ROW).abs() < 0.01, "a whole row taller");
+        assert_eq!(in_sight(&state), (2, 1));
+        // Dragged far up: three and a half, and no more.
+        let grip = state.media_grip_place.expect("the grip").center();
+        run.drag(&show, &mut state, grip, grip - vec2(0.0, 5.0 * MEDIA_ROW), 1, true);
+        run.settle(&show, &mut state);
+        assert_eq!(state.media_rows, 3);
+        assert!((first - top(&state) - 2.0 * MEDIA_ROW).abs() < 0.01);
+        assert_eq!(in_sight(&state), (3, 1));
+        // A little way down is no row fewer; far down is a row and a half again.
+        let grip = state.media_grip_place.expect("the grip").center();
+        run.drag(&show, &mut state, grip, grip + vec2(0.0, 0.3 * MEDIA_ROW), 1, true);
+        assert_eq!(state.media_rows, 3);
+        let grip = state.media_grip_place.expect("the grip").center();
+        run.drag(&show, &mut state, grip, grip + vec2(0.0, 6.0 * MEDIA_ROW), 1, true);
+        run.settle(&show, &mut state);
+        assert_eq!(state.media_rows, 1);
+        assert!((first - top(&state)).abs() < 0.01);
+        // Nothing was shown, picked or moved by dragging the edge.
+        assert!(state.media_request.is_none() && state.picked_media.is_empty() && state.sweep.is_none());
+        // It is remembered with the window's other choices, and a file from before the rows
+        // (nothing kept) is a row and a half.
+        state.media_rows = 3;
+        let kept = state.prefs();
+        assert_eq!(kept.media_rows, 3);
+        let mut next = HomeState::default();
+        next.apply_prefs(&kept);
+        assert_eq!(next.media_rows, 3);
+        next.apply_prefs(&crate::service::Prefs { media_rows: 0, ..kept.clone() });
+        assert_eq!(next.media_rows, 1);
+        next.apply_prefs(&crate::service::Prefs { media_rows: 9, ..kept });
+        assert_eq!(next.media_rows, 3);
+    }
+
+    #[test]
+    fn the_media_section_never_takes_the_slides_room_however_many_rows_were_chosen() {
+        use crate::studio::{MEDIA_ROW, MEDIA_SLIDES_KEEP, media_rows_that_fit};
+        // The most rows a column has room for: each row more needs a row's height more, three
+        // and a half is the most, and a row and a half is always there.
+        let three =
+            (0..4000).map(|high| high as f32).find(|high| media_rows_that_fit(*high) == 3).expect("some height");
+        assert_eq!(media_rows_that_fit(three - 1.0), 2);
+        assert_eq!(media_rows_that_fit(three - MEDIA_ROW), 2);
+        assert_eq!(media_rows_that_fit(three - MEDIA_ROW - 1.0), 1);
+        assert_eq!((media_rows_that_fit(0.0), media_rows_that_fit(9000.0)), (1, 3));
+        let show = show_with_pictures(60);
+        // Where the slides' room ends: the section's top edge. The slides' room starts under
+        // the song's title bar.
+        let rows_and_room = |high: f32, chosen: u8| {
+            let (mut run, mut state) =
+                (MediaRun::sized(1100.0, high), HomeState { media_rows: chosen, ..HomeState::default() });
+            run.settle(&show, &mut state);
+            let shown = state.media_rows.min(state.media_rows_fit);
+            let foot = rows_of(&state.media_tiles)[0][0].min.y - 3.0 + crate::studio::media_bin_height(shown);
+            let whole = rows_of(&state.media_tiles).iter().filter(|row| row[0].max.y <= foot).count();
+            (shown, whole, state.media_rows, state.media_grip_place.expect("the grip").min.y)
+        };
+        // Three and a half chosen: a tall window shows them, a 700-high one shows what leaves
+        // the slides their room, and a small one a row and a half. The choice itself is kept.
+        let mut last = 4;
+        for high in [1000.0, 800.0, 700.0, 690.0, 620.0, 520.0] {
+            let (shown, whole, kept, top) = rows_and_room(high, 3);
+            assert_eq!(kept, 3, "the choice is kept at {high}");
+            assert_eq!(usize::from(shown), whole, "as many whole rows in sight as it says at {high}");
+            assert!((1..=3).contains(&shown) && shown <= last, "{shown} rows at {high}: fewer as the window shrinks");
+            // The section's top edge is a whole row lower for each row not shown.
+            let (_, _, _, top_at_one) = rows_and_room(high, 1);
+            assert!((top_at_one - top - f32::from(shown - 1) * MEDIA_ROW).abs() < 0.01, "at {high}");
+            // More than a row and a half is shown only where the slides keep their room over the
+            // section (the slides start below the window's top).
+            if shown > 1 {
+                assert!(top >= MEDIA_SLIDES_KEEP, "{shown} rows at {high} leave the slides {top}");
+            }
+            last = shown;
+        }
+        assert_eq!(rows_and_room(1000.0, 3).0, 3);
+        assert_eq!(rows_and_room(690.0, 3).0, 2, "at 1100 by 690, two and a half is what fits");
+        assert_eq!(rows_and_room(520.0, 3).0, 1);
+        // The grip doesn't offer rows the window can't afford: dragged far up in the 690-high
+        // window it gives two and a half, and the choice is that.
+        let (mut run, mut state) = (MediaRun::sized(1100.0, 690.0), HomeState::default());
+        run.settle(&show, &mut state);
+        let grip = state.media_grip_place.expect("the grip").center();
+        run.drag(&show, &mut state, grip, grip - vec2(0.0, 5.0 * MEDIA_ROW), 1, true);
+        run.settle(&show, &mut state);
+        assert_eq!((state.media_rows, state.media_rows_fit), (2, 2));
+        // The same choice in a taller window can go on to three and a half.
+        let mut tall = MediaRun::sized(1100.0, 1000.0);
+        tall.settle(&show, &mut state);
+        assert_eq!(state.media_rows_fit, 3);
+        let grip = state.media_grip_place.expect("the grip").center();
+        tall.drag(&show, &mut state, grip, grip - vec2(0.0, 5.0 * MEDIA_ROW), 1, true);
+        assert_eq!(state.media_rows, 3);
+    }
+
+    #[test]
+    fn the_drop_place_among_rows_is_by_the_tile_the_pointer_is_over() {
+        use crate::studio::drop_slot_in_rows;
+        // Two rows of three, and a third of one.
+        let tile = |column: usize, row: usize| {
+            Rect::from_min_size(pos2(10.0 + column as f32 * 138.0, 10.0 + row as f32 * 104.0), vec2(128.0, 94.2))
+        };
+        let tiles: Vec<Rect> = (0..7).map(|place| tile(place % 3, place / 3)).collect();
+        let slot = |at: egui::Pos2| drop_slot_in_rows(&tiles, at);
+        let line_x = |at: egui::Pos2| slot(at).1.expect("a line").center().x;
+        let line_row = |at: egui::Pos2| (slot(at).1.expect("a line").min.y, slot(at).1.expect("a line").max.y);
+        // The near half of a tile: before it; the far half: after it.
+        assert_eq!(slot(tiles[1].left_center() + vec2(3.0, 0.0)).0, 1);
+        assert_eq!(slot(tiles[1].right_center() - vec2(3.0, 0.0)).0, 2);
+        assert_eq!(slot(tiles[4].left_center() + vec2(3.0, 0.0)).0, 4);
+        // At a wrap the same place is shown on whichever tile the pointer is over: after the last
+        // of a row, or before the first of the next.
+        let (after_last, before_first) =
+            (tiles[2].right_center() - vec2(3.0, 0.0), tiles[3].left_center() + vec2(3.0, 0.0));
+        assert_eq!((slot(after_last).0, slot(before_first).0), (3, 3), "the same place");
+        assert!(line_x(after_last) > tiles[2].max.x && line_row(after_last) == (tiles[2].min.y, tiles[2].max.y));
+        assert!(line_x(before_first) < tiles[3].min.x && line_row(before_first) == (tiles[3].min.y, tiles[3].max.y));
+        // The line stands midway between two tiles of a row, and is as tall as the tiles.
+        let between = slot(tiles[1].left_center() + vec2(3.0, 0.0)).1.expect("a line");
+        assert_eq!(between.center().x, (tiles[0].max.x + tiles[1].min.x) / 2.0);
+        assert_eq!((between.width(), between.height()), (3.0, 94.2));
+        // Past the end of the last, short row: after the last tile. Above the first row or below
+        // the last, the nearest row.
+        assert_eq!(slot(pos2(700.0, tiles[6].center().y)).0, 7);
+        assert_eq!(slot(pos2(tiles[1].center().x + 10.0, -50.0)).0, 2);
+        assert_eq!(slot(pos2(0.0, 900.0)).0, 6);
+        assert_eq!(drop_slot_in_rows(&[], pos2(0.0, 0.0)), (0, None));
+    }
+
+    #[test]
+    fn a_tile_dragged_to_another_row_is_asked_to_move_there_and_nothing_moves_before() {
+        let show = show_with_pictures(22);
+        let (mut run, mut state) = (MediaRun::new(1280.0), HomeState { media_rows: 3, ..HomeState::default() });
+        run.settle(&show, &mut state);
+        let tiles = state.media_tiles.clone();
+        let columns = rows_of(&tiles)[0].len();
+        // The first, held over the near half of the second row's first tile: nothing has moved.
+        let to = tiles[columns].left_center() + vec2(3.0, 0.0);
+        run.drag(&show, &mut state, tiles[0].center(), to, 2, false);
+        assert_eq!(state.media_tiles, tiles, "no tile moves until it is let go");
+        assert!(state.media_request.is_none());
+        // Let go there: before that tile, which is after the whole first row.
+        let (mut run, mut state) = (MediaRun::new(1280.0), HomeState { media_rows: 3, ..HomeState::default() });
+        run.settle(&show, &mut state);
+        run.drag(&show, &mut state, tiles[0].center(), to, 1, true);
+        assert_eq!(state.media_request, Some(MediaRequest::Move(vec![0], columns)));
+        // The same place, shown on the last tile of the first row.
+        let (mut run, mut state) = (MediaRun::new(1280.0), HomeState { media_rows: 3, ..HomeState::default() });
+        run.settle(&show, &mut state);
+        let to = tiles[columns - 1].right_center() - vec2(3.0, 0.0);
+        run.drag(&show, &mut state, tiles[0].center(), to, 1, true);
+        assert_eq!(state.media_request, Some(MediaRequest::Move(vec![0], columns)));
+        // Up a row: the second row's second, before the first row's third.
+        let (mut run, mut state) = (MediaRun::new(1280.0), HomeState { media_rows: 3, ..HomeState::default() });
+        run.settle(&show, &mut state);
+        let to = tiles[2].left_center() + vec2(3.0, 0.0);
+        run.drag(&show, &mut state, tiles[columns + 1].center(), to, 1, true);
+        assert_eq!(state.media_request, Some(MediaRequest::Move(vec![columns + 1], 2)));
+    }
+
+    #[test]
+    fn a_mouse_wheel_over_the_section_scrolls_through_sixty_pictures_to_the_last() {
+        let show = show_with_pictures(60);
+        let (mut run, mut state) = (MediaRun::new(1280.0), HomeState::default());
+        run.settle(&show, &mut state);
         assert_eq!(state.media_tiles.len(), 60);
         let window = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
         let (first, last) = (state.media_tiles[0], state.media_tiles[59]);
         assert!(!window.contains(last.center()), "the last picture starts out of sight");
-        // A wheel that only turns up and down, with the pointer over the strip.
-        let over = first.center();
         let wheel = |down: f32| Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
             delta: vec2(0.0, -down),
@@ -12954,49 +16660,40 @@ mod tests {
             phase: egui::TouchPhase::Move,
             source: egui::MouseWheelSource::Wheel,
         };
-        run(&mut state, vec![Event::PointerMoved(over)]);
-        // Turned down, the row moves on towards its end, until the last picture is in sight.
+        run.frame(&show, &mut state, vec![Event::PointerMoved(first.center())]);
+        // Turned down, the rows move up, until the last picture is in sight.
         let mut turns = 0;
         while !window.contains(state.media_tiles[59].center()) && turns < 400 {
-            run(&mut state, vec![wheel(120.0)]);
-            for _ in 0..4 {
-                run(&mut state, Vec::new());
-            }
+            run.frame(&show, &mut state, vec![wheel(120.0)]);
+            run.settle(&show, &mut state);
             turns += 1;
         }
         let shown_last = state.media_tiles[59];
         assert!(window.contains(shown_last.center()), "the last picture is reached by the wheel: {shown_last:?}");
-        assert!(state.media_tiles[0].max.x < first.min.x, "and the first has gone off the start");
-        // Turned back up, the row comes back to its start.
+        assert!(state.media_tiles[0].max.y < first.min.y, "and the first row has gone off the top");
+        assert_eq!(state.media_tiles[0].min.x, first.min.x, "nothing moves sideways");
+        // Turned back up, the rows come back to the start.
         for _ in 0..400 {
-            run(&mut state, vec![wheel(-120.0)]);
-            for _ in 0..4 {
-                run(&mut state, Vec::new());
-            }
-            if (state.media_tiles[0].min.x - first.min.x).abs() < 0.5 {
+            run.frame(&show, &mut state, vec![wheel(-120.0)]);
+            run.settle(&show, &mut state);
+            if (state.media_tiles[0].min.y - first.min.y).abs() < 0.5 {
                 break;
             }
         }
-        assert!((state.media_tiles[0].min.x - first.min.x).abs() < 0.5, "back at the start");
+        assert!((state.media_tiles[0].min.y - first.min.y).abs() < 0.5, "back at the start");
         // Nothing was shown, picked or moved by scrolling.
         assert!(state.media_request.is_none() && state.picked_media.is_empty());
-        // Away from the strip the wheel leaves the row alone (it scrolls what is under it).
-        let before = state.media_tiles[0].min.x;
-        run(&mut state, vec![Event::PointerMoved(pos2(640.0, 200.0)), wheel(120.0)]);
-        for _ in 0..4 {
-            run(&mut state, Vec::new());
-        }
-        assert_eq!(state.media_tiles[0].min.x, before);
+        // Away from the section the wheel leaves its rows alone (it scrolls what is under it).
+        let before = state.media_tiles[0].min.y;
+        run.frame(&show, &mut state, vec![Event::PointerMoved(pos2(640.0, 200.0)), wheel(120.0)]);
+        run.settle(&show, &mut state);
+        assert_eq!(state.media_tiles[0].min.y, before);
     }
 
     #[test]
-    fn a_tile_held_at_the_strips_end_scrolls_all_media_as_it_does_a_media_playlist() {
-        // Many more pictures than the strip has room for.
-        let mut show = show(3);
-        for n in 0..60 {
-            let name = format!("{n}.png");
-            show.add_media(sp_model::MediaItem::new(name.clone(), name.into()));
-        }
+    fn a_tile_held_at_the_sections_top_or_bottom_scrolls_all_media_as_it_does_a_media_playlist() {
+        // Many more pictures than the section has room for.
+        let show = show_with_pictures(60);
         let by_hand = |show: &Show| {
             let mut playlist = crate::media::Playlist::new("Loop".to_owned());
             playlist.files = show.media().iter().map(|item| item.path.clone()).collect();
@@ -13007,50 +16704,42 @@ mod tests {
             }
         };
         for mut state in [HomeState::default(), by_hand(&show)] {
-            let ctx = egui::Context::default();
-            let mut clock = 0.0;
-            let mut run = |state: &mut HomeState, events: Vec<Event>| {
-                clock += 0.05;
-                let raw = RawInput { focused: true, time: Some(clock), events, ..input(None) };
-                let output = ctx.run_ui(raw, |ui| {
-                    home_ui(ui, &show, state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
-                });
-                output.drop_without_applying_deltas();
-            };
-            run(&mut state, Vec::new());
-            run(&mut state, Vec::new());
-            let from = state.media_tiles[0].center();
-            let press = |pos, pressed| Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: Modifiers::NONE,
-            };
-            run(&mut state, vec![Event::PointerMoved(from)]);
-            run(&mut state, vec![press(from, true)]);
-            run(&mut state, vec![Event::PointerMoved(from + vec2(30.0, 0.0))]);
-            let before = state.media_tiles[1].min.x;
-            // The pointer walks right, resting a few frames at each step, until it is near the
-            // strip's end (wherever this window's layout puts it) and the row starts to move; it
-            // stops if it leaves the strip, where the tile is carried instead.
-            let mut moved = false;
-            let mut x = from.x + 30.0;
-            while x < 1280.0 && !moved {
-                x += 20.0;
-                for _ in 0..3 {
-                    run(&mut state, vec![Event::PointerMoved(pos2(x, from.y))]);
-                }
-                moved = state.media_tiles[1].min.x < before - 1.0;
-                if state.sweep.is_none_or(|sweep| sweep.carried) {
-                    break;
-                }
-            }
+            let playlist = state.media_playlist_shown.is_some();
+            let mut run = MediaRun::new(1280.0);
+            run.settle(&show, &mut state);
+            let tiles = state.media_tiles.clone();
+            let from = tiles[0].center();
+            // The part of the next row in sight is at the section's foot: held there, the rows
+            // move up under the tile.
+            let foot = tiles[0].min.y - 3.0 + crate::studio::media_bin_height(1);
+            let held = pos2(from.x + 40.0, foot - 8.0);
+            run.drag(&show, &mut state, from, held, 12, false);
             assert!(
-                moved,
-                "the row scrolls under a tile held at the strip's end (playlist: {})",
-                state.media_playlist_shown.is_some()
+                state.sweep.is_some_and(|sweep| !sweep.carried),
+                "still dragged in the section (playlist: {playlist})"
             );
+            let down = tiles[0].min.y - state.media_tiles[0].min.y;
+            assert!(down > 20.0, "the rows scroll under a tile held at the foot (playlist: {playlist}): {down}");
+            // Held on the part of the next row that shows, clear of the edge, nothing scrolls: it
+            // is a place to drop on.
+            let on_next_row = pos2(from.x + 40.0, foot - crate::studio::MEDIA_SCROLL_EDGE - 6.0);
+            // (A few frames first: what was asked at the edge is taken up a frame or two later.)
+            for _ in 0..3 {
+                run.frame(&show, &mut state, vec![Event::PointerMoved(on_next_row)]);
+            }
+            let before = state.media_tiles[0].min.y;
+            for _ in 0..6 {
+                run.frame(&show, &mut state, vec![Event::PointerMoved(on_next_row)]);
+            }
+            assert_eq!(state.media_tiles[0].min.y, before, "no scrolling away from the edge (playlist: {playlist})");
             assert!(state.media_request.is_none() && !state.media_playlists_changed, "nothing moves before the drop");
+            // Held at the top, they come back.
+            let top = pos2(from.x + 40.0, tiles[0].min.y + 4.0);
+            for _ in 0..40 {
+                run.frame(&show, &mut state, vec![Event::PointerMoved(top)]);
+            }
+            let back = tiles[0].min.y - state.media_tiles[0].min.y;
+            assert!(back < down, "and back under one held at the top (playlist: {playlist}): {back} of {down}");
         }
     }
 
@@ -13140,7 +16829,7 @@ mod tests {
             let mut state = HomeState { sweep: Some(sweep), ..HomeState::default() };
             frame_with(&ctx, &show, &mut state, None);
             // The third tile is being carried to a slide, by its place.
-            egui::DragAndDrop::set_payload(&ctx, MediaDrag(2));
+            egui::DragAndDrop::set_payload(&ctx, MediaDrag { primary: 2, items: vec![2] });
             match change {
                 0 => state.media_moved(&crate::media::moved_order(3, &[2], 0)),
                 _ => state.media_removed(0),
@@ -13154,6 +16843,87 @@ mod tests {
         let mut state = HomeState { sweep: Some(Sweep { list: Picking::Songs, ..sweep }), ..HomeState::default() };
         state.media_removed(0);
         assert!(state.sweep.is_some());
+    }
+
+    #[test]
+    fn a_missing_ndi_tile_says_why_and_a_found_tile_goes_on_the_media_layer() {
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let mut show = show(3);
+            let id = sp_model::Uuid::new_v4();
+            let source = "PC (Lectern)";
+            show.add_media(sp_model::MediaItem::ndi(
+                id,
+                "Lectern".into(),
+                sp_model::NdiMedia { source: Some(source.into()), muted: false },
+            ));
+            let ctx = egui::Context::default();
+            let mut state = HomeState::default();
+            // An empty discovery list only means the source is missing after the grace period.
+            state.ndi.looked = true;
+            let output = ctx.run_ui(input(None), |ui| {
+                home_ui(ui, &show, &mut state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
+            });
+            let reason = crate::studio::tests::place_of(&output, "Not sending");
+            output.drop_without_applying_deltas();
+            assert!(state.media_tiles[0].contains(reason.expect("reason")));
+            let tile = egui::Id::unique(("media tile", id));
+            assert!(!click_id(&ctx, &mut show, &mut state, tile, 1.0).contains(&Command::ShowMedia(0)));
+            assert!(show.live_media().is_none());
+
+            state.ndi.sources.push(source.into());
+            assert!(click_id(&ctx, &mut show, &mut state, tile, 2.0).contains(&Command::ShowMedia(0)));
+            assert_eq!(show.live_media(), Some(0));
+            show.apply(Command::Clear(sp_engine::Layer::Media));
+            assert!(show.live_media().is_none());
+        });
+    }
+
+    /// A media tile whose file is missing, or can't be read, says so in place of its picture, in
+    /// the app's amber (take care), with Locate… under it, inside the tile; the others don't.
+    #[test]
+    fn a_missing_media_tile_says_so_in_amber_with_locate() {
+        let mut show = show(3);
+        let items: Vec<sp_model::MediaItem> = ["gone.png", "broken.png", "here.png"]
+            .iter()
+            .map(|name| sp_model::MediaItem::new((*name).into(), (*name).into()))
+            .collect();
+        for item in &items {
+            show.add_media(item.clone());
+        }
+        let mut state = HomeState::default();
+        state.media_unavailable.insert(items[0].id, crate::media::Unavailable::Missing);
+        state.media_unavailable.insert(items[1].id, crate::media::Unavailable::Unreadable);
+        let ctx = egui::Context::default();
+        let output = crate::i18n::with_language(crate::i18n::Language::English, || {
+            ctx.run_ui(input(None), |ui| {
+                home_ui(ui, &show, &mut state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
+            })
+        });
+        fn walk(shape: &egui::Shape, texts: &mut Vec<(String, Color32, Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let ink = text.galley.job.sections.first().map_or(text.fallback_color, |s| s.format.color);
+                    texts.push((text.galley.text().to_owned(), ink, text.visual_bounding_rect()));
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, texts)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        output.shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut texts));
+        output.drop_without_applying_deltas();
+        let drawn = |words: &str| texts.iter().filter(|(text, _, _)| text == words).collect::<Vec<_>>();
+        assert_eq!(state.media_tiles.len(), 3, "three tiles");
+        for (words, tile) in [("Missing", state.media_tiles[0]), ("Can't be read", state.media_tiles[1])] {
+            let found = drawn(words);
+            assert_eq!(found.len(), 1, "{words} once: {found:?}");
+            let (_, ink, rect) = found[0];
+            assert_eq!(*ink, crate::studio::CARE, "{words} in the warning colour");
+            assert!(tile.contains_rect(*rect), "{words} on its tile");
+        }
+        let locate: Vec<Rect> = drawn("Locate\u{2026}").into_iter().map(|(_, _, rect)| *rect).collect();
+        assert_eq!(locate.len(), 2, "a Locate… key on each of the two");
+        assert!(locate.iter().all(|key| !state.media_tiles[2].intersects(*key)), "none on the tile that is fine");
     }
 
     #[test]
@@ -13181,7 +16951,7 @@ mod tests {
                 home_ui(ui, show, state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
             })
         };
-        let menu_open = |output: &egui::FullOutput| crate::studio::tests::place_of(output, "Move Left").is_some();
+        let menu_open = |output: &egui::FullOutput| crate::studio::tests::place_of(output, "Move Earlier").is_some();
         run(&show, &mut state, Vec::new()).drop_without_applying_deltas();
         // A right-click on the first picture opens its menu.
         let at = state.media_tiles[0].center();
@@ -13214,7 +16984,7 @@ mod tests {
     }
 
     #[test]
-    fn move_left_and_move_right_go_one_place_and_are_greyed_at_either_end() {
+    fn move_earlier_and_move_later_go_one_place_and_are_greyed_at_either_end() {
         use crate::studio::{media_moves, move_media_one};
         let show = show_with_three_media();
         let mut state = HomeState::default();
@@ -13323,6 +17093,55 @@ mod tests {
     }
 
     #[test]
+    fn command_option_1_configures_the_screens_on_a_mac_only() {
+        let ctx = egui::Context::default();
+        let pressed = |key: egui::Key, physical: Option<egui::Key>, modifiers: egui::Modifiers| {
+            let raw = egui::RawInput {
+                events: vec![egui::Event::Key { key, physical_key: physical, pressed: true, repeat: false, modifiers }],
+                ..Default::default()
+            };
+            let mut seen = None;
+            ctx.run_ui(raw, |ui| {
+                seen = Some(ui.input(|input| [true, false].map(|mac| configure_screens_pressed(input, mac))));
+            })
+            .drop_without_applying_deltas();
+            seen.expect("a pass was run")
+        };
+        let both = egui::Modifiers::COMMAND | egui::Modifiers::ALT;
+        assert_eq!(pressed(egui::Key::Num1, Some(egui::Key::Num1), both), [true, false], "a Mac only");
+        // At 1's place on a layout where it types something else.
+        assert_eq!(pressed(egui::Key::Exclamationmark, Some(egui::Key::Num1), both), [true, false]);
+        assert_eq!(pressed(egui::Key::Num1, None, egui::Modifiers::COMMAND), [false, false], "not without Option");
+        let with_shift = both | egui::Modifiers::SHIFT;
+        assert_eq!(pressed(egui::Key::Num1, None, with_shift), [false, false], "nor with Shift");
+        // The window asks as the computer it runs on.
+        let source = include_str!("home.rs").split_once(concat!("mod ", "tests {")).expect("tests").0;
+        assert!(source.contains("configure_screens_pressed(input, cfg!(target_os = \"macos\"))"));
+    }
+
+    #[test]
+    fn focused_clear_all_leaves_show_shortcuts_alone() {
+        use crate::key_table::KeyAction;
+        use winit::keyboard::{Key as WinitKey, NamedKey};
+
+        let ctx = egui::Context::default();
+        let show = three_songs();
+        let mut state = HomeState::default();
+        let clear = egui::Id::unique("clear all");
+        frame_commands(&ctx, &show, &mut state, vec![], 0.1);
+        ctx.memory_mut(|memory| memory.request_focus(clear));
+        frame_commands(&ctx, &show, &mut state, vec![], 0.2);
+        assert!(ctx.memory(|memory| memory.has_focus(clear)));
+        for (key, action) in [(NamedKey::Space, KeyAction::Next), (NamedKey::Escape, KeyAction::ClearAll)] {
+            let key = WinitKey::Named(key).into();
+            assert_eq!(
+                crate::home_key_goes(&state, &ctx, &show, &key, false, true),
+                crate::KeyGoes::Show(crate::KeyPress::Action(action)),
+            );
+        }
+    }
+
+    #[test]
     fn a_layer_key_and_clear_all_clear_in_the_show_view_and_the_keyboard_clears_in_the_edit_view() {
         use sp_engine::Layer;
         use winit::keyboard::{Key as WinitKey, NamedKey};
@@ -13333,9 +17152,31 @@ mod tests {
             pressed,
             modifiers: Modifiers::NONE,
         };
-        // In a window of 1280 by 800 the right column's keys start 390 down and 920 across, in
-        // the order the layers stack from the back: Media first, then Slide, then Announce; Props
-        // begins the second row, and Clear All lies under the two rows.
+        // In a window of 1280 by 800 the right column's keys stand in the order the layers stack
+        // from the back: Media first, then Slide, then Announce; Props begins the second row, and
+        // Clear All lies under the two rows. Their places are read from the show view as drawn.
+        let keys = {
+            let ctx = egui::Context::default();
+            let mut state = HomeState::default();
+            for n in 0..2 {
+                let raw = RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+                    time: Some(f64::from(n) * 0.1),
+                    ..RawInput::default()
+                };
+                let output = ctx.run_ui(raw, |ui| {
+                    let _ = home_ui(ui, &show, &mut state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
+                });
+                output.drop_without_applying_deltas();
+            }
+            let at = |id: egui::Id| ctx.read_response(id).unwrap_or_else(|| panic!("{id:?} is drawn")).rect.center();
+            [
+                at(egui::Id::unique(("layer key", 0usize))),
+                at(egui::Id::unique(("layer key", 1usize))),
+                at(egui::Id::unique(("layer key", 3usize))),
+                at(egui::Id::unique("clear all")),
+            ]
+        };
         let click = |state: &mut HomeState, at: egui::Pos2| {
             let ctx = egui::Context::default();
             let mut asked = Vec::new();
@@ -13355,15 +17196,15 @@ mod tests {
             asked
         };
         let mut state = HomeState::default();
-        assert_eq!(click(&mut state, pos2(960.0, 412.0)), vec![Command::Clear(Layer::Media)]);
-        assert_eq!(click(&mut state, pos2(1080.0, 412.0)), vec![Command::Clear(Layer::Slides)]);
-        assert_eq!(click(&mut state, pos2(960.0, 466.0)), vec![Command::Clear(Layer::Props)]);
-        assert_eq!(click(&mut state, pos2(1090.0, 526.0)), vec![Command::ClearAll]);
+        assert_eq!(click(&mut state, keys[0]), vec![Command::Clear(Layer::Media)]);
+        assert_eq!(click(&mut state, keys[1]), vec![Command::Clear(Layer::Slides)]);
+        assert_eq!(click(&mut state, keys[2]), vec![Command::Clear(Layer::Props)]);
+        assert_eq!(click(&mut state, keys[3]), vec![Command::ClearAll]);
         // The Edit view has no keys to click there (the inspector stands in that place)...
         let editing = EditDraft::of(&show, SlideRef { presentation: 0, slide: 0 });
         let mut state = HomeState { editing, ..HomeState::default() };
         assert!(state.editing.is_some());
-        for at in [pos2(960.0, 412.0), pos2(1080.0, 412.0), pos2(960.0, 466.0), pos2(1090.0, 526.0)] {
+        for at in keys {
             let asked = click(&mut state, at);
             assert!(!asked.iter().any(|command| matches!(command, Command::Clear(_) | Command::ClearAll)), "{at:?}");
         }
@@ -13954,6 +17795,79 @@ mod tests {
     }
 
     #[test]
+    fn a_box_added_in_the_theme_editor_holds_main_when_it_is_free_and_else_fixed_text() {
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let show = three_songs();
+            let theme = Theme::builtin();
+            let draft = EditDraft::of_template(&theme.templates[0], 0);
+            let mut state =
+                HomeState { theme_edit: Some(ThemeEdit::of(0, theme)), editing: Some(draft), ..HomeState::default() };
+            let template = |state: &HomeState| state.theme_edit.as_ref().expect("editing").theme.templates[0].clone();
+            let roles =
+                |state: &HomeState| template(state).boxes.iter().map(|style| style.role.0.clone()).collect::<Vec<_>>();
+            let (ctx, mut time) = (egui::Context::default(), 0.0);
+            let key = |state: &mut HomeState, events: Vec<Event>, time: &mut f64| {
+                *time += 0.5;
+                frame_events(&ctx, &show, state, events, *time);
+            };
+            assert!(theme_line_of(&state, &show).is_none(), "nothing to say of the template as it comes");
+            // Add Text, with Main and Translation taken: fixed text, kept with its words among
+            // the template's objects, in front of the words. No box is made of it.
+            let at = home_place(&ctx, &show, &mut state, "Add Text", time);
+            click_at(&ctx, &show, &mut state, at, &mut time);
+            assert_eq!(roles(&state), ["primary", "translation", "reference"]);
+            let fixed = template(&state).objects;
+            assert_eq!(fixed.len(), 1);
+            assert!(sp_model::ThemeTemplate::is_fixed_text(&fixed[0]));
+            assert_eq!(template(&state).in_front, [fixed[0].id]);
+            // Delete takes it away again.
+            key(&mut state, pressed(Key::Delete, Modifiers::NONE), &mut time);
+            assert!(template(&state).objects.is_empty());
+            // The Main box deleted: the line under the canvas says what songs lose.
+            let main = sp_model::Role::primary();
+            let draft = state.editing.as_mut().expect("the draft");
+            let main_box = draft.slide.objects.iter().find(|object| object.role == Some(main.clone())).map(|o| o.id);
+            draft.select_only(main_box);
+            key(&mut state, pressed(Key::Delete, Modifiers::NONE), &mut time);
+            assert_eq!(roles(&state), ["translation", "reference"]);
+            let line = theme_line_of(&state, &show).expect("a warning");
+            assert!(line.care && line.words.starts_with("No Main box"), "{}", line.words);
+            // A box added now holds the main words, whatever it is called, and the line goes.
+            let at = home_place(&ctx, &show, &mut state, "Add Text", time);
+            click_at(&ctx, &show, &mut state, at, &mut time);
+            assert_eq!(roles(&state), ["translation", "reference", "primary"]);
+            assert!(template(&state).objects.is_empty());
+            assert!(theme_line_of(&state, &show).is_none());
+            // Undo takes the box away, and the template is without its Main box again.
+            key(&mut state, pressed(Key::Z, Modifiers::COMMAND), &mut time);
+            assert_eq!(roles(&state), ["translation", "reference"]);
+            assert!(theme_line_of(&state, &show).is_some());
+        });
+    }
+
+    #[test]
+    fn a_bible_template_keeps_the_song_warning_and_hides_only_make_main() {
+        crate::i18n::with_language(crate::i18n::Language::English, || {
+            let show = three_songs();
+            let mut theme = Theme::builtin();
+            let open = &mut theme.templates[0];
+            open.bible = true;
+            let mut own = open.boxes.remove(0);
+            let mut state = HomeState { theme_edit: Some(ThemeEdit::of(0, theme)), ..HomeState::default() };
+            let line = theme_line_of(&state, &show).expect("the warning about lost words");
+            assert!(line.words.contains("won’t show their main words"), "{}", line.words);
+            assert!(matches!(line.key, Some((_, _, ThemeLineKey::AddBox(..)))));
+
+            own.role = sp_model::Role("verse".to_owned());
+            let open = &mut state.theme_edit.as_mut().unwrap().theme.templates[0];
+            open.boxes.push(own);
+            let line = theme_line_of(&state, &show).expect("the warning about words in another box");
+            assert!(line.words.contains("main words go in"), "{}", line.words);
+            assert!(line.key.is_none(), "the verse box cannot be made Main");
+        });
+    }
+
+    #[test]
     fn delete_right_after_adding_an_ndi_source_takes_the_box_away_and_undo_puts_it_back() {
         let ndi_boxes = |state: &HomeState| {
             let objects = state.editing.iter().flat_map(|draft| &draft.slide.objects);
@@ -14061,7 +17975,7 @@ mod tests {
     }
 
     #[test]
-    fn a_props_right_click_menu_offers_what_its_more_button_in_the_props_tab_does() {
+    fn a_props_right_click_menu_in_the_edit_view_offers_rename_and_clear_time() {
         use crate::live_tabs::PropAsk;
         use egui::PointerButton::{Primary, Secondary};
         let ctx = crate::studio::tests::styled();
@@ -14112,7 +18026,7 @@ mod tests {
         // Delete goes at once, asking nothing: the prop goes, off the screens, and the one
         // before it (it was the last) opens.
         let copy = state.props[3].clone();
-        state.props_live.push((copy.id, std::time::Instant::now()));
+        state.props_live.push((copy.clone(), std::time::Instant::now()));
         let asked = click_prop_words(&ctx, &mut state, "Delete", Primary).expect("asked");
         apply_prop_ask(&mut state, asked);
         assert!(!state.alert_open());
@@ -15034,6 +18948,113 @@ mod tests {
         state.bible.rows[0].bible = kjv;
     }
 
+    #[test]
+    fn bible_search_centres_each_reference_and_found_verse_in_both_views() {
+        for view in [BibleView::Page, BibleView::Slides] {
+            let ctx = crate::studio::tests::styled();
+            let mut show = service_with_bible_places();
+            let mut state = HomeState { bible_open: true, media_hidden: true, ..HomeState::default() };
+            state.bible.slots = Some([2, 3]);
+            state.bible.view = view;
+            english_only(&mut state);
+            let normal_gap = std::cell::Cell::new(None::<f32>);
+            let assert_centred = |show: &Show, state: &mut HomeState, verse: u16, time| {
+                let output = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+                        time: Some(time),
+                        ..RawInput::default()
+                    },
+                    |ui| {
+                        home_ui(ui, show, state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
+                    },
+                );
+                let picked = state.pick(show).expect("a verse was picked");
+                assert_eq!(picked.slide, usize::from(verse - 1));
+                let rect = match view {
+                    BibleView::Page => ctx.read_response(page_verse(verse)).expect("the verse is drawn").rect,
+                    BibleView::Slides => state.slide_rects.iter().find(|(at, _)| *at == picked).unwrap().1,
+                };
+                let clip = output
+                    .shapes
+                    .iter()
+                    .find_map(|clipped| match &clipped.shape {
+                        egui::Shape::Rect(painted) if painted.rect.min == rect.min => Some(clipped.clip_rect),
+                        _ => None,
+                    })
+                    .expect("the pick is painted");
+                assert!(clip.contains_rect(rect), "{view:?} verse {verse}: {rect:?} outside {clip:?}");
+                // The first verse's row, from the top of the view: nothing is added above it.
+                let first = match view {
+                    BibleView::Page => ctx.read_response(page_verse(1)).map(|response| response.rect),
+                    BibleView::Slides => {
+                        state.slide_rects.iter().find(|(at, _)| *at == SlideRef { slide: 0, ..picked }).map(|(_, r)| *r)
+                    }
+                };
+                let gap = first.map(|first| first.min.y - clip.min.y);
+                if (clip.center().y - rect.center().y).abs() > 2.0 {
+                    // Too near an end to sit in the middle: the view stops at that end instead.
+                    let at_top = gap.is_some_and(|gap| (gap - normal_gap.get().unwrap_or(gap)).abs() < 0.5);
+                    let at_end = rect.center().y > clip.center().y;
+                    assert!(at_top || at_end, "{view:?} verse {verse}: {rect:?} in {clip:?}, first row {gap:?}");
+                } else if let (Some(gap), Some(normal)) = (gap, normal_gap.get()) {
+                    assert!(gap <= normal + 0.5, "{view:?} verse {verse}: space above the first row ({gap})");
+                }
+                if verse == 1 {
+                    // Scrolled to the very top: the first row is right under the heading.
+                    assert!(first.is_some_and(|first| first == rect), "{view:?}: verse 1 is the first row");
+                    normal_gap.set(gap);
+                    assert!(gap.is_some_and(|gap| gap < 40.0), "{view:?}: gap {gap:?} above verse 1");
+                }
+                output.drop_without_applying_deltas();
+                rect
+            };
+            for (verse, time) in [(1, -3.0), (3, -2.0), (10, 0.0), (31, 1.0)] {
+                state.bible.focus_lookup = true;
+                frame_then_app(&ctx, &mut show, &mut state, vec![], time);
+                let typed = Event::Text(format!("gen 1 {verse}"));
+                frame_then_app(&ctx, &mut show, &mut state, vec![typed], time + 0.05);
+                frame_then_app(&ctx, &mut show, &mut state, vec![], time + 0.4);
+                frame_then_app(&ctx, &mut show, &mut state, vec![], time + 0.42);
+                assert_eq!(state.bible.search_centre.and_then(|centre| centre.shown_in), Some(view));
+                frame_then_app(&ctx, &mut show, &mut state, pressed(Key::Enter, Modifiers::NONE), time + 0.5);
+                let first = assert_centred(&show, &mut state, verse, time + 0.52);
+                assert_eq!(assert_centred(&show, &mut state, verse, time + 0.75), first);
+            }
+            state.bible.found.push(crate::bible::FoundVerse {
+                reference: "Genesis 1:1".into(),
+                chapter: "Genesis 1".into(),
+                words: "Words found in the first verse".into(),
+                bible: "KJV".into(),
+                language: "en".into(),
+                kept: "Genesis 1:1".into(),
+                kept_chapter: "Genesis 1".into(),
+                matched: Vec::new(),
+            });
+            // The tile in Slides opens the verse among its chapter's slides. In Page,
+            // Whole chapter opens the chapter with the found verse picked.
+            let control = match view {
+                BibleView::Page => "bible found chapter",
+                BibleView::Slides => "bible found tile",
+            };
+            frame_then_app(&ctx, &mut show, &mut state, vec![], 1.98);
+            frame_then_app(&ctx, &mut show, &mut state, vec![], 1.99);
+            let id = egui::Id::unique((control, 0usize));
+            let at = ctx.read_response(id).expect("the search result control is drawn").interact_rect.center();
+            let press = |pressed| Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            for (event, time) in [(Event::PointerMoved(at), 2.0), (press(true), 2.05), (press(false), 2.1)] {
+                frame_then_app(&ctx, &mut show, &mut state, vec![event], time);
+            }
+            let first = assert_centred(&show, &mut state, 1, 2.12);
+            assert_eq!(assert_centred(&show, &mut state, 1, 2.14), first);
+        }
+    }
+
     /// The name of the slide on screen (a Bible slide is named by its verse).
     fn live_name(show: &Show) -> Option<String> {
         let at = show.live()?;
@@ -15398,7 +19419,7 @@ mod tests {
         state.bible.slots = Some([2, 3]);
         english_only(&mut state);
         state.bible.side = BibleSide::History;
-        let at = chrono::NaiveDate::from_ymd_opt(2026, 11, 19).unwrap().and_hms_opt(9, 0, 0).unwrap();
+        let at = jiff::civil::date(2026, 11, 19).at(9, 0, 0, 0);
         state.bible.note_shown("John 3:16", None, at);
         frame_then_app(&ctx, &mut show, &mut state, vec![], 0.0);
         let commands = click_id(&ctx, &mut show, &mut state, egui::Id::unique(("bible history row", 0usize)), 0.2);
@@ -15714,7 +19735,7 @@ mod tests {
         state.bible.slots = Some([2, 3]);
         assert_eq!(press_edit_key(&ctx, &show, &mut state), None);
         let said = state.notices.refused().unwrap_or_default().to_owned();
-        assert!(said.starts_with("There is no song to edit yet"), "{said}");
+        assert!(said.starts_with("There is nothing to edit yet"), "{said}");
     }
 
     #[test]
@@ -15896,6 +19917,9 @@ mod tests {
     fn set_to_a_double_click_a_verse_on_the_page_is_picked_by_a_click_and_put_on_by_a_double_click() {
         let ctx = egui::Context::default();
         let (mut show, mut state) = looked_up_for_a_double_click(&ctx, BibleView::Page);
+        // (The media section folded away: the page under test then has room for two verses of
+        // this passage whatever height the section's rows take in this small window.)
+        state.media_hidden = true;
         let slot = state.bible.slots.map(|slots| slots[state.bible.showing]).unwrap();
         let alpha = Some(SlideRef { presentation: 0, slide: 0 });
         // One click on John 3:17, not on screen: picked for Enter, nothing goes on.
@@ -16162,7 +20186,7 @@ mod tests {
 
     #[test]
     fn every_books_key_is_short_and_its_own_in_each_language() {
-        for language in ["en", "ru", "uk", "de"] {
+        for language in ["en", "ru", "uk", "de", "es"] {
             let keys: Vec<String> = (0..66).map(|book| crate::bible_page::book_key(book, language)).collect();
             for (book, key) in keys.iter().enumerate() {
                 let places = key.chars().count();
@@ -16182,6 +20206,10 @@ mod tests {
         assert_eq!(
             [key(0, "de"), key(6, "de"), key(18, "de"), key(44, "de"), key(51, "de"), key(joh, "de"), key(65, "de")],
             ["1Mo", "Ri", "Ps", "Röm", "1Th", "Joh", "Offb"]
+        );
+        assert_eq!(
+            [key(0, "es"), key(6, "es"), key(18, "es"), key(44, "es"), key(51, "es"), key(joh, "es"), key(65, "es")],
+            ["Gn", "Jue", "Sal", "Ro", "1Ts", "Jn", "Apoc"]
         );
     }
 
@@ -16259,12 +20287,14 @@ mod tests {
         let in_use: Vec<String> =
             state.bible.rows.iter().filter_map(|row| Some(state.bible.shelf.bibles[row.bible?].id.clone())).collect();
         let reading = state.bible.reading();
-        let passage = state.finder.rows("John 3:16", &in_use, &reading, Vec::new, &ctx).expect("answered").to_vec();
+        let passage =
+            state.finder.rows("John 3:16", &in_use, &reading, Vec::new, &ctx).unwrap().expect("answered").to_vec();
         assert_eq!(passage[0].title, "От Иоанна 3:16");
         assert!(passage[0].line.starts_with("Ибо так возлюбил"), "{}", passage[0].line);
         state.library_search = Some(("valley of the shadow".to_owned(), 0));
         frame_then_app(&ctx, &mut show, &mut state, vec![], 1.1);
-        let verses = state.finder.rows("valley of the shadow", &in_use, &reading, Vec::new, &ctx).expect("answered");
+        let verses =
+            state.finder.rows("valley of the shadow", &in_use, &reading, Vec::new, &ctx).unwrap().expect("answered");
         assert!(!verses.is_empty() && verses.iter().all(|row| row.tag == "BIBLE \u{b7} SYN"), "{verses:?}");
         assert!(verses.iter().any(|row| row.title == "Псалом 22:4"), "{verses:?}");
     }
@@ -16310,9 +20340,15 @@ mod tests {
         let mut fresh = HomeState::default();
         fresh.apply_prefs(&prefs);
         assert_eq!(fresh.bible.read_in.as_deref(), Some("ru"));
-        for (saved, read) in
-            [("auto", None), ("", None), ("fr", None), ("uk", Some("uk")), ("en", Some("en")), ("de", Some("de"))]
-        {
+        for (saved, read) in [
+            ("auto", None),
+            ("", None),
+            ("fr", None),
+            ("uk", Some("uk")),
+            ("en", Some("en")),
+            ("de", Some("de")),
+            ("es", Some("es")),
+        ] {
             fresh.apply_prefs(&crate::service::Prefs { bible_language: saved.to_owned(), ..Default::default() });
             assert_eq!(fresh.bible.read_in.as_deref(), read, "{saved:?}");
         }
@@ -16491,12 +20527,13 @@ mod tests {
         state.song_keys = vec!["one".to_owned(), "two".to_owned()];
         frame_commands(&ctx, &show, &mut state, vec![], 0.0);
         // The song is found by a line of its words, and the Bibles in use give verses.
-        let songs = search_songs(&show, |_| true, "shepherd");
+        let songs = search_songs(show.presentations(), |_| true, |_| false, "shepherd");
         assert_eq!(songs, vec![(0, 0, Some("The shepherd leads me on".to_owned()))]);
         let in_use: Vec<String> =
             state.bible.rows.iter().filter_map(|row| Some(state.bible.shelf.bibles[row.bible?].id.clone())).collect();
         let reading = state.bible.reading();
-        let verses = state.finder.rows("shepherd", &in_use, &reading, Vec::new, &ctx).expect("answered").to_vec();
+        let verses =
+            state.finder.rows("shepherd", &in_use, &reading, Vec::new, &ctx).unwrap().expect("answered").to_vec();
         assert_eq!(verses.len(), crate::find::VERSES_LISTED);
         assert!(verses.iter().all(|verse| !verse.passage && verse.line.to_lowercase().contains("shepherd")));
         // The list is the song, then the verses. Down to the last verse; Command-Return adds it
@@ -16663,6 +20700,346 @@ mod tests {
         }
     }
 
+    /// The point of the window where the caret of the text box `id` is drawn at `at` of its
+    /// words (the middle of the caret), as the last frame drew the Edit view's slide.
+    fn caret_point(ctx: &egui::Context, state: &HomeState, id: sp_model::Uuid, at: usize) -> egui::Pos2 {
+        let canvas: crate::type_on_slide::OnCanvas =
+            ctx.data(|data| data.get_temp(crate::type_on_slide::field_id())).expect("the editor drew its slide");
+        let draft = state.editing.as_ref().expect("a slide is open");
+        let laid = crate::type_on_slide::place(&draft.slide, &Theme::builtin(), id).expect("the words are placed");
+        let line = laid.caret(at, false);
+        canvas.corner + vec2(line.x, (line.top + line.bottom) / 2.0) * canvas.scale
+    }
+
+    /// Frames a fiftieth of a second apart, one for each run of events.
+    fn quick_frames(ctx: &egui::Context, show: &Show, state: &mut HomeState, frames: Vec<Vec<Event>>, time: &mut f64) {
+        for events in frames {
+            *time += 0.02;
+            frame_events(ctx, show, state, events, *time);
+        }
+    }
+
+    fn primary(pos: egui::Pos2, pressed: bool) -> Event {
+        Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+    }
+
+    /// A press and a release at a point, or with `twice` a double click there.
+    fn clicks_at(at: egui::Pos2, twice: bool) -> Vec<Vec<Event>> {
+        let click = [vec![primary(at, true)], vec![primary(at, false)]];
+        let mut frames = vec![vec![Event::PointerMoved(at)]];
+        frames.extend(click.clone());
+        if twice {
+            frames.extend(click);
+        }
+        frames.push(Vec::new());
+        frames
+    }
+
+    /// "Verse 1 line 0" open in the Edit view, a double click in its words made (after "Verse
+    /// 1"), and a pause after it: the box's id.
+    fn typing_begun(ctx: &egui::Context, show: &Show, state: &mut HomeState, time: &mut f64) -> sp_model::Uuid {
+        let id = drafted(state)[0].id;
+        quick_frames(ctx, show, state, vec![vec![], vec![]], time);
+        let at = caret_point(ctx, state, id, 7);
+        quick_frames(ctx, show, state, clicks_at(at, true), time);
+        *time += 2.0;
+        frame_events(ctx, show, state, vec![], *time);
+        id
+    }
+
+    fn typing_words(state: &HomeState) -> String {
+        drafted(state)[0].as_text().unwrap_or_default().to_owned()
+    }
+
+    #[test]
+    fn lyric_fields_decode_paste() {
+        let (show, mut state) = song_open(&[("Verse 1", 1)], 0);
+        let (ctx, mut time) = (egui::Context::default(), 0.0);
+        typing_begun(&ctx, &show, &mut state, &mut time);
+        let paste = || Event::Paste("you&#39;re &amp;#39;".to_owned());
+        quick_frames(&ctx, &show, &mut state, vec![vec![paste()]], &mut time);
+        assert_eq!(typing_words(&state), "Verse 1you're &#39; line 0");
+
+        let ctx = egui::Context::default();
+        let mut state = HomeState { reflow: Some((0, "Words".to_owned())), ..HomeState::default() };
+        frame_events(&ctx, &show, &mut state, vec![], 0.0);
+        let mut time = 0.0;
+        click_at(&ctx, &show, &mut state, pos2(700.0, 420.0), &mut time);
+        assert!(ctx.text_edit_focused());
+        frame_events(&ctx, &show, &mut state, vec![paste()], 0.5);
+        assert!(state.reflow.as_ref().is_some_and(|(_, words)| words.contains("you're &#39;")));
+
+        let mut search = String::new();
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("search");
+        crate::studio::tests::drawn(&ctx, vec![], |ui| {
+            ui.add(egui::TextEdit::singleline(&mut search).id(id)).request_focus();
+        })
+        .drop_without_applying_deltas();
+        crate::studio::tests::drawn(&ctx, vec![paste()], |ui| {
+            ui.add(egui::TextEdit::singleline(&mut search).id(id));
+        })
+        .drop_without_applying_deltas();
+        assert_eq!(search, "you&#39;re &amp;#39;");
+    }
+
+    #[test]
+    fn a_double_click_types_in_the_words_where_they_are_and_the_keys_are_theirs() {
+        let (show, mut state) = song_open(&[("Verse 1", 1)], 0);
+        let (ctx, mut time) = (egui::Context::default(), 0.0);
+        assert_eq!(typing_words(&state), "Verse 1 line 0");
+        let id = typing_begun(&ctx, &show, &mut state, &mut time);
+        let caret = |state: &HomeState| state.editing.as_ref().map(|draft| draft.typing_caret.range());
+        let typing = |state: &HomeState| state.editing.as_ref().and_then(|draft| draft.typing);
+        // The box is typed in, the caret where it was pressed, and the window knows a field
+        // has the keyboard: every rule it has for typing holds.
+        assert_eq!((typing(&state), caret(&state)), (Some(id), Some((7, 7))));
+        assert!(ctx.text_edit_focused() && state.typing_or_renaming(&ctx));
+        let place = drafted(&state)[0].frame;
+        let mut keys = |state: &mut HomeState, events: Vec<Event>, after: f64| {
+            time += after;
+            frame_events(&ctx, &show, state, events, time);
+        };
+        // Letters are the words': "t" adds no text box, Backspace takes a letter and not the
+        // box, and an arrow moves the caret and not the box.
+        keys(&mut state, vec![Event::Text("X".to_owned())], 0.1);
+        keys(&mut state, vec![Event::Text("t".to_owned())], 0.1);
+        assert_eq!((typing_words(&state).as_str(), drafted(&state).len()), ("Verse 1Xt line 0", 1));
+        keys(&mut state, pressed(Key::Backspace, Modifiers::NONE), 0.1);
+        assert_eq!((typing_words(&state).as_str(), drafted(&state).len()), ("Verse 1X line 0", 1));
+        keys(&mut state, pressed(Key::ArrowLeft, Modifiers::NONE), 0.1);
+        keys(&mut state, pressed(Key::ArrowUp, Modifiers::NONE), 0.1);
+        assert_eq!((drafted(&state)[0].frame, typing(&state)), (place, Some(id)), "the box stays where it is");
+        assert!(ctx.text_edit_focused(), "and the arrows leave the keyboard with the words");
+        // Select All takes the words (not every box), and typing takes their place: a step
+        // of its own, after a pause.
+        keys(&mut state, pressed(Key::A, Modifiers::COMMAND), 2.0);
+        assert_eq!(caret(&state), Some((0, 15)));
+        assert_eq!(state.editing.as_ref().and_then(|draft| draft.typing_range), Some((0, 15)), "for the inspector");
+        keys(&mut state, vec![Event::ModifiersChanged(Modifiers::NONE), Event::Text("New".to_owned())], 0.1);
+        assert_eq!((typing_words(&state).as_str(), caret(&state)), ("New", Some((3, 3))));
+        // Enter is a new line in the words.
+        keys(&mut state, pressed(Key::Enter, Modifiers::NONE), 0.1);
+        keys(&mut state, vec![Event::Text("line".to_owned())], 0.1);
+        assert_eq!(typing_words(&state), "New\nline");
+        // Undo takes the editor's steps while the words are typed: a run of typing is one.
+        keys(&mut state, pressed(Key::Z, Modifiers::COMMAND), 2.0);
+        assert_eq!(typing_words(&state), "Verse 1X line 0");
+        keys(&mut state, pressed(Key::Z, Modifiers::COMMAND), 0.1);
+        assert_eq!(typing_words(&state), "Verse 1 line 0");
+        keys(&mut state, pressed(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT), 0.1);
+        assert_eq!((typing_words(&state).as_str(), typing(&state)), ("Verse 1X line 0", Some(id)));
+        assert!(caret(&state).is_some_and(|(_, to)| to <= 15), "the caret stays inside the words");
+        // Escape puts the words back as they were when typing began, and ends it.
+        keys(&mut state, vec![Event::ModifiersChanged(Modifiers::NONE)], 0.1);
+        keys(&mut state, pressed(Key::Escape, Modifiers::NONE), 0.1);
+        assert_eq!((typing_words(&state).as_str(), typing(&state)), ("Verse 1 line 0", None));
+        keys(&mut state, vec![], 0.1);
+        assert!(!ctx.text_edit_focused(), "and the keys are the editor's again");
+    }
+
+    /// A frame of the window with these events, the toolkit saying the window isn't in front.
+    fn frame_not_in_front(ctx: &egui::Context, show: &Show, state: &mut HomeState, events: Vec<Event>, time: f64) {
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+            time: Some(time),
+            focused: false,
+            events,
+            ..RawInput::default()
+        };
+        let output = ctx.run_ui(raw, |ui| {
+            home_ui(ui, show, state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
+        });
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn the_words_take_the_keys_when_the_toolkit_says_the_window_is_not_in_front() {
+        // On a Mac the toolkit can say the window isn't in front while it is (winit #4371): the
+        // keys that reach the window are still the words', as in the toolkit's own text fields.
+        let (show, mut state) = song_open(&[("Verse 1", 1)], 0);
+        let (ctx, mut time) = (egui::Context::default(), 0.0);
+        let id = typing_begun(&ctx, &show, &mut state, &mut time);
+        let mut keys = |state: &mut HomeState, events: Vec<Event>| {
+            time += 0.1;
+            frame_not_in_front(&ctx, &show, state, events, time);
+        };
+        keys(&mut state, vec![Event::Text("X".to_owned())]);
+        assert_eq!(typing_words(&state), "Verse 1X line 0");
+        keys(&mut state, pressed(Key::Backspace, Modifiers::NONE));
+        keys(&mut state, pressed(Key::Backspace, Modifiers::NONE));
+        assert_eq!(typing_words(&state), "Verse  line 0");
+        assert_eq!(state.editing.as_ref().and_then(|draft| draft.typing), Some(id), "still typing in the box");
+    }
+
+    #[test]
+    fn command_b_i_and_u_style_the_words_when_the_toolkit_says_the_window_is_not_in_front() {
+        // As the keys typed are (above): the box holds the keyboard, so Command-B, I and U are
+        // its words', whatever the toolkit says of the window.
+        let (show, mut state) = song_open(&[("Verse 1", 1)], 0);
+        let (ctx, mut time) = (egui::Context::default(), 0.0);
+        let id = typing_begun(&ctx, &show, &mut state, &mut time);
+        let mut keys = |state: &mut HomeState, events: Vec<Event>| {
+            time += 0.1;
+            frame_not_in_front(&ctx, &show, state, events, time);
+        };
+        let look = |state: &HomeState| {
+            let draft = state.editing.as_ref().expect("a slide is open");
+            let (look, _) = draft.look_shown(&Theme::builtin()).expect("the box's words");
+            (look.weight >= 600, look.italic, look.underline)
+        };
+        keys(&mut state, pressed(Key::A, Modifiers::COMMAND));
+        let before = look(&state);
+        for key in [Key::B, Key::I, Key::U] {
+            keys(&mut state, pressed(key, Modifiers::COMMAND));
+            keys(&mut state, vec![]);
+        }
+        keys(&mut state, vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        assert_eq!(look(&state), (!before.0, !before.1, !before.2), "bold, italic and underline each switched");
+        let draft = state.editing.as_ref().expect("a slide is open");
+        assert_eq!((draft.typing, draft.typing_caret.range()), (Some(id), (0, 14)), "the words still typed in");
+        assert_eq!(typing_words(&state), "Verse 1 line 0");
+    }
+
+    #[test]
+    fn words_composed_when_the_box_lost_the_keyboard_stay_when_it_has_it_again() {
+        // An input method was composing "\u{306b}" when a control took the keyboard: once the box
+        // has it again, what is composed next goes in at the caret and leaves "\u{306b}" alone.
+        let (show, mut state) = song_open(&[("Verse 1", 1)], 0);
+        let (ctx, mut time) = (egui::Context::default(), 0.0);
+        let id = typing_begun(&ctx, &show, &mut state, &mut time);
+        let preedit =
+            |text: &str| vec![Event::Ime(egui::ImeEvent::Preedit { text: text.to_owned(), active_range_chars: None })];
+        let composing = |state: &HomeState| state.editing.as_ref().and_then(|draft| draft.typing_caret.composing);
+        time += 0.1;
+        frame_events(&ctx, &show, &mut state, preedit("\u{306b}"), time);
+        assert_eq!((typing_words(&state).as_str(), composing(&state)), ("Verse 1\u{306b} line 0", Some((7, 8))));
+        // Another control takes the keyboard for a frame; the box is still the one typed in.
+        ctx.memory_mut(|memory| memory.surrender_focus(crate::type_on_slide::field_id()));
+        time += 0.1;
+        frame_events(&ctx, &show, &mut state, vec![], time);
+        assert!(!ctx.memory(|memory| memory.has_focus(crate::type_on_slide::field_id())));
+        assert_eq!(state.editing.as_ref().and_then(|draft| draft.typing), Some(id), "still typing in the box");
+        assert_eq!(composing(&state), None, "nothing is being composed any more");
+        // The box takes the keyboard back, and the input method composes again.
+        if let Some(draft) = state.editing.as_mut() {
+            draft.typing_refocus = true;
+        }
+        time += 0.1;
+        frame_events(&ctx, &show, &mut state, preedit("\u{307b}"), time);
+        assert!(ctx.memory(|memory| memory.has_focus(crate::type_on_slide::field_id())));
+        assert_eq!(typing_words(&state), "Verse 1\u{306b}\u{307b} line 0");
+        time += 0.1;
+        frame_events(&ctx, &show, &mut state, vec![Event::Ime(egui::ImeEvent::Commit("\u{65e5}".to_owned()))], time);
+        assert_eq!(typing_words(&state), "Verse 1\u{306b}\u{65e5} line 0");
+    }
+
+    #[test]
+    fn the_caret_and_the_selection_are_drawn_over_the_words_where_the_renderer_put_them() {
+        fn walk(shape: &egui::Shape, lines: &mut Vec<[egui::Pos2; 2]>, picked: &mut Vec<Rect>) {
+            match shape {
+                egui::Shape::LineSegment { points, stroke } if stroke.color == crate::type_on_slide::CARET => {
+                    lines.push(*points);
+                }
+                egui::Shape::Path(path) if path.fill == crate::type_on_slide::PICKED => {
+                    picked.push(Rect::from_points(&path.points));
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, lines, picked)),
+                _ => {}
+            }
+        }
+        let (show, mut state) = song_open(&[("Verse 1", 1)], 0);
+        let (ctx, mut time) = (egui::Context::default(), 0.0);
+        let id = typing_begun(&ctx, &show, &mut state, &mut time);
+        let drawn = |state: &mut HomeState, events: Vec<Event>, time: f64| {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+                time: Some(time),
+                events,
+                ..RawInput::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                home_ui(ui, &show, state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
+            });
+            let (mut lines, mut picked) = (Vec::new(), Vec::new());
+            output.shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut lines, &mut picked));
+            output.drop_without_applying_deltas();
+            (lines, picked)
+        };
+        // Just after a letter is typed the caret shows, after the letter, as tall as its line.
+        let (lines, picked) = drawn(&mut state, vec![Event::Text("X".to_owned())], time + 0.1);
+        let [[top, bottom]] = lines[..] else { panic!("one caret is drawn: {lines:?}") };
+        let wanted = caret_point(&ctx, &state, id, 8);
+        assert!((top.x - wanted.x).abs() < 0.01 && (bottom.x - wanted.x).abs() < 0.01, "{top:?} {bottom:?} {wanted:?}");
+        assert!(top.y < wanted.y && wanted.y < bottom.y && bottom.y - top.y > 8.0, "{top:?} {bottom:?} {wanted:?}");
+        assert!(picked.is_empty(), "nothing is selected");
+        // It blinks: gone three quarters of a second after it last moved, back a half later.
+        assert!(drawn(&mut state, vec![], time + 0.85).0.is_empty());
+        assert_eq!(drawn(&mut state, vec![], time + 1.35).0.len(), 1);
+        // Words selected are covered from the first to the last of them.
+        let (_, picked) = drawn(&mut state, pressed(Key::A, Modifiers::COMMAND), time + 2.0);
+        let [cover] = picked[..] else { panic!("one line's words are covered: {picked:?}") };
+        let (from, to) = (caret_point(&ctx, &state, id, 0), caret_point(&ctx, &state, id, 15));
+        assert!((cover.min.x - from.x).abs() < 0.5 && (cover.max.x - to.x).abs() < 0.5, "{cover:?} {from:?} {to:?}");
+        assert!(cover.min.y < from.y && from.y < cover.max.y, "{cover:?} {from:?}");
+    }
+
+    #[test]
+    fn the_pointer_places_the_caret_selects_by_dragging_and_takes_a_word_by_a_double_click() {
+        let (show, mut state) = song_open(&[("Verse 1", 1)], 0);
+        let (ctx, mut time) = (egui::Context::default(), 0.0);
+        let id = typing_begun(&ctx, &show, &mut state, &mut time);
+        let caret = |state: &HomeState| state.editing.as_ref().map(|draft| draft.typing_caret.range());
+        let typing = |state: &HomeState| state.editing.as_ref().and_then(|draft| draft.typing);
+        let place = drafted(&state)[0].frame;
+        // A press in the words places the caret there, and neither ends the typing nor
+        // moves the box.
+        let at = caret_point(&ctx, &state, id, 3);
+        quick_frames(&ctx, &show, &mut state, clicks_at(at, false), &mut time);
+        assert_eq!((caret(&state), typing(&state), drafted(&state)[0].frame), (Some((3, 3)), Some(id), place));
+        // A drag selects from where it began to where it is, backwards too.
+        time += 1.0;
+        let (from, to) = (caret_point(&ctx, &state, id, 9), caret_point(&ctx, &state, id, 2));
+        let middle = from + (to - from) / 2.0;
+        let drag = vec![
+            vec![Event::PointerMoved(from)],
+            vec![primary(from, true)],
+            vec![Event::PointerMoved(middle)],
+            vec![Event::PointerMoved(to)],
+            vec![primary(to, false)],
+            vec![],
+        ];
+        quick_frames(&ctx, &show, &mut state, drag, &mut time);
+        let draft = state.editing.as_ref().expect("still editing");
+        assert_eq!((draft.typing_caret.anchor, draft.typing_caret.focus), (9, 2));
+        assert_eq!((draft.typing_range, draft.typing, draft.slide.objects[0].frame), (Some((2, 9)), Some(id), place));
+        // A double click takes the word under it: "line", of "Verse 1 line 0".
+        time += 1.0;
+        let inside = caret_point(&ctx, &state, id, 10) + vec2(1.0, 0.0);
+        quick_frames(&ctx, &show, &mut state, clicks_at(inside, true), &mut time);
+        assert_eq!((caret(&state), typing(&state)), (Some((8, 12)), Some(id)));
+        // Command-B changes those words alone (the theme's words are bold, so they are made
+        // regular), and a letter typed at their end goes on in their look.
+        time += 1.0;
+        frame_events(&ctx, &show, &mut state, pressed(Key::B, Modifiers::COMMAND), time);
+        quick_frames(&ctx, &show, &mut state, vec![vec![Event::ModifiersChanged(Modifiers::NONE)], vec![]], &mut time);
+        let bold = |state: &HomeState| -> Vec<(usize, usize, Option<u16>)> {
+            drafted(state)[0].spans().iter().map(|span| (span.start, span.end, span.style.weight)).collect()
+        };
+        assert_eq!(bold(&state), [(8, 12, Some(400))]);
+        assert_eq!(caret(&state), Some((8, 12)), "the words stay selected");
+        let keys = vec![pressed(Key::ArrowRight, Modifiers::NONE), vec![Event::Text("s".to_owned())]];
+        quick_frames(&ctx, &show, &mut state, keys, &mut time);
+        assert_eq!((typing_words(&state).as_str(), bold(&state)), ("Verse 1 lines 0", vec![(8, 13, Some(400))]));
+        // A press on the slide outside the box ends the typing and keeps the words.
+        time += 1.0;
+        let canvas: crate::type_on_slide::OnCanvas =
+            ctx.data(|data| data.get_temp(crate::type_on_slide::field_id())).expect("the editor drew its slide");
+        let outside = canvas.corner + vec2(6.0, 6.0) * canvas.scale;
+        quick_frames(&ctx, &show, &mut state, clicks_at(outside, false), &mut time);
+        assert_eq!((typing(&state), typing_words(&state).as_str()), (None, "Verse 1 lines 0"));
+    }
+
     #[test]
     fn the_slide_panels_group_row_says_the_group_and_change_asks_for_another_as_one_undo_step() {
         // The second slide of Verse 1, nothing picked: the right side is the slide's panel.
@@ -16809,6 +21186,55 @@ mod tests {
     }
 
     #[test]
+    fn a_picked_boxs_white_line_has_a_thin_dark_edge_just_outside_it() {
+        fn walk(shape: &egui::Shape, lines: &mut Vec<(Color32, Rect)>) {
+            match shape {
+                egui::Shape::Path(path) if path.closed => {
+                    if let egui::epaint::ColorMode::Solid(colour) = path.stroke.color {
+                        lines.push((colour, Rect::from_points(&path.points)));
+                    }
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, lines)),
+                _ => {}
+            }
+        }
+        // Whatever shows behind the slide: the edge is always there.
+        for backdrop in EditBackdrop::ALL {
+            let (show, mut state) = song_open(&[("Verse 1", 1)], 0);
+            state.edit_backdrop = backdrop;
+            if let Some(draft) = state.editing.as_mut() {
+                let first = draft.slide.objects.first().map(|object| object.id);
+                draft.select_only(first);
+            }
+            let ctx = egui::Context::default();
+            let mut lines = Vec::new();
+            for frame in 0..2 {
+                let raw = RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+                    time: Some(f64::from(frame) * 0.1),
+                    ..RawInput::default()
+                };
+                let output = ctx.run_ui(raw, |ui| {
+                    home_ui(ui, &show, &mut state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
+                });
+                lines.clear();
+                output.shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut lines));
+                output.drop_without_applying_deltas();
+            }
+            let edge = lines.iter().find(|(colour, _)| *colour == PICK_EDGE).map(|(_, place)| *place);
+            let edge = edge.unwrap_or_else(|| panic!("{backdrop:?}: a dark edge is drawn"));
+            // The white line is one point inside it, all the way round.
+            let inside = edge.shrink(1.0);
+            let white = lines.iter().any(|(colour, place)| {
+                *colour == Color32::WHITE
+                    && (place.min - inside.min).length() < 0.1
+                    && (place.max - inside.max).length() < 0.1
+            });
+            assert!(white, "{backdrop:?}: the white line is just inside {edge:?}: {lines:?}");
+        }
+    }
+
+    #[test]
     fn the_editors_backdrop_is_checkered_until_another_is_chosen_and_is_kept() {
         use sp_render::EditorBackdrop as Drawn;
         // Checkered as it comes, and for a preferences file from before there was a choice.
@@ -16842,6 +21268,20 @@ mod tests {
         state.edit_backdrop = EditBackdrop::Checkered;
         state.apply_prefs(&prefs);
         assert_eq!(state.edit_backdrop, EditBackdrop::Light);
+    }
+
+    #[test]
+    fn the_recent_fonts_are_kept_with_the_settings() {
+        let chosen = ["Georgia", "Arial"].map(str::to_owned).to_vec();
+        let mut state = HomeState { recent_fonts: chosen, ..HomeState::default() };
+        let prefs = state.prefs();
+        assert_eq!(prefs.recent_fonts, ["Georgia", "Arial"], "as chosen, the newest first");
+        state.recent_fonts.clear();
+        state.apply_prefs(&prefs);
+        assert_eq!(state.recent_fonts, ["Georgia", "Arial"]);
+        // A file from before the Font menu kept any leaves the list empty.
+        state.apply_prefs(&crate::service::Prefs::default());
+        assert!(state.recent_fonts.is_empty());
     }
 
     #[test]
@@ -16916,7 +21356,7 @@ mod tests {
         click_at(&ctx, &show, &mut state, pos2(110.0, top + 17.0), &mut time);
         assert!(state.chooser_open, "a click on the name opens the chooser");
         assert!(state.playlist_open, "and changes nothing else");
-        // In the chooser: the Playlists heading, the one playlist, the Song libraries heading
+        // In the chooser: the Playlists heading, the one playlist, the Libraries heading
         // (set apart by a line), then All Songs.
         let all_songs = top + 39.6 + 36.0 + 1.0 + 36.0 + 1.0 + 53.0 + 1.0 + 18.0;
         click_at(&ctx, &show, &mut state, pos2(110.0, all_songs), &mut time);
@@ -17019,7 +21459,7 @@ mod tests {
             let raw = RawInput { events, time: Some(n as f64 * 0.1), ..input(None) };
             let output = ctx.run_ui(raw, |ui| {
                 if n >= 1 {
-                    egui::DragAndDrop::set_payload(ui.ctx(), MediaDrag(0));
+                    egui::DragAndDrop::set_payload(ui.ctx(), MediaDrag { primary: 0, items: vec![0] });
                 }
                 home_ui(ui, &show, &mut state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
             });
@@ -17049,6 +21489,77 @@ mod tests {
         assert!(filled.is_some(), "a drop on the placeholder's row puts the picture in its place");
         let (_, at) = between.expect("a drop elsewhere on the list puts it between two items");
         assert!((1..=3).contains(&at));
+    }
+
+    /// Carries a macro's or a timer's card (as a drag of the card does) to the middle of the
+    /// second slide of a song open in the slides view and lets go there. Returns what is to be
+    /// saved: the slide's place, and the slide as it then is.
+    fn drop_card_on_second_slide(card: CardDrag, song: sp_model::Presentation) -> Option<(SlideRef, Slide)> {
+        let mut show = Show::new(vec![Arc::new(song)]);
+        show.apply(Command::Select(0));
+        let mut state = HomeState::default();
+        let ctx = egui::Context::default();
+        let draw = |state: &mut HomeState, events: Vec<Event>, time: f64, carried: bool| {
+            let raw = RawInput { events, time: Some(time), ..input(None) };
+            let output = ctx.run_ui(raw, |ui| {
+                if carried {
+                    egui::DragAndDrop::set_payload(ui.ctx(), card);
+                }
+                home_ui(ui, &show, state, &Theme::builtin(), &mut |_| None, Preview::default(), None);
+            });
+            output.drop_without_applying_deltas();
+        };
+        draw(&mut state, vec![], 0.0, false);
+        draw(&mut state, vec![], 0.1, false);
+        let at = state.slide_rects.iter().find(|(here, _)| here.slide == 1).expect("the second slide").1.center();
+        let press = |pressed: bool| Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        // The press is on the slide too, as in the media bin's drop tests: what matters here is
+        // what is carried when the pointer is let go over the slide.
+        let frames = [
+            vec![Event::PointerMoved(at)],
+            vec![press(true)],
+            vec![Event::PointerMoved(at + vec2(0.0, 1.0)), Event::PointerMoved(at)],
+            vec![press(false)],
+            vec![],
+        ];
+        for (n, events) in frames.into_iter().enumerate() {
+            draw(&mut state, events, 0.2 + n as f64 * 0.1, (1..=3).contains(&n));
+        }
+        state.pending_edit.take()
+    }
+
+    #[test]
+    fn a_macros_or_a_timers_card_dropped_on_a_slide_tags_that_slide_once() {
+        use sp_model::{ShowAction, TimerDo};
+        let song =
+            || parse_song_text("Alpha", "[Verse 1]\nFirst lines\n\n[Chorus]\nSecond lines\n\n[Verse 2]\nThird\n");
+        let (made, timer) = (sp_model::Uuid::from_u128(7), sp_model::Uuid::from_u128(8));
+        // A macro: the slide it lands on runs it; its words and the rest are as they were.
+        let before = song();
+        let (at, tagged) =
+            drop_card_on_second_slide(CardDrag::Macro(made), before.clone()).expect("the slide is changed");
+        assert_eq!(at, SlideRef { presentation: 0, slide: 1 });
+        assert_eq!(tagged.macros, [made]);
+        let (_, was) = before.slide(1).unwrap();
+        assert_eq!(Slide { macros: Vec::new(), ..tagged.clone() }, *was, "nothing else of the slide changed");
+        // A timer: the slide starts it, by the same action its menu adds.
+        let (at, started) = drop_card_on_second_slide(CardDrag::Timer(timer), song()).expect("the slide is changed");
+        assert_eq!(at.slide, 1);
+        assert_eq!(started.actions, [ShowAction::Timer { id: timer, act: TimerDo::Start }]);
+        assert!(started.macros.is_empty());
+        // Dropped again on a slide that has it already, nothing changes: there is nothing to undo.
+        let mut twice = song();
+        twice.groups[1].slides[0] = tagged;
+        assert!(drop_card_on_second_slide(CardDrag::Macro(made), twice).is_none());
+        // And the pure part: what a card makes of a slide.
+        let plain = Slide::new(Vec::new());
+        let once = slide_with_card(&plain, CardDrag::Timer(timer)).expect("new to the slide");
+        assert!(once.starts_timer(timer) && slide_with_card(&once, CardDrag::Timer(timer)).is_none());
     }
 
     /// For dragging what the find box finds: the songs Alpha and Beta in the playlist in front,
@@ -17095,6 +21606,8 @@ mod tests {
         texts: Vec<(String, Rect)>,
         /// Where each piece of text starts (its top left), by the words it has.
         starts: Vec<(String, egui::Pos2)>,
+        /// The ink each piece of text is drawn in, by the words it has.
+        inks: Vec<(String, egui::Color32)>,
         rects: Vec<(Rect, egui::Color32, egui::Stroke)>,
         cursor: egui::CursorIcon,
     }
@@ -17139,6 +21652,7 @@ mod tests {
                 egui::Shape::Text(text) => {
                     drawn.texts.push((text.galley.text().to_owned(), text.visual_bounding_rect()));
                     drawn.starts.push((text.galley.text().to_owned(), text.pos));
+                    drawn.inks.push((text.galley.text().to_owned(), text.fallback_color));
                 }
                 egui::Shape::Rect(rect) => drawn.rects.push((rect.rect, rect.fill, rect.stroke)),
                 egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, drawn)),
@@ -17152,7 +21666,7 @@ mod tests {
             asked.extend(home_ui(ui, show, state, &Theme::builtin(), &mut |_| None, Preview::default(), None));
         });
         let cursor = output.platform_output.cursor_icon;
-        let mut drawn = Drawn { texts: Vec::new(), starts: Vec::new(), rects: Vec::new(), cursor };
+        let mut drawn = Drawn { texts: Vec::new(), starts: Vec::new(), inks: Vec::new(), rects: Vec::new(), cursor };
         output.shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut drawn));
         output.drop_without_applying_deltas();
         as_the_app_does(show, state, asked.clone());
@@ -17533,6 +22047,582 @@ mod tests {
     }
 
     #[test]
+    fn slides_made_from_a_file_dropped_on_the_playlist_open_in_it_and_the_column_stays() {
+        use crate::service::Item;
+        // Gamma stands for the slides made from a presentation dropped below Alpha: a new song,
+        // in the library and not in the playlist, chosen once made.
+        let made = |into_playlist: bool| {
+            let (mut show, mut state) = find_drag_setting();
+            let (ctx, mut commands) = (egui::Context::default(), Vec::new());
+            // Settled: Alpha, on screen, is the open item.
+            for time in [0.0, 0.1] {
+                found_step(&ctx, &mut show, &mut state, vec![], time, &mut commands);
+            }
+            assert_eq!((state.services.chosen, show.selected()), (Some(0), 0));
+            if into_playlist {
+                let spot = crate::PlaylistSpot {
+                    index: 0,
+                    name: state.services.list[0].name.clone(),
+                    after: Some(0),
+                    drop: None,
+                };
+                let gamma = vec![Item::song("gamma".to_owned(), "Gamma".to_owned())];
+                assert_eq!(crate::put_in_playlist(&mut state, &spot, gamma), Some(spot.name.clone()));
+            }
+            show.apply(Command::Select(2));
+            found_step(&ctx, &mut show, &mut state, vec![], 0.5, &mut commands);
+            state
+        };
+        // Put into the playlist first, as it is now: it opens there, below Alpha, and the left
+        // column stays on the playlist.
+        let landed = made(true);
+        assert!(landed.playlist_open, "the left column stays on the playlist");
+        let titles: Vec<&str> = landed.services.front().items.iter().map(Item::title).collect();
+        assert_eq!(titles, ["Alpha", "Gamma", "Beta"]);
+        assert_eq!(landed.services.chosen, Some(1), "the new item is the open one");
+        // Chosen without it, as the slides of a dropped presentation were: the column went to
+        // the library.
+        assert!(!made(false).playlist_open);
+    }
+
+    /// What the operator is looking at: the left column (a playlist or which library), the
+    /// playlist in front and its open item, the song shown, the item at the top of the slides,
+    /// the slide on screen and the item it is from, the editor and the Bible page.
+    fn in_view(show: &Show, state: &HomeState) -> impl PartialEq + std::fmt::Debug + use<> {
+        (
+            (state.playlist_open, state.library_shown, state.chooser_open),
+            (state.services.current, state.services.chosen, show.selected(), state.slides_top.map(|(top, _)| top)),
+            (show.live(), state.live_item, state.editing.is_some(), state.bible_open),
+        )
+    }
+
+    /// Songs or slides from files dropped on a playlist as `App::take_songs` and
+    /// `App::add_song_to` take them in: Gamma (a song file, `put_in_playlist`) or Delta (slides
+    /// made from a presentation, `place_made_song`) goes into the playlist `spot` names, then is
+    /// chosen if `shown_where_dropped` says it is shown, and a frame is drawn. Returns whether
+    /// it was shown, and the titles in the playlist dropped on.
+    fn dropped_into(
+        ctx: &egui::Context,
+        show: &mut Show,
+        state: &mut HomeState,
+        spot: &crate::PlaylistSpot,
+        slides: bool,
+        commands: &mut Vec<Command>,
+    ) -> (bool, Vec<String>) {
+        use crate::service::Item;
+        let shown = crate::shown_where_dropped(state, spot);
+        let (song, placed) = if slides {
+            let delta = show.add_presentation(Arc::new(parse_song_text("Delta", "[Verse 1]\nMade lines\n")));
+            state.song_keys.push("delta".to_owned());
+            let item = Item::song("delta".to_owned(), "Delta".to_owned());
+            (delta, crate::place_made_song(&mut crate::file_drop::DeckDrops::default(), state, spot, item))
+        } else {
+            let gamma = vec![Item::song("gamma".to_owned(), "Gamma".to_owned())];
+            (2, crate::put_in_playlist(state, spot, gamma))
+        };
+        assert_eq!(placed, Some(spot.name.clone()), "it went into the playlist dropped on");
+        if shown {
+            show.apply(Command::Select(song));
+        }
+        found_step(ctx, show, state, vec![], 0.5, commands);
+        let titles = state.services.list[spot.index].items.iter().map(|item| item.title().to_owned()).collect();
+        (shown, titles)
+    }
+
+    #[test]
+    fn songs_and_slides_dropped_on_a_playlist_not_open_go_into_it_and_nothing_moves() {
+        let evening = |state: &HomeState| crate::PlaylistSpot {
+            index: 1,
+            name: state.services.list[1].name.clone(),
+            after: None,
+            drop: None,
+        };
+        let front = |state: &HomeState, after| crate::PlaylistSpot {
+            index: 0,
+            name: state.services.list[0].name.clone(),
+            after,
+            drop: None,
+        };
+        for slides in [false, true] {
+            let new = if slides { "Delta" } else { "Gamma" };
+            // The playlist in front listed, Alpha open and on screen; dropped on Evening's row in
+            // the chooser.
+            let (mut show, mut state) = find_drag_setting();
+            let (ctx, mut commands) = (egui::Context::default(), Vec::new());
+            for time in [0.0, 0.1] {
+                found_step(&ctx, &mut show, &mut state, vec![], time, &mut commands);
+            }
+            assert_eq!((state.services.chosen, show.selected(), state.playlist_open), (Some(0), 0, true));
+            let before = in_view(&show, &state);
+            let spot = evening(&state);
+            let (shown, titles) = dropped_into(&ctx, &mut show, &mut state, &spot, slides, &mut commands);
+            assert!(!shown, "Evening isn't the playlist open");
+            assert_eq!(titles, [new], "it is in Evening");
+            assert_eq!(in_view(&show, &state), before, "nothing the operator looks at moved");
+            let front_titles: Vec<&str> = state.services.front().items.iter().map(|item| item.title()).collect();
+            assert_eq!(front_titles, ["Alpha", "Beta"], "the playlist in front is as it was");
+            nothing_went_live(&show, &commands);
+
+            // A library listed, Beta open in the playlist in front: dropped on Evening's row, and
+            // on the front playlist's row.
+            for on_front in [false, true] {
+                let (mut show, mut state) = find_drag_setting();
+                let (ctx, mut commands) = (egui::Context::default(), Vec::new());
+                state.playlist_open = false;
+                state.library_shown = Some(state.libraries[0].id);
+                state.services.chosen = Some(1);
+                for time in [0.0, 0.1] {
+                    found_step(&ctx, &mut show, &mut state, vec![], time, &mut commands);
+                }
+                let before = in_view(&show, &state);
+                let spot = if on_front { front(&state, None) } else { evening(&state) };
+                let (shown, titles) = dropped_into(&ctx, &mut show, &mut state, &spot, slides, &mut commands);
+                assert!(!shown, "a library is listed: no playlist is open");
+                let want: &[&str] = if on_front { &["Alpha", "Beta", new] } else { &[new] };
+                assert_eq!(titles, want, "it is in the playlist dropped on");
+                assert_eq!(in_view(&show, &state), before, "nothing the operator looks at moved");
+            }
+
+            // Dropped after Alpha while the playlist was listed, and in only once a library is
+            // (a large bundle read, slides made): Beta, open, is still the open item.
+            let (mut show, mut state) = find_drag_setting();
+            let (ctx, mut commands) = (egui::Context::default(), Vec::new());
+            state.playlist_open = false;
+            state.services.chosen = Some(1);
+            found_step(&ctx, &mut show, &mut state, vec![], 0.0, &mut commands);
+            let spot = front(&state, Some(0));
+            let (shown, titles) = dropped_into(&ctx, &mut show, &mut state, &spot, slides, &mut commands);
+            assert!(!shown);
+            assert_eq!(titles, ["Alpha", new, "Beta"], "after Alpha, as dropped");
+            assert_eq!(state.services.chosen, Some(2), "Beta is still the open item, where it is now");
+            assert!(!state.playlist_open, "the left column stays on the library");
+
+            // Dropped on the playlist open, it is shown there, as it always was; on a playlist
+            // since deleted, it is shown as any import is.
+            let (mut show, mut state) = find_drag_setting();
+            let (ctx, mut commands) = (egui::Context::default(), Vec::new());
+            for time in [0.0, 0.1] {
+                found_step(&ctx, &mut show, &mut state, vec![], time, &mut commands);
+            }
+            let spot = front(&state, Some(0));
+            let (shown, titles) = dropped_into(&ctx, &mut show, &mut state, &spot, slides, &mut commands);
+            assert!(shown, "dropped on the playlist open");
+            assert_eq!(titles, ["Alpha", new, "Beta"]);
+            assert_eq!(state.services.chosen, Some(1), "the new item is the open one");
+            assert!(state.playlist_open, "the left column stays on the playlist");
+            let gone = crate::PlaylistSpot { name: "Gone".to_owned(), ..evening(&state) };
+            assert!(crate::shown_where_dropped(&state, &gone));
+        }
+    }
+
+    #[test]
+    fn a_song_file_or_slides_dropped_above_the_item_on_screen_keep_its_version() {
+        use crate::versions::Showing;
+        // Beta on screen in a version, Alpha open above it; a song file (Gamma) or the slides
+        // made from a presentation (Delta) dropped just below Alpha's row go in between them,
+        // and Beta moves down.
+        let version = sp_model::Uuid::from_u128(7);
+        for (slides, new) in [(false, "Gamma"), (true, "Delta")] {
+            let (mut show, mut state) = find_drag_setting();
+            let (ctx, mut commands) = (egui::Context::default(), Vec::new());
+            for time in [0.0, 0.1] {
+                found_step(&ctx, &mut show, &mut state, vec![], time, &mut commands);
+            }
+            let beta = SlideRef { presentation: 1, slide: 0 };
+            let here = |state: &HomeState| Showing { song: 1, item: state.live_item };
+            show.apply(Command::GoTo(beta));
+            found_step(&ctx, &mut show, &mut state, vec![], 0.2, &mut commands);
+            assert_eq!(state.live_item, Some(1), "Beta is on screen from its item");
+            state.version_switch.use_version(Some(version), false, Some(here(&state)));
+            state.version_switch.slide_on(here(&state), None);
+            // Alpha clicked: picked alone and opened, as a click on its row does.
+            state.services.chosen = Some(0);
+            state.item_picks.places = vec![0];
+            state.item_picks.anchor = Some(0);
+            state.item_picks.made_in(&state.services);
+            found_step(&ctx, &mut show, &mut state, vec![], 0.3, &mut commands);
+            let spot =
+                crate::PlaylistSpot { index: 0, name: state.services.list[0].name.clone(), after: Some(0), drop: None };
+            let (shown, titles) = dropped_into(&ctx, &mut show, &mut state, &spot, slides, &mut commands);
+            assert!(shown, "dropped on the playlist open");
+            assert_eq!(titles, ["Alpha", new, "Beta"]);
+            assert_eq!(state.services.chosen, Some(1), "the new item is the open one");
+            assert_eq!(show.live(), Some(beta), "the screens show what they did");
+            // Beta's place moved with it, and the version is still on for it.
+            assert_eq!(state.live_item, Some(2), "Beta, on screen, is known where it is now");
+            assert!(state.version_switch.lights(2, version), "the version is on for Beta");
+            // Alpha's pick is let go as the playlist changed, whatever was dropped: Delete takes
+            // the open one, the item just added.
+            assert_eq!(crate::studio::items_to_take_out(&mut state), [1], "{new}: Delete takes it, not Alpha");
+            // Next, in Beta, from its own place: still in the version.
+            show.apply(Command::Next);
+            found_step(&ctx, &mut show, &mut state, vec![], 1.0, &mut commands);
+            assert_eq!(show.live(), Some(SlideRef { presentation: 1, slide: 1 }));
+            assert!(!state.version_switch.slide_on(here(&state), None), "the version goes on");
+            assert_eq!(state.version_switch.version(), Some(version));
+        }
+    }
+
+    /// `count` songs as an import of dropped song files lands them (`App::add_imported_to_playlist`):
+    /// one item for each, named after its file.
+    fn dropped_songs(files: &[std::path::PathBuf]) -> Vec<crate::service::Item> {
+        files
+            .iter()
+            .map(|path| {
+                let title = path.file_stem().unwrap().to_string_lossy().into_owned();
+                crate::service::Item::song(title.to_lowercase().replace(' ', "-"), title)
+            })
+            .collect()
+    }
+
+    /// The question waiting about the songs of a drop, if there is one: its number and words.
+    fn drop_question(state: &HomeState, drop: u64) -> Option<(u64, String)> {
+        state
+            .notices
+            .entries()
+            .find(|notice| notice.about == Some(crate::outside::Waiting::Drop(drop)))
+            .map(|notice| (notice.id, notice.text.clone()))
+    }
+
+    #[test]
+    fn a_folder_of_more_than_thirty_songs_dropped_on_a_playlist_waits_for_add_then_goes_in_where_dropped() {
+        use crate::file_drop::{DropTarget, Kind};
+        use crate::versions::Showing;
+        // A folder of 31 song files (words written for the test), as the Finder drops it.
+        let folder = std::env::temp_dir().join(format!("sp-drop-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        for n in 1..=31 {
+            let words = format!("Song {n:02}\n\n[Verse 1]\nA line written for song {n}\n");
+            std::fs::write(folder.join(format!("Song {n:02}.txt")), words).unwrap();
+        }
+        // It is songs, it goes to the playlist dropped on (below Alpha), and it is 31 to import.
+        assert_eq!(crate::file_drop::kind_of(&folder), Kind::Song);
+        let on = DropTarget::Playlist { index: 0, after: Some(0) };
+        let route = crate::file_drop::route(&[(folder.clone(), Kind::Song)], Some(&on));
+        assert_eq!((route.songs.as_slice(), route.songs_to.as_ref()), (std::slice::from_ref(&folder), Some(&on)));
+        let mut files: Vec<std::path::PathBuf> =
+            crate::load::files_to_import(std::slice::from_ref(&folder)).into_iter().map(|(path, _)| path).collect();
+        files.sort();
+        assert_eq!(files.len(), 31);
+        std::fs::remove_dir_all(&folder).unwrap();
+
+        // Beta on screen in a theme version, Alpha open above it, as the operator has it.
+        let version = sp_model::Uuid::from_u128(7);
+        let (mut show, mut state) = find_drag_setting();
+        let (ctx, mut commands) = (egui::Context::default(), Vec::new());
+        for time in [0.0, 0.1] {
+            found_step(&ctx, &mut show, &mut state, vec![], time, &mut commands);
+        }
+        let beta = SlideRef { presentation: 1, slide: 0 };
+        let here = |state: &HomeState| Showing { song: 1, item: state.live_item };
+        show.apply(Command::GoTo(beta));
+        found_step(&ctx, &mut show, &mut state, vec![], 0.2, &mut commands);
+        state.version_switch.use_version(Some(version), false, Some(here(&state)));
+        state.version_switch.slide_on(here(&state), None);
+        state.services.chosen = Some(0);
+        found_step(&ctx, &mut show, &mut state, vec![], 0.3, &mut commands);
+        assert_eq!(state.live_item, Some(1));
+        let titles = |state: &HomeState| -> Vec<String> {
+            state.services.list[0].items.iter().map(|item| item.title().to_owned()).collect()
+        };
+
+        // Imported into the library, the 31 land for the playlist: held back, and asked about.
+        let name = state.services.list[0].name.clone();
+        let spot = crate::PlaylistSpot { index: 0, name: name.clone(), after: Some(0), drop: None };
+        let drop = state.dropped_songs.start();
+        let landed = crate::put_dropped_in_playlist(&mut state, &spot, dropped_songs(&files), drop);
+        assert_eq!(landed, crate::SongsLanded::Kept);
+        assert_eq!(titles(&state), ["Alpha", "Beta"], "the playlist is as it was");
+        assert_eq!((state.services.chosen, state.live_item), (Some(0), Some(1)), "nothing the operator looks at moved");
+        let (question, words) = drop_question(&state, drop).expect("the notices ask");
+        assert_eq!(words, format!("Add 31 songs to the playlist {name}?"));
+        assert_eq!(state.notices.look(), crate::notices::Look::Question);
+
+        // Add, as its button (or `sp notices answer N drop:add`) answers: in, in order, after
+        // Alpha, where they were dropped; Beta, on screen, is known where it is now.
+        let answer = state.notices.answer(question, crate::notices::ADD_DROPPED);
+        assert_eq!(answer, Some((crate::outside::Waiting::Drop(drop), true)));
+        crate::answer_dropped(&mut state, drop, true);
+        let mut want = vec!["Alpha".to_owned()];
+        want.extend((1..=31).map(|n| format!("Song {n:02}")));
+        want.push("Beta".to_owned());
+        assert_eq!(titles(&state), want);
+        assert_eq!(
+            state.services.chosen,
+            Some(31),
+            "the last put in is the open item, as songs dropped on the playlist open are left"
+        );
+        assert_eq!(state.live_item, Some(32), "Beta moved down past them (item_put_in)");
+        assert!(state.version_switch.lights(32, version), "the version is still on for Beta");
+        assert_eq!(drop_question(&state, drop), None, "the question is answered");
+        assert_eq!(show.live(), Some(beta), "the screens show what they did");
+        // More of that drop's songs coming later (a large bundle's) go straight in after Add.
+        let later = vec![crate::service::Item::song("late".to_owned(), "Late".to_owned())];
+        let landed = crate::put_dropped_in_playlist(&mut state, &spot, later, drop);
+        assert!(matches!(landed, crate::SongsLanded::Put(Some(_))), "{landed:?}");
+    }
+
+    #[test]
+    fn thirty_songs_dropped_go_in_at_once_and_more_of_one_drop_wait_together_or_stay_out() {
+        use crate::service::Item;
+        let songs = |from: usize, count: usize| -> Vec<Item> {
+            (from..from + count).map(|n| Item::song(format!("song-{n}"), format!("Song {n}"))).collect()
+        };
+        let (_, mut state) = find_drag_setting();
+        let spot = |state: &HomeState| crate::PlaylistSpot {
+            index: 1,
+            name: state.services.list[1].name.clone(),
+            after: None,
+            drop: None,
+        };
+        let evening = spot(&state);
+        // Thirty: in at once, nothing asked.
+        let drop = state.dropped_songs.start();
+        let landed = crate::put_dropped_in_playlist(&mut state, &evening, songs(0, 30), drop);
+        assert_eq!(landed, crate::SongsLanded::Put(Some(evening.name.clone())));
+        assert_eq!(state.services.list[1].items.len(), 30);
+        assert_eq!(drop_question(&state, drop), None);
+        assert_eq!(crate::file_drop::ASK_OVER, 30);
+
+        // Twenty now and fifteen of the same drop later (a large bundle read after the rest):
+        // the twenty go in, the fifteen would make it 35, so they wait.
+        let (_, mut state) = find_drag_setting();
+        let drop = state.dropped_songs.start();
+        let first = crate::put_dropped_in_playlist(&mut state, &evening, songs(0, 20), drop);
+        assert_eq!(first, crate::SongsLanded::Put(Some(evening.name.clone())));
+        let later = crate::put_dropped_in_playlist(&mut state, &evening, songs(20, 15), drop);
+        assert_eq!(later, crate::SongsLanded::Kept);
+        assert_eq!(state.services.list[1].items.len(), 20);
+        // One drop of 31, and five more of it later: one question, for all 36.
+        let drop = state.dropped_songs.start();
+        crate::put_dropped_in_playlist(&mut state, &evening, songs(100, 31), drop);
+        crate::put_dropped_in_playlist(&mut state, &evening, songs(200, 5), drop);
+        let asked: Vec<_> = state
+            .notices
+            .entries()
+            .filter(|notice| notice.about == Some(crate::outside::Waiting::Drop(drop)))
+            .map(|notice| notice.text.clone())
+            .collect();
+        assert_eq!(asked, ["Add 36 songs to the playlist Evening?"]);
+
+        // Library Only: the playlist stays as it was, and so it does for more of that drop.
+        let (question, _) = drop_question(&state, drop).unwrap();
+        let answer = state.notices.answer(question, crate::notices::LIBRARY_ONLY);
+        assert_eq!(answer, Some((crate::outside::Waiting::Drop(drop), false)));
+        crate::answer_dropped(&mut state, drop, false);
+        assert_eq!(state.services.list[1].items.len(), 20);
+        assert_eq!(drop_question(&state, drop), None);
+        let more = crate::put_dropped_in_playlist(&mut state, &evening, songs(300, 2), drop);
+        assert_eq!(more, crate::SongsLanded::Kept);
+        assert_eq!(state.services.list[1].items.len(), 20);
+
+        // Add, after the playlist was deleted: nothing goes anywhere else, and it is said.
+        let drop = state.dropped_songs.start();
+        crate::put_dropped_in_playlist(&mut state, &evening, songs(400, 40), drop);
+        state.services.list.remove(1);
+        crate::answer_dropped(&mut state, drop, true);
+        assert!(state.services.list.iter().all(|list| list.items.iter().all(|item| item.title() != "Song 400")));
+        assert_eq!(state.notices.newest(), Some("The playlist Evening is gone, so the songs are only in the library."));
+        assert_eq!(drop_question(&state, drop), None);
+    }
+
+    /// Command-N, then the title typed over and Enter (Create) in the New Song sheet, from the
+    /// window as it is at `time`. Returns the song Create asked for.
+    fn new_song_created(
+        ctx: &egui::Context,
+        show: &mut Show,
+        state: &mut HomeState,
+        title: &str,
+        time: f64,
+        commands: &mut Vec<Command>,
+    ) -> NewSong {
+        let command_n = pressed(Key::N, Modifiers::COMMAND);
+        step_holding(ctx, show, state, command_n, Modifiers::COMMAND, time, commands);
+        assert!(state.new_song_sheet.is_some(), "Command-N opens the New Song sheet");
+        // Its title field has the keyboard.
+        found_step(ctx, show, state, vec![], time + 0.1, commands);
+        state.new_song_sheet.as_mut().expect("the sheet is open").title = title.to_owned();
+        found_step(ctx, show, state, pressed(Key::Enter, Modifiers::NONE), time + 0.2, commands);
+        assert!(state.new_song_sheet.is_none(), "Create closed the sheet");
+        state.new_song_request.take().expect("Create asked for the song")
+    }
+
+    /// What the app does with a new song asked for (`App::add_new_song`, `App::add_song_to`):
+    /// it goes into the library, and into the playlist the request names, if any, as
+    /// `place_made_song` puts it, before it is chosen. Returns its place among the songs.
+    fn new_song_made(show: &mut Show, state: &mut HomeState, asked: &NewSong) -> usize {
+        let key = asked.title.to_lowercase();
+        let index = show.add_presentation(Arc::new(parse_song_text(&asked.title, "[Verse 1]\nNew lines\n")));
+        state.song_keys.push(key.clone());
+        if let Some(spot) = &asked.playlist {
+            let item = crate::service::Item::song(key, asked.title.clone());
+            let placed = crate::place_made_song(&mut crate::file_drop::DeckDrops::default(), state, spot, item);
+            assert_eq!(placed, Some(spot.name.clone()), "it went into the playlist");
+        }
+        show.apply(Command::Select(index));
+        index
+    }
+
+    #[test]
+    fn a_new_song_made_with_the_playlist_listed_goes_in_after_the_open_item_and_opens_there() {
+        use crate::service::Item;
+        use crate::versions::Showing;
+        // Alpha on screen and open; then Beta on screen in a version, with Alpha open, so the
+        // item on screen is below where the new song goes, and moves down.
+        let version = sp_model::Uuid::from_u128(7);
+        for beta_on_screen in [false, true] {
+            let (mut show, mut state) = find_drag_setting();
+            let (ctx, mut commands) = (egui::Context::default(), Vec::new());
+            for time in [0.0, 0.1] {
+                found_step(&ctx, &mut show, &mut state, vec![], time, &mut commands);
+            }
+            let beta = SlideRef { presentation: 1, slide: 0 };
+            let here = |state: &HomeState| Showing { song: 1, item: state.live_item };
+            if beta_on_screen {
+                show.apply(Command::GoTo(beta));
+                found_step(&ctx, &mut show, &mut state, vec![], 0.2, &mut commands);
+                assert_eq!(state.live_item, Some(1), "Beta is on screen from its item");
+                state.version_switch.use_version(Some(version), false, Some(here(&state)));
+                state.version_switch.slide_on(here(&state), None);
+                // Alpha opened again, as a click on its row does.
+                state.services.chosen = Some(0);
+                found_step(&ctx, &mut show, &mut state, vec![], 0.3, &mut commands);
+            }
+            let on_screen = show.live();
+            assert_eq!(on_screen, Some(if beta_on_screen { beta } else { SlideRef { presentation: 0, slide: 0 } }));
+            assert_eq!((state.services.chosen, show.selected()), (Some(0), 0), "Alpha is the open item");
+            let asked = new_song_created(&ctx, &mut show, &mut state, "Delta", 1.0, &mut commands);
+            let name = state.services.list[0].name.clone();
+            assert_eq!(asked.playlist, Some(crate::PlaylistSpot { index: 0, name, after: Some(0), drop: None }));
+            let delta = new_song_made(&mut show, &mut state, &asked);
+            found_step(&ctx, &mut show, &mut state, vec![], 1.5, &mut commands);
+            let titles: Vec<&str> = state.services.front().items.iter().map(Item::title).collect();
+            assert_eq!(titles, ["Alpha", "Delta", "Beta"], "right after the open item, nothing else moved");
+            assert_eq!(state.services.chosen, Some(1), "the new item is the open one");
+            assert_eq!(show.selected(), delta, "its slides are shown");
+            assert!(state.playlist_open, "the left column stays on the playlist");
+            assert!(state.services.list[1].items.is_empty(), "the other playlist is as it was");
+            assert!(!goes_on_screen(&commands), "nothing is put on the screens: {commands:?}");
+            assert_eq!(show.live(), on_screen, "the screens show what they did");
+            if beta_on_screen {
+                // Beta's place moved with it, and the version is still on for it.
+                assert_eq!(state.live_item, Some(2), "Beta, on screen, is known where it is now");
+                assert!(state.version_switch.lights(2, version), "the version is on for Beta");
+                // Next, in Beta, from its own place: still in the version.
+                show.apply(Command::Next);
+                found_step(&ctx, &mut show, &mut state, vec![], 1.6, &mut commands);
+                assert_eq!(show.live(), Some(SlideRef { presentation: 1, slide: 1 }));
+                assert!(!state.version_switch.slide_on(here(&state), None), "the version goes on");
+                assert_eq!(state.version_switch.version(), Some(version));
+            }
+        }
+    }
+
+    #[test]
+    fn songs_added_to_the_playlist_above_the_item_on_screen_keep_its_version() {
+        use crate::service::Item;
+        use crate::versions::Showing;
+        // Beta on screen in a version, with Alpha clicked (picked and open) above it, as during
+        // a concert. Add to Playlist puts Gamma in after Alpha, then Delta, Alpha (sung again)
+        // and Epsilon after Gamma: Beta moves down each time.
+        let version = sp_model::Uuid::from_u128(7);
+        let (mut show, mut state) = find_drag_setting();
+        for title in ["Delta", "Epsilon"] {
+            show.add_presentation(Arc::new(parse_song_text(title, "[Verse 1]\nNew lines\n")));
+            state.song_keys.push(title.to_lowercase());
+        }
+        let (alpha, gamma, delta, epsilon) = (0, 2, 5, 6);
+        let (ctx, mut commands) = (egui::Context::default(), Vec::new());
+        for time in [0.0, 0.1] {
+            found_step(&ctx, &mut show, &mut state, vec![], time, &mut commands);
+        }
+        let beta = SlideRef { presentation: 1, slide: 0 };
+        let here = |state: &HomeState| Showing { song: 1, item: state.live_item };
+        show.apply(Command::GoTo(beta));
+        found_step(&ctx, &mut show, &mut state, vec![], 0.2, &mut commands);
+        assert_eq!(state.live_item, Some(1), "Beta is on screen from its item");
+        state.version_switch.use_version(Some(version), false, Some(here(&state)));
+        state.version_switch.slide_on(here(&state), None);
+        // Alpha clicked: picked alone and opened, as a click on its row does.
+        state.services.chosen = Some(0);
+        state.item_picks.places = vec![0];
+        state.item_picks.anchor = Some(0);
+        state.item_picks.made_in(&state.services);
+        found_step(&ctx, &mut show, &mut state, vec![], 0.3, &mut commands);
+        let mut time = 1.0;
+        for (songs, titles, beta_at) in [
+            (vec![gamma], vec!["Alpha", "Gamma", "Beta"], 2),
+            (vec![delta, alpha, epsilon], vec!["Alpha", "Gamma", "Delta", "Alpha", "Epsilon", "Beta"], 5),
+        ] {
+            crate::studio::SongAsks { add: songs, ..Default::default() }.carry_out(&show, &mut state);
+            found_step(&ctx, &mut show, &mut state, vec![], time, &mut commands);
+            let now: Vec<&str> = state.services.front().items.iter().map(Item::title).collect();
+            assert_eq!(now, titles, "after the open item, nothing else moved");
+            assert_eq!(state.services.chosen, Some(beta_at - 1), "the last one put in is open");
+            assert_eq!(show.live(), Some(beta), "the screens show what they did");
+            // Beta's place moved with it, and the version is still on for it.
+            assert_eq!(state.live_item, Some(beta_at), "Beta, on screen, is known where it is now");
+            assert!(state.version_switch.lights(beta_at, version), "the version is on for Beta");
+            // As before, Alpha's pick is let go as the playlist changed: Delete takes the open one.
+            assert_eq!(crate::studio::items_to_take_out(&mut state), [beta_at - 1]);
+            time += 0.5;
+        }
+        assert!(!goes_on_screen(&commands), "nothing is put on the screens: {commands:?}");
+        // Next, in Beta, from its own place: still in the version.
+        show.apply(Command::Next);
+        found_step(&ctx, &mut show, &mut state, vec![], time, &mut commands);
+        assert_eq!(show.live(), Some(SlideRef { presentation: 1, slide: 1 }));
+        assert!(!state.version_switch.slide_on(here(&state), None), "the version goes on");
+        assert_eq!(state.version_switch.version(), Some(version));
+    }
+
+    #[test]
+    fn a_new_song_made_with_no_item_open_goes_at_the_end_of_the_playlist_listed() {
+        use crate::service::Item;
+        let (mut show, mut state) = find_drag_setting();
+        let (ctx, mut commands) = (egui::Context::default(), Vec::new());
+        for time in [0.0, 0.1] {
+            found_step(&ctx, &mut show, &mut state, vec![], time, &mut commands);
+        }
+        state.services.chosen = None;
+        found_step(&ctx, &mut show, &mut state, vec![], 0.2, &mut commands);
+        assert_eq!(state.services.chosen, None, "no item is open");
+        let asked = new_song_created(&ctx, &mut show, &mut state, "Delta", 1.0, &mut commands);
+        assert_eq!(asked.playlist.as_ref().map(|spot| (spot.index, spot.after)), Some((0, None)));
+        let delta = new_song_made(&mut show, &mut state, &asked);
+        found_step(&ctx, &mut show, &mut state, vec![], 1.5, &mut commands);
+        let titles: Vec<&str> = state.services.front().items.iter().map(Item::title).collect();
+        assert_eq!(titles, ["Alpha", "Beta", "Delta"], "at the playlist's end");
+        assert_eq!(state.services.chosen, Some(2), "the new item is the open one");
+        assert_eq!(show.selected(), delta);
+        assert!(state.playlist_open, "the left column stays on the playlist");
+        nothing_went_live(&show, &commands);
+    }
+
+    #[test]
+    fn a_new_song_made_with_a_library_listed_goes_into_no_playlist() {
+        use crate::service::Item;
+        let (mut show, mut state) = find_drag_setting();
+        let (ctx, mut commands) = (egui::Context::default(), Vec::new());
+        state.playlist_open = false;
+        for time in [0.0, 0.1] {
+            found_step(&ctx, &mut show, &mut state, vec![], time, &mut commands);
+        }
+        let before = state.services.clone();
+        let asked = new_song_created(&ctx, &mut show, &mut state, "Delta", 1.0, &mut commands);
+        assert_eq!(asked.playlist, None, "a library is listed: no playlist named");
+        let delta = new_song_made(&mut show, &mut state, &asked);
+        found_step(&ctx, &mut show, &mut state, vec![], 1.5, &mut commands);
+        let titles: Vec<&str> = state.services.front().items.iter().map(Item::title).collect();
+        assert_eq!(titles, ["Alpha", "Beta"]);
+        assert_eq!(state.services.list, before.list, "no playlist changed");
+        assert_eq!(show.selected(), delta, "its slides are shown");
+        assert!(!state.playlist_open, "the left column stays on the library");
+        nothing_went_live(&show, &commands);
+    }
+
+    #[test]
     fn a_drop_above_the_item_on_screen_leaves_the_playlist_scrolled_where_it_was() {
         use crate::service::Item;
         let (mut show, mut state) = find_drag_setting();
@@ -17629,15 +22719,157 @@ mod tests {
     }
 
     #[test]
-    fn a_song_found_that_the_playlist_has_already_is_refused_with_a_cue_and_nothing_opens() {
+    fn a_song_found_that_the_playlist_has_already_goes_in_again_where_let_go_and_nothing_opens() {
+        use crate::service::Item;
         let (mut show, mut state) = find_drag_setting();
-        let before = state.services.list.clone();
         let (commands, ..) = drag_found(&mut show, &mut state, "alpha", 0, above_beta);
-        assert_eq!(state.services.list, before);
+        let titles: Vec<&str> = state.services.front().items.iter().map(Item::title).collect();
+        assert_eq!(titles, ["Alpha", "Alpha", "Beta"], "a second Alpha, where it was let go");
         assert_eq!(state.services.chosen, Some(0), "Alpha, on screen, is still the open item");
-        assert!(state.notices.refused().is_some_and(|said| said.contains("Alpha is already in")));
-        assert!(state.drop_flash.is_none() && state.library_search.is_some());
+        assert_eq!(state.item_on_screen(&[0, 1]), Some(0), "and still the one on screen, not the new one");
+        assert!(state.notices.refused().is_none(), "never refused");
+        assert!(state.notices.newest().is_some_and(|said| said.contains("Added Alpha to") && said.ends_with("again.")));
+        assert!(state.drop_flash.is_some() && state.library_search.is_some());
         nothing_went_live(&show, &commands);
+    }
+
+    /// A song in the playlist twice (sung again at the end) is two items, on screen from one of
+    /// them: only that one's number is orange. The same slide clicked in the other copy puts it on
+    /// screen from there: the mark goes with it, it is the open item, and a theme version that was
+    /// on for the first copy ends, as for any other item.
+    #[test]
+    fn a_song_twice_is_on_screen_from_one_copy_and_a_click_in_the_other_takes_it_there() {
+        use crate::service::Item;
+        use crate::versions::Showing;
+        let (mut show, mut state) = find_drag_setting();
+        state.services.list[0].items.push(Item::song("alpha".to_owned(), "Alpha".to_owned()));
+        (state.services.chosen, state.live_item) = (Some(0), Some(0));
+        let (ctx, mut commands, mut time) = (egui::Context::default(), Vec::new(), 0.0);
+        // The orange numbers drawn: a row's number in the left column, a tile's under the slides.
+        let orange = |drawn: &Drawn| -> Vec<(String, Rect)> {
+            let number = |text: &str| text.len() == 2 && text.chars().all(|c| c.is_ascii_digit());
+            drawn
+                .texts
+                .iter()
+                .zip(&drawn.inks)
+                .filter(|((text, _), (_, ink))| *ink == crate::studio::TALLY && number(text))
+                .map(|((text, rect), _)| (text.clone(), *rect))
+                .collect()
+        };
+        let left = crate::studio::LEFT_WIDTH;
+        let rows = |drawn: &Drawn| -> Vec<String> {
+            orange(drawn).into_iter().filter(|(_, rect)| rect.max.x < left).map(|(text, _)| text).collect()
+        };
+        // Alpha's first slide's tile in each copy, the first copy's above.
+        let tiles = |state: &HomeState| -> Vec<Rect> {
+            let mut tiles: Vec<Rect> = state
+                .slide_rects
+                .iter()
+                .filter(|(at, _)| *at == SlideRef { presentation: 0, slide: 0 })
+                .map(|(_, rect)| *rect)
+                .collect();
+            tiles.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+            tiles
+        };
+        // Which copy's tile has its number orange.
+        let lit = |drawn: &Drawn, tiles: &[Rect]| -> Vec<usize> {
+            orange(drawn)
+                .into_iter()
+                .filter(|(_, rect)| rect.min.x > left)
+                .filter_map(|(_, rect)| tiles.iter().position(|tile| tile.contains(rect.center())))
+                .collect()
+        };
+        // The slides settle where they follow the slide on screen.
+        for _ in 0..12 {
+            found_step(&ctx, &mut show, &mut state, vec![], time, &mut commands);
+            time += 0.05;
+        }
+        let drawn = found_step(&ctx, &mut show, &mut state, vec![], time, &mut commands);
+        let both = tiles(&state);
+        assert_eq!(both.len(), 2, "the slide is drawn in both copies");
+        assert_eq!(rows(&drawn), ["01"], "only the first copy's row is marked on screen");
+        assert_eq!(lit(&drawn, &both), [0], "and only its tile");
+        // No two controls of the two copies share an id (the toolkit would write "First use of
+        // … ID" over them), also with the song's name being retyped and a change made outside
+        // asked about; those are under one of the copies only.
+        let clash =
+            |drawn: &Drawn| drawn.texts.iter().any(|(text, _)| text.contains("use of") && text.contains(" ID "));
+        assert!(!clash(&drawn));
+        let asked = "Alpha was changed outside SoftPresenter.";
+        state.notices.ask(crate::outside::Waiting::Song(0), asked);
+        state.renaming_song = Some("Alpha".to_owned());
+        let busy = found_step(&ctx, &mut show, &mut state, vec![], time + 0.01, &mut commands);
+        assert!(!clash(&busy));
+        let middle = left + 20.0..1280.0 - crate::studio::RIGHT_WIDTH - 20.0;
+        let reloads = busy.texts.iter().filter(|(text, rect)| text == "Reload" && middle.contains(&rect.min.x)).count();
+        assert_eq!(reloads, 1, "the question is under one copy's bar");
+        state.renaming_song = None;
+        state.notices.settle(crate::outside::Waiting::Song(0));
+        let drawn = found_step(&ctx, &mut show, &mut state, vec![], time + 0.02, &mut commands);
+        assert_eq!(rows(&drawn), ["01"]);
+        let here = |state: &HomeState| Showing { song: 0, item: state.item_on_screen(&[0, 2]) };
+        let version = sp_model::Uuid::from_u128(7);
+        state.version_switch.use_version(Some(version), false, Some(here(&state)));
+        state.version_switch.slide_on(here(&state), None);
+        assert!(state.version_switch.lights(0, version) && !state.version_switch.lights(2, version));
+        // The slide on screen clicked in the second copy.
+        time += 0.2;
+        // Near its top: the foot of the slides' view may be under the dock.
+        let at = pos2(both[1].center().x, both[1].min.y + 12.0);
+        click_holding(&ctx, (&mut show, &mut state), at, Modifiers::NONE, &mut time, &mut commands);
+        assert_eq!(
+            (state.live_item, state.services.chosen),
+            (Some(2), Some(2)),
+            "clicked at {at:?} of {both:?}; drawn then {:?}; {commands:?}",
+            tiles(&state)
+        );
+        assert_eq!(show.live(), Some(SlideRef { presentation: 0, slide: 0 }), "the same slide on screen");
+        let drawn = found_step(&ctx, &mut show, &mut state, vec![], time + 0.1, &mut commands);
+        let both = tiles(&state);
+        assert_eq!(both.len(), 2, "both copies still in view");
+        assert_eq!(rows(&drawn), ["03"], "the mark went with it");
+        assert_eq!(lit(&drawn, &both), [1], "to the second copy's tile");
+        assert!(state.version_switch.slide_on(here(&state), None), "another item: the version ends");
+        assert_eq!(state.version_switch.version(), None);
+    }
+
+    /// Set to a double-click: a click on a slide of the other copy of the song on screen picks
+    /// it (and opens that copy); Enter puts it on screen from that copy, not from the one on
+    /// screen, and the slides don't take the first copy back.
+    #[test]
+    fn enter_puts_a_slide_picked_in_the_other_copy_on_screen_from_that_copy() {
+        use crate::service::Item;
+        let (mut show, mut state) = find_drag_setting();
+        state.services.list[0].items.push(Item::song("alpha".to_owned(), "Alpha".to_owned()));
+        (state.services.chosen, state.live_item) = (Some(0), Some(0));
+        state.slide_click_chosen = Some(crate::key_table::SlideClick::Double);
+        let (ctx, mut commands, mut time) = (egui::Context::default(), Vec::new(), 0.0);
+        for _ in 0..12 {
+            found_step(&ctx, &mut show, &mut state, vec![], time, &mut commands);
+            time += 0.05;
+        }
+        // Alpha's chorus in the second copy: the lower of its two tiles.
+        let chorus = SlideRef { presentation: 0, slide: 1 };
+        let mut tiles: Vec<Rect> =
+            state.slide_rects.iter().filter(|(at, _)| *at == chorus).map(|(_, rect)| *rect).collect();
+        tiles.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+        assert_eq!(tiles.len(), 2, "the chorus is drawn in both copies");
+        let at = pos2(tiles[1].center().x, tiles[1].min.y + 12.0);
+        click_holding(&ctx, (&mut show, &mut state), at, Modifiers::NONE, &mut time, &mut commands);
+        assert_eq!(state.pick(&show), Some(chorus), "picked, not shown");
+        assert_eq!(show.live(), Some(SlideRef { presentation: 0, slide: 0 }));
+        assert_eq!((state.services.chosen, state.live_item), (Some(2), Some(0)), "the second copy opened");
+        // Enter, as the app takes the pick.
+        let command = state.pick_command(&show).expect("a pick");
+        state.pick_taken(&show, chorus);
+        show.apply(command);
+        for _ in 0..3 {
+            time += 0.1;
+            found_step(&ctx, &mut show, &mut state, vec![], time, &mut commands);
+        }
+        assert_eq!(show.live(), Some(chorus));
+        assert_eq!((state.live_item, state.services.chosen), (Some(2), Some(2)), "from the second copy");
+        assert_eq!(state.item_on_screen(&[0, 2]), Some(2));
     }
 
     #[test]
@@ -17979,6 +23211,101 @@ mod tests {
         nothing_went_live(&show, &commands);
     }
 
+    /// Words typed in Edit Words and not finished with Done are never lost, nor put in the song
+    /// (which may be on screen) before Done: when the editor goes for something else (a song
+    /// found and opened, a song of the catalog looked at, or Edit Words opened on another song)
+    /// they are left with their song, come back when its Edit Words opens again, and are kept
+    /// at quit as Done keeps them (`begin_quit` takes `words_to_keep`). Cancel and Escape still
+    /// throw them away (`escape_puts_the_chooser_away_and_cancels_the_reflow_editor`).
+    #[test]
+    fn words_typed_in_edit_words_are_kept_when_the_app_quits() {
+        let words = "[Verse 1]\nWords typed and never finished\n";
+        let typed = || Some((1, words.to_owned()));
+        let left = |from: Option<&str>| WordsLeft { song: 1, typed: words.to_owned(), from: from.map(str::to_owned) };
+        // The quit: the words open are kept whatever became of the song.
+        let mut state = HomeState { reflow: typed(), ..HomeState::default() };
+        assert_eq!(state.words_to_keep(), [left(None)]);
+        assert!(state.reflow.is_none() && state.reflow_done.is_none());
+        // Nothing open: nothing to keep.
+        assert!(HomeState::default().words_to_keep().is_empty());
+        // Opened on a song and typed in, then opened on another song: the words typed for the
+        // first are left with it, not put in it.
+        let mut state = HomeState::default();
+        state.open_words(1, || "its saved words".to_owned());
+        assert_eq!(state.reflow_from.as_deref(), Some("its saved words"));
+        state.reflow = typed();
+        state.open_words(1, || "its saved words again".to_owned());
+        assert_eq!(state.reflow, typed(), "the same song: what is typed stays");
+        state.open_words(2, || "the other song's words".to_owned());
+        assert_eq!(state.reflow_done, None, "another song: nothing put in the first");
+        assert_eq!(state.words_left, [left(Some("its saved words"))]);
+        assert_eq!(state.reflow, Some((2, "the other song's words".to_owned())));
+        // The first song's Edit Words again: the words typed come back, and the second song's,
+        // with nothing typed, are not kept.
+        state.open_words(1, || "its saved words".to_owned());
+        assert_eq!(state.reflow, typed());
+        assert_eq!(state.reflow_from.as_deref(), Some("its saved words"));
+        assert!(state.words_left.is_empty(), "{:?}", state.words_left);
+        // Left again and the app quits: kept, with what they were typed over.
+        state.leave_words();
+        assert_eq!(state.words_to_keep(), [left(Some("its saved words"))]);
+        assert!(state.words_left.is_empty());
+        // Put in the song at quit only while its words are still those they were typed over.
+        assert!(left(Some("its saved words")).fits("its saved words"));
+        assert!(!left(Some("its saved words")).fits("its words changed since"));
+        assert!(left(None).fits("anything"));
+        // A song found by its words and opened (Gamma's "Harbour lantern"), and a song of the
+        // catalog looked at (the row under it).
+        for (name, down) in [("words-kept-found", false), ("words-kept-catalog", true)] {
+            let (mut show, mut state) = catalog_setting(name);
+            let (ctx, mut commands, mut time) = (egui::Context::default(), Vec::new(), 0.0);
+            state.reflow = typed();
+            state.reflow_from = Some("its saved words".to_owned());
+            state.library_search = Some(("lantern".to_owned(), 0));
+            let mut steps = vec![vec![]];
+            if down {
+                steps.push(pressed(Key::ArrowDown, Modifiers::NONE));
+            }
+            steps.extend([pressed(Key::Enter, Modifiers::NONE), vec![]]);
+            for events in steps {
+                found_step(&ctx, &mut show, &mut state, events, time, &mut commands);
+                time += 0.1;
+            }
+            assert!(state.library_search.is_none(), "{name}: the search ended");
+            assert!(state.reflow.is_none(), "{name}: Edit Words closed");
+            assert_eq!(state.reflow_done, None, "{name}: nothing put in the song");
+            assert_eq!(state.words_left, [left(Some("its saved words"))], "{name}: its words left");
+            nothing_went_live(&show, &commands);
+        }
+    }
+
+    /// A playlist's or a library's name typed and not yet confirmed is kept at a quit
+    /// (`begin_quit` asks `finish_renames`), as Return keeps it; one left empty changes nothing.
+    #[test]
+    fn a_playlist_or_library_name_typed_is_kept_when_the_app_quits() {
+        let mut state = HomeState::default();
+        state.services.changed = false;
+        state.renaming_service = Some((0, "  Evening  ".to_owned()));
+        let library = crate::libraries::Library::new("Hymns".to_owned());
+        let id = library.id;
+        state.libraries.push(library);
+        state.renaming_library = Some((id, "Old Hymns".to_owned()));
+        state.finish_renames();
+        assert_eq!(state.services.list[0].name, "Evening");
+        assert!(state.services.changed, "the playlists are written");
+        assert_eq!(state.libraries[0].name, "Old Hymns");
+        assert!(state.libraries_changed, "the libraries are written");
+        assert!(state.renaming_service.is_none() && state.renaming_library.is_none());
+        // Emptied: the names stay as they were, and nothing is written.
+        state.services.changed = false;
+        state.libraries_changed = false;
+        state.renaming_service = Some((0, " ".to_owned()));
+        state.renaming_library = Some((id, String::new()));
+        state.finish_renames();
+        assert_eq!((state.services.list[0].name.as_str(), state.libraries[0].name.as_str()), ("Evening", "Old Hymns"));
+        assert!(!state.services.changed && !state.libraries_changed);
+    }
+
     /// Five songs, Alpha to Epsilon, all in the playlist in front, which is listed; and the
     /// Bible view's two places; nothing on screen yet but Alpha's first slide.
     fn picking_setting() -> (Show, HomeState) {
@@ -18222,7 +23549,7 @@ mod tests {
             time += 0.1;
             menu = words(&found_step(&ctx, &mut show, &mut state, events, time, &mut commands));
         }
-        for offered in ["Add Slide", "Song", "Move Up", "Remove from Playlist", "Delete Song from Library\u{2026}"] {
+        for offered in ["Add Slide", "Presentation", "Move Up", "Remove from Playlist", "Delete from Library\u{2026}"] {
             assert!(menu.iter().any(|words| words == offered), "{offered} in {menu:?}");
         }
         nothing_went_live(&show, &commands);
@@ -18582,21 +23909,721 @@ mod tests {
             std::sync::Arc::new(sp_model::parse_song_text("Harbour Lights", "When the night is long\n")),
             std::sync::Arc::new(sp_model::parse_song_text("Steady Ground", "You are the light on the farther side\n")),
         ]);
-        let found = search_songs(&show, |_| true, "light");
+        let found = search_songs(show.presentations(), |_| true, |_| false, "light");
         assert_eq!(found.iter().map(|(index, _, _)| *index).collect::<Vec<_>>(), [0, 1]);
         assert_eq!(found[1].2.as_deref(), Some("You are the light on the farther side"));
-        assert!(search_songs(&show, |_| true, "  ").is_empty());
-        assert!(search_songs(&show, |index| index != 0, "harbour").is_empty(), "a song not listed is left out");
+        assert!(search_songs(show.presentations(), |_| true, |_| false, "  ").is_empty());
+        assert!(
+            search_songs(show.presentations(), |index| index != 0, |_| false, "harbour").is_empty(),
+            "a song not listed is left out"
+        );
+        // Typed without ё or accents (as most keyboards and phones type), titles and words are
+        // still found, and the line comes back as written.
+        let show = Show::new(vec![
+            std::sync::Arc::new(sp_model::parse_song_text("Cristo, Jesús", "Canción de la mañana\n")),
+            std::sync::Arc::new(sp_model::parse_song_text("Ёлка", "Всё, что ещё будет\n")),
+        ]);
+        let titles = |typed: &str| {
+            search_songs(show.presentations(), |_| true, |_| false, typed)
+                .iter()
+                .map(|(at, _, _)| *at)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(titles("jesus"), [0]);
+        assert_eq!(titles("елка"), [1]);
+        assert_eq!(titles("cancion de la manana"), [0]);
+        let found = search_songs(show.presentations(), |_| true, |_| false, "еще будет");
+        assert_eq!(
+            found.iter().map(|(at, _, line)| (*at, line.as_deref())).collect::<Vec<_>>(),
+            [(1, Some("Всё, что ещё будет"))]
+        );
         // Words found on two slides of a song: each slide, by its place, with its line.
         let show = Show::new(vec![std::sync::Arc::new(sp_model::parse_song_text(
             "Lanterns",
             "[Verse 1]\nA lamp in the window\n\n[Chorus]\nThe lamp is lit\n\n[Verse 2]\nNothing here\n",
         ))]);
-        let found = search_songs(&show, |_| true, "lamp");
+        let found = search_songs(show.presentations(), |_| true, |_| false, "lamp");
         assert_eq!(
             found,
             vec![(0, 0, Some("A lamp in the window".to_owned())), (0, 1, Some("The lamp is lit".to_owned()))]
         );
+    }
+
+    #[test]
+    fn a_songs_number_is_the_one_its_title_starts_with() {
+        for (title, number) in [
+            ("105. The first Noel the angel did say", Some("105")),
+            ("105 The first Noel", Some("105")),
+            ("105) The first Noel", Some("105")),
+            ("105-The first Noel", Some("105")),
+            ("105: The first Noel", Some("105")),
+            ("  1. All people that on earth do dwell", Some("1")),
+            ("105", Some("105")),
+            ("1984 Song", Some("1984")),
+            ("007. A hymn", Some("7")),
+            ("00 Nothing", Some("0")),
+            ("123456789012345678901234567890 Long", Some("123456789012345678901234567890")),
+            ("105a Hymn", None),
+            ("Hymn 105", None),
+            ("The first Noel", None),
+            ("", None),
+        ] {
+            assert_eq!(song_number(title), number, "{title}");
+        }
+        for (typed, number) in [("105", true), ("105.", true), (" 105) ", true), ("0", true), ("007.", true)] {
+            assert_eq!(NumberTyped::new(typed).is_some(), number, "{typed}");
+        }
+        for typed in ["", ".", "105..", "10 5", "a105", "105a", "-105", "1.5", "١٠٥"] {
+            assert!(NumberTyped::new(typed).is_none(), "{typed}");
+        }
+        // Zeros typed alone find the songs numbered 0, not every song.
+        for typed in ["0", "00"] {
+            let number = NumberTyped::new(typed).unwrap();
+            assert!(number.place("0 Zero", false).is_some() && number.place("00 Zero", false).is_some());
+            for title in ["105 Hymn", "10 Hymn", "1 Hymn", "Hymn"] {
+                assert!(number.place(title, false).is_none(), "{typed} {title}");
+            }
+        }
+        // Zeros in front make no difference either way.
+        let seven = NumberTyped::new("007.").unwrap();
+        assert!(seven.place("7 Hymn", false).is_some() && seven.place("070 Hymn", false).is_some());
+    }
+
+    /// A number typed lists the song of that number first, then those whose numbers begin with
+    /// it in number order, then the titles and the words that hold it, as for any words; each
+    /// song once.
+    #[test]
+    fn a_number_typed_finds_that_song_first_then_the_numbers_that_begin_with_it() {
+        let show = Show::new(
+            [
+                ("Morning Hymn", "Psalm 105 sings of the morning\n"),
+                ("1059 Evening", "The evening\n"),
+                ("105 Holy, holy, holy", "Holy, holy, holy\n\nPsalm 105 again\n"),
+                ("1105 Grace", "Grace\n"),
+                ("1050. Rock of Ages", "Rock of ages\n"),
+                ("Amazing Grace", "How sweet the sound\n"),
+                ("1051) Abide with Me", "Abide with me\n"),
+            ]
+            .map(|(title, words)| Arc::new(parse_song_text(title, words)))
+            .to_vec(),
+        );
+        let found = |typed: &str| {
+            search_songs(show.presentations(), |_| true, |_| false, typed)
+                .into_iter()
+                .map(|(at, slide, line)| (show.presentations()[at].title.clone(), slide, line))
+                .collect::<Vec<_>>()
+        };
+        let titles = |typed: &str| found(typed).into_iter().map(|(title, _, _)| title).collect::<Vec<_>>();
+        let expected = ["105 Holy, holy, holy", "1050. Rock of Ages", "1051) Abide with Me", "1059 Evening"];
+        for typed in ["105", "105.", "105)", " 105 "] {
+            let found = found(typed);
+            assert_eq!(found.iter().map(|(title, _, _)| title.as_str()).take(4).collect::<Vec<_>>(), expected);
+            // Song 105 is listed once, at its first slide, though its words hold 105 too.
+            assert_eq!((found[0].1, found[0].2.as_deref()), (0, None));
+            assert_eq!(
+                found[4..].iter().map(|(title, _, line)| (title.as_str(), line.as_deref())).collect::<Vec<_>>(),
+                [("1105 Grace", None), ("Morning Hymn", Some("Psalm 105 sings of the morning"))],
+                "{typed}"
+            );
+        }
+        // Words with no number are found as before, a numbered song by the words of its title.
+        assert_eq!(titles("holy"), ["105 Holy, holy, holy"]);
+        assert_eq!(titles("morning"), ["Morning Hymn"]);
+        assert_eq!(titles("grace"), ["1105 Grace", "Amazing Grace"]);
+        assert_eq!(titles("105 holy"), ["105 Holy, holy, holy"]);
+        // "10" lists 10, then 100 to 109 in order, then 1000 and on, before the words that hold it.
+        let show = Show::new(
+            [
+                ("1000 Thousand", "One\n"),
+                ("109 Nine", "Nine\n"),
+                ("Ten Words", "Verse 10 of the psalm\n"),
+                ("10 Ten", "Ten\n"),
+                ("Psalm 10", "Why standest thou afar off\n"),
+                ("101 One", "One\n"),
+                ("100 Hundred", "Hundred\n"),
+                ("1 One", "One\n"),
+                ("2010 Year", "Year\n"),
+            ]
+            .map(|(title, words)| Arc::new(parse_song_text(title, words)))
+            .to_vec(),
+        );
+        let titles = |typed: &str| {
+            search_songs(show.presentations(), |_| true, |_| false, typed)
+                .into_iter()
+                .map(|(at, _, _)| show.presentations()[at].title.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            titles("10"),
+            ["10 Ten", "100 Hundred", "101 One", "109 Nine", "1000 Thousand", "Psalm 10", "2010 Year", "Ten Words"]
+        );
+    }
+
+    /// A CCLI number is the song's number in another catalogue, never its number in a hymnal.
+    #[test]
+    fn a_ccli_number_is_never_taken_for_a_songs_number() {
+        let mut licensed = parse_song_text("Amazing Grace", "How sweet the sound\n");
+        licensed.copyright.ccli_song = "105".to_owned();
+        let show = Show::new(vec![Arc::new(licensed), Arc::new(parse_song_text("105 The first Noel", "Noel\n"))]);
+        assert_eq!(search_songs(show.presentations(), |_| true, |_| false, "105"), [(1, 0, None)]);
+    }
+
+    /// Two hymnals with a song 105: both are listed, the one in the library in front first, in
+    /// the find box (whose searches know which library is in front) and its other searches.
+    #[test]
+    fn two_libraries_with_the_same_number_list_both_the_one_in_front_first() {
+        let show = Show::new(
+            ["105 Holy, holy, holy", "1050 Rock of Ages", "105 The first Noel"]
+                .map(|title| Arc::new(parse_song_text(title, "Words\n")))
+                .to_vec(),
+        );
+        let keys = ["holy", "rock", "noel"].map(str::to_owned);
+        let red = crate::libraries::Library {
+            id: sp_model::Uuid::new_v4(),
+            name: "Red Hymnal".to_owned(),
+            songs: vec!["holy".to_owned(), "rock".to_owned()],
+        };
+        let blue = crate::libraries::Library {
+            id: sp_model::Uuid::new_v4(),
+            name: "Blue Hymnal".to_owned(),
+            songs: vec!["noel".to_owned()],
+        };
+        let ctx = egui::Context::default();
+        let hidden = [usize::MAX; 5];
+        let mut finder = SongFinder::default();
+        let mut rows = |front: Option<&crate::libraries::Library>| {
+            let rows = finder.rows("105", 1, &show, hidden, &[], front, &keys, &ctx).unwrap().unwrap();
+            rows.iter().map(|(at, _, _)| *at).collect::<Vec<_>>()
+        };
+        assert_eq!(rows(Some(&blue)), [2, 0, 1]);
+        // Another library put in front: the same words are searched again.
+        assert_eq!(rows(Some(&red)), [0, 2, 1]);
+        assert_eq!(rows(None), [0, 2, 1]);
+        // A song put into the library in front is noticed.
+        let mut blue = blue;
+        blue.songs.push("holy".to_owned());
+        blue.songs.retain(|key| key != "noel");
+        assert_eq!(rows(Some(&blue)), [0, 2, 1]);
+    }
+
+    #[test]
+    fn library_finder_preserves_order_original_lines_and_exclusions() {
+        let show = Show::new(
+            [
+                ("Lanterns", "First light at dawn\nAnother light\n\nLight at dusk\n"),
+                ("Light on the hill", "Light on the hill\n"),
+                ("Jesús", "Canción de la mañana!\n"),
+                ("Ёлка", "Всё, что ещё будет\n"),
+                ("Hidden light", "Light\n"),
+                ("Removed light", "Light\n"),
+            ]
+            .map(|(title, words)| Arc::new(parse_song_text(title, words)))
+            .to_vec(),
+        );
+        let ctx = egui::Context::default();
+        let mut finder = SongFinder::default();
+        let hidden = [4, usize::MAX, usize::MAX, usize::MAX, usize::MAX];
+        let mut rows = |query| finder.rows(query, 1, &show, hidden, &[5], None, &[], &ctx).unwrap().unwrap().to_vec();
+        assert_eq!(
+            rows("LIGHT"),
+            [(1, 0, None), (0, 0, Some("First light at dawn".to_owned())), (0, 1, Some("Light at dusk".to_owned()))]
+        );
+        assert_eq!(rows("jesus"), [(2, 0, None)]);
+        assert_eq!(rows("cancion de la manana"), [(2, 0, Some("Canción de la mañana!".to_owned()))]);
+        assert_eq!(rows("елка"), [(3, 0, None)]);
+        assert_eq!(rows("еще будет"), [(3, 0, Some("Всё, что ещё будет".to_owned()))]);
+        assert_eq!(rows("!"), [(2, 0, Some("Canción de la mañana!".to_owned()))]);
+        assert_eq!(finder.rows("LIGHT", 2, &show, hidden, &[1, 5], None, &[], &ctx).unwrap().unwrap()[0].0, 0);
+    }
+
+    #[test]
+    fn typing_in_a_ten_thousand_song_library_submits_without_scanning_on_the_window_thread() {
+        use std::time::{Duration, Instant};
+
+        let words = "A lamp in the window\n\nDawn over the hill\n\nA still morning\n\nThe shore at dusk\n";
+        let show = Show::new((0..10_000).map(|n| Arc::new(parse_song_text(&format!("Song {n}"), words))).collect());
+        assert_eq!(show.presentations()[0].slide_count(), 4);
+        let ctx = egui::Context::default();
+        let hidden = [usize::MAX; 5];
+        let mut finder = SongFinder::default();
+        finder.asker.use_worker();
+        SONGS_EXAMINED.with(|examined| examined.set(0));
+        assert!(search_songs(show.presentations(), |_| true, |_| false, "q").is_empty());
+        assert_eq!(SONGS_EXAMINED.with(|examined| examined.replace(0)), 10_000);
+        let mut snapshot = None;
+        for typed in ["q", "qx", "qxz", "qxzx", "qxzxz"] {
+            if let Some(rows) = finder.rows(typed, 1, &show, hidden, &[], None, &[], &ctx).unwrap() {
+                assert!(rows.is_empty());
+            }
+            assert_eq!(SONGS_EXAMINED.with(std::cell::Cell::get), 0, "a scan ran on the window thread for {typed}");
+            let library = &finder.library.as_ref().expect("a snapshot was made").library;
+            let current = Arc::downgrade(library);
+            if let Some(first) = &snapshot {
+                assert!(std::sync::Weak::ptr_eq(first, &current), "the snapshot was rebuilt for {typed}");
+            } else {
+                snapshot = Some(current);
+            }
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(rows) = finder.rows("qxzxz", 1, &show, hidden, &[], None, &[], &ctx).unwrap() {
+                assert!(rows.is_empty());
+                break;
+            }
+            assert!(Instant::now() < deadline, "the worker did not answer the latest query");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn typing_a_second_letter_keeps_the_rows_until_the_new_reply() {
+        let ctx = egui::Context::default();
+        let show = Show::new(vec![
+            Arc::new(parse_song_text("Alpha", "Words\n")),
+            Arc::new(parse_song_text("Amen", "Words\n")),
+        ]);
+        let mut state = HomeState { library_search: Some((String::new(), 0)), ..HomeState::default() };
+        let mut reply = state.song_finder.asker.hold_worker();
+        frame_commands(&ctx, &show, &mut state, vec![], 0.0);
+        frame_commands(&ctx, &show, &mut state, vec![Event::Text("a".to_owned())], 0.1);
+        reply(None);
+        frame_commands(&ctx, &show, &mut state, vec![], 0.2);
+        let first = state.find_rows.clone();
+        assert_eq!(first.len(), 2);
+
+        frame_commands(&ctx, &show, &mut state, vec![Event::Text("l".to_owned())], 0.3);
+        assert_eq!(state.library_search.as_ref().map(|(words, _)| words.as_str()), Some("al"));
+        assert_eq!(state.find_rows, first);
+        assert_eq!(state.find_results.songs, [(0, 0, None), (1, 0, None)]);
+
+        reply(None);
+        frame_commands(&ctx, &show, &mut state, vec![], 0.4);
+        assert_eq!(state.find_rows.len(), 1);
+        assert_eq!(state.find_results.songs, [(0, 0, None)]);
+    }
+
+    #[test]
+    fn bible_and_catalog_rows_stay_until_their_own_replies() {
+        let ctx = egui::Context::default();
+        let (show, mut state) = catalog_setting("retained");
+        state.library_search = Some(("lantern".to_owned(), 0));
+        frame_commands(&ctx, &show, &mut state, vec![], 0.0);
+        let bibles = state.find_results.bibles.clone();
+        let catalog = state.find_results.catalog.len();
+        assert!(!bibles.is_empty());
+        assert!(catalog > 0);
+        assert!(!state.find_results.songs.is_empty());
+
+        let mut bible_reply = state.finder.hold_worker();
+        let mut catalog_reply = state.catalog.hold_worker();
+        cursor_to_end(&ctx, crate::studio::find_box_id(), "lantern");
+        frame_commands(&ctx, &show, &mut state, vec![Event::Text("x".to_owned())], 0.1);
+        assert_eq!(state.library_search.as_ref().map(|(words, _)| words.as_str()), Some("lanternx"));
+        assert!(state.find_results.songs.is_empty());
+        assert_eq!(state.find_results.bibles, bibles);
+        assert_eq!(state.find_results.catalog.len(), catalog);
+        assert_eq!(state.find_rows.len(), bibles.len() + catalog);
+
+        bible_reply();
+        frame_commands(&ctx, &show, &mut state, vec![], 0.2);
+        assert!(state.find_results.bibles.is_empty());
+        assert_eq!(state.find_rows.len(), catalog);
+
+        catalog_reply(None);
+        frame_commands(&ctx, &show, &mut state, vec![], 0.3);
+        assert!(state.find_results.catalog.is_empty());
+        assert!(state.find_rows.is_empty());
+    }
+
+    #[test]
+    fn parked_return_follows_the_highlighted_song_or_leaves_the_list_open() {
+        let show = Show::new(vec![
+            Arc::new(parse_song_text("Beta", "al ax\n")),
+            Arc::new(parse_song_text("Alpha", "Words\n")),
+            Arc::new(parse_song_text("Extra", "ax\n")),
+        ]);
+        for (letter, stays) in [("l", true), ("x", false)] {
+            let ctx = egui::Context::default();
+            let mut state = HomeState {
+                library_search: Some(("a".to_owned(), 0)),
+                song_keys: ["beta", "alpha", "extra"].map(str::to_owned).to_vec(),
+                ..HomeState::default()
+            };
+            frame_commands(&ctx, &show, &mut state, vec![], 0.0);
+            assert_eq!(state.find_results.songs[1], (1, 0, None));
+            let mut reply = state.song_finder.asker.hold_worker();
+            cursor_to_end(&ctx, crate::studio::find_box_id(), "a");
+            frame_commands(&ctx, &show, &mut state, vec![Event::Text(letter.to_owned())], 0.1);
+            assert_eq!(
+                state.library_search.as_ref().map(|(words, _)| words.as_str()),
+                Some(if stays { "al" } else { "ax" })
+            );
+            frame_commands(&ctx, &show, &mut state, pressed(Key::ArrowDown, Modifiers::NONE), 0.2);
+            assert_eq!(state.library_search.as_ref().map(|(_, picked)| *picked), Some(1));
+            let commands = frame_commands(&ctx, &show, &mut state, pressed(Key::Enter, Modifiers::NONE), 0.3);
+            assert!(state.find_return.is_some());
+            assert!(!commands.iter().any(|command| matches!(command, Command::Select(_))));
+
+            reply(None);
+            let commands = frame_commands(&ctx, &show, &mut state, vec![], 0.4);
+            assert!(state.find_return.is_none());
+            if stays {
+                assert!(commands.contains(&Command::Select(1)), "{commands:?}");
+                assert!(state.library_search.is_none());
+            } else {
+                assert!(!commands.iter().any(|command| matches!(command, Command::Select(_))));
+                assert_eq!(state.library_search.as_ref().map(|(_, picked)| *picked), Some(0));
+                assert_eq!(state.find_rows.len(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn a_bible_passage_appears_before_the_songs_answer() {
+        let ctx = egui::Context::default();
+        let show = Show::new(vec![Arc::new(parse_song_text("John 3:16", "Words\n"))]);
+        let mut state = HomeState { library_search: Some(("John 3:16".to_owned(), 0)), ..HomeState::default() };
+        let mut reply = state.song_finder.asker.hold_worker();
+        frame_commands(&ctx, &show, &mut state, vec![], 0.0);
+        assert_eq!(state.find_rows.len(), 1);
+        assert!(state.find_results.bibles[0].passage);
+        assert!(state.find_results.songs.is_empty());
+
+        reply(None);
+        frame_commands(&ctx, &show, &mut state, vec![], 0.1);
+        assert_eq!(state.find_rows.len(), 2);
+        assert!(state.find_results.bibles[0].passage);
+        assert_eq!(state.find_results.songs, [(0, 0, None)]);
+    }
+
+    #[test]
+    fn a_catalog_row_appears_before_the_songs_answer() {
+        let ctx = egui::Context::default();
+        let (show, mut state) = catalog_setting("early");
+        state.library_search = Some(("lantern".to_owned(), 0));
+        let mut reply = state.song_finder.asker.hold_worker();
+        frame_commands(&ctx, &show, &mut state, vec![], 0.0);
+        assert!(state.find_results.songs.is_empty());
+        assert!(state.find_results.catalog.iter().any(|row| row.hit.title == "Lantern of the bay"));
+        assert!(!state.find_rows.is_empty());
+
+        reply(None);
+        frame_commands(&ctx, &show, &mut state, vec![], 0.1);
+        assert!(!state.find_results.songs.is_empty());
+    }
+
+    #[test]
+    fn ending_the_search_drops_the_library_snapshot() {
+        let ctx = egui::Context::default();
+        let show = Show::new(vec![Arc::new(parse_song_text("Alpha", "Words\n"))]);
+        let mut state = HomeState { library_search: Some(("a".to_owned(), 0)), ..HomeState::default() };
+        frame_commands(&ctx, &show, &mut state, vec![], 0.0);
+        let library = &state.song_finder.library.as_ref().expect("a snapshot was made").library;
+        let snapshot = Arc::downgrade(library);
+        end_search(&ctx, &mut state);
+        assert!(snapshot.upgrade().is_none());
+        assert!(state.find_results.songs.is_empty());
+    }
+
+    #[test]
+    fn a_panicking_song_search_drops_waiting_return() {
+        let ctx = egui::Context::default();
+        let show = Show::new(vec![Arc::new(parse_song_text("Alpha", "Words\n"))]);
+        let mut state = HomeState { library_search: Some(("a".to_owned(), 0)), ..HomeState::default() };
+        let mut reply = state.song_finder.asker.hold_worker();
+        frame_commands(&ctx, &show, &mut state, vec![], 0.0);
+        let commands = frame_commands(&ctx, &show, &mut state, pressed(Key::Enter, Modifiers::NONE), 0.1);
+        assert!(state.find_return.is_some());
+        assert!(!commands.iter().any(|command| matches!(command, Command::Select(_))));
+
+        reply(Some(Box::new(|| panic!("song search failed"))));
+        let texts = frame_texts(&ctx, &show, &mut state, vec![], 0.2);
+        assert!(texts.iter().any(|(words, _)| words == "Couldn't search the library"));
+        assert!(state.find_return.is_none());
+
+        state.library_search = Some(("al".to_owned(), 0));
+        frame_commands(&ctx, &show, &mut state, vec![], 0.3);
+        reply(None);
+        let commands = frame_commands(&ctx, &show, &mut state, vec![], 0.4);
+        assert_eq!(state.find_rows.len(), 1);
+        assert!(!commands.iter().any(|command| matches!(command, Command::Select(_))));
+        assert!(state.find_return.is_none());
+    }
+
+    #[test]
+    fn return_leaves_the_old_song_after_a_failed_reply() {
+        let ctx = egui::Context::default();
+        let show = Show::new(vec![Arc::new(parse_song_text("Alpha", "Words\n"))]);
+        let mut state = HomeState { library_search: Some(("a".to_owned(), 0)), ..HomeState::default() };
+        frame_commands(&ctx, &show, &mut state, vec![], 0.0);
+        assert_eq!(state.find_results.songs, [(0, 0, None)]);
+
+        let mut reply = state.song_finder.asker.hold_worker();
+        state.library_search = Some(("az".to_owned(), 0));
+        frame_commands(&ctx, &show, &mut state, vec![], 0.1);
+        reply(Some(Box::new(|| panic!("song search failed"))));
+        let texts = frame_texts(&ctx, &show, &mut state, vec![], 0.2);
+        assert!(texts.iter().any(|(words, _)| words == "Couldn't search the library"));
+
+        let commands = frame_commands(&ctx, &show, &mut state, pressed(Key::Enter, Modifiers::NONE), 0.3);
+        assert!(commands.is_empty(), "{commands:?}");
+        assert!(!state.enter_after && state.find_return.is_none());
+        assert_eq!(state.library_search.as_ref().map(|(words, picked)| (words.as_str(), *picked)), Some(("az", 0)));
+        assert_eq!(state.find_results.songs, [(0, 0, None)]);
+        assert_eq!(state.find_rows.len(), 1);
+    }
+
+    #[test]
+    fn return_leaves_the_old_passage_after_a_failed_reply() {
+        let ctx = egui::Context::default();
+        let show = three_songs();
+        let mut state = HomeState { library_search: Some(("John 3:16".to_owned(), 0)), ..HomeState::default() };
+        frame_commands(&ctx, &show, &mut state, vec![], 0.0);
+        let rows = state.find_results.bibles.clone();
+        let lookup = state.bible.lookup.clone();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].passage);
+
+        state.finder = crate::find::Finder::new(|_, _, _| panic!("Bible search failed"));
+        let mut reply = state.finder.hold_worker();
+        state.library_search = Some(("John 3:17".to_owned(), 0));
+        frame_commands(&ctx, &show, &mut state, vec![], 0.1);
+        reply();
+        let texts = frame_texts(&ctx, &show, &mut state, vec![], 0.2);
+        assert!(texts.iter().any(|(words, _)| words == "Couldn't search the Bibles"));
+
+        let commands = frame_commands(&ctx, &show, &mut state, pressed(Key::Enter, Modifiers::NONE), 0.3);
+        assert!(commands.is_empty(), "{commands:?}");
+        assert!(!state.enter_after && state.find_return.is_none());
+        assert!(state.view_request.is_none() && !state.bible_open);
+        assert_eq!(state.bible.lookup, lookup);
+        assert_eq!(state.library_search.as_ref().map(|(_, picked)| *picked), Some(0));
+        assert_eq!(state.find_results.bibles, rows);
+        assert_eq!(state.find_rows.len(), 1);
+    }
+
+    #[test]
+    fn clicking_a_stale_row_after_a_failed_reply_opens_nothing() {
+        let show = Show::new(vec![Arc::new(parse_song_text("Alpha", "Words\n"))]);
+        for (first, next, failure) in
+            [("a", "az", "Couldn't search the library"), ("John 3:16", "John 3:17", "Couldn't search the Bibles")]
+        {
+            let ctx = egui::Context::default();
+            let mut state = HomeState { library_search: Some((first.to_owned(), 0)), ..HomeState::default() };
+            frame_commands(&ctx, &show, &mut state, vec![], 0.0);
+            assert_eq!(state.find_rows.len(), 1);
+            let lookup = state.bible.lookup.clone();
+
+            state.library_search = Some((next.to_owned(), 0));
+            if first == "a" {
+                let mut reply = state.song_finder.asker.hold_worker();
+                frame_commands(&ctx, &show, &mut state, vec![], 0.1);
+                reply(Some(Box::new(|| panic!("song search failed"))));
+            } else {
+                state.finder = crate::find::Finder::new(|_, _, _| panic!("Bible search failed"));
+                let mut reply = state.finder.hold_worker();
+                frame_commands(&ctx, &show, &mut state, vec![], 0.1);
+                reply();
+            }
+            let texts = frame_texts(&ctx, &show, &mut state, vec![], 0.2);
+            assert!(texts.iter().any(|(words, _)| words == failure));
+            frame_commands(&ctx, &show, &mut state, vec![], 0.3);
+            assert_eq!(state.find_rows.len(), 1);
+            let at = state.find_rows[0].center();
+            let mut time = 0.3;
+            for events in crate::studio::tests::click_frames(at, egui::PointerButton::Primary) {
+                time += 0.1;
+                let commands = frame_commands(&ctx, &show, &mut state, events, time);
+                assert!(commands.is_empty(), "{failure}: {commands:?}");
+                assert!(!state.bible_open && state.view_request.is_none(), "{failure}");
+                assert_eq!(state.bible.lookup, lookup, "{failure}");
+                assert!(state.library_search.is_some(), "{failure}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_parked_return_uses_the_new_highlight() {
+        let show = Show::new(vec![
+            Arc::new(parse_song_text("Alpha", "Words\n")),
+            Arc::new(parse_song_text("Almond", "Words\n")),
+        ]);
+        for (down, query, expected, goes_live) in
+            [(false, "al", Some(0), true), (true, "al", Some(1), false), (true, "alp", None, false)]
+        {
+            let ctx = egui::Context::default();
+            let mut state = HomeState {
+                library_search: Some(("a".to_owned(), 0)),
+                song_keys: ["alpha", "almond"].map(str::to_owned).to_vec(),
+                ..HomeState::default()
+            };
+            frame_commands(&ctx, &show, &mut state, vec![], 0.0);
+            assert_eq!(state.find_results.songs, [(0, 0, None), (1, 0, None)]);
+            let mut reply = state.song_finder.asker.hold_worker();
+            state.library_search = Some((query.to_owned(), 0));
+            let commands = frame_commands(&ctx, &show, &mut state, pressed(Key::Enter, Modifiers::NONE), 0.1);
+            assert!(commands.is_empty() && state.find_return.is_some());
+
+            let mut events = vec![Event::Key {
+                key: Key::Enter,
+                physical_key: Some(Key::Enter),
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }];
+            if down {
+                events.extend(pressed(Key::ArrowDown, Modifiers::NONE));
+            }
+            frame_commands(&ctx, &show, &mut state, events, 0.2);
+            assert_eq!(state.library_search.as_ref().map(|(_, picked)| *picked), Some(usize::from(down)));
+            let commands = frame_commands(&ctx, &show, &mut state, pressed(Key::Enter, Modifiers::NONE), 0.3);
+            assert!(commands.is_empty() && state.find_return.is_some());
+
+            reply(None);
+            let commands = frame_commands(&ctx, &show, &mut state, vec![], 0.4);
+            assert_eq!(commands, expected.map(Command::Select).into_iter().collect::<Vec<_>>());
+            assert_eq!(state.enter_after, goes_live);
+            assert_eq!(state.library_search.is_none(), expected.is_some());
+            assert!(state.find_return.is_none());
+        }
+    }
+
+    #[test]
+    fn a_third_parked_return_shows_the_same_song() {
+        let ctx = egui::Context::default();
+        let show = Show::new(vec![Arc::new(parse_song_text("Alpha", "Words\n"))]);
+        let mut state = HomeState {
+            library_search: Some(("a".to_owned(), 0)),
+            song_keys: vec!["alpha".to_owned()],
+            ..HomeState::default()
+        };
+        frame_commands(&ctx, &show, &mut state, vec![], 0.0);
+        assert_eq!(state.find_results.songs, [(0, 0, None)]);
+        let mut reply = state.song_finder.asker.hold_worker();
+        state.library_search = Some(("al".to_owned(), 0));
+        let commands = frame_commands(&ctx, &show, &mut state, pressed(Key::Enter, Modifiers::NONE), 0.1);
+        assert!(commands.is_empty() && state.find_return.is_some());
+
+        for time in [0.2, 0.3] {
+            let mut events = vec![Event::Key {
+                key: Key::Enter,
+                physical_key: Some(Key::Enter),
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }];
+            events.extend(pressed(Key::Enter, Modifiers::NONE));
+            let commands = frame_commands(&ctx, &show, &mut state, events, time);
+            assert!(commands.is_empty() && state.find_return.is_some());
+        }
+
+        reply(None);
+        let commands = frame_commands(&ctx, &show, &mut state, vec![], 0.4);
+        assert_eq!(commands, [Command::Select(0)]);
+        assert!(state.enter_after);
+        assert!(state.library_search.is_none() && state.find_return.is_none());
+    }
+
+    #[test]
+    fn command_return_replaces_a_parked_open_on_the_same_song() {
+        let ctx = egui::Context::default();
+        let show = Show::new(vec![Arc::new(parse_song_text("Alpha", "Words\n"))]);
+        let mut state = HomeState {
+            library_search: Some(("a".to_owned(), 0)),
+            song_keys: vec!["alpha".to_owned()],
+            ..HomeState::default()
+        };
+        frame_commands(&ctx, &show, &mut state, vec![], 0.0);
+        assert_eq!(state.find_results.songs, [(0, 0, None)]);
+        let mut reply = state.song_finder.asker.hold_worker();
+        state.library_search = Some(("al".to_owned(), 0));
+        let commands = frame_commands(&ctx, &show, &mut state, pressed(Key::Enter, Modifiers::NONE), 0.1);
+        assert!(commands.is_empty() && state.find_return.is_some());
+
+        let mut events = vec![Event::Key {
+            key: Key::Enter,
+            physical_key: Some(Key::Enter),
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }];
+        events.extend(pressed(Key::Enter, Modifiers::COMMAND));
+        let commands = frame_commands(&ctx, &show, &mut state, events, 0.2);
+        assert!(commands.is_empty() && state.find_return.is_some());
+        assert!(state.services.front().items.is_empty());
+
+        reply(None);
+        let commands = frame_commands(&ctx, &show, &mut state, vec![], 0.3);
+        assert!(commands.is_empty(), "{commands:?}");
+        assert_eq!(state.services.front().items, [crate::service::Item::song("alpha", "Alpha")]);
+        assert!(state.library_search.is_none() && state.find_return.is_none());
+    }
+
+    #[test]
+    fn return_before_any_rows_waits_for_bibles_and_songbooks() {
+        use crate::catalog_songs::{CatalogSongs, tests};
+        let ctx = egui::Context::default();
+        let show = Show::new(vec![Arc::new(parse_song_text("John 3:16", "Words\n"))]);
+        let mut state = HomeState {
+            library_search: Some(("John 3:16".to_owned(), 0)),
+            catalog: CatalogSongs::new(Some(tests::engine("return-first-row")), [1, 2]),
+            ..HomeState::default()
+        };
+        state.songbooks.known.installed = tests::installed();
+        let mut songs = state.song_finder.asker.hold_worker();
+        let mut bibles = state.finder.hold_worker();
+        let mut catalog = state.catalog.hold_worker();
+        frame_commands(&ctx, &show, &mut state, vec![], 0.0);
+        let commands = frame_commands(&ctx, &show, &mut state, pressed(Key::Enter, Modifiers::NONE), 0.1);
+        assert!(commands.is_empty() && state.find_rows.is_empty());
+        assert!(state.find_return.as_ref().is_some_and(|pending| pending.target.is_none()));
+
+        songs(None);
+        let commands = frame_commands(&ctx, &show, &mut state, vec![], 0.2);
+        assert!(commands.is_empty() && state.find_return.is_some());
+        assert_eq!(state.find_results.songs, [(0, 0, None)]);
+
+        bibles();
+        let commands = frame_commands(&ctx, &show, &mut state, vec![], 0.3);
+        assert!(commands.is_empty() && state.find_return.is_some());
+        let passage = &state.find_results.bibles[0];
+        assert!(passage.passage);
+        let lookup = passage.lookup.clone();
+
+        catalog(None);
+        let commands = frame_commands(&ctx, &show, &mut state, vec![], 0.4);
+        assert!(commands.is_empty() && !state.enter_after);
+        assert!(state.library_search.is_none());
+        assert_eq!(state.bible.lookup, lookup);
+    }
+
+    #[test]
+    fn parked_return_prefers_the_same_slide_then_the_same_song() {
+        let show = Show::new(vec![Arc::new(parse_song_text(
+            "Alpha",
+            "A lamp in the window\n\nA steady lamp\n\nAnother steady lamp\n",
+        ))]);
+        for (picked, expected) in [(0, 1), (2, 2)] {
+            let ctx = egui::Context::default();
+            let mut state = HomeState {
+                library_search: Some(("lamp".to_owned(), picked)),
+                song_keys: vec!["alpha".to_owned()],
+                ..HomeState::default()
+            };
+            frame_commands(&ctx, &show, &mut state, vec![], 0.0);
+            assert_eq!(state.find_results.songs[picked].1, picked);
+            let mut reply = state.song_finder.asker.hold_worker();
+            state.library_search = Some(("steady lamp".to_owned(), picked));
+            let commands = frame_commands(&ctx, &show, &mut state, pressed(Key::Enter, Modifiers::NONE), 0.1);
+            assert!(commands.is_empty() && state.find_return.is_some());
+
+            reply(None);
+            let commands = frame_commands(&ctx, &show, &mut state, vec![], 0.2);
+            assert_eq!(commands, [Command::Select(0)]);
+            assert!(!state.enter_after && state.library_search.is_none());
+            assert_eq!(state.spotlight.map(|(at, _)| at), Some(SlideRef { presentation: 0, slide: expected }));
+        }
     }
 
     #[test]
@@ -18643,7 +24670,7 @@ mod tests {
         ];
         for selected in 0..screens.len() + 1 {
             let mut state = HomeState {
-                settings_open: true,
+                screen_details_open: true,
                 screen_selected: selected,
                 screens: screens.clone(),
                 displays: vec![
@@ -18717,7 +24744,7 @@ mod tests {
     /// address is never opened).
     fn with_voxlive() -> HomeState {
         let mut state = HomeState {
-            settings_open: true,
+            screen_details_open: true,
             screens: vec![
                 Screen::new("Room".to_owned(), Output::Window),
                 Screen::new("Stream".to_owned(), Output::Ndi("Church".to_owned())),
@@ -18793,6 +24820,123 @@ mod tests {
         });
     }
 
+    /// The Screens window's words as [`screens_window`] draws them with no events, each with the
+    /// rectangle it is shown within (its clip): words outside it are cut.
+    fn screens_window_clipped(ctx: &egui::Context, state: &mut HomeState, width: f32) -> Vec<(String, Rect, Rect)> {
+        fn walk(shape: &egui::Shape, clip: Rect, into: &mut Vec<(String, Rect, Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    into.push((text.galley.text().to_owned(), text.galley.rect.translate(text.pos.to_vec2()), clip))
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, clip, into)),
+                _ => {}
+            }
+        }
+        let mut words = Vec::new();
+        for _ in 0..2 {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 1400.0))),
+                ..RawInput::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                screens_ui(ui, state, true);
+            });
+            words.clear();
+            output.shapes.iter().for_each(|clipped| walk(&clipped.shape, clipped.clip_rect, &mut words));
+            output.drop_without_applying_deltas();
+        }
+        words
+    }
+
+    /// The Look's Shows row in every language, at widths it may be given (the Screens window
+    /// opens 780 wide and goes down to 640): its ticks in their order, and those that don't fit
+    /// the width on the next line, under the first tick, with the same spacing; none ever cut.
+    /// Only what holds with any fonts is asserted, never where a line breaks.
+    #[test]
+    fn a_screens_shows_row_puts_ticks_that_dont_fit_under_the_first_and_cuts_none_in_every_language() {
+        use crate::i18n::Language;
+        let mut wrapped = 0;
+        for language in Language::ALL {
+            crate::i18n::with_language(language, || {
+                let shows = t("screens.look.shows", "Shows");
+                let ticks = [
+                    t("screens.look.slides", "Slides"),
+                    t("screens.look.media", "Media"),
+                    t("screens.look.props", "Props"),
+                    t("screens.look.messages", "Messages"),
+                    t("screens.look.announcements", "Announcements"),
+                ];
+                for width in [640.0, 780.0, 1000.0] {
+                    let said = format!("{language:?} at {width} wide");
+                    let ctx = crate::studio::tests::styled();
+                    let mut state = with_voxlive();
+                    state.screen_selected = 1;
+                    let words = screens_window_clipped(&ctx, &mut state, width);
+                    let label = words
+                        .iter()
+                        .find(|(text, ..)| text == shows)
+                        .unwrap_or_else(|| panic!("{said}: Shows isn't drawn"))
+                        .1;
+                    // Each tick's words: the nearest of that wording after Shows, from its line down.
+                    let placed: Vec<(Rect, Rect)> = ticks
+                        .iter()
+                        .map(|tick| {
+                            words
+                                .iter()
+                                .filter(|(text, rect, _)| {
+                                    text == tick && rect.left() > label.right() && rect.top() >= label.top() - 4.0
+                                })
+                                .min_by(|a, b| a.1.top().total_cmp(&b.1.top()))
+                                .map(|(_, rect, clip)| (*rect, *clip))
+                                .unwrap_or_else(|| panic!("{said}: {tick} isn't drawn"))
+                        })
+                        .collect();
+                    let first = placed[0].0;
+                    assert!((first.center().y - label.center().y).abs() < 1.5, "{said}: Shows beside the first line");
+                    let same_line = |a: Rect, b: Rect| (a.center().y - b.center().y).abs() < 1.0;
+                    let mut gaps = Vec::new();
+                    let mut line_tops = vec![first.top()];
+                    for (at, (rect, clip)) in placed.iter().enumerate() {
+                        let name = ticks[at];
+                        assert!(
+                            clip.contains_rect(*rect) && rect.right() <= width,
+                            "{said}: {name} at {rect:?} is cut (shown within {clip:?})"
+                        );
+                        if at == 0 {
+                            continue;
+                        }
+                        let before = placed[at - 1].0;
+                        if same_line(*rect, before) {
+                            assert!(rect.left() > before.right(), "{said}: {name} after {}", ticks[at - 1]);
+                            gaps.push(rect.left() - before.right());
+                        } else {
+                            assert!(rect.top() > before.bottom(), "{said}: {name} on the next line");
+                            assert!(
+                                (rect.left() - first.left()).abs() < 0.5,
+                                "{said}: {name} starts its line at {}, under the first tick at {}",
+                                rect.left(),
+                                first.left()
+                            );
+                            line_tops.push(rect.top());
+                        }
+                    }
+                    let spread = |values: &[f32]| {
+                        let high = values.iter().copied().fold(f32::MIN, f32::max);
+                        high - values.iter().copied().fold(f32::MAX, f32::min)
+                    };
+                    assert!(gaps.len() < 2 || spread(&gaps) < 1.0, "{said}: ticks spaced {gaps:?}");
+                    let pitches: Vec<f32> = line_tops.windows(2).map(|pair| pair[1] - pair[0]).collect();
+                    assert!(pitches.len() < 2 || spread(&pitches) < 1.0, "{said}: lines spaced {pitches:?}");
+                    wrapped += usize::from(line_tops.len() > 1);
+                }
+            });
+        }
+        // At 640 wide, beside the list of screens, the five ticks are too wide for one line in any
+        // language (in one line, the last ends 45 to 116 points past the edge with the app's
+        // fonts): so the lines after the first were checked, in every language.
+        assert!(wrapped >= Language::ALL.len(), "the row went on to a next line only {wrapped} times");
+    }
+
     #[test]
     fn switching_a_screens_voxlive_captions_moves_nothing_and_says_it_in_one_line_at_1100_in_every_language() {
         use crate::i18n::Language;
@@ -18836,15 +24980,18 @@ mod tests {
         crate::i18n::with_language(crate::i18n::Language::English, || {
             let ctx = egui::Context::default();
             let data = std::env::temp_dir().join(format!("softpresenter-screens-ndi-{}", std::process::id()));
+            let show = Show::new(Vec::new());
             let mut state = HomeState {
-                settings_open: true,
+                preferences_open: true,
+                preferences_pane: Pane::Screens,
+                screen_details_open: true,
                 screens: vec![Screen::new("Stream".to_owned(), Output::Ndi("Main".to_owned()))],
                 ndi_available: false,
                 ndi_download: crate::ndi_download::NdiDownload::in_folder(data),
                 ..HomeState::default()
             };
             let mut draw = |ui: &mut egui::Ui| {
-                screens_ui(ui, &mut state, true);
+                settings_ui(ui, &mut state, &show);
             };
             let words = crate::ndi_download::testing::drawn(&ctx, Vec::new(), &mut draw);
             assert!(
@@ -18852,15 +24999,15 @@ mod tests {
                 "{words:?}"
             );
             assert!(crate::ndi_download::testing::click(&ctx, "Install NDI\u{2026}", &mut draw), "the key is drawn");
-            // The same window, over the Screens window, at its first step.
+            // The same window, over Settings › Screens, at its first step.
             let words = crate::ndi_download::testing::drawn(&ctx, Vec::new(), &mut draw);
             assert!(words.iter().any(|(text, _)| text.contains("NDI sends video over your network")), "{words:?}");
-            assert_eq!(state.ndi_download.shown_in(), Some(crate::ndi_download::Place::Screens));
+            assert_eq!(state.ndi_download.shown_in(), Some(crate::ndi_download::Place::Settings));
             // With NDI here, the line and its key are gone.
             state.ndi_download.cancel();
             state.ndi_available = true;
             let mut draw = |ui: &mut egui::Ui| {
-                screens_ui(ui, &mut state, true);
+                settings_ui(ui, &mut state, &show);
             };
             let words = crate::ndi_download::testing::drawn(&ctx, Vec::new(), &mut draw);
             assert!(!words.iter().any(|(text, _)| text.contains("Install NDI")), "{words:?}");
@@ -18881,8 +25028,12 @@ mod tests {
         let ctx = egui::Context::default();
         let screens =
             vec![Screen::new("Main".to_owned(), Output::Automatic), Screen::new("Lobby".to_owned(), Output::Window)];
-        let mut state =
-            HomeState { settings_open: true, screen_selected: 1, screens: screens.clone(), ..HomeState::default() };
+        let mut state = HomeState {
+            screen_details_open: true,
+            screen_selected: 1,
+            screens: screens.clone(),
+            ..HomeState::default()
+        };
         // The − asked about the lobby: the question is open, and nothing has gone yet.
         ctx.data_mut(|data| data.insert_temp(removing_screen_id(), screens[1].id));
         let frame = |state: &mut HomeState, key| {
@@ -18903,7 +25054,7 @@ mod tests {
     }
 
     #[test]
-    fn a_passage_added_from_the_bible_page_goes_in_once_or_into_a_new_playlist() {
+    fn a_passage_added_from_the_bible_page_goes_in_again_or_into_a_new_playlist() {
         let saved = |bibles: &[&str]| crate::service::SavedPassage {
             lookup: "John 3:16".to_owned(),
             numbering: Some("english".to_owned()),
@@ -18918,20 +25069,22 @@ mod tests {
             show_with: None,
         };
         // On the Bible page, which shows no playlist: an entry in the notices says where it went;
-        // there already, a refusal's cue says so.
+        // there already, it goes in again (read again later), and the entry says so.
         let mut state = HomeState { bible_open: true, ..HomeState::default() };
         state.services.list[0].name = "Sunday".to_owned();
         add_passage(&mut state, Some(0), saved(&["kjv"]));
         assert_eq!(state.notices.take_newest().as_deref(), Some("Added John 3:16 to Sunday."));
         add_passage(&mut state, Some(0), saved(&["kjv"]));
-        assert_eq!(state.notices.take_refused().as_deref(), Some("John 3:16 is already in Sunday."));
-        assert_eq!(state.notices.newest(), None, "a refusal is no entry");
-        assert_eq!(state.services.front().items.len(), 1);
-        // In other translations it goes in again, after the open item (the first passage).
+        assert_eq!(state.notices.take_newest().as_deref(), Some("Added John 3:16 to Sunday again."));
+        assert_eq!(state.notices.refused(), None, "never refused");
+        assert_eq!(state.services.front().items.len(), 2);
+        assert_eq!(state.services.chosen, Some(1), "the second one is open");
+        // In other translations it is another passage, which goes in after the open item.
+        state.services.chosen = Some(0);
         state.services.list[0].items.push(crate::service::Item::Header { name: "Sermon".to_owned() });
         add_passage(&mut state, Some(0), saved(&["kjv", "asv"]));
         assert_eq!(state.notices.take_newest().as_deref(), Some("Added John 3:16 to Sunday."));
-        assert_eq!(state.services.front().items.len(), 3);
+        assert_eq!(state.services.front().items.len(), 4);
         assert!(matches!(&state.services.front().items[1], crate::service::Item::Passage(_)), "after the open one");
         assert_eq!(state.services.chosen, Some(1), "and opened");
         // New Playlist…: a playlist of its own, in front, its name ready to type in the Service view,
@@ -19062,15 +25215,20 @@ mod tests {
     fn what_only_a_mac_menu_did_has_a_place_in_the_window_on_every_system() {
         use crate::menubar::Action;
         let ctx = crate::studio::tests::styled();
-        // Settings: Set up SoftPresenter (and Settings steps aside), and, in Song files, Reload songs.
+        // Settings: in Song files, Reload songs; under the list, Report or Request…, which opens
+        // its window over Settings; in About, Set up SoftPresenter (and Settings steps aside).
         let show = Show::new(Vec::new());
         let mut state = HomeState { preferences_open: true, preferences_pane: Pane::SongFiles, ..HomeState::default() };
         let settings = |ui: &mut egui::Ui, state: &mut HomeState| settings_ui(ui, state, &show);
         assert!(click_word(&ctx, &mut state, "Reload songs", &settings), "Song files has Reload songs");
         assert_eq!(state.menu_asked.take(), Some(Action::ReloadSongs));
-        assert!(click_word(&ctx, &mut state, "Set up SoftPresenter\u{2026}", &settings));
-        assert_eq!(state.menu_asked.take(), Some(Action::SetUp));
-        assert!(!state.preferences_open, "the setup opens over the home window");
+        assert!(click_word(&ctx, &mut state, "Report or Request\u{2026}", &settings));
+        assert!(state.report_request.shown && state.preferences_open, "its window opens over Settings");
+        assert_eq!(state.report_request.kind, crate::report_request::Kind::Problem);
+        let mut setup = HomeState { preferences_open: true, preferences_pane: Pane::About, ..HomeState::default() };
+        assert!(click_word(&ctx, &mut setup, "Set up SoftPresenter\u{2026}", &settings), "About has the setup");
+        assert_eq!(setup.menu_asked.take(), Some(Action::SetUp));
+        assert!(!setup.preferences_open, "the setup opens over the home window");
         // Settings > Keys has the switch for the keys beside the buttons.
         let mut keys = HomeState { preferences_open: true, preferences_pane: Pane::Keys, ..HomeState::default() };
         assert!(click_word(&ctx, &mut keys, "Off", &settings), "its On/Off key");
@@ -19305,6 +25463,42 @@ mod tests {
         }
     }
 
+    /// Import Folder… is in the chooser, the menu where libraries are picked and added: the one
+    /// way to it in the window where there is no File menu (Windows and Linux).
+    #[test]
+    fn the_chooser_offers_import_folder() {
+        let show = three_songs();
+        for playlist_open in [false, true] {
+            let ctx = egui::Context::default();
+            let mut state = HomeState { playlist_open, chooser_open: true, ..HomeState::default() };
+            frame_texts(&ctx, &show, &mut state, vec![], 0.0);
+            let texts = frame_texts(&ctx, &show, &mut state, vec![], 0.1);
+            let at = drawn_at(&texts, "Import Folder\u{2026}").expect("Import Folder… in the chooser");
+            let (down, up) = click_events(at);
+            frame_events(&ctx, &show, &mut state, down, 0.2);
+            frame_events(&ctx, &show, &mut state, up, 0.3);
+            assert_eq!(state.menu_asked, Some(crate::menubar::Action::ImportLibraryFolder), "{playlist_open}");
+            assert!(!state.chooser_open, "the chooser is put away");
+        }
+    }
+
+    #[test]
+    fn the_chooser_opens_free_songbooks() {
+        let show = three_songs();
+        for playlist_open in [false, true] {
+            let ctx = egui::Context::default();
+            let mut state = HomeState { playlist_open, chooser_open: true, ..HomeState::default() };
+            frame_texts(&ctx, &show, &mut state, vec![], 0.0);
+            let texts = frame_texts(&ctx, &show, &mut state, vec![], 0.1);
+            let at = drawn_at(&texts, "Free Songbooks…").expect("Free Songbooks… in the chooser");
+            let (down, up) = click_events(at);
+            frame_events(&ctx, &show, &mut state, down, 0.2);
+            frame_events(&ctx, &show, &mut state, up, 0.3);
+            assert!(state.free_songbooks.open, "the Free Songbooks window is open");
+            assert!(!state.chooser_open, "the chooser is put away");
+        }
+    }
+
     #[test]
     fn escape_puts_the_chooser_away_and_cancels_the_reflow_editor() {
         use crate::studio::tests::key;
@@ -19351,6 +25545,68 @@ mod tests {
         }
     }
 
+    /// A view asked for by name (`view service|show|edit|bible|themes`, from `sp` or a remote,
+    /// as the View menu asks) keeps what is typed in Edit Words: back in the Service view it is
+    /// there still, as it was typed, until Done or Cancel. Only `view words` puts the song's own
+    /// words in its place, and a device paired to run the show can't send that. `service` and
+    /// `show`, asked for in the Service view, change nothing; their case is the way back from
+    /// each of the others.
+    #[test]
+    fn a_view_asked_for_keeps_what_is_typed_in_edit_words() {
+        let ctx = egui::Context::default();
+        let show = three_songs();
+        let middle = pos2(700.0, 420.0);
+        let click = |pressed: bool| Event::PointerButton {
+            pos: middle,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mut state = HomeState { reflow: Some((0, "Words".to_owned())), ..HomeState::default() };
+        frame_events(&ctx, &show, &mut state, vec![], 0.0);
+        frame_events(&ctx, &show, &mut state, vec![Event::PointerMoved(middle), click(true)], 0.05);
+        frame_events(&ctx, &show, &mut state, vec![click(false)], 0.1);
+        frame_events(&ctx, &show, &mut state, vec![Event::Text(" typed here".to_owned())], 0.15);
+        let typed = state.reflow.clone();
+        assert!(typed.as_ref().is_some_and(|(_, words)| words.contains("typed here")), "typed in");
+        // As `ctl_view` asks for each (`show` is the Service view's old name).
+        let mut time = 0.2;
+        for (word, view) in [("service", 0), ("show", 0), ("edit", 1), ("bible", 2), ("themes", 3)] {
+            state.view_request = Some(view);
+            frame_events(&ctx, &show, &mut state, vec![], time);
+            frame_events(&ctx, &show, &mut state, vec![], time + 0.01);
+            assert!(state.view_request.is_none(), "view {word} was taken");
+            match word {
+                "edit" => assert_eq!(state.edit_kind(), Some(EditKind::Slides), "view edit"),
+                "bible" => assert!(state.bible_open, "view bible"),
+                "themes" => {
+                    assert!(matches!(state.theme_request, Some(ThemeRequest::Edit(_))), "view themes");
+                    // The app opens the Theme Editor as `open_theme_editor` does: the theme's
+                    // first template as the draft.
+                    let theme = Theme::builtin();
+                    state.theme_request = None;
+                    state.editing =
+                        Some(EditDraft::of_slide(theme.templates[0].as_slide(crate::editor::sample_words()), 0));
+                    state.theme_edit = Some(ThemeEdit::of(0, theme));
+                    frame_events(&ctx, &show, &mut state, vec![], time + 0.015);
+                    assert_eq!(state.edit_kind(), Some(EditKind::Themes), "view themes");
+                }
+                _ => assert!(state.edit_kind().is_none() && !state.bible_open, "view {word}"),
+            }
+            assert_eq!(state.reflow, typed, "view {word}");
+            state.view_request = Some(0);
+            frame_events(&ctx, &show, &mut state, vec![], time + 0.02);
+            // The Theme Editor is asked to leave, and the app closes it as this does.
+            if state.theme_edit.as_ref().is_some_and(|edit| edit.leave) {
+                state.leave_theme_editor();
+            }
+            frame_events(&ctx, &show, &mut state, vec![], time + 0.03);
+            assert!(state.edit_kind().is_none() && !state.bible_open, "back in the Service view after view {word}");
+            assert_eq!(state.reflow, typed, "back from view {word}");
+            time += 0.1;
+        }
+    }
+
     /// Where the notices' status button was drawn last.
     fn notices_button(ctx: &egui::Context) -> Rect {
         ctx.read_response(crate::notices::button_id()).expect("the status button is drawn").rect
@@ -19362,31 +25618,56 @@ mod tests {
     }
 
     #[test]
-    fn the_status_button_sits_after_the_find_box_and_shows_what_waits() {
+    fn the_notices_key_stands_between_the_clock_and_audience_and_shows_what_waits() {
         use crate::notices::Look;
         let show = three_songs();
         let (ctx, mut state) = (egui::Context::default(), HomeState::default());
         let texts = frame_texts(&ctx, &show, &mut state, Vec::new(), 0.1);
         let button = notices_button(&ctx);
-        assert_eq!(button.size(), crate::notices::BUTTON, "52 by 30, whatever it shows");
-        let find = state.find_rect.expect("the find box is there");
-        assert!(button.min.x >= find.max.x && button.min.x - find.max.x <= 14.0, "{button:?} after {find:?}");
+        assert_eq!(button.height(), crate::studio::BAR_PIECE, "as tall as every piece of the bar");
+        // Left to right: the search, the clock, NOTICES, AUDIENCE.
+        let find = state.find_rect.expect("the search is there");
+        let place = |words: &str| {
+            texts.iter().find(|(text, _)| text == words).unwrap_or_else(|| panic!("no {words}: {texts:?}")).1
+        };
+        assert!(find.max.x < button.min.x, "{button:?} after {find:?}");
+        assert!(button.max.x < place("AUDIENCE").min.x, "{button:?} before Audience");
         assert_eq!(state.notices.look(), Look::Quiet);
-        assert!(texts_in(&texts, button).is_empty(), "nothing new: only the icon");
+        assert_eq!(texts_in(&texts, button), ["NOTICES"], "nothing new: its name alone");
         state.notices.info("Added Two to Evening.");
-        frame_texts(&ctx, &show, &mut state, Vec::new(), 0.2);
+        let texts = frame_texts(&ctx, &show, &mut state, Vec::new(), 0.2);
         assert_eq!(state.notices.look(), Look::New);
         assert_eq!(notices_button(&ctx), button, "it never moves or changes size");
+        assert_eq!(texts_in(&texts, button), ["NOTICES"], "something new: the lamp alone says so");
         state.notices.trouble("Couldn't save the playlists.");
         state.notices.trouble("Couldn't save the timers.");
         let texts = frame_texts(&ctx, &show, &mut state, Vec::new(), 0.3);
-        assert_eq!(texts_in(&texts, button), ["2"], "trouble: the count in its badge");
+        assert_eq!(texts_in(&texts, button), ["NOTICES", "2"], "trouble: how many, after the name");
         assert_eq!(notices_button(&ctx), button);
         state.notices.mark_seen();
-        state.notices.ask(crate::outside::Waiting::Song(1), "Two was changed outside SoftPresenter.");
+        state.notices.update("Version 0.9.1 is ready.");
         let texts = frame_texts(&ctx, &show, &mut state, Vec::new(), 0.4);
-        assert_eq!(texts_in(&texts, button), ["?"], "a question: ? in its badge");
+        assert_eq!(state.notices.look(), Look::Update);
+        assert_eq!(texts_in(&texts, button), ["NOTICES"], "an update: no number");
+        state.notices.ask(crate::outside::Waiting::Song(1), "Two was changed outside SoftPresenter.");
+        let texts = frame_texts(&ctx, &show, &mut state, Vec::new(), 0.5);
+        assert_eq!(texts_in(&texts, button), ["NOTICES", "?"], "a question: ? after the name");
         assert_eq!(notices_button(&ctx), button);
+    }
+
+    /// A click at a point of the window `frame_texts` draws (wider than `click_at`'s, and the
+    /// right end of the top bar, where the Notices key is, stands elsewhere in it).
+    fn click_wide(ctx: &egui::Context, show: &Show, state: &mut HomeState, at: egui::Pos2, time: &mut f64) {
+        let press = |pressed| Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        for events in [vec![Event::PointerMoved(at)], vec![press(true)], vec![press(false)], Vec::new()] {
+            *time += 0.1;
+            frame_texts(ctx, show, state, events, *time);
+        }
     }
 
     #[test]
@@ -19398,14 +25679,14 @@ mod tests {
         state.notices.trouble("SoftPresenter couldn't read Hymns.xml: it isn't a song file this app knows.");
         state.notices.ask(crate::outside::Waiting::Song(1), "Two was changed outside SoftPresenter.");
         state.notices.info("Added One to Evening.");
-        frame_events(&ctx, &show, &mut state, Vec::new(), time);
+        frame_texts(&ctx, &show, &mut state, Vec::new(), time);
         assert!(!crate::notices::list_open(&ctx), "a question never opens the list by itself");
         for _ in 0..3 {
             time += 0.5;
-            frame_events(&ctx, &show, &mut state, Vec::new(), time);
+            frame_texts(&ctx, &show, &mut state, Vec::new(), time);
         }
         assert!(!crate::notices::list_open(&ctx), "nor later");
-        click_at(&ctx, &show, &mut state, notices_button(&ctx).center(), &mut time);
+        click_wide(&ctx, &show, &mut state, notices_button(&ctx).center(), &mut time);
         assert!(crate::notices::list_open(&ctx), "a click on the button opens the list");
         let texts = frame_texts(&ctx, &show, &mut state, Vec::new(), time + 0.1);
         let head = texts.iter().position(|(drawn, _)| drawn == "Notices").expect("the list's heading");
@@ -19420,22 +25701,22 @@ mod tests {
         assert!(!state.notices.entries().any(|notice| notice.seen), "open, nothing is seen yet");
         // A click elsewhere closes it, and everything in it is seen, save the question.
         time += 0.2;
-        click_at(&ctx, &show, &mut state, pos2(640.0, 500.0), &mut time);
+        click_wide(&ctx, &show, &mut state, pos2(640.0, 500.0), &mut time);
         assert!(!crate::notices::list_open(&ctx));
         assert_eq!(state.notices.look(), Look::Question, "the question still waits");
         assert!(state.notices.entries().filter(|n| n.about.is_none()).all(|notice| notice.seen));
         // Clear All empties the list but keeps the question.
-        click_at(&ctx, &show, &mut state, notices_button(&ctx).center(), &mut time);
+        click_wide(&ctx, &show, &mut state, notices_button(&ctx).center(), &mut time);
         let texts = frame_texts(&ctx, &show, &mut state, Vec::new(), time + 0.1);
         let head = texts.iter().position(|(drawn, _)| drawn == "Notices").expect("the list's heading");
         let (_, clear) = texts.iter().skip(head).find(|(drawn, _)| drawn == "Clear All").unwrap();
-        click_at(&ctx, &show, &mut state, clear.center(), &mut time);
+        click_wide(&ctx, &show, &mut state, clear.center(), &mut time);
         assert_eq!(state.notices.entries().count(), 1, "only the question is left");
         assert!(crate::notices::list_open(&ctx), "Clear All is in the list: it stays open");
         // Its Reload answers it.
         let texts = frame_texts(&ctx, &show, &mut state, Vec::new(), time + 0.1);
         let (_, reload) = texts.iter().find(|(drawn, _)| drawn == "Reload").unwrap();
-        click_at(&ctx, &show, &mut state, reload.center(), &mut time);
+        click_wide(&ctx, &show, &mut state, reload.center(), &mut time);
         assert_eq!(state.waiting_choice, Some((crate::outside::Waiting::Song(1), true)));
     }
 
@@ -19463,9 +25744,9 @@ mod tests {
         // Refused just after a click: under what was clicked.
         let mut time = 4.0;
         let button = notices_button(&ctx);
-        click_at(&ctx, &show, &mut state, button.center(), &mut time);
+        click_wide(&ctx, &show, &mut state, button.center(), &mut time);
         state.notices.refuse("Two is already in Service.");
-        frame_events(&ctx, &show, &mut state, Vec::new(), time + 0.05);
+        frame_texts(&ctx, &show, &mut state, Vec::new(), time + 0.05);
         assert_eq!(state.notices.cue.as_ref().and_then(|cue| cue.under), Some(button));
     }
 
@@ -19489,7 +25770,7 @@ mod tests {
         let texts = frame_texts(&ctx, &show, &mut state, Vec::new(), time);
         let (_, asked) = texts
             .iter()
-            .find(|(words, _)| words.starts_with("This song was changed outside SoftPresenter."))
+            .find(|(words, _)| words.starts_with("This presentation was changed outside SoftPresenter."))
             .expect("the strip asks under the song's title bar");
         assert!(asked.height() > 14.0 || asked.width() < 900.0, "the whole question: {asked:?}");
         let under = first_line(&texts);
@@ -19515,8 +25796,29 @@ mod tests {
         // Answered (the app settles it), the strip goes and the slides come back up.
         state.notices.settle(Waiting::Song(show.selected()));
         let texts = frame_texts(&ctx, &show, &mut state, Vec::new(), time + 0.1);
-        assert!(!texts.iter().any(|(words, _)| words.starts_with("This song was changed outside")));
+        assert!(!texts.iter().any(|(words, _)| words.starts_with("This presentation was changed outside")));
         assert_eq!(first_line(&texts), before);
+    }
+
+    #[test]
+    fn what_the_screens_took_off_is_trouble_said_each_time_it_happens() {
+        let mut state = HomeState::default();
+        for _ in 0..30 {
+            assert!(!state.output_took_off(0));
+        }
+        assert_eq!(state.notices.entries().count(), 0);
+        assert!(state.output_took_off(1), "the app clears the layers once");
+        for _ in 0..30 {
+            assert!(!state.output_took_off(1));
+        }
+        assert_eq!(state.notices.look(), crate::notices::Look::Trouble(1));
+        let said = "The screens could not draw what was on them, so it was taken off. Show a slide to go on.";
+        assert_eq!(state.notices.newest(), Some(said));
+        state.notices.mark_seen();
+        assert!(!state.output_took_off(1));
+        assert_eq!(state.notices.look(), crate::notices::Look::Quiet, "seen, it doesn't come back every frame");
+        assert!(state.output_took_off(2));
+        assert_eq!(state.notices.look(), crate::notices::Look::Trouble(1), "again, it is said again");
     }
 
     #[test]
@@ -19551,15 +25853,6 @@ mod tests {
         assert_eq!(state.notices.look(), crate::notices::Look::Quiet, "closed: seen");
     }
 
-    fn presentation_ask(
-        path: &str,
-        slides_ok: bool,
-        pictures_ok: bool,
-        kept: Option<crate::deck::ImportAs>,
-    ) -> AskImport {
-        AskImport { path: path.into(), later: Vec::new(), slides_ok, pictures_ok, kept }
-    }
-
     fn click_events(at: egui::Pos2) -> (Vec<Event>, Vec<Event>) {
         let button = |pressed| Event::PointerButton {
             pos: at,
@@ -19568,186 +25861,6 @@ mod tests {
             modifiers: Modifiers::NONE,
         };
         (vec![Event::PointerMoved(at), button(true)], vec![button(false)])
-    }
-
-    #[test]
-    fn the_import_sheets_cards_are_ringed_greyed_and_marked_by_what_can_be_done() {
-        use crate::deck::ImportAs::{Pictures, Slides};
-        // The first time, a .pptx is ringed As Slides; nothing is marked.
-        let first = presentation_ask("/x/Sermon.pptx", true, true, None);
-        assert_eq!(first.ringed(), Some(Slides));
-        assert_eq!(first.reason(Slides), None);
-        assert_eq!(first.foot(), "Enter takes the one ringed. The choice is kept for .pptx files");
-        // What came in last time is ringed instead, whatever it was.
-        assert_eq!(presentation_ask("/x/Sermon.pptx", true, true, Some(Pictures)).ringed(), Some(Pictures));
-        assert_eq!(presentation_ask("/x/Sermon.pptx", true, true, Some(Slides)).ringed(), Some(Slides));
-        // A kept choice that can't be done now is not ringed: the one that can is.
-        assert_eq!(presentation_ask("/x/Sermon.pptx", true, false, Some(Pictures)).ringed(), Some(Slides));
-        // A .key can only be pictures: As Slides is greyed, with its reason.
-        let key = presentation_ask("/x/Easter.key", false, true, None);
-        assert_eq!(key.ringed(), Some(Pictures));
-        assert_eq!(key.reason(Slides).as_deref(), Some("Only .pptx and .ppsx files can come in as slides"));
-        assert_eq!(key.reason(Pictures), None);
-        assert_eq!(key.foot(), "Enter takes the one ringed. The choice is kept for .key files");
-        // And with no app to draw it, As Pictures is greyed, with its reason.
-        let none = presentation_ask("/x/Sermon.pptx", true, false, None);
-        assert_eq!(none.reason(Pictures).as_deref(), Some("No app on this computer can open .pptx files to draw them"));
-        // Neither: one paragraph.
-        let neither = presentation_ask("/x/Easter.key", false, false, None);
-        assert_eq!(neither.ringed(), None);
-        assert_eq!(
-            neither.nothing_words(),
-            "No app on this computer can open .key files to draw them, so \u{201c}Easter.key\u{201d} can\u{2019}t come in. \
-             Saved as .pptx, it could come in as slides."
-        );
-    }
-
-    #[test]
-    fn the_import_sheet_shows_its_words_and_takes_enter_a_click_or_escape() {
-        use crate::deck::ImportAs::{Pictures, Slides};
-        let (ctx, show) = (egui::Context::default(), three_songs());
-        let all_words = |texts: &[(String, Rect)]| texts.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>().join("|");
-        let mut state = HomeState {
-            ask_import: Some(presentation_ask("/x/Sermon.pptx", true, true, Some(Pictures))),
-            ..HomeState::default()
-        };
-        let mut time = 0.0;
-        let mut frame = |state: &mut HomeState, events: Vec<Event>| {
-            time += 0.1;
-            frame_texts(&ctx, &show, state, events, time)
-        };
-        frame(&mut state, vec![]);
-        let texts = frame(&mut state, vec![]);
-        let words = all_words(&texts);
-        assert!(words.contains("Import \u{201c}Sermon.pptx\u{201d}"), "{words}");
-        assert!(words.contains("As Slides") && words.contains("As Pictures"));
-        assert!(words.contains("ENTER TAKES THE ONE RINGED. THE CHOICE IS KEPT FOR .PPTX FILES"), "{words}");
-        assert!(words.contains("LAST TIME"), "kept: marked");
-        assert!(words.contains("Words stay words, ready to edit. Read straight from the file in a moment."));
-        assert!(state.alert_open(), "the show's keys wait while it asks");
-        // Enter takes the ringed card, which is what came in last time.
-        frame(&mut state, pressed(Key::Enter, Modifiers::NONE));
-        let answer = state.import_answer.take().expect("Enter answers");
-        assert_eq!((answer.how, state.ask_import.is_none()), (Some(Pictures), true));
-        assert_eq!(state.kept_import("pptx"), Some(Pictures));
-        // A click takes either: here the one that isn't ringed.
-        state.ask_import = Some(presentation_ask("/x/Sermon.pptx", true, true, Some(Pictures)));
-        frame(&mut state, vec![]);
-        let texts = frame(&mut state, vec![]);
-        let at = drawn_at(&texts, "As Slides").expect("the card's title");
-        let (down, up) = click_events(at + vec2(20.0, 30.0));
-        frame(&mut state, down);
-        frame(&mut state, up);
-        assert_eq!(state.import_answer.take().expect("a click answers").how, Some(Slides));
-        // The first time nothing is marked.
-        state.ask_import = Some(presentation_ask("/x/Sermon.pptx", true, true, None));
-        frame(&mut state, vec![]);
-        let texts = frame(&mut state, vec![]);
-        assert!(!all_words(&texts).contains("LAST TIME"));
-        // Escape closes it and answers nothing.
-        frame(&mut state, pressed(Key::Escape, Modifiers::NONE));
-        assert!(state.ask_import.is_none() && state.import_answer.is_none());
-        // Cancel does the same.
-        state.ask_import = Some(presentation_ask("/x/Sermon.pptx", true, true, None));
-        frame(&mut state, vec![]);
-        let texts = frame(&mut state, vec![]);
-        let cancel = drawn_at(&texts, "Cancel").expect("Cancel");
-        let (down, up) = click_events(cancel);
-        frame(&mut state, down);
-        frame(&mut state, up);
-        assert!(state.ask_import.is_none() && state.import_answer.is_none());
-    }
-
-    #[test]
-    fn a_greyed_card_gives_its_reason_in_place_of_its_line_and_cant_be_clicked() {
-        let (ctx, show) = (egui::Context::default(), three_songs());
-        let mut state = HomeState {
-            ask_import: Some(presentation_ask("/x/Easter.key", false, true, None)),
-            ..HomeState::default()
-        };
-        let mut time = 0.0;
-        let mut frame = |state: &mut HomeState, events: Vec<Event>| {
-            time += 0.1;
-            frame_texts(&ctx, &show, state, events, time)
-        };
-        frame(&mut state, vec![]);
-        let texts = frame(&mut state, vec![]);
-        let words: Vec<&str> = texts.iter().map(|(t, _)| t.as_str()).collect();
-        assert!(words.contains(&"Only .pptx and .ppsx files can come in as slides"), "{words:?}");
-        assert!(!words.iter().any(|w| w.contains("Read straight from the file")), "its line is gone");
-        let at = drawn_at(&texts, "As Slides").expect("title");
-        let (down, up) = click_events(at + vec2(20.0, 30.0));
-        frame(&mut state, down);
-        frame(&mut state, up);
-        assert!(state.import_answer.is_none() && state.ask_import.is_some(), "a greyed card takes no click");
-        // Enter takes the ringed one: pictures.
-        frame(&mut state, pressed(Key::Enter, Modifiers::NONE));
-        assert_eq!(state.import_answer.take().and_then(|a| a.how), Some(crate::deck::ImportAs::Pictures));
-    }
-
-    #[test]
-    fn with_neither_way_possible_the_sheet_is_a_paragraph_and_ok() {
-        let (ctx, show) = (egui::Context::default(), three_songs());
-        let ask =
-            AskImport { later: vec!["/x/Next.key".into()], ..presentation_ask("/x/Easter.key", false, false, None) };
-        let mut state = HomeState { ask_import: Some(ask), ..HomeState::default() };
-        let mut time = 0.0;
-        let mut frame = |state: &mut HomeState, events: Vec<Event>| {
-            time += 0.1;
-            frame_texts(&ctx, &show, state, events, time)
-        };
-        frame(&mut state, vec![]);
-        let texts = frame(&mut state, vec![]);
-        let words: Vec<&str> = texts.iter().map(|(t, _)| t.as_str()).collect();
-        assert!(words.iter().any(|w| w.starts_with("No app on this computer can open .key files to draw them, so")));
-        assert!(words.contains(&"OK") && !words.contains(&"As Slides"), "{words:?}");
-        frame(&mut state, pressed(Key::Enter, Modifiers::NONE));
-        let answer = state.import_answer.take().expect("OK answers");
-        assert_eq!(answer.how, None);
-        assert_eq!(answer.later, vec![std::path::PathBuf::from("/x/Next.key")], "the others still get asked");
-    }
-
-    #[test]
-    fn escape_over_the_import_sheet_closes_it_and_leaves_what_is_on_screen() {
-        let (ctx, mut show) = (egui::Context::default(), three_songs());
-        show.apply(Command::GoTo(SlideRef { presentation: 1, slide: 0 }));
-        let mut state = HomeState {
-            ask_import: Some(presentation_ask("/x/Sermon.pptx", true, true, None)),
-            ..HomeState::default()
-        };
-        frame_commands(&ctx, &show, &mut state, vec![], 0.0);
-        assert!(state.escape_taken_above(&ctx), "Escape is the sheet's");
-        let commands = frame_commands(&ctx, &show, &mut state, pressed(Key::Escape, Modifiers::NONE), 0.1);
-        assert!(state.ask_import.is_none(), "it closes");
-        assert!(commands.is_empty(), "and puts nothing on screen or off it: {commands:?}");
-        assert!(show.live().is_some());
-    }
-
-    #[test]
-    fn the_slides_sheet_offers_pictures_or_a_presentation() {
-        let (ctx, show) = (egui::Context::default(), three_songs());
-        let mut state = HomeState { slides_sheet: true, ..HomeState::default() };
-        let mut time = 0.0;
-        let mut frame = |state: &mut HomeState, events: Vec<Event>| {
-            time += 0.1;
-            frame_texts(&ctx, &show, state, events, time)
-        };
-        frame(&mut state, vec![]);
-        let texts = frame(&mut state, vec![]);
-        let words: Vec<&str> = texts.iter().map(|(t, _)| t.as_str()).collect();
-        assert!(words.contains(&"Import Slides") && words.contains(&"Pictures as slides"));
-        assert!(words.contains(&"A .pptx, .ppsx, .key, .odp, .ppt or .pps file, or a PDF. You choose how it comes in"));
-        let at = drawn_at(&texts, "A presentation").expect("card");
-        let (down, up) = click_events(at + vec2(10.0, 30.0));
-        frame(&mut state, down);
-        frame(&mut state, up);
-        assert_eq!(state.slides_choice.take(), Some(SlidesChoice::Presentation));
-        assert!(!state.slides_sheet);
-        // Escape closes it with no answer.
-        state.slides_sheet = true;
-        frame(&mut state, vec![]);
-        frame(&mut state, pressed(Key::Escape, Modifiers::NONE));
-        assert!(!state.slides_sheet && state.slides_choice.is_none());
     }
 
     #[test]

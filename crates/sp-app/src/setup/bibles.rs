@@ -7,6 +7,7 @@
 //! once it is here (`place_downloaded`).
 
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 use egui::{Align2, FontId, Rect, Sense, Stroke, pos2, vec2};
 
@@ -104,9 +105,56 @@ pub struct Choice {
     pub below: Option<String>,
     /// More Bibles is open.
     pub more_open: bool,
-    /// John 3:16 in the Bibles on this computer already read for the picture, by short name:
-    /// its words and how that Bible names it.
-    verses: HashMap<String, Option<(String, String)>>,
+    /// The step was passed with Continue (or a step further on clicked): its choice went to the
+    /// Bible page, and a Skip after it changes nothing.
+    pub(super) passed: bool,
+    /// Skipped on a first start, it gave the Bible page the recommended Bibles on this computer
+    /// of these languages (the church's first two then): Ready says so while they are still the
+    /// church's first two, and not after the languages are changed.
+    pub(super) recommended: Option<Vec<String>>,
+    /// John 3:16 in the Bibles on this computer already read for the picture, by short name.
+    verses: HashMap<String, Verse>,
+    /// The Bibles being read for the picture on a thread of their own, by short name.
+    pub(super) reading: HashMap<String, Reading>,
+}
+
+/// John 3:16 in a Bible: its words and how that Bible names it; `None` when it can't be read
+/// there.
+type Verse = Option<(String, String)>;
+
+/// A Bible read for the picture on a thread of its own: once the thread is done, the verse it
+/// found and the Bible it read, for the shelf to keep. Shared, so the setup's copies all see it.
+#[derive(Clone, Default)]
+pub(super) struct Reading(pub(super) Arc<OnceLock<(Verse, Option<Arc<sp_bible::Bible>>)>>);
+
+impl std::fmt::Debug for Reading {
+    // A Bible is a few megabytes of words: only whether it has come.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.get().is_some() { "read" } else { "reading" })
+    }
+}
+
+/// The thread's hold on a [`Reading`]: let go, however the thread ends (a panic in reading the
+/// Bible too), it marks the reading done, with nothing read if nothing was, so the picture never
+/// waits, and asks to be drawn again, for a thread that will never answer.
+pub(super) struct ReadingDone(pub(super) Reading);
+
+impl Drop for ReadingDone {
+    fn drop(&mut self) {
+        // A reading done already keeps what it found.
+        let _ = self.0.0.set((None, None));
+    }
+}
+
+/// What the picture has of John 3:16 in a Bible chosen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Shown {
+    /// Read, or found not to be there.
+    Read(Verse),
+    /// On this computer and being read: the picture waits for it.
+    Reading,
+    /// Not on this computer: it shows once downloaded.
+    NotHere,
 }
 
 impl Choice {
@@ -244,6 +292,54 @@ pub fn passed(setup: &mut Setup, state: &mut HomeState, env: &Env, ctx: &egui::C
         let ctx = ctx.clone();
         bible.downloads.start(offered.id, offered.checksum, move || ctx.request_repaint());
     }
+    setup.bibles.passed = true;
+    setup.bibles.recommended = None;
+}
+
+/// The Bibles the step recommends that are on this computer: the recommended one of each of the
+/// church's first two languages (`languages`), the first language's first, among `here`. One
+/// whose Bible is still to download is left out, and the other moves up.
+pub fn recommended_here<'a>(here: &'a [Entry], languages: &[String]) -> Vec<&'a Entry> {
+    recommended_for(here, &first_two(languages))
+}
+
+/// The church's first two languages: those whose Bibles go on top and below.
+pub fn first_two(languages: &[String]) -> Vec<String> {
+    languages.iter().take(2).cloned().collect()
+}
+
+/// Whether the Bible page is as a new install leaves it: no Bible page was saved on this
+/// computer before (`set_up_before`), and it shows what a new install's does (the Synodal on top,
+/// the King James below, and no more).
+pub fn as_a_new_install_leaves_it(bible: &BiblePage) -> bool {
+    if bible.set_up_before {
+        return false;
+    }
+    let ids: Vec<Option<&str>> = bible
+        .rows
+        .iter()
+        .map(|row| row.bible.and_then(|at| bible.shelf.bibles.get(at)).map(|shelved| shelved.id.as_str()))
+        .collect();
+    ids == crate::home::NEW_INSTALL_BIBLES.map(Some)
+}
+
+/// Skip on the step, on a first start (opened again, Skip changes nothing): the Bible page takes
+/// the recommended Bibles already on this computer ([`recommended_here`]), the first on top and
+/// the second below, or one translation; nothing is downloaded. Only a Bible page as a new
+/// install leaves it is changed: the setup also opens as a first start on a computer set up
+/// before there was a setup, whose Bible page is the church's own. With none on this computer,
+/// or once the step has been passed with a choice of its own, nothing changes either.
+pub fn skipped_on_first_start(setup: &mut Setup, state: &mut HomeState) {
+    if setup.bibles.passed || !as_a_new_install_leaves_it(&state.bible) {
+        return;
+    }
+    let here = every(&state.bible.shelf, false);
+    let picked = recommended_here(&here, &setup.languages);
+    let Some(top) = picked.first() else { return };
+    let choice =
+        Choice { top: Some(top.id.clone()), below: picked.get(1).map(|bible| bible.id.clone()), ..Choice::default() };
+    apply(&choice, &mut state.bible, false, &mut |_| {});
+    setup.bibles.recommended = Some(first_two(&setup.languages));
 }
 
 /// Gives the Bible page the choice (see [`passed`]); `start` is told each Bible to download.
@@ -402,18 +498,57 @@ pub fn names(state: &HomeState) -> Vec<String> {
     out
 }
 
-/// John 3:16 in a Bible on this computer: its words, and how that Bible names it. Read once
-/// for each Bible, then kept.
-fn verse(choice: &mut Choice, shelf: &mut Shelf, id: &str) -> Option<(String, String)> {
+/// John 3:16 in a Bible read already: its words, and how that Bible names it.
+fn john_3_16(bible: &sp_bible::Bible) -> Verse {
+    let place = sp_bible::parse_reference("John 3:16").ok()?.start;
+    Some((bible.verse(place)?.to_owned(), bible.label(place, place)))
+}
+
+/// John 3:16 in a Bible chosen, for the picture. A Bible on this computer not read yet is read
+/// on a thread of its own (unpacking one takes long enough to stop the window for a moment on
+/// an older computer), taken at a drawing after it is done; the Bible it read goes on the
+/// shelf, as the Bible page would have read it. Each Bible's verse is kept once known.
+fn verse(choice: &mut Choice, shelf: &mut Shelf, id: &str) -> Shown {
     if let Some(known) = choice.verses.get(id) {
-        return known.clone();
+        return Shown::Read(known.clone());
     }
-    let read = shelf.position(id).and_then(|at| shelf.get(at).ok()).and_then(|bible| {
-        let place = sp_bible::parse_reference("John 3:16").ok()?.start;
-        Some((bible.verse(place)?.to_owned(), bible.label(place, place)))
+    // One whose thread has finished since the last drawing is taken first, so no second
+    // reading of it is ever started.
+    if let Some(reading) = choice.reading.get(id) {
+        let Some((verse, bible)) = reading.0.get() else { return Shown::Reading };
+        let verse = verse.clone();
+        if let Some(bible) = bible {
+            shelf.keep(id, bible.clone());
+        }
+        choice.reading.remove(id);
+        choice.verses.insert(id.to_owned(), verse.clone());
+        return Shown::Read(verse);
+    }
+    let Some(at) = shelf.position(id) else { return Shown::NotHere };
+    let Some(reader) = shelf.reader(at) else { return Shown::NotHere };
+    // Read already (by the Bible page, or before): the verse is found at once.
+    if let Some(bible) = &reader.loaded {
+        let verse = john_3_16(bible);
+        choice.verses.insert(id.to_owned(), verse.clone());
+        return Shown::Read(verse);
+    }
+    let reading = Reading::default();
+    let done = ReadingDone(reading.clone());
+    let spawned = std::thread::Builder::new().name("setup bible preview".to_owned()).spawn(move || {
+        // One that can't be read says so where the Bible page asks for it; here it shows as
+        // not there, as before, and so does one whose reading panics (`ReadingDone`).
+        let bible = reader.read().ok();
+        let verse = bible.as_deref().and_then(john_3_16);
+        let _ = done.0.0.set((verse, bible));
     });
-    choice.verses.insert(id.to_owned(), read.clone());
-    read
+    if spawned.is_ok() {
+        choice.reading.insert(id.to_owned(), reading);
+        return Shown::Reading;
+    }
+    // No thread to be had: read here, as the Bible page would.
+    let verse = shelf.get(at).ok().as_deref().and_then(john_3_16);
+    choice.verses.insert(id.to_owned(), verse.clone());
+    Shown::Read(verse)
 }
 
 /// The step.
@@ -599,18 +734,22 @@ fn row(ui: &mut egui::Ui, choice: &mut Choice, bible: &Entry, two: bool, recomme
 }
 
 /// John 3:16 as passages will show, in the translations chosen that are on this computer; one
-/// still to download shows once it is in, and the frame says so when none is here yet.
+/// still to download shows once it is in, and the frame says so when none is here yet. While a
+/// Bible on this computer is still being read the frame waits for it, empty, the same size, and
+/// the window is drawn again shortly to take it (a thread can't wake the window).
 fn preview(ui: &mut egui::Ui, width: f32, choice: &mut Choice, shelf: &mut Shelf, all: &[Entry]) {
     let chosen: Vec<String> = [choice.top.clone(), choice.below.clone()].into_iter().flatten().collect();
     let name_of =
         |id: &str| all.iter().find(|bible| bible.id == id).map(|bible| bible.name.clone()).unwrap_or_default();
     let mut lines: Vec<(String, f32, egui::Color32)> = Vec::new();
     let mut later: Vec<String> = Vec::new();
+    let mut waiting = false;
     // One translation shows large; two share the slide.
     let one = chosen.len() == 1;
     for (at, id) in chosen.iter().enumerate() {
         match verse(choice, shelf, id) {
-            Some((words, label)) => {
+            Shown::Reading => waiting = true,
+            Shown::Read(Some((words, label))) => {
                 let (size, ink) = match (one, at) {
                     (true, _) => (84.0, TEXT),
                     (false, 0) => (64.0, TEXT),
@@ -619,8 +758,15 @@ fn preview(ui: &mut egui::Ui, width: f32, choice: &mut Choice, shelf: &mut Shelf
                 lines.push((words, size, ink));
                 lines.push((label, if one { 50.0 } else { 40.0 }, TEXT_FAINT));
             }
-            None => later.push(name_of(id)),
+            Shown::Read(None) | Shown::NotHere => later.push(name_of(id)),
         }
+    }
+    if waiting {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        super::slide_picture(ui, width, &[]);
+        ui.add_space(8.0);
+        super::small(ui, t("setup.bibles.preview", "John 3:16, as passages will show."), 2);
+        return;
     }
     if lines.is_empty() {
         let place = super::slide_picture(ui, width, &[]);

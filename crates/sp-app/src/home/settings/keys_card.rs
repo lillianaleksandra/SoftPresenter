@@ -80,13 +80,10 @@ impl Card {
         // own, draws this card with the F rows as off a Mac (or without them, as on one), so
         // either system's page can be pictured on the other. The keys go on as this system's do.
         static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-        let asked = ASKED.get_or_init(|| {
-            std::env::var_os("SOFTPRESENTER_DATA")?;
-            match std::env::var("SOFTPRESENTER_KEYS_F_ROWS").ok()?.as_str() {
-                "1" => Some(true),
-                "0" => Some(false),
-                _ => None,
-            }
+        let asked = ASKED.get_or_init(|| match crate::testing_aids::var("SOFTPRESENTER_KEYS_F_ROWS")?.as_str() {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
         });
         asked.unwrap_or_else(crate::keys::f_keys)
     }
@@ -159,12 +156,11 @@ pub fn style_line(style: KeyStyle, mac: bool) -> &'static str {
         ),
         (KeyStyle::SoftProjector, false) => t(
             "settings.keys.style.line.spj.other",
-            "As in SoftProjector: Esc hides the words, F5 shows, F2 adds to the playlist; F1 clears all.",
+            "Esc and the full stop clear the slide. F5 shows, F2 adds to the playlist, and F1 clears all.",
         ),
-        (KeyStyle::SoftProjector, true) => t(
-            "settings.keys.style.line.spj.mac",
-            "As in SoftProjector, Esc hides the words and leaves the background up.",
-        ),
+        (KeyStyle::SoftProjector, true) => {
+            t("settings.keys.style.line.spj.mac", "Esc and the full stop clear the slide.")
+        }
     }
 }
 
@@ -291,7 +287,7 @@ pub fn keys_card(ui: &mut egui::Ui, state: &mut HomeState) {
             // A chooser's list is as tall as its 22 lines where the window has the room. The
             // toolkit gives a new list's area 400 points whatever its chooser asks for
             // (`default_area_size`), so that is raised while the choosers are made, and put back.
-            let taller = TallerLists::raise(ui.ctx());
+            let taller = TallerLists::raise(ui.ctx(), LIST + 60.0);
             for key in state.keys.listed(f_keys) {
                 key_row(ui, state, f_keys, key, chooser, &mut asked);
             }
@@ -342,16 +338,18 @@ pub fn keys_card(ui: &mut egui::Ui, state: &mut HomeState) {
 }
 
 /// The room the toolkit gives a new list's area, raised while this lives and put back as it is
-/// dropped, however the code between ends.
-struct TallerLists {
+/// dropped, however the code between ends. The inspector's Shows menu uses it too.
+pub(crate) struct TallerLists {
     ctx: egui::Context,
     usual: egui::Vec2,
 }
 
 impl TallerLists {
-    fn raise(ctx: &egui::Context) -> TallerLists {
+    /// Raises the room to `tall` where that is more than it is: a list asks for its own height
+    /// with 60 points to spare for its frame.
+    pub(crate) fn raise(ctx: &egui::Context, tall: f32) -> TallerLists {
         let usual = ctx.global_style().spacing.default_area_size;
-        ctx.global_style_mut(|style| style.spacing.default_area_size.y = usual.y.max(LIST + 60.0));
+        ctx.global_style_mut(|style| style.spacing.default_area_size.y = usual.y.max(tall));
         TallerLists { ctx: ctx.clone(), usual }
     }
 }
@@ -463,7 +461,7 @@ fn layout_line(ui: &mut egui::Ui, state: &HomeState, f_keys: bool, asked: &mut A
     let chosen = styles.iter().position(|style| *style == state.keys.style);
     let style_hints = [
         t("quickhelp.keys.style.standard", "SoftPresenter\u{2019}s own keys."),
-        t("quickhelp.keys.style.softprojector", "Esc and the F keys do what they do in SoftProjector."),
+        t("quickhelp.keys.style.softprojector", "Esc and the full stop take the slide off screen."),
     ];
     let row = Row { salt: "key layout", caption: vec![caption], halves: &halves, hints: &style_hints, lines: &lines };
     if let Some(at) = switch_row(ui, &row, chosen) {
@@ -1068,7 +1066,7 @@ mod tests {
         assert_eq!(state.keys.action(ShowKey::Escape), KeyAction::ClearSlide, "nothing changed");
         // The other half still switches.
         assert!(click(&ctx, &mut state, &show, "Like SoftProjector"));
-        assert_eq!(state.keys.action(ShowKey::Escape), KeyAction::HideWords);
+        assert_eq!(state.keys.action(ShowKey::Escape), KeyAction::ClearSlide);
     }
 
     #[test]
@@ -1126,9 +1124,9 @@ mod tests {
             (
                 KeyStyle::SoftProjector,
                 false,
-                "As in SoftProjector: Esc hides the words, F5 shows, F2 adds to the playlist; F1 clears all.",
+                "Esc and the full stop clear the slide. F5 shows, F2 adds to the playlist, and F1 clears all.",
             ),
-            (KeyStyle::SoftProjector, true, "As in SoftProjector, Esc hides the words and leaves the background up."),
+            (KeyStyle::SoftProjector, true, "Esc and the full stop clear the slide."),
         ];
         for (style, mac, line) in lines {
             assert_eq!(style_line(style, mac), line);
@@ -1457,8 +1455,9 @@ mod tests {
                     }
                     // Chosen, so the layout's switch alone changes with the layout.
                     state.choose_slide_click(SlideClick::One);
+                    let note = default_words(KeyAction::ClearSlide);
                     changing.push(default_words(KeyAction::ClearAll));
-                    changing.push(default_words(KeyAction::HideWords));
+                    changing.push(note.clone());
                     changing.push(t("settings.keys.add", "Add a Key\u{2026}").to_owned());
                     changing.push(t("settings.keys.add.listening", "Press a key\u{2026}").to_owned());
                     changing.push(held.clone());
@@ -1513,9 +1512,9 @@ mod tests {
                     assert!((one.min.x - other.min.x).abs() <= 0.5, "{said}: the click\u{2019}s line");
                     state.choose_slide_click(SlideClick::One);
                     // A row changed: its note comes, and nothing else moves.
-                    state.keys.set(ShowKey::Escape, KeyAction::ClearSlide);
+                    state.keys.set(ShowKey::Escape, KeyAction::HideWords);
+                    assert!(state.keys.is_changed(ShowKey::Escape), "{said}: Escape is customised");
                     let changed = page(&ctx, &mut state, width);
-                    let note = default_words(KeyAction::HideWords);
                     let is_note = |have: &str| {
                         let start = have.trim_end_matches('\u{2026}');
                         start.chars().count() > 3 && note.starts_with(start)

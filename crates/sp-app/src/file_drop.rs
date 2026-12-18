@@ -2,25 +2,22 @@
 //! the pointer they would land in, the ink outline that shows it, and where each goes when they
 //! are dropped.
 //!
-//! Song files (every song format, song packs and bundles, folders of them) always go to the
-//! songs, never into the media bin. Dropped on a playlist (a row of the chooser, or the open
-//! playlist, after the item under the pointer) they come into the library and go into that
-//! playlist; on a library (a row of the chooser, or the song list) into that library; anywhere
-//! else into the library shown. Pictures and videos go into the media bin, and into a playlist
-//! they are dropped on. The media strip takes pictures and videos only: songs over it go to the
-//! songs as if dropped anywhere else, and the strip doesn't light up for them. While song files
-//! are over the window the chooser shows above the list, as it does while songs are carried in
-//! the window, so any playlist or library can be aimed at.
+//! Imported files go to the playlist or library listed, or to a playlist or library explicitly
+//! aimed at in the chooser. The media strip accepts a direct drop of pictures and videos, and
+//! the editor accepts them onto the slide. While files are over the window, the target lights up.
+//! A song pack goes nowhere it is dropped: its songs come into the library, and its playlist as a
+//! new playlist (`App::open_pack`).
 //!
 //! The window library (winit 0.30) says when files come over the window and when they are
 //! dropped, but not where the pointer is, and sends no movement in between, on macOS, Windows
 //! and X11; egui's pointer, fed by it, stays where it was or is gone. On macOS the pointer's
 //! place on the screen is read from the system each frame while files are over the window
 //! (CoreGraphics' event location, a safe call) and turned into the window's points. On Windows
-//! and X11 there is no live position, so nothing counts as under the pointer: songs go to the
-//! library shown and pictures to the media bin, as before, and only those places light up. The
-//! system's own drop cursor can't change from place to place either: the window library accepts
-//! the drag as a whole.
+//! and X11 there is no live position, so nothing counts as under the pointer: pictures and videos
+//! alone go into the media bin (onto the slide in the editor), as before, and the media strip
+//! lights up for them ([`straight_to_media`]); anything else goes to the listed playlist or
+//! library. The system's own drop cursor can't change from place to place either: the window
+//! library accepts the drag as a whole.
 //!
 //! On a Wayland desktop (Ubuntu's default) the window library says nothing of dragged files at
 //! all. There the app hears of them through the clipboard each of its windows has
@@ -29,13 +26,16 @@
 //! words are taken in elsewhere ([`Told`]). Wayland says where the pointer is all
 //! through the drag, so files land under the pointer there as they do on a Mac.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use egui::{Pos2, Rect, Stroke, StrokeKind, pos2};
 use sp_model::Uuid;
 
+use crate::PlaylistSpot;
 use crate::home::HomeState;
+use crate::service::{Item, Services};
 
 /// What a file dragged onto the window is, for where it can land.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,7 +47,8 @@ pub enum Kind {
     Pack,
     /// A picture or video.
     Media,
-    /// A presentation, PDF or folder of pictures, which becomes slides in the library shown.
+    /// A presentation, PDF or folder of pictures, which becomes slides in the library shown (and
+    /// in the playlist dropped on).
     Slides,
     /// A Bible file: the app's own, or one in another program's format it can read.
     Bible,
@@ -105,7 +106,7 @@ impl DropTarget {
     /// Whether files of this kind can land here.
     pub fn takes(&self, kind: Kind) -> bool {
         match self {
-            DropTarget::Playlist { .. } => matches!(kind, Kind::Song | Kind::Media | Kind::Passage),
+            DropTarget::Playlist { .. } => matches!(kind, Kind::Song | Kind::Media | Kind::Slides | Kind::Passage),
             DropTarget::Library(_) => matches!(kind, Kind::Song | Kind::Pack),
             DropTarget::MediaStrip => kind == Kind::Media,
         }
@@ -313,7 +314,16 @@ pub fn target_at(places: &[Place], files: &[(PathBuf, Kind)], pointer: Option<Po
 pub fn place_at<'a>(places: &'a [Place], pointer: Pos2, kinds: &[Kind]) -> Option<&'a Place> {
     places
         .iter()
-        .filter(|place| place.hit.contains(pointer) && kinds.iter().any(|kind| place.target.takes(*kind)))
+        .filter(|place| {
+            place.hit.contains(pointer)
+                && match place.target {
+                    DropTarget::MediaStrip => !kinds.is_empty() && kinds.iter().all(|kind| *kind == Kind::Media),
+                    DropTarget::Library(_) => {
+                        kinds.iter().any(|kind| place.target.takes(*kind) || matches!(kind, Kind::Slides | Kind::Media))
+                    }
+                    _ => kinds.iter().any(|kind| place.target.takes(*kind)),
+                }
+        })
         .min_by(|a, b| a.hit.area().total_cmp(&b.hit.area()))
 }
 
@@ -349,13 +359,9 @@ pub fn offer(ui: &egui::Ui, state: &mut HomeState, mut place: Place) {
     }
 }
 
-/// Notes a library's row in the chooser (`None` for All Songs). While a playlist is listed, the
-/// row of the library shown is where songs land when dropped on no particular place (with a
-/// library listed, its song list is).
+/// Notes a library's row in the chooser (`None` for All Songs).
 pub fn offer_library_row(ui: &egui::Ui, state: &mut HomeState, row: Rect, library: Option<Uuid>) {
-    let place = Place::onto(row, DropTarget::Library(library));
-    let lands = state.playlist_open && state.library_shown == library;
-    offer(ui, state, if lands { place.where_songs_land() } else { place });
+    offer(ui, state, Place::onto(row, DropTarget::Library(library)));
 }
 
 /// Whether song files are coming and the system says where the pointer is, so the chooser
@@ -369,19 +375,31 @@ pub fn media_coming(state: &HomeState) -> bool {
     state.drop_hover && state.file_drag.has(Kind::Media)
 }
 
-/// Whether the media strip lights up: pictures or videos are coming and would land in it (it
-/// is under the pointer, or nothing under the pointer takes them).
+/// Whether pictures or videos would land in the media strip: they are aimed at it, or they come
+/// alone and the system doesn't say where the pointer is ([`straight_to_media`]).
 pub fn strip_lit(state: &HomeState) -> bool {
+    let drag = &state.file_drag;
     media_coming(state)
-        && state
-            .file_drag
-            .hit
-            .as_ref()
-            .is_none_or(|place| place.target == DropTarget::MediaStrip || !place.target.takes(Kind::Media))
+        && (drag.hit.as_ref().is_some_and(|place| place.target == DropTarget::MediaStrip)
+            || straight_to_media(&drag.files, None, drag.pointer.is_some(), false))
 }
 
-/// Draws the ink outline on the place under the pointer and, for songs with no particular
-/// place under it, on the song list they land in.
+/// Whether dropped files go straight to the media rather than through the import: pictures and
+/// videos alone, dropped on the media strip (into the media bin), on the editor (onto the slide),
+/// or where the system doesn't say where the pointer is (Windows and X11), so the strip can't be
+/// aimed at: into the media bin there, as they always went.
+pub fn straight_to_media(
+    files: &[(PathBuf, Kind)],
+    target: Option<&DropTarget>,
+    positioned: bool,
+    editing: bool,
+) -> bool {
+    !files.is_empty()
+        && files.iter().all(|(_, kind)| *kind == Kind::Media)
+        && (!positioned || editing || target == Some(&DropTarget::MediaStrip))
+}
+
+/// Draws the outline where the files will go.
 pub fn paint(ctx: &egui::Context, state: &HomeState) {
     if !state.drop_hover {
         return;
@@ -396,20 +414,37 @@ pub fn paint(ctx: &egui::Context, state: &HomeState) {
             painter.line_segment([pos2(left, y), pos2(right, y)], ink);
         }
     };
-    let hit = drag.hit.as_ref().filter(|place| place.target != DropTarget::MediaStrip);
-    if let Some(place) = hit {
-        light(place);
-    }
-    let songs_placed = drag.hit.as_ref().is_some_and(|place| {
-        drag.files.iter().any(|(_, kind)| matches!(kind, Kind::Song | Kind::Pack) && place.target.takes(*kind))
+    let listed = drag.places.iter().find(|place| place.songs_land);
+    let playlist = state.services.front_at();
+    let open_row = drag.places.iter().find(|place| {
+        state.services.chosen.is_some()
+            && place.target == (DropTarget::Playlist { index: playlist, after: state.services.chosen })
     });
-    if drag.has_songs() && !songs_placed {
-        drag.places.iter().filter(|place| place.songs_land).for_each(light);
+    match drag.hit.as_ref() {
+        Some(place) if place.target == DropTarget::MediaStrip => {}
+        Some(place)
+            if state.playlist_open
+                && matches!(place.target, DropTarget::Playlist { index, .. } if index == playlist) =>
+        {
+            if let Some(place) = open_row.or(listed) {
+                light(place);
+            }
+        }
+        Some(place) => light(place),
+        // Into the media bin: the strip lights itself (`strip_lit`).
+        None if straight_to_media(&drag.files, None, drag.pointer.is_some(), false) => {}
+        // A song pack alone goes into the library and a playlist of its own: nothing listed lights.
+        None if drag.has(Kind::Song) || drag.has(Kind::Slides) || drag.has(Kind::Media) => {
+            if let Some(place) = open_row.filter(|_| state.playlist_open).or(listed) {
+                light(place);
+            }
+        }
+        None => {}
     }
 }
 
 /// Where dropped files go: songs (to the playlist or library dropped on, if any), pictures and
-/// videos (and the playlist dropped on), slides, and the rest.
+/// videos (and the playlist dropped on), slides (and the playlist dropped on), and the rest.
 #[derive(Debug, Default, PartialEq)]
 pub struct Route {
     pub songs: Vec<PathBuf>,
@@ -418,6 +453,8 @@ pub struct Route {
     /// A playlist the pictures and videos go into too, and the item they go after.
     pub media_playlist: Option<(usize, Option<usize>)>,
     pub slides: Vec<PathBuf>,
+    /// The playlist the slides go into too, once made.
+    pub slides_to: Option<DropTarget>,
     /// Bibles, to install.
     pub bibles: Vec<PathBuf>,
     pub other: Vec<PathBuf>,
@@ -438,10 +475,216 @@ pub fn route(files: &[(PathBuf, Kind)], target: Option<&DropTarget>) -> Route {
     let songs: Vec<Kind> =
         files.iter().map(|(_, kind)| *kind).filter(|kind| matches!(kind, Kind::Song | Kind::Pack)).collect();
     route.songs_to = target.filter(|target| songs.iter().any(|kind| target.takes(*kind))).cloned();
+    route.slides_to =
+        target.filter(|target| matches!(target, DropTarget::Playlist { .. }) && !route.slides.is_empty()).cloned();
     if let Some(DropTarget::Playlist { index, after }) = target {
         route.media_playlist = Some((*index, *after));
     }
     route
+}
+
+/// A place dropped on, looked at again later (a Mac's Open window, asking for dropped files
+/// macOS wouldn't let the app open, was up meanwhile, and `sp` or a phone may have changed the
+/// playlists): a playlist is found again by the `name` it had, among the `playlists` there are
+/// now. Where it was, what is dropped still goes after the same item; moved, at its end; gone,
+/// where files dropped on no place go. A library is known by its id, and stays as it is.
+#[cfg(any(target_os = "macos", test))]
+pub fn target_later(target: Option<DropTarget>, name: Option<&str>, playlists: &[&str]) -> Option<DropTarget> {
+    let Some(DropTarget::Playlist { index, after }) = target else { return target };
+    let name = name?;
+    if playlists.get(index) == Some(&name) {
+        return Some(DropTarget::Playlist { index, after });
+    }
+    playlists.iter().position(|have| *have == name).map(|index| DropTarget::Playlist { index, after: None })
+}
+
+/// One file's place in a drop of several presentations onto a playlist (its drop's id and its
+/// place in the drop, from 0), so they land in the order they were dropped even when asked about
+/// one at a time or laid out on threads that finish in another order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DropSlot {
+    pub batch: u64,
+    pub order: usize,
+}
+
+/// Tracks presentations dropped together onto a playlist so each lands in the order the system
+/// gave them, starting at the drop position, whatever order they finish in.
+#[derive(Debug, Default)]
+pub struct DeckDrops {
+    next: u64,
+    /// For each active drop batch, the item each file that has landed in the playlist so far
+    /// became (by its uid, which names it wherever it is, even beside another copy of its song),
+    /// indexed by its order in the drop (`None` until that file lands).
+    batches: HashMap<u64, Vec<Option<Uuid>>>,
+}
+
+/// Where [`DeckDrops::place`] put an item: the playlist (by its place among the playlists, and
+/// its name) and its place in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placed {
+    pub playlist: usize,
+    pub at: usize,
+    pub name: String,
+}
+
+impl DeckDrops {
+    /// Starts tracking a drop of `count` presentations onto `spot`, returning each file's own
+    /// playlist spot in drop order. A single file needs no batch and gets `spot` as it is.
+    pub fn assign(&mut self, spot: &PlaylistSpot, count: usize) -> Vec<PlaylistSpot> {
+        if count <= 1 {
+            return vec![spot.clone(); count];
+        }
+        self.next += 1;
+        let batch = self.next;
+        self.batches.insert(batch, vec![None; count]);
+        (0..count).map(|order| PlaylistSpot { drop: Some(DropSlot { batch, order }), ..spot.clone() }).collect()
+    }
+
+    /// Puts a finished presentation's `item` into the playlist `spot` names, keeping the order of
+    /// its drop batch (if any): right after the nearest earlier sibling already in the playlist,
+    /// else right before the nearest later sibling already in it, else at `spot`'s own place.
+    /// Returns where it went, if the playlist is still there.
+    pub fn place(&mut self, services: &mut Services, spot: &PlaylistSpot, item: Item) -> Option<Placed> {
+        let playlist = if services.list.get(spot.index).is_some_and(|list| list.name == spot.name) {
+            Some(spot.index)
+        } else {
+            services.list.iter().position(|list| list.name == spot.name)
+        }?;
+        let sibling_slot = spot.drop.and_then(|DropSlot { batch, order }| {
+            let placed = self.batches.get(&batch)?;
+            let list = &services.list[playlist];
+            let find = |uid: &Option<Uuid>| uid.and_then(|uid| list.place_of_uid(uid));
+            placed
+                .get(..order)?
+                .iter()
+                .rev()
+                .find_map(find)
+                .map(|at| at + 1)
+                .or_else(|| placed.get(order + 1..)?.iter().find_map(find))
+        });
+        let at = match sibling_slot {
+            Some(slot) => services.put_in_at(playlist, slot, item)?,
+            None if playlist != services.front_at() && spot.after.is_some() => {
+                services.put_in_at(playlist, spot.after? + 1, item)?
+            }
+            None => services.put_in(playlist, spot.after, vec![item])?.start,
+        };
+        if let Some(DropSlot { batch, order }) = spot.drop
+            && let Some(slot) = self.batches.get_mut(&batch).and_then(|placed| placed.get_mut(order))
+        {
+            *slot = services.list[playlist].uids().get(at).copied();
+        }
+        Some(Placed { playlist, at, name: services.list[playlist].name.clone() })
+    }
+
+    /// Keeps only the batches still referenced by a file waiting to be asked about or laid out.
+    pub fn keep(&mut self, live: impl IntoIterator<Item = u64>) {
+        let live: HashSet<u64> = live.into_iter().collect();
+        self.batches.retain(|id, _| live.contains(id));
+    }
+}
+
+/// More songs than this from one drop wait for the operator's word before they go into the
+/// playlist dropped on ([`DroppedSongs`]); they come into the library either way. A folder chosen
+/// by mistake once put some 600 songs into a church's playlist for Sunday.
+pub const ASK_OVER: usize = 30;
+
+/// What becomes of songs a drop brings to the playlist dropped on ([`DroppedSongs::land`]).
+#[derive(Debug, PartialEq)]
+pub enum Landing {
+    /// They go in now.
+    Put(Vec<Item>),
+    /// They are held back with the drop's others, this many in all, until the operator answers.
+    Held(usize),
+    /// They stay out: the operator said Library Only for their drop.
+    LibraryOnly,
+}
+
+/// Songs dropped on a playlist, counted by the drop they came with, however they come in (the
+/// songs of a large bundle come once it has been read, after the rest of its drop): once more
+/// than [`ASK_OVER`] of one drop's would have gone into the playlist, they and the rest of that
+/// drop's are held back until the operator says Add (or Library Only).
+#[derive(Debug, Default)]
+pub struct DroppedSongs {
+    next: u64,
+    drops: Vec<SongsOfDrop>,
+}
+
+#[derive(Debug)]
+struct SongsOfDrop {
+    id: u64,
+    /// Where they go.
+    spot: PlaylistSpot,
+    /// How many went into the playlist.
+    put: usize,
+    /// Those held back, waiting for the answer.
+    held: Vec<Item>,
+    /// The answer, once given: true for Add.
+    answer: Option<bool>,
+}
+
+impl DroppedSongs {
+    /// How many drops are remembered: the newest, and any whose songs wait for an answer.
+    const KEPT: usize = 16;
+
+    /// A number for a new drop of songs on a playlist.
+    pub fn start(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+
+    /// What becomes of `items`, songs of the drop `id` coming to the playlist `spot`: they go in
+    /// while the drop has put no more than [`ASK_OVER`] in, and after Add; they are held back
+    /// with the drop's others once it would put more, or has some held already; after Library
+    /// Only, they stay out.
+    pub fn land(&mut self, id: u64, spot: &PlaylistSpot, items: Vec<Item>) -> Landing {
+        // None came (a bundle whose songs couldn't be read): nothing to put in or to ask about.
+        if items.is_empty() {
+            return Landing::Put(items);
+        }
+        let at = match self.drops.iter().position(|drop| drop.id == id) {
+            Some(at) => at,
+            None => {
+                self.forget_old();
+                let drop = SongsOfDrop { id, spot: spot.clone(), put: 0, held: Vec::new(), answer: None };
+                self.drops.push(drop);
+                self.drops.len() - 1
+            }
+        };
+        let drop = &mut self.drops[at];
+        match drop.answer {
+            Some(false) => Landing::LibraryOnly,
+            None if !drop.held.is_empty() || drop.put + items.len() > ASK_OVER => {
+                drop.held.extend(items);
+                Landing::Held(drop.held.len())
+            }
+            _ => {
+                drop.put += items.len();
+                Landing::Put(items)
+            }
+        }
+    }
+
+    /// The operator's answer for the drop `id` (true for Add): where its songs held back go, and
+    /// they, taken out (whatever the answer, so they are handed out once). `None` for a drop not
+    /// known.
+    pub fn answer(&mut self, id: u64, add: bool) -> Option<(PlaylistSpot, Vec<Item>)> {
+        let drop = self.drops.iter_mut().find(|drop| drop.id == id)?;
+        drop.answer = Some(add);
+        let held = std::mem::take(&mut drop.held);
+        if add {
+            drop.put += held.len();
+        }
+        Some((drop.spot.clone(), held))
+    }
+
+    /// Lets the oldest drops go, past [`DroppedSongs::KEPT`], unless their songs wait.
+    fn forget_old(&mut self) {
+        while self.drops.len() >= Self::KEPT {
+            let Some(at) = self.drops.iter().position(|drop| drop.held.is_empty()) else { break };
+            self.drops.remove(at);
+        }
+    }
 }
 
 /// The pointer's place in the window's points, from its place on the screen (in points from
@@ -485,6 +728,41 @@ mod tests {
     use crate::home::{Preview, home_ui};
 
     #[test]
+    fn a_place_dropped_on_is_found_again_after_the_playlists_changed() {
+        let on = |index, after| Some(DropTarget::Playlist { index, after });
+        // Where it was: after the same item.
+        assert_eq!(target_later(on(1, Some(2)), Some("Sunday"), &["Friday", "Sunday"]), on(1, Some(2)));
+        // Moved in the list: at its end. Gone, or never named: nowhere in particular.
+        assert_eq!(target_later(on(1, Some(2)), Some("Sunday"), &["Sunday", "Friday"]), on(0, None));
+        assert_eq!(target_later(on(1, Some(2)), Some("Sunday"), &["Friday"]), None);
+        assert_eq!(target_later(on(1, Some(2)), None, &["Friday", "Sunday"]), None);
+        // A library, the media strip and no place at all stay as they are.
+        let library = Some(DropTarget::Library(None));
+        assert_eq!(target_later(library.clone(), None, &[]), library);
+        assert_eq!(target_later(Some(DropTarget::MediaStrip), None, &[]), Some(DropTarget::MediaStrip));
+        assert_eq!(target_later(None, Some("Sunday"), &["Sunday"]), None);
+    }
+
+    #[test]
+    fn pictures_dropped_with_no_pointer_go_into_the_media_bin_as_before() {
+        let pictures = vec![(PathBuf::from("Sky.png"), Kind::Media), (PathBuf::from("Waves.mov"), Kind::Media)];
+        let mixed = vec![(PathBuf::from("Sky.png"), Kind::Media), (PathBuf::from("Psalm.txt"), Kind::Song)];
+        let playlist = DropTarget::Playlist { index: 0, after: None };
+        // Windows and X11 say nothing of where the pointer is: pictures and videos alone go into
+        // the media bin, wherever they would have been aimed; with anything else, the import.
+        assert!(straight_to_media(&pictures, None, false, false));
+        assert!(!straight_to_media(&mixed, None, false, false));
+        assert!(!straight_to_media(&[], None, false, false));
+        // Where the pointer is known, only the strip and the editor take them straight.
+        assert!(!straight_to_media(&pictures, None, true, false), "over nothing: the import, to the list in front");
+        assert!(!straight_to_media(&pictures, Some(&playlist), true, false), "aimed at a playlist: the import");
+        assert!(straight_to_media(&pictures, Some(&DropTarget::MediaStrip), true, false));
+        assert!(straight_to_media(&pictures, None, true, true), "in the editor: onto the slide");
+        // Into the bin, with no playlist: as master routed a drop on no place.
+        assert_eq!(route(&pictures, None).media_playlist, None);
+    }
+
+    #[test]
     fn a_dropped_song_file_never_becomes_media() {
         for song in [
             "Harbour Lights.proBundle",
@@ -524,6 +802,35 @@ mod tests {
         let id = Uuid::new_v4();
         let library = route(&files, Some(&DropTarget::Library(Some(id))));
         assert_eq!((library.songs_to, library.media_playlist), (Some(DropTarget::Library(Some(id))), None));
+    }
+
+    #[test]
+    fn a_presentation_or_pdf_dropped_on_a_playlist_goes_into_it() {
+        // The playlist lights up under a presentation, a PDF or a folder of pictures, and is what
+        // they were dropped on: their slides go into it once made, and the left column stays on
+        // it, as for a song (it used to go to the library alone, and the column with it).
+        let list = Rect::from_min_size(pos2(0.0, 100.0), vec2(300.0, 600.0));
+        let playlist = DropTarget::Playlist { index: 0, after: Some(1) };
+        let places = vec![Place::onto(list, playlist.clone())];
+        for (file, kind) in [("Talk.pptx", Kind::Slides), ("Notes.pdf", Kind::Slides), ("Sky.png", Kind::Media)] {
+            let files = vec![(PathBuf::from(file), kind)];
+            assert_eq!(target_at(&places, &files, Some(pos2(100.0, 300.0))), Some(playlist.clone()), "{file}");
+        }
+        assert_eq!(kind_of(Path::new("Talk.pptx")), Kind::Slides);
+        let files = vec![(PathBuf::from("Talk.pptx"), Kind::Slides), (PathBuf::from("Lantern.txt"), Kind::Song)];
+        let into = route(&files, Some(&playlist));
+        assert_eq!((into.slides, into.slides_to), (vec![PathBuf::from("Talk.pptx")], Some(playlist.clone())));
+        assert_eq!(into.songs_to, Some(playlist.clone()));
+        // A library can be explicitly targeted by the same files.
+        let id = Uuid::new_v4();
+        let library = DropTarget::Library(Some(id));
+        let places = vec![Place::onto(list, library.clone())];
+        assert_eq!(target_at(&places, &files, Some(list.center())), Some(library));
+        assert_eq!(route(&files, Some(&DropTarget::MediaStrip)).slides_to, None);
+        assert_eq!(route(&files, None).slides_to, None);
+        assert!(!DropTarget::Library(None).takes(Kind::Slides) && !DropTarget::MediaStrip.takes(Kind::Slides));
+        // Without slides, nothing is said of them.
+        assert_eq!(route(&[(PathBuf::from("Lantern.txt"), Kind::Song)], Some(&playlist)).slides_to, None);
     }
 
     #[test]
@@ -668,7 +975,18 @@ mod tests {
         let strip = place_of(&state, &DropTarget::MediaStrip).expect("the strip, now pictures come");
         state.file_drag.pointer = Some(strip.center());
         frame(&ctx, &show, &mut state);
-        assert!(strip_lit(&state));
+        assert!(!strip_lit(&state), "a mixed batch goes to the listed destination together");
+        state.file_drag.files.retain(|(_, kind)| *kind == Kind::Media);
+        frame(&ctx, &show, &mut state);
+        assert!(strip_lit(&state), "pictures alone can be added directly to the media strip");
+        // Where the system doesn't say where the pointer is (Windows, X11), pictures alone go
+        // into the media bin, and the strip lights up for them; with a song among them, not.
+        state.file_drag.pointer = None;
+        frame(&ctx, &show, &mut state);
+        assert!(strip_lit(&state), "pictures alone, no pointer: the media bin");
+        state.file_drag.add(PathBuf::from("Harbour Lights.pro"));
+        frame(&ctx, &show, &mut state);
+        assert!(!strip_lit(&state), "a song among them, no pointer: the import, to the list in front");
         let songs_only = FileDrag {
             files: vec![(PathBuf::from("Harbour Lights.proBundle"), Kind::Song)],
             places: state.file_drag.places.clone(),
@@ -696,15 +1014,141 @@ mod tests {
             .filter(|place| matches!(place.target, DropTarget::Playlist { after: Some(_), .. }))
             .collect();
         assert_eq!(rows.len(), 3, "{:?}", state.file_drag.places);
-        // With a playlist listed, a song dropped on nothing in particular lands in the library
-        // shown (All Songs), whose row in the chooser lights up.
+        // With a playlist listed, a song dropped on nothing in particular lands in the listed playlist.
         let lands: Vec<&DropTarget> =
             state.file_drag.places.iter().filter(|place| place.songs_land).map(|place| &place.target).collect();
-        assert_eq!(lands, [&DropTarget::Library(None)]);
+        assert_eq!(lands, [&DropTarget::Playlist { index: 0, after: None }]);
         let second = rows[1].hit.center();
         assert_eq!(landing(&state, Some(second)), Some(DropTarget::Playlist { index: 0, after: Some(1) }));
         // Below the last item: at the end.
         let end = pos2(second.x, rows[2].hit.max.y + 20.0);
         assert_eq!(landing(&state, Some(end)), Some(DropTarget::Playlist { index: 0, after: None }));
+    }
+
+    #[test]
+    fn several_presentations_dropped_at_a_position_land_in_drop_order() {
+        let names = ["First.pptx", "Second.pdf", "Third.pptx"];
+        let files: Vec<(PathBuf, Kind)> = names.iter().map(|name| (PathBuf::from(name), Kind::Slides)).collect();
+        let target = DropTarget::Playlist { index: 0, after: Some(0) };
+        let routed = route(&files, Some(&target));
+        assert_eq!(routed.slides, names.iter().map(PathBuf::from).collect::<Vec<_>>());
+        assert_eq!(routed.slides_to, Some(target));
+
+        let titles_in = |services: &Services| -> Vec<String> {
+            services.front().items.iter().map(|item| item.title().to_owned()).collect()
+        };
+
+        // Whether they finish in drop order, reverse order, or mixed order (as PDFs and asked
+        // presentation files do), they always land in the dropped order after the drop position.
+        for arrival in [[0, 1, 2], [2, 1, 0], [1, 2, 0], [2, 0, 1]] {
+            let mut services = Services::default();
+            services.list[0].items =
+                vec![Item::Header { name: "Welcome".to_owned() }, Item::Header { name: "Sending".to_owned() }];
+            let spot = PlaylistSpot { index: 0, name: services.list[0].name.clone(), after: Some(0), drop: None };
+            let mut drops = DeckDrops::default();
+            let spots = drops.assign(&spot, routed.slides.len());
+            for order in arrival {
+                let title = routed.slides[order].file_stem().unwrap().to_string_lossy().into_owned();
+                let item = Item::song(format!("deck-{order}"), title);
+                assert_eq!(
+                    drops.place(&mut services, &spots[order], item).map(|placed| placed.name),
+                    Some(spot.name.clone())
+                );
+            }
+            assert_eq!(titles_in(&services), ["Welcome", "First", "Second", "Third", "Sending"], "{arrival:?}");
+            drops.keep([]);
+            assert!(drops.batches.is_empty());
+        }
+
+        // If one file in the middle fails to import, the rest still land in order.
+        let mut services = Services::default();
+        services.list[0].items =
+            vec![Item::Header { name: "Welcome".to_owned() }, Item::Header { name: "Sending".to_owned() }];
+        let spot = PlaylistSpot { index: 0, name: services.list[0].name.clone(), after: Some(0), drop: None };
+        let mut drops = DeckDrops::default();
+        let spots = drops.assign(&spot, 3);
+        drops.place(&mut services, &spots[0], Item::song("deck-0", "First"));
+        drops.place(&mut services, &spots[2], Item::song("deck-2", "Third"));
+        assert_eq!(titles_in(&services), ["Welcome", "First", "Third", "Sending"]);
+    }
+
+    #[test]
+    fn several_presentations_dropped_at_the_end_land_in_drop_order() {
+        let names = ["First.pptx", "Second.pdf", "Third.pptx"];
+        let files: Vec<(PathBuf, Kind)> = names.iter().map(|name| (PathBuf::from(name), Kind::Slides)).collect();
+        let target = DropTarget::Playlist { index: 0, after: None };
+        let routed = route(&files, Some(&target));
+        assert_eq!(routed.slides, names.iter().map(PathBuf::from).collect::<Vec<_>>());
+        assert_eq!(routed.slides_to, Some(target));
+
+        let titles_of = |services: &Services, playlist: usize| -> Vec<String> {
+            services.list[playlist].items.iter().map(|item| item.title().to_owned()).collect()
+        };
+
+        for arrival in [[0, 1, 2], [2, 1, 0], [2, 0, 1]] {
+            let mut services = Services::default();
+            services.list[0].items =
+                vec![Item::Header { name: "Welcome".to_owned() }, Item::Header { name: "Sending".to_owned() }];
+            let spot = PlaylistSpot { index: 0, name: services.list[0].name.clone(), after: None, drop: None };
+            let mut drops = DeckDrops::default();
+            let spots = drops.assign(&spot, routed.slides.len());
+            for order in arrival {
+                let title = routed.slides[order].file_stem().unwrap().to_string_lossy().into_owned();
+                let item = Item::song(format!("deck-{order}"), title);
+                assert_eq!(
+                    drops.place(&mut services, &spots[order], item).map(|placed| placed.name),
+                    Some(spot.name.clone())
+                );
+            }
+            assert_eq!(titles_of(&services, 0), ["Welcome", "Sending", "First", "Second", "Third"], "{arrival:?}");
+        }
+
+        // Also into an empty playlist and a playlist not currently in front.
+        let mut services = Services::default();
+        services.list.push(crate::service::Service {
+            name: "Evening".to_owned(),
+            items: vec![Item::Header { name: "Intro".to_owned() }],
+            uids: Default::default(),
+            origin: None,
+        });
+        let mut drops = DeckDrops::default();
+        let front_spot = PlaylistSpot { index: 0, name: services.list[0].name.clone(), after: None, drop: None };
+        let front_spots = drops.assign(&front_spot, 3);
+        for order in [2, 0, 1] {
+            let title = routed.slides[order].file_stem().unwrap().to_string_lossy().into_owned();
+            drops.place(&mut services, &front_spots[order], Item::song(format!("front-{order}"), title));
+        }
+        assert_eq!(titles_of(&services, 0), ["First", "Second", "Third"]);
+        let chosen_before = services.chosen;
+        let back_spot = PlaylistSpot { index: 1, name: "Evening".to_owned(), after: None, drop: None };
+        let back_spots = drops.assign(&back_spot, 3);
+        for order in [2, 0, 1] {
+            let title = routed.slides[order].file_stem().unwrap().to_string_lossy().into_owned();
+            drops.place(&mut services, &back_spots[order], Item::song(format!("back-{order}"), title));
+        }
+        assert_eq!(titles_of(&services, 1), ["Intro", "First", "Second", "Third"]);
+        assert_eq!(services.chosen, chosen_before);
+    }
+
+    /// Presentations dropped together onto a playlist that has a song of the same key already (a
+    /// song in the playlist twice): each lands after the one dropped before it, found by the item
+    /// it became, not by its song's first copy higher up.
+    #[test]
+    fn presentations_dropped_together_follow_each_other_past_another_copy_of_their_song() {
+        let mut services = Services::default();
+        services.list[0].items = vec![
+            Item::song("deck-same", "Same"),
+            Item::Header { name: "Welcome".to_owned() },
+            Item::Header { name: "Sending".to_owned() },
+        ];
+        let spot = PlaylistSpot { index: 0, name: services.list[0].name.clone(), after: Some(1), drop: None };
+        let mut drops = DeckDrops::default();
+        let spots = drops.assign(&spot, 2);
+        let first = drops.place(&mut services, &spots[0], Item::song("deck-same", "Same")).expect("placed");
+        assert_eq!((first.playlist, first.at), (0, 2));
+        let second = drops.place(&mut services, &spots[1], Item::song("deck-other", "Other")).expect("placed");
+        assert_eq!(second.at, 3, "after the one dropped before it, not after the copy at the top");
+        let titles: Vec<&str> = services.front().items.iter().map(Item::title).collect();
+        assert_eq!(titles, ["Same", "Welcome", "Same", "Other", "Sending"]);
     }
 }

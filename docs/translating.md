@@ -116,6 +116,7 @@ start with `_` (`"_note"`) are comments.
 | `slides` | the slides area: item bars, tiles, tags, empty states |
 | `dock` | the bar under the slides: transitions, Continuous, Undo, Redo, views; theme versions |
 | `right` | the right column: preview, layer keys, Clear All, tool tabs |
+| `videocontrols` | the playing video’s transport, fold and end actions |
 | `program` | the Program preview's readout: what its second line says while the words are hidden |
 | `media` | the media strip under the slides: its menus, the empty strip, what adding pictures and videos says |
 | `biblepage` | the Bible view's page and left column: Books, History, the keypad and lists |
@@ -123,12 +124,12 @@ start with `_` (`"_note"`) are comments.
 | `setup` | the first-start setup's steps, in each system's wording |
 | `integrations` | Settings › Integrations: VoxLive, Canva Sync and their pages, states and messages |
 | `remote` | Settings › Phone remote and what Remote Control says in the window; what its server says to the phone's page (sign-in answers, refusals, errors, a playlist item's words) |
-| `screens` | the Screens window: the list, each screen's output, look, background, key and DeckLink rows, what each screen is doing (which `sp screens` gives in English); the NDI download on Linux |
+| `screens` | Settings › Screens and a screen's editor there: the list, each screen's output, look, background, key and DeckLink rows, what each screen is doing (which `sp screens` gives in English); the NDI download on Linux |
 | `inspector` | the inspector at the right of the Edit view: its tabs, sections, fields and menus |
 | `editor` | the Edit view's slide editing (`editor.rs`) and its stage layouts' parts (`stage_editor.rs`) |
-| `import` | the Import Slides sheets |
-| `tools` | the right column's tool tabs: Timers, Messages, Props, Macros, Stage, Audio and VoxLive; macros' steps and the stage layouts' items |
-| `settings` | the Settings window: its list of pages in four groups and what each row says, Screens, Slides, Groups, Language, Keys, Command line, Song files, About |
+| `import` | New Presentation's choice of files: pictures as slides, or a presentation |
+| `tools` | the right column's tool tabs: Timers, Messages, Props, Macros, Stage, Audio and Translation; macros' steps and the stage layouts' items |
+| `settings` | Settings, in the main window: its list of pages in four groups and what each row says, Screens, Slides, Groups, Language, Keys, Command line, Song files, About |
 | `edit` | the Edit view: its kinds, the slides and props lists, the object tools, Edit Words, why a key is greyed |
 | `themes` | the Themes view and the version sheet |
 | `bible` | the Bible view's bar, its Options and translations, and its history's dates |
@@ -198,7 +199,7 @@ means. The Ukrainian tables follow the same glossary, so the two read alike.
 - **Words chosen to fit** (no short form is read there): the top bar's Audience and Stage keys
   say Вкл and Выкл without the dot, so the find box keeps its room in a 1100-point window; the
   sort row is Порядок; Identify's other wording in Settings › Screens is Остановить and the colour
-  bars are Полосы, so the check strip fits the Settings window's least width; Dissolve is Плавно
+  bars are Полосы, so the check strip fits the width of Settings › Screens; Dissolve is Плавно
   in the list too (the media strip's chip); the stage layout is Слова и далее; the media strip's
   empty box and the inspector's note on the whole box are written short.
 
@@ -423,7 +424,7 @@ Glossary (the main window's tables, and every table after them, use these words)
 | the service's playlist | der Ablauf des Gottesdienstes |
 | playlist item | Eintrag |
 | header · divider · placeholder (in a playlist) | Überschrift · Trennlinie · Platzhalter |
-| library · All Songs · song libraries | Bibliothek · Alle Lieder · Liedbibliotheken |
+| library · All Presentations · libraries | Bibliothek · Alle Präsentationen · Bibliotheken |
 | song · songs | Lied · Lieder |
 | words (of a song) · line (of words) | Text (Liedtext) · Zeile |
 | slide | Folie |
@@ -521,7 +522,7 @@ Glossary (the main window's tables, and every table after them, use these words)
 | notes · Slide Notes | Notizen · Foliennotizen |
 | How many times (a group in an arrangement) | Wie oft |
 | the Bible page | die Bibelseite |
-| Stop (a button) · Play · Stop Playing | Stopp · Abspielen · Wiedergabe stoppen |
+| Stop (a button) · Play | Stopp · Abspielen |
 | Show keys on buttons | Tasten an Schaltflächen anzeigen |
 | (press ?) · ({key}) in a hint | (drücke ?) · ({key}) |
 | Settings pages: Screens · AirPlay · Slides · Groups · Language · Integrations · AI assistants · Phone remote · Keys · Command line · Song files · About | Bildschirme · AirPlay · Folien · Liedteile · Sprache · Integrationen · KI-Assistenten · Fernbedienung · Tasten · Befehlszeile · Lieddateien · Info |
@@ -534,6 +535,39 @@ Glossary (the main window's tables, and every table after them, use these words)
 | the end of a song's mark | Zeichen am Liedende (its sign: Symbol) |
 | during the service (what a key does) | im Gottesdienst |
 
+## What's new in other languages
+
+What's new (Settings › About) shows each version's notes from CHANGELOG.md. A language's own
+notes are in `crates/sp-app/locales/<language>/CHANGELOG.md`, beside its tables (`build.rs` lists
+only the `.json` files, so it isn't read as one), and `whats_new.rs` builds them into the program
+as it does CHANGELOG.md: nothing is fetched. For each version the window uses the language's file
+when it has that version, found by its number, and CHANGELOG.md's English when it hasn't, so a
+version not translated yet shows in English on its own.
+
+- **When a version is made,** its new section is translated into Spanish, Russian, Ukrainian and
+  German and put at the top of each file, newest first. Unreleased is never translated: it still
+  changes.
+- **Copied as they are:** the `## ` heading, character for character with its English date (the
+  window says the date in the language itself), and `### New`, `### Better` and `### Fixed`, which
+  the window reads (its pills say them in the language set). Under them, the same changes in the
+  same order, one for one, each `- **Name.** Sentence.` with its name translated and the full stop
+  inside the bold; whatever the English writes as code (`sp remote pair`) stays as it is.
+- **The words** follow that language's style and glossary above, and the app's own: a key, tab,
+  window or setting named in a note is said as that language's table says it (find the English in
+  the code, then its key in the tables).
+- **The first sentence counts.** The window shows a change's name and its first sentence, up to the
+  first full stop, question or exclamation mark with a space after it. Keep the ends of the English
+  sentences, and put no abbreviation or numbered day with a full stop in a first sentence (p. ej.,
+  т. е., и т. д., z. B., 30. November); German ends a sentence after its closing quote („…“.),
+  never inside it.
+- **Not yet read by native speakers:** each file says so at its top, until one has.
+- **Checked** by `cargo test -p sp-app whats_new`, which holds each file to CHANGELOG.md: every
+  heading one of its own, as it writes it, once, never Unreleased; an opening sentence where it has
+  one; the same parts with as many changes in each, each with a name; the same words written as
+  code. A version whose English gained or lost a change, or whose heading changed, fails until it
+  is translated again. A change whose English words changed is not caught: change its translations
+  with it.
+
 ## Checking
 
 - **What is missing:** `cargo test -p sp-app i18n::tests::spanish_lacks -- --ignored --nocapture`
@@ -542,6 +576,8 @@ Glossary (the main window's tables, and every table after them, use these words)
 - **Tables agree with the code:** `cargo test -p sp-app i18n` checks that every table parses, that
   keys start with their file's name, that no table has a key nothing asks for, that placeholders and
   plural counts match, and that the finished areas lack nothing.
+- **What's new's notes match the changelog:** `cargo test -p sp-app whats_new` (see What's new in
+  other languages above).
 - **Nothing cut:** run a quiet test copy in the language and look at the pictures, in a large and
   the smallest window:
 

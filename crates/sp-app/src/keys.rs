@@ -291,7 +291,7 @@ pub fn frame(ctx: &egui::Context, state: &mut HomeState, voxlive: bool) -> Optio
     // media strip's, as the keys do; `sheet` opens the list of every key. Several may be given,
     // with commas between. For pictures of them.
     static TEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let test = TEST.get_or_init(|| std::env::var("SOFTPRESENTER_CAPTURE_KEYS").unwrap_or_default());
+    let test = TEST.get_or_init(|| crate::testing_aids::capture_var("SOFTPRESENTER_CAPTURE_KEYS").unwrap_or_default());
     for part in test.split(',') {
         match part {
             "tags" => state.key_tags_for_capture = true,
@@ -305,7 +305,7 @@ pub fn frame(ctx: &egui::Context, state: &mut HomeState, voxlive: bool) -> Optio
     if let Some(numbers) = state.numbers.as_mut() {
         numbers.picked = None;
         let left = numbers.since + NUMBERS_FOR - now;
-        if left <= 0.0 || state.edit_kind().is_some() {
+        if left <= 0.0 || (!state.preferences_open && state.edit_kind().is_some()) {
             state.numbers = None;
         } else {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
@@ -320,11 +320,14 @@ pub fn frame(ctx: &egui::Context, state: &mut HomeState, voxlive: bool) -> Optio
     }
     if ctx.text_edit_focused()
         || state.new_song_sheet.is_some()
+        || state.choosing_input.is_some()
+        || state.move_offer.is_some()
         || !state.bible.options.details.is_empty()
         || state.alert_open()
         || state.setup.is_some()
-        || state.typing_in_find()
-        || state.settings_open
+        || (state.typing_in_find() && !state.preferences_open)
+        || state.settings_dialog_open()
+        || crate::home::removing_screen(ctx, state)
     {
         return None;
     }
@@ -349,7 +352,7 @@ pub fn frame(ctx: &egui::Context, state: &mut HomeState, voxlive: bool) -> Optio
     if menu_open {
         return None;
     }
-    let editing = state.edit_kind().is_some();
+    let editing = !state.preferences_open && state.edit_kind().is_some();
     let mut ask = None;
     ctx.input_mut(|input| {
         if question_mark(input) {
@@ -448,8 +451,8 @@ pub fn every_key_for(table: &KeyTable, f_keys: bool) -> Vec<(&'static str, Vec<R
         ),
         (KeyAction::Next, t("keys.running.1", "Next slide")),
         (KeyAction::Previous, t("keys.running.2", "Previous slide")),
-        (KeyAction::First, t("keys.list.first", "First slide of the song, or verse in Bible")),
-        (KeyAction::Last, t("keys.list.last", "Last slide of the song, or verse in Bible")),
+        (KeyAction::First, t("keys.list.first", "First slide of the presentation, or verse in Bible")),
+        (KeyAction::Last, t("keys.list.last", "Last slide of the presentation, or verse in Bible")),
     ]);
     // With nothing on screen, ← and → move the pick only while they still do Previous and Next.
     let arrows: Vec<ShowKey> = [(ShowKey::Left, KeyAction::Previous), (ShowKey::Right, KeyAction::Next)]
@@ -522,7 +525,7 @@ pub fn every_key_for(table: &KeyTable, f_keys: bool) -> Vec<(&'static str, Vec<R
         (KeyAction::GoToBible, t("keys.list.go_bible", "Bible")),
         (
             KeyAction::AddToPlaylist,
-            t("keys.list.add_to_playlist", "Add the open song, or the passage, to the playlist"),
+            t("keys.list.add_to_playlist", "Add the open presentation, or the passage, to the playlist"),
         ),
         (
             KeyAction::RemoveFromPlaylist,
@@ -641,17 +644,18 @@ pub fn fixed_keys() -> Vec<(&'static str, Vec<Row>)> {
                     t("keys.changing.2", "Copy, cut, paste the picked slides (objects in Edit)"),
                 ),
                 row(
+                    one(&m("D")),
+                    t("keys.changing.7", "Duplicate the picked slides or the open presentation (objects in Edit)"),
+                ),
+                row(
                     one(t("keys.cap.delete", "Delete")),
                     t(
                         "keys.changing.3",
-                        "Delete what is picked: what Undo brings back goes at once (playlist items, slides, a media playlist's items); songs in a library, pictures in the bin and screens ask first",
+                        "Delete what is picked: what Undo brings back goes at once (playlist items, slides, a media playlist's items); presentations in a library, pictures in the bin and screens ask first",
                     ),
                 ),
-                row(one(&m("N")), t("keys.changing.4", "A new song")),
-                row(
-                    vec!["T".to_owned(), m("D"), m("A")],
-                    t("keys.changing.5", "In Edit: a new text box, duplicate, pick everything"),
-                ),
+                row(one(&m("N")), t("keys.changing.4", "A new presentation")),
+                row(vec!["T".to_owned(), m("A")], t("keys.changing.8", "In Edit: a new text box, pick everything")),
                 row(
                     one(t("keys.cap.arrows", "Arrows")),
                     t("keys.changing.6", "In Edit: nudge the picked object (Shift for one pixel)"),
@@ -955,8 +959,8 @@ mod tests {
             rows(&[
                 ("Space  \u{2192}  Page Down", "Next slide"),
                 ("\u{2190}  Page Up", "Previous slide"),
-                ("Home", "First slide of the song, or verse in Bible"),
-                ("End", "Last slide of the song, or verse in Bible"),
+                ("Home", "First slide of the presentation, or verse in Bible"),
+                ("End", "Last slide of the presentation, or verse in Bible"),
             ])
         );
         let cue = ("\u{2190}  \u{2192}", "With nothing on screen, move the pick; Space, Page Down or Enter puts it on");
@@ -990,8 +994,8 @@ mod tests {
             group(&pc, "Clearing"),
             rows(&[
                 ("F1", "Clear everything"),
-                ("Esc  .", "Hide the words; the background stays up"),
-                (BUTTON_ONLY, LAYERS),
+                ("Esc  .", "Clear the slide"),
+                (BUTTON_ONLY, "Clear media, props, audio, messages or announcements: the layer keys under the preview"),
                 ("F8  F9  F10  F11  F12", NOTHING),
             ])
         );
@@ -1007,16 +1011,16 @@ mod tests {
             rows(&[
                 ("F7", "Service"),
                 ("F6", "Bible"),
-                ("F2", "Add the open song, or the passage, to the playlist"),
+                ("F2", "Add the open presentation, or the passage, to the playlist"),
                 ("F3", "Take the picked items out of the playlist"),
             ])
         );
         assert_eq!(
             group(&every_key_for(&table, false), "Clearing"),
             rows(&[
-                ("Esc  .", "Hide the words; the background stays up"),
+                ("Esc  .", "Clear the slide"),
                 (BUTTON_ONLY, "Clear everything: the Clear All key"),
-                (BUTTON_ONLY, LAYERS),
+                (BUTTON_ONLY, "Clear media, props, audio, messages or announcements: the layer keys under the preview"),
             ])
         );
         // The row of the pick names only the arrows still doing Previous and Next, and the keys

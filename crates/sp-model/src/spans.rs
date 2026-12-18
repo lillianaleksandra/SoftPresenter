@@ -15,7 +15,7 @@
 //!
 //! Spans are kept sorted and apart, never empty and never next to an equal one, and at most
 //! [`MOST_SPANS`] of them. [`TextSpan::normalize`] makes any list so; everything that reads a
-//! saved file runs it, and every change to the words goes through [`edit_text`].
+//! saved file runs it. Text editing goes through [`edit_text`].
 
 use serde::{Deserialize, Serialize};
 
@@ -343,6 +343,31 @@ impl BoxStyle {
         }
         let (text, spans) = crate::text_map::finish(chars, spans);
         Drawn { text: Cow::Owned(text), spans: Cow::Owned(spans) }
+    }
+}
+
+/// The words of a box as they are drawn, and where each character drawn came from in the words
+/// as they are kept: for a caret, which is counted in the kept words and shown among the drawn
+/// ones.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrawnMap {
+    pub text: String,
+    /// For each character of `text`, the place in the kept words of the character it was made
+    /// from; `None` for one put in (a bullet, a number, the spaces between joined lines).
+    pub origins: Vec<Option<u32>>,
+}
+
+impl BoxStyle {
+    /// The text as [`BoxStyle::drawn`] makes it, with each drawn character's place in `text`.
+    pub fn drawn_map(&self, text: &str, joined: bool) -> DrawnMap {
+        let mut chars = crate::text_map::tag(text);
+        chars = crate::text_map::line_transform(self.line_transform, chars);
+        chars = crate::text_map::list(self.list, chars);
+        chars = crate::text_map::caps(self.caps, chars);
+        if joined {
+            chars = crate::text_map::join_tagged(chars);
+        }
+        DrawnMap { text: chars.iter().map(|(c, _)| *c).collect(), origins: chars.into_iter().map(|(_, o)| o).collect() }
     }
 }
 

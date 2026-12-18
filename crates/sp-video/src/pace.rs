@@ -8,13 +8,19 @@
 //! - it is **shown**;
 //! - pictures of the video between it and the one taken before were never taken: **dropped**
 //!   (a newer one was there first, so the screens didn't look in time);
+//! - pictures FFmpeg gave that a newer one replaced before the screens had taken any of their
+//!   run (as the video starts, or FFmpeg starts again) were never taken either, and no picture
+//!   taken before them counts them as dropped: **never taken at a start**;
 //! - taken more than one picture's time after it was due, it is **late** (the decoder or the
 //!   screens fell behind);
 //! - taken more than one and a half pictures' times after the one before, the picture before was
 //!   on screen for longer than its time: each whole picture's time over one is **repeated**.
 //!
 //! What a pause, a seek, a loop going round or another file taking over leaves between two
-//! pictures counts as none of these: the next picture begins afresh. **Expected** is the time it
+//! pictures counts as none of these: the next picture begins afresh. Only a looping video whose
+//! next pass FFmpeg starts afresh (its run reached its end) counts the time its last picture
+//! stayed up meanwhile, as repeated pictures: a stand on the last picture shows in the log
+//! (a loop FFmpeg takes round by itself is one run anyway). **Expected** is the time it
 //! played (not paused) times its pictures a second, so a video that kept up shows about as many
 //! as expected.
 
@@ -36,6 +42,9 @@ pub struct PaceMinute {
     pub decoded: Option<u64>,
     pub shown: u64,
     pub dropped: u64,
+    /// Pictures FFmpeg gave that a newer one replaced before the screens had taken any picture
+    /// of their run: not in `dropped`, which counts only between two pictures taken.
+    pub never_taken_at_start: u64,
     pub repeated: u64,
     pub late: u64,
     /// The longest time between two pictures taken while it played.
@@ -46,14 +55,17 @@ impl PaceMinute {
     /// The log's words for it, for the video of this name.
     pub fn words(&self, name: &str) -> String {
         let decoded = self.decoded.map_or(String::new(), |decoded| format!("{decoded} decoded, "));
+        // Only FFmpeg gives pictures before they are taken: the system's player's line is as it was.
+        let at_start =
+            self.decoded.map_or(String::new(), |_| format!("{} never taken at a start, ", self.never_taken_at_start));
         let gap = if self.longest_gap.is_zero() {
             String::new()
         } else {
             format!(", longest gap {:.1} ms", self.longest_gap.as_secs_f64() * 1000.0)
         };
         format!(
-            "{name} at {} fps, in the {:.0} s it played: {} pictures expected, {decoded}{} shown, {} dropped, {} \
-             repeated, {} late{gap}",
+            "{name} at {} fps, in the {:.0} s it played: {} pictures expected, {decoded}{} shown, {} dropped, \
+             {at_start}{} repeated, {} late{gap}",
             fps_words(self.fps),
             self.played.as_secs_f64(),
             self.expected,
@@ -75,6 +87,7 @@ impl PaceMinute {
         };
         self.shown += other.shown;
         self.dropped += other.dropped;
+        self.never_taken_at_start += other.never_taken_at_start;
         self.repeated += other.repeated;
         self.late += other.late;
         self.longest_gap = self.longest_gap.max(other.longest_gap);
@@ -112,6 +125,9 @@ struct Counts {
     /// The picture taken last, while this run of pictures lasts: its time in the video, and
     /// when it was taken.
     last: Option<(f64, Instant)>,
+    /// A looping video went round by starting its next pass afresh (see [`Pace::went_round`]):
+    /// the next picture taken begins a new run, but the time the last stayed up counts.
+    went_round: bool,
     /// When the player was last seen playing, to add the time since.
     playing_since: Option<Instant>,
 }
@@ -132,6 +148,16 @@ impl Pace {
         *counts.minute.decoded.get_or_insert(0) += 1;
     }
 
+    /// FFmpeg's newest picture replaced one the screens never took. Counted here only while no
+    /// picture of this run has been taken: after one has, the next picture taken counts it as
+    /// dropped. Called with the picture's slot held, so no picture is taken in between.
+    pub(crate) fn replaced_untaken(&self) {
+        let mut counts = self.counts();
+        if counts.last.is_none() || counts.went_round {
+            counts.minute.never_taken_at_start += 1;
+        }
+    }
+
     /// The screens have taken a picture: `at` is its time in the video, in seconds, and `due` when
     /// it was due on screen.
     pub(crate) fn taken(&self, at: f64, due: Instant) {
@@ -141,6 +167,12 @@ impl Pace {
     fn taken_now(&self, at: f64, due: Instant, now: Instant) {
         let mut counts = self.counts();
         counts.since.get_or_insert(now);
+        // The first picture of a looping video's next pass, its time stepping back to the start
+        // (the last of the pass before can still be taken after the pass was started again).
+        let first_of_pass = counts.went_round && counts.last.is_none_or(|(before, _)| at < before);
+        if first_of_pass {
+            counts.went_round = false;
+        }
         let fps = counts.minute.fps;
         let minute = &mut counts.minute;
         minute.shown += 1;
@@ -149,14 +181,17 @@ impl Pace {
             if now.saturating_duration_since(due).as_secs_f64() > picture {
                 minute.late += 1;
             }
-            // Later in the same run of pictures (a step back, or a long way on, is a new run).
+            // Later in the same run of pictures (a step back, or a long way on, is a new run),
+            // or the first of a looping video's next pass: the time the one before stayed up
+            // counts as in a run, though nothing between the two was dropped.
             if let Some((before, taken)) = counts.last
-                && at > before
-                && at - before < 2.0
+                && (first_of_pass || (at > before && at - before < 2.0))
             {
                 let minute = &mut counts.minute;
-                let skipped = ((at - before) * fps).round() as u64;
-                minute.dropped += skipped.saturating_sub(1);
+                if !first_of_pass {
+                    let skipped = ((at - before) * fps).round() as u64;
+                    minute.dropped += skipped.saturating_sub(1);
+                }
                 let gap = now.saturating_duration_since(taken);
                 minute.longest_gap = minute.longest_gap.max(gap);
                 if gap.as_secs_f64() > 1.5 * picture {
@@ -170,7 +205,20 @@ impl Pace {
     /// A pause, a seek or a start: the next picture begins a new run, with nothing counted for
     /// what lies between.
     pub(crate) fn break_run(&self) {
-        self.counts().last = None;
+        let mut counts = self.counts();
+        counts.last = None;
+        counts.went_round = false;
+    }
+
+    /// A looping video starts its next pass afresh (FFmpeg started again from its start), its
+    /// last picture on the screens until the pass's first comes: the next picture begins a new
+    /// run, as after [`Pace::break_run`], but the time the last one stayed up counts as within a
+    /// run (each whole picture's time over one is repeated, and it can be the longest gap), so
+    /// a stand on the last picture shows in the minute's line. Nothing is dropped between the
+    /// two, and pictures of the new pass replaced before one is taken were never taken at a
+    /// start.
+    pub(crate) fn went_round(&self) {
+        self.counts().went_round = true;
     }
 
     /// The player is (or isn't) playing now: the time it has played since it was last seen
@@ -188,6 +236,7 @@ impl Pace {
         counts.playing_since = playing.then_some(now);
         if !playing {
             counts.last = None;
+            counts.went_round = false;
         }
     }
 
@@ -303,6 +352,79 @@ mod tests {
         let minute = pace.take_at(true, at(4000)).expect("it played");
         assert_eq!(minute.played, Duration::from_secs(2));
         assert_eq!((minute.expected, minute.shown, minute.dropped, minute.repeated, minute.late), (50, 5, 0, 0, 0));
+    }
+
+    /// As a video starts, FFmpeg's first pictures can come faster than the screens take them:
+    /// those replaced before the screens took any of their run are never taken at a start; one
+    /// replaced after is dropped, counted once. FFmpeg's line says the first; the system's
+    /// player's line is as it was.
+    #[test]
+    fn pictures_replaced_before_the_first_is_taken_are_never_taken_at_a_start_not_dropped() {
+        let pace = pace(25.0);
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        pace.tick_now(true, start);
+        // Four pictures come together and three are replaced before the screens look.
+        for _ in 0..4 {
+            pace.decoded();
+        }
+        for _ in 0..3 {
+            pace.replaced_untaken();
+        }
+        pace.taken_now(0.12, at(10), at(10));
+        // Then one replaced between two taken: dropped, when the next is taken.
+        pace.decoded();
+        pace.replaced_untaken();
+        pace.decoded();
+        pace.taken_now(0.2, at(50), at(50));
+        // FFmpeg started again: the run is broken, and one replaced before the next taken is
+        // never taken at a start again.
+        pace.break_run();
+        pace.decoded();
+        pace.replaced_untaken();
+        pace.decoded();
+        pace.taken_now(0.32, at(200), at(200));
+        let mut minute = pace.take_at(true, at(240)).expect("it played");
+        assert_eq!((minute.shown, minute.dropped, minute.never_taken_at_start), (3, 1, 4));
+        assert_eq!(minute.decoded, Some(8));
+        assert!(
+            minute.words("clip.mkv").contains(" 8 decoded, 3 shown, 1 dropped, 4 never taken at a start, 0 repeated, "),
+            "{}",
+            minute.words("clip.mkv")
+        );
+        minute.decoded = None;
+        assert!(minute.words("clip.mkv").contains(" 3 shown, 1 dropped, 0 repeated, "), "{}", minute.words("clip.mkv"));
+    }
+
+    /// A looping video whose next pass FFmpeg starts afresh stands on its last picture
+    /// meanwhile: that while is counted as repeated pictures and as the longest gap, as a stand
+    /// within one run is, though the next picture's time steps back to the start, and nothing
+    /// is dropped. The last picture of the pass before may still be taken after the pass was
+    /// started again. A picture of the new pass replaced before one is taken was never taken at
+    /// a start. A seek after it begins afresh, as before.
+    #[test]
+    fn a_stand_on_the_last_picture_while_a_loop_starts_again_is_repeated_pictures() {
+        let pace = pace(25.0);
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        pace.tick_now(true, start);
+        pace.taken_now(3.92, start, start);
+        // Started again from the start, the last picture of the pass before taken after that;
+        // the next pass's first comes 360 ms after it.
+        pace.went_round();
+        pace.taken_now(3.96, at(40), at(40));
+        pace.replaced_untaken();
+        pace.taken_now(0.04, at(400), at(400));
+        pace.taken_now(0.08, at(440), at(440));
+        let minute = pace.take_at(true, at(500)).expect("it played");
+        assert_eq!((minute.shown, minute.dropped, minute.repeated, minute.never_taken_at_start), (4, 0, 8, 1));
+        assert_eq!(minute.longest_gap, Duration::from_millis(360));
+        // A seek after going round, before the next picture: nothing is counted for the gap.
+        pace.went_round();
+        pace.break_run();
+        pace.taken_now(2.0, at(2000), at(2000));
+        let minute = pace.take_at(true, at(2100)).expect("it played");
+        assert_eq!((minute.shown, minute.repeated, minute.longest_gap), (1, 0, Duration::ZERO));
     }
 
     #[test]

@@ -8,6 +8,7 @@
   "topbar.view.bible.hint": "{bible}; auch {key}",
   "topbar.view.edit.hint": "Editor",
   "topbar.find": "Lied, Zeile oder Vers suchen",
+  "topbar.find.short": "Suchen",
   "topbar.find.hint": "Nach einem Lied (Titel oder Textzeile), einer Bibelstelle oder einem Vers suchen (drücke / oder {key})",
   "topbar.settings": "Einstellungen",
   "topbar.quick_help": "Schnellhilfe: Schalte sie ein und zeige dann auf etwas, um zu sehen, was es tut. Für alle Tasten drücke ?",
@@ -18,11 +19,11 @@
   "topbar.screens.stage.hint": "Bildschirme auf der Bühne ein- oder ausschalten",
   "topbar.screens.on": "Ein",
   "topbar.screens.off": "Aus",
-  "topbar.timer.hint": "{timer} (Tab „Timer“: {key})",
+  "topbar.timer.hint": "{timers}\nTab „Timer“ ({key})",
+  "topbar.timer.hint.several": "{timers}\nEin Klick zeigt den nächsten laufenden Timer\nTab „Timer“ ({key})",
   "topbar.canva.hint": "{detail} (Einstellungen › Integrationen › Canva Sync)",
   "topbar.remote.on": "Fernsteuerung ein",
   "topbar.remote.connected": ["Fernsteuerung ein · {n} verbunden", "Fernsteuerung ein · {n} verbunden"],
-  "topbar.remote.wrong": ["{n} falsches Passwort", "{n} falsche Passwörter"],
   "topbar.remote.settings": "Einstellungen › Fernbedienung",
   "topbar.remote.open": "Öffne {address} auf einem anderen Gerät (Einstellungen › Fernbedienung)"
 }

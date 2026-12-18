@@ -1,5 +1,4 @@
-//! How the surface of a window drawn with the interface toolkit (the operator's window, Screens,
-//! Settings) is really set up, kept apart from the size its window has.
+//! How the operator's window surface is set up, kept apart from the size its window has.
 //!
 //! Setting a surface up waits for the GPU to come idle, and is lost when the screens' thread
 //! hands in work at that moment (see `output::configure`). A lost set-up leaves the surface as
@@ -25,6 +24,36 @@
 //! set-up is not valid) is counted the same way, so a device that was lost, whose set-ups all
 //! seem to work and whose surface then refuses every picture, backs off too.
 //!
+//! A window that isn't shown. A surface asked for its next picture waits for the window system
+//! to give one back, and one that waits for the screen (as these do) can wait as long as the
+//! graphics library lets it, a second, when the system shows the window nowhere: on a Linux
+//! Wayland desktop a window that is hidden, or whose display went away, gets no picture back
+//! until it is shown again. Every drawing then held the window's thread for a second, with
+//! `sp`, the phone remote and the keys waiting behind it (a copy left running with no display
+//! attached drew its window once a second for nine days, a second each). So a surface that
+//! kept the thread waiting is not asked again at once ([`SetUp::kept_waiting`]): the window
+//! goes on being laid out, nothing is drawn into it, and the surface is asked again after a
+//! second, then two, and so on up to half a minute, or as soon as the window is told something
+//! that says it is in use ([`SetUp::stirred`]). Each asking of a window still not shown may
+//! hold the thread for that second again, which is why they are spread out: a second in every
+//! half minute, where it was every second.
+//!
+//! A picture that comes at once does not end it, nor do two or three. A desktop may give a
+//! window it isn't showing a picture back about once a second (X windows on a Wayland desktop
+//! get theirs back by a one-second clock when nothing shows them), and a surface has a few: left
+//! alone for some seconds it then answers at once as many times as it has pictures back, and
+//! keeps the thread waiting again after that. So while pictures come at once the surface is
+//! asked at every drawing, as a shown window's is, and only [`SHOWN_AFTER`] of them within
+//! [`SHOWN_WITHIN`], more than a window not shown is given, say that the window is shown again
+//! ([`SetUp::came_at_once`]); one that waits before that goes on from where the waits had got
+//! to.
+//!
+//! The same on every system. The window library can keep a Wayland window from being told to
+//! draw until the desktop has taken its last picture (`pre_present_notify`), which would spare
+//! even those askings; it was tried and left out, because on a desktop with no display at all
+//! the window was then never drawn again, and nothing here could show that it comes back when
+//! a display does.
+//!
 //! A surface can be no larger than the device's largest texture. A window larger than that has
 //! its surface set up at that size, laid out for it, and the system stretches the picture.
 
@@ -37,6 +66,19 @@ use sp_render::wgpu;
 const FRAME: Duration = Duration::from_micros(16_667);
 /// The longest wait between two tries of a set-up that keeps failing.
 const LONGEST_WAIT: Duration = Duration::from_secs(1);
+/// On Linux a surface that takes this long to answer may belong to a window that is hidden,
+/// even if the window system eventually gives it a picture.
+pub(crate) const KEPT_WAITING: Duration = Duration::from_millis(400);
+/// How long a surface that kept the thread waiting is left before it is asked again, the first
+/// time; each time in a row doubles it.
+const ASK_AGAIN_AFTER: Duration = Duration::from_secs(1);
+/// The longest a surface that keeps the thread waiting is left before it is asked again.
+const ASK_AGAIN_LONGEST: Duration = Duration::from_secs(30);
+/// This many pictures at once, one after another within [`SHOWN_WITHIN`], say that a window
+/// which kept the thread waiting is shown again: more than a surface holds, so more than a
+/// window not shown can be given however long it was left alone.
+const SHOWN_AFTER: u32 = 8;
+const SHOWN_WITHIN: Duration = Duration::from_secs(2);
 
 /// A surface's settings, and whether the surface really has them.
 pub(crate) struct SetUp {
@@ -49,6 +91,17 @@ pub(crate) struct SetUp {
     failures: u32,
     /// When a set-up was last tried.
     tried: Option<Instant>,
+    /// How many times in a row the surface kept the thread waiting for its next picture, and
+    /// when it did first and last.
+    waits: u32,
+    waiting_since: Option<Instant>,
+    waited_last: Option<Instant>,
+    /// When it may next be asked for a picture; `None` when it may be asked at any time.
+    ask_from: Option<Instant>,
+    /// After it kept the thread waiting: how many pictures have come at once since, one after
+    /// another, and when the first of them did.
+    at_once: u32,
+    at_once_since: Option<Instant>,
 }
 
 impl SetUp {
@@ -63,7 +116,19 @@ impl SetUp {
         config.width = config.width.clamp(1, longest_side);
         config.height = config.height.clamp(1, longest_side);
         let done = set_up(&config);
-        Self { config, longest_side, done, failures: u32::from(!done), tried: Some(now) }
+        Self {
+            config,
+            longest_side,
+            done,
+            failures: u32::from(!done),
+            tried: Some(now),
+            waits: 0,
+            waiting_since: None,
+            waited_last: None,
+            ask_from: None,
+            at_once: 0,
+            at_once_since: None,
+        }
     }
 
     /// The settings asked for. The surface has them only while [`SetUp::drawable`].
@@ -159,15 +224,130 @@ impl SetUp {
     pub(crate) fn answered(&mut self) {
         self.failures = 0;
     }
+
+    /// True when the surface may be asked for its next picture now: always, but for a while
+    /// after it [`SetUp::kept_waiting`].
+    pub(crate) fn may_ask(&self, now: Instant) -> bool {
+        self.ask_from.is_none_or(|from| now >= from)
+    }
+
+    /// When the surface is next asked for a picture, while it is being left alone: for setting
+    /// the window's next drawing by.
+    #[cfg(test)]
+    pub(crate) fn next_ask(&self) -> Option<Instant> {
+        self.ask_from
+    }
+
+    /// The same, when it is still to come at `now`. A time already past is not given: a
+    /// drawing that doesn't ask the surface (it isn't set up, or the window is drawn off it)
+    /// leaves that time as it was, and setting the window's next drawing by it would draw the
+    /// window again at once, drawing after drawing.
+    pub(crate) fn next_ask_after(&self, now: Instant) -> Option<Instant> {
+        self.ask_from.filter(|from| *from > now)
+    }
+
+    /// The surface kept the window's thread waiting for its next picture (it gave none in the
+    /// time it had, or one that was [`KEPT_WAITING`] in coming): the window isn't being shown.
+    /// It is not asked again for a second, and each time in a row doubles that, up to half a
+    /// minute.
+    /// Returns how long it is left, when this is the first time in a row (to say so once).
+    pub(crate) fn kept_waiting(&mut self, now: Instant) -> Option<Duration> {
+        self.at_once = 0;
+        self.waits = self.waits.saturating_add(1);
+        let wait = ASK_AGAIN_AFTER.saturating_mul(1 << (self.waits - 1).min(6)).min(ASK_AGAIN_LONGEST);
+        self.waited_last = Some(now);
+        self.ask_from = now.checked_add(wait);
+        let first = self.waiting_since.is_none();
+        self.waiting_since.get_or_insert(now);
+        first.then_some(wait)
+    }
+
+    /// The surface answered at once. After it kept the thread waiting that says little at
+    /// first (a window that isn't shown is given a picture now and then, and a few at once
+    /// after it was left alone): it is asked again at the next drawing, and [`SHOWN_AFTER`]
+    /// answers at once, one after another within [`SHOWN_WITHIN`], say the window is shown.
+    /// Returns then how long it had kept the thread waiting, time after time (to say once that
+    /// it is over).
+    pub(crate) fn came_at_once(&mut self, now: Instant) -> Option<Duration> {
+        self.ask_from = None;
+        if self.waits == 0 {
+            return None;
+        }
+        match self.at_once_since {
+            Some(since) if self.at_once > 0 && now.saturating_duration_since(since) <= SHOWN_WITHIN => {
+                self.at_once += 1;
+            }
+            _ => (self.at_once, self.at_once_since) = (1, Some(now)),
+        }
+        if self.at_once < SHOWN_AFTER {
+            return None;
+        }
+        (self.waits, self.at_once, self.at_once_since, self.waited_last) = (0, 0, None, None);
+        self.waiting_since.take().map(|since| now.saturating_duration_since(since))
+    }
+
+    /// The window was told something that says it is in use or shown again (the pointer over
+    /// it, a key, the keyboard given to it, a new size, uncovered): its surface is asked at the
+    /// next drawing, though never sooner than a second after it last kept the thread waiting,
+    /// so a pointer moving over a window that still gives nothing doesn't hold the thread
+    /// drawing after drawing.
+    pub(crate) fn stirred(&mut self) {
+        let Some(last) = self.waited_last else { return };
+        self.waits = self.waits.min(1);
+        let soonest = last.checked_add(ASK_AGAIN_AFTER);
+        self.ask_from = match (self.ask_from, soonest) {
+            (Some(from), Some(soonest)) => Some(from.min(soonest)),
+            (from, _) => from,
+        };
+    }
 }
 
-/// Which window a surface belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Of {
-    /// The operator's (home) window.
-    Operator,
-    /// Screens or Settings.
-    Panel,
+/// What a window's surface said when asked for its next picture, and how long it took to say
+/// it, noted in `set_up` ([`SetUp::kept_waiting`], [`SetUp::came_at_once`]) and said in the
+/// log when the window stops being shown and when it is shown again.
+pub(crate) fn asked(set_up: &mut SetUp, timed_out: bool, took: Duration, now: Instant) {
+    if timed_out || (cfg!(target_os = "linux") && took >= KEPT_WAITING) {
+        if let Some(wait) = set_up.kept_waiting(now) {
+            crate::applog::event(
+                "window",
+                &format!(
+                    "The operator's window isn't being shown: its next picture {} {:.1} s. It is laid out as before, and its surface \
+                     is asked for a picture again after {:.0} s, then less and less often (up to {:.0} s apart), or \
+                     when the window is used.",
+                    if timed_out { "had not come after" } else { "took" },
+                    took.as_secs_f64(),
+                    wait.as_secs_f64(),
+                    ASK_AGAIN_LONGEST.as_secs_f64(),
+                ),
+            );
+        }
+    } else if let Some(lasted) = set_up.came_at_once(now) {
+        crate::applog::event(
+            "window",
+            &format!(
+                "The operator's window is shown again, {:.0} s after its pictures stopped coming.",
+                lasted.as_secs_f64()
+            ),
+        );
+    }
+}
+
+/// Testing aid: SOFTPRESENTER_WINDOW_NOT_SHOWN=<seconds> has the operator's window's surface
+/// give no picture from that many seconds after the start: each time it is asked it waits a
+/// second and gives none, as a Linux Wayland desktop does for a window it shows nowhere.
+/// True when this asking is one of those (the second has
+/// been waited then).
+pub(crate) fn not_shown_aid() -> bool {
+    static FROM: std::sync::OnceLock<Option<Instant>> = std::sync::OnceLock::new();
+    let from = FROM.get_or_init(|| {
+        let after = crate::testing_aids::var("SOFTPRESENTER_WINDOW_NOT_SHOWN")?.trim().parse::<f32>().ok()?;
+        Instant::now().checked_add(Duration::try_from_secs_f32(after).ok()?)
+    });
+    if from.is_none_or(|from| Instant::now() < from) {
+        return false;
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    true
 }
 
 /// Sets up the surface of a window drawn with the interface toolkit, saying whether that worked.
@@ -175,11 +355,7 @@ pub(crate) fn set_up(
     device: &wgpu::Device,
     surface: &wgpu::Surface<'static>,
     config: &wgpu::SurfaceConfiguration,
-    of: Of,
 ) -> bool {
-    if of == Of::Panel {
-        return crate::output::configure(device, surface, config);
-    }
     if race_aid_loses() {
         crate::applog::event("window", "Testing aid: a set-up of the operator's window's surface was lost");
         return false;
@@ -210,7 +386,7 @@ pub(crate) fn set_up(
 pub(crate) fn race_aid_asked() -> u32 {
     static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
-        std::env::var("SOFTPRESENTER_SURFACE_RACE").ok().and_then(|n| n.trim().parse().ok()).unwrap_or(0)
+        crate::testing_aids::var("SOFTPRESENTER_SURFACE_RACE").and_then(|n| n.trim().parse().ok()).unwrap_or(0)
     })
 }
 
@@ -237,12 +413,8 @@ pub(crate) fn race_aid_start(window: (u32, u32)) -> (u32, u32) {
 /// Testing aid: says once, for SOFTPRESENTER_SURFACE_RACE, that a frame was drawn into the
 /// operator's window's surface after its lost set-ups, and at what size, so a test knows the
 /// window was really drawn (a window covered by others is given no picture on a Mac).
-pub(crate) fn race_aid_drew(of: Of, size: [u32; 2]) {
-    if of == Of::Operator
-        && race_aid_asked() > 0
-        && RACE_OVER.load(Ordering::Relaxed)
-        && !RACE_DREW.swap(true, Ordering::Relaxed)
-    {
+pub(crate) fn race_aid_drew(size: [u32; 2]) {
+    if race_aid_asked() > 0 && RACE_OVER.load(Ordering::Relaxed) && !RACE_DREW.swap(true, Ordering::Relaxed) {
         crate::applog::event(
             "window",
             &format!("Testing aid: the operator's window was drawn at {}x{} after its lost set-ups", size[0], size[1]),
@@ -267,9 +439,259 @@ fn race_aid_loses() -> bool {
     RACE_LOST.try_update(Ordering::Relaxed, Ordering::Relaxed, |lost| (lost < asked).then_some(lost + 1)).is_ok()
 }
 
+/// What `PresentMode::AutoVsync`, which every window asks for, becomes on a surface that offers
+/// these modes: the graphics library takes the first of FifoRelaxed and Fifo that is offered
+/// (wgpu-core 30, `device/surface_config.rs`, `validate_surface_configuration`), and does not
+/// say which it took. `None` where neither is offered (the library says every surface offers
+/// Fifo).
+pub(crate) fn auto_vsync_becomes(offered: &[wgpu::PresentMode]) -> Option<wgpu::PresentMode> {
+    [wgpu::PresentMode::FifoRelaxed, wgpu::PresentMode::Fifo].into_iter().find(|mode| offered.contains(mode))
+}
+
+/// The log's line for the present modes a window's surface offers, and the one it is given, at
+/// the size the surface is set up for.
+pub(crate) fn present_modes_words(whose: &str, offered: &[wgpu::PresentMode], (w, h): (u32, u32)) -> String {
+    let modes = offered.iter().map(|mode| format!("{mode:?}")).collect::<Vec<_>>().join(", ");
+    let becomes = match auto_vsync_becomes(offered) {
+        Some(mode) => format!("{mode:?}"),
+        None => "nothing the surface offers".to_owned(),
+    };
+    format!(
+        "{whose}: the surface offers the present modes [{modes}]; AutoVsync is asked for, which works out to \
+         {becomes}; the window is {w} x {h}"
+    )
+}
+
+/// An adapter as the log names it among those listed.
+pub(crate) struct Listed<'a> {
+    pub name: &'a str,
+    pub backend: wgpu::Backend,
+    pub kind: wgpu::DeviceType,
+    /// Whether it can draw to the operator's window: one that can't is never tried.
+    pub draws: bool,
+    /// Its driver's name and what the driver says of itself (its version), either empty where
+    /// the backend doesn't say.
+    pub driver: &'a str,
+    pub driver_info: &'a str,
+    /// The maker's and the chip's numbers (PCI ids): two PCs whose adapters have one name can
+    /// have different chips, and different drivers.
+    pub vendor: u32,
+    pub device: u32,
+}
+
+/// The most of an error's text the log's line for software graphics carries.
+const WHY_LONGEST: usize = 300;
+
+/// Why no real graphics drew, for the log's line about software graphics, where it is known:
+/// none was listed, those listed can't draw to the window, or each was refused a device
+/// (`refused`: what each said, cut to `WHY_LONGEST` characters in all). `None` where the
+/// graphics library made the choice itself (`all` false): the others were never listed.
+pub(crate) fn why_software(listed: &[Listed<'_>], refused: &[String], all: bool) -> Option<String> {
+    if !all {
+        return None;
+    }
+    let real = listed.iter().filter(|adapter| !software_graphics(adapter.name, adapter.kind));
+    let (real, drawing) = (real.clone().count(), real.filter(|adapter| adapter.draws).count());
+    Some(if real == 0 {
+        "no other graphics adapter was listed".to_owned()
+    } else if drawing == 0 {
+        format!("none of the {real} other adapters listed can draw to the window")
+    } else if refused.is_empty() {
+        format!("{drawing} other adapters could draw to the window, and none said why it made no device")
+    } else {
+        let said = refused.join("; ");
+        let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        let cut: String = said.chars().take(WHY_LONGEST).collect();
+        let more = if cut.len() < said.len() { "…" } else { "" };
+        format!("the other adapters were refused a device: {cut}{more}")
+    })
+}
+
+/// The log's line when the graphics chosen are software graphics.
+pub(crate) fn software_words(name: &str, why: Option<&str>) -> String {
+    let why = why.map(|why| format!(". Why: {why}")).unwrap_or_default();
+    format!(
+        "This computer draws with software graphics ({name}): no graphics card or chip does the drawing, so \
+         everything is slower{why}"
+    )
+}
+
+/// The log's line for the adapters the graphics were chosen among, in the order they were to be
+/// tried, with the one chosen marked (`chosen`: its place in `listed`). `all` is false where
+/// the graphics library made its own choice and the others were never listed (a Mac, Linux,
+/// and any system when the person chose with `WGPU_BACKEND` and the like).
+pub(crate) fn adapters_words(listed: &[Listed<'_>], chosen: Option<usize>, all: bool) -> String {
+    let each = listed
+        .iter()
+        .enumerate()
+        .map(|(at, adapter)| {
+            let mark = if chosen == Some(at) {
+                " <- chosen"
+            } else if !adapter.draws {
+                " (can't draw to the window)"
+            } else {
+                ""
+            };
+            let driver = [adapter.driver.trim(), adapter.driver_info.trim()]
+                .into_iter()
+                .filter(|said| !said.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let driver = if driver.is_empty() { "no driver named".to_owned() } else { format!("driver {driver}") };
+            format!(
+                "{}. {} ({:?}, {:?}, {driver}, ids {:04x}:{:04x}){mark}",
+                at + 1,
+                adapter.name,
+                adapter.backend,
+                adapter.kind,
+                adapter.vendor,
+                adapter.device
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    if all {
+        format!("adapters listed, in the order tried: {each}")
+    } else {
+        format!("the graphics library's own choice, the others not listed: {each}")
+    }
+}
+
+/// True for graphics that work every picture out on the processor: any the graphics library
+/// says are (`DeviceType::Cpu`), and those known by their names where OpenGL, which cannot
+/// say, shows them as another kind (Windows' software graphics, Mesa's, SwiftShader).
+pub(crate) fn software_graphics(name: &str, kind: wgpu::DeviceType) -> bool {
+    sp_render::vello::util::runs_on_processor(name, kind)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_vsync_becomes_relaxed_vsync_wherever_it_is_offered() {
+        use wgpu::PresentMode::{Fifo, FifoRelaxed, Immediate, Mailbox};
+        // Vulkan on a driver that offers the relaxed mode: that is what the windows get.
+        assert_eq!(auto_vsync_becomes(&[Fifo, FifoRelaxed, Mailbox, Immediate]), Some(FifoRelaxed));
+        // DirectX 12 and Metal have no relaxed mode.
+        assert_eq!(auto_vsync_becomes(&[Mailbox, Fifo, Immediate]), Some(Fifo));
+        assert_eq!(auto_vsync_becomes(&[Fifo]), Some(Fifo));
+        assert_eq!(auto_vsync_becomes(&[Immediate]), None);
+        assert_eq!(
+            present_modes_words("the operator's window", &[Fifo, FifoRelaxed, Immediate], (1440, 900)),
+            "the operator's window: the surface offers the present modes [Fifo, FifoRelaxed, Immediate]; AutoVsync \
+             is asked for, which works out to FifoRelaxed; the window is 1440 x 900"
+        );
+        assert_eq!(
+            present_modes_words("the window of \"Main\"", &[], (1920, 1080)),
+            "the window of \"Main\": the surface offers the present modes []; AutoVsync is asked for, which works out to nothing the \
+             surface offers; the window is 1920 x 1080"
+        );
+    }
+
+    fn listed<'a>(name: &'a str, backend: wgpu::Backend, kind: wgpu::DeviceType, draws: bool) -> Listed<'a> {
+        Listed { name, backend, kind, draws, driver: "", driver_info: "", vendor: 0, device: 0 }
+    }
+
+    #[test]
+    fn the_adapters_listed_are_said_in_order_with_the_one_chosen_marked() {
+        use wgpu::{Backend, DeviceType};
+        let uhd = |backend, driver, driver_info| Listed {
+            driver,
+            driver_info,
+            vendor: 0x8086,
+            device: 0x4680,
+            ..listed("Intel(R) UHD Graphics 770", backend, DeviceType::IntegratedGpu, true)
+        };
+        let all = [
+            Listed {
+                vendor: 0x10de,
+                device: 0x128b,
+                ..listed("NVIDIA GeForce GT 710", Backend::Vulkan, DeviceType::DiscreteGpu, false)
+            },
+            uhd(Backend::Vulkan, "Intel Corporation", "101.5590"),
+            uhd(Backend::Dx12, " 32.0.101.5590", ""),
+            Listed {
+                vendor: 0x1414,
+                device: 0x8c,
+                ..listed("Microsoft Basic Render Driver", Backend::Dx12, DeviceType::Cpu, true)
+            },
+        ];
+        assert_eq!(
+            adapters_words(&all, Some(1), true),
+            "adapters listed, in the order tried: 1. NVIDIA GeForce GT 710 (Vulkan, DiscreteGpu, no driver named, \
+             ids 10de:128b) (can't draw to the window); 2. Intel(R) UHD Graphics 770 (Vulkan, IntegratedGpu, driver \
+             Intel Corporation 101.5590, ids 8086:4680) <- chosen; 3. Intel(R) UHD Graphics 770 (Dx12, \
+             IntegratedGpu, driver 32.0.101.5590, ids 8086:4680); 4. Microsoft Basic Render Driver (Dx12, Cpu, no \
+             driver named, ids 1414:008c)"
+        );
+        assert_eq!(
+            adapters_words(&all[1..2], Some(0), false),
+            "the graphics library's own choice, the others not listed: 1. Intel(R) UHD Graphics 770 (Vulkan, \
+             IntegratedGpu, driver Intel Corporation 101.5590, ids 8086:4680) <- chosen"
+        );
+        assert_eq!(adapters_words(&[], None, true), "adapters listed, in the order tried: ");
+    }
+
+    #[test]
+    fn the_software_graphics_line_says_why_no_real_graphics_drew_where_that_is_known() {
+        use wgpu::{Backend, DeviceType};
+        let warp = || listed("Microsoft Basic Render Driver", Backend::Dx12, DeviceType::Cpu, true);
+        // Nothing else was listed (a virtual machine, a PC with no graphics driver).
+        assert_eq!(why_software(&[warp()], &[], true).as_deref(), Some("no other graphics adapter was listed"));
+        // Software graphics under another name through OpenGL are not "other graphics".
+        let through_opengl = listed("D3D12 (Microsoft Basic Render Driver)", Backend::Gl, DeviceType::Other, true);
+        assert_eq!(
+            why_software(&[warp(), through_opengl], &[], true).as_deref(),
+            Some("no other graphics adapter was listed")
+        );
+        let hd = |draws| listed("Intel(R) HD Graphics 4000", Backend::Gl, DeviceType::IntegratedGpu, draws);
+        assert_eq!(
+            why_software(&[hd(false), warp()], &[], true).as_deref(),
+            Some("none of the 1 other adapters listed can draw to the window")
+        );
+        // Refused: what each said, on one line.
+        let refused = ["Intel(R) HD Graphics 4000: Limit 'max_compute_workgroups_per_dimension'\n value 65535 is better than allowed 0".to_owned()];
+        assert_eq!(
+            why_software(&[hd(true), warp()], &refused, true).as_deref(),
+            Some(
+                "the other adapters were refused a device: Intel(R) HD Graphics 4000: Limit \
+                 'max_compute_workgroups_per_dimension' value 65535 is better than allowed 0"
+            )
+        );
+        // A long error is cut.
+        let long = ["x".repeat(1000)];
+        let said = why_software(&[hd(true), warp()], &long, true).unwrap();
+        assert!(said.ends_with(&format!("{}…", "x".repeat(WHY_LONGEST))), "{said}");
+        assert!(why_software(&[hd(true), warp()], &[], true).unwrap().contains("none said why"));
+        // The graphics library's own choice: the others were never listed, so nothing is known.
+        assert_eq!(why_software(&[warp()], &refused, false), None);
+        assert_eq!(
+            software_words("llvmpipe", None),
+            "This computer draws with software graphics (llvmpipe): no graphics card or chip does the drawing, so \
+             everything is slower"
+        );
+        assert_eq!(
+            software_words("Microsoft Basic Render Driver", Some("no other graphics adapter was listed")),
+            "This computer draws with software graphics (Microsoft Basic Render Driver): no graphics card or chip \
+             does the drawing, so everything is slower. Why: no other graphics adapter was listed"
+        );
+    }
+
+    #[test]
+    fn software_graphics_are_known_by_kind_and_by_name() {
+        use wgpu::DeviceType;
+        assert!(software_graphics("Microsoft Basic Render Driver", DeviceType::Cpu));
+        assert!(software_graphics("Some Future Device", DeviceType::Cpu));
+        // OpenGL can't say: these come out as another kind.
+        assert!(software_graphics("D3D12 (Microsoft Basic Render Driver)", DeviceType::Other));
+        assert!(software_graphics("llvmpipe (LLVM 15.0.7, 256 bits)", DeviceType::Other));
+        assert!(software_graphics("softpipe", DeviceType::Other));
+        assert!(software_graphics("SwiftShader Device (Subzero)", DeviceType::Other));
+        assert!(!software_graphics("Intel(R) UHD Graphics 770", DeviceType::IntegratedGpu));
+        assert!(!software_graphics("AMD Radeon R9 M395", DeviceType::DiscreteGpu));
+        assert!(!software_graphics("Apple M4 Pro", DeviceType::IntegratedGpu));
+    }
 
     fn config(w: u32, h: u32) -> wgpu::SurfaceConfiguration {
         wgpu::SurfaceConfiguration {
@@ -441,5 +863,149 @@ mod tests {
         set_up.refused();
         assert!(set_up.follow((0, 0), start + SECOND, surface.set_up(true)));
         assert_eq!(set_up.size(), (8192, 2160));
+    }
+
+    #[test]
+    fn a_slow_picture_only_backs_off_on_linux_but_a_timeout_does_everywhere() {
+        let start = Instant::now();
+        let mut set_up = SetUp::new(config(800, 600), 8192, start, |_| true);
+        let now = start + KEPT_WAITING;
+        asked(&mut set_up, false, KEPT_WAITING, now);
+        assert_eq!(set_up.may_ask(now), !cfg!(target_os = "linux"));
+
+        let mut set_up = SetUp::new(config(800, 600), 8192, start, |_| true);
+        asked(&mut set_up, true, FRAME, now);
+        assert_eq!(set_up.next_ask(), Some(now + ASK_AGAIN_AFTER));
+    }
+
+    #[test]
+    fn a_surface_that_kept_the_thread_waiting_is_asked_less_and_less_often() {
+        let start = Instant::now();
+        let mut set_up = SetUp::new(config(800, 600), 8192, start, |_| true);
+        assert!(set_up.may_ask(start));
+        assert_eq!(set_up.next_ask(), None);
+        // It is asked whenever it may be, and keeps the thread a second each time.
+        let second = Duration::from_secs(1);
+        let (mut now, mut asked_at) = (start, Vec::new());
+        while now < start + Duration::from_secs(600) {
+            if set_up.may_ask(now) {
+                asked_at.push(now.duration_since(start).as_secs());
+                now += second;
+                let first = set_up.kept_waiting(now);
+                assert_eq!(first.is_some(), asked_at.len() == 1, "said the first time only");
+                assert!(!set_up.may_ask(now));
+                assert!(set_up.next_ask().is_some_and(|at| at > now));
+            } else {
+                now += Duration::from_millis(100);
+            }
+        }
+        // After one second, two, four … and then every half minute: the second each asking
+        // takes comes on top.
+        assert_eq!(asked_at[..9], [0, 2, 5, 10, 19, 36, 67, 98, 129]);
+        // In ten minutes the thread waited twenty-four seconds, not six hundred.
+        assert_eq!(asked_at.len(), 24);
+        // A picture at once has it asked again straight away, and eight of them, a frame
+        // apart, end it, and say how long it lasted.
+        for _ in 1..SHOWN_AFTER {
+            assert_eq!(set_up.came_at_once(now), None);
+            assert!(set_up.may_ask(now));
+            now += FRAME;
+        }
+        let lasted = set_up.came_at_once(now);
+        assert!(lasted.is_some_and(|lasted| lasted >= Duration::from_secs(590)), "{lasted:?}");
+        assert!(set_up.may_ask(now));
+        assert_eq!(set_up.next_ask(), None);
+        assert_eq!(set_up.came_at_once(now), None, "said once");
+        // And the next time it happens it begins from a second again.
+        assert_eq!(set_up.kept_waiting(now), Some(second));
+        // The window's next drawing is set by a time still to come, never by one already
+        // past (which a drawing that doesn't ask leaves as it was).
+        assert_eq!(set_up.next_ask_after(now), Some(now + second));
+        assert_eq!(set_up.next_ask_after(now + second), None);
+        assert_eq!(set_up.next_ask_after(now + Duration::from_secs(5)), None);
+    }
+
+    #[test]
+    fn a_picture_a_second_for_a_window_not_shown_does_not_bring_the_waits_back() {
+        // The surface has three pictures, and the desktop gives one back a second, as X windows
+        // nothing shows get theirs on a Wayland desktop: asked with one back it answers at
+        // once, and with none it waits for the next. The window is drawn every 16 ms.
+        let start = Instant::now();
+        let mut set_up = SetUp::new(config(800, 600), 8192, start, |_| true);
+        let second = Duration::from_secs(1);
+        let (mut now, mut waited, mut said_shown, mut drawn) = (start, Duration::ZERO, 0, 0);
+        // When each picture the surface was given back, or will be, is there.
+        let mut back = std::collections::VecDeque::from([start, start, start]);
+        let mut last_back = start;
+        while now < start + Duration::from_secs(600) {
+            if set_up.may_ask(now) {
+                let ready = back.pop_front().expect("three pictures");
+                if ready > now {
+                    waited += ready - now;
+                    now = ready;
+                    set_up.kept_waiting(now);
+                } else {
+                    said_shown += u32::from(set_up.came_at_once(now).is_some());
+                }
+                // Drawn into and handed over: back a second after the one before it.
+                drawn += 1;
+                last_back = last_back.max(now) + second;
+                back.push_back(last_back);
+            }
+            now += Duration::from_millis(16);
+        }
+        // Asked at every drawing, as before, the thread waited nearly all of the ten minutes.
+        assert!(waited <= Duration::from_secs(30), "the thread waited {waited:?} in ten minutes");
+        assert_eq!(said_shown, 0, "a few pictures at once are not a window shown again");
+        // The window was still given a picture now and then, to be up to date when it is shown.
+        assert!(drawn >= 30, "{drawn} pictures in ten minutes");
+        // Shown again, the desktop gives every picture back at once: said after the eighth.
+        now = set_up.next_ask().map_or(now, |at| at.max(now));
+        for _ in 1..SHOWN_AFTER {
+            assert_eq!(set_up.came_at_once(now), None);
+            now += FRAME;
+        }
+        assert!(set_up.came_at_once(now).is_some());
+        assert_eq!(set_up.next_ask(), None);
+        // A shown window that is drawn seldom is never held back, whatever the count says.
+        set_up.kept_waiting(now);
+        now = set_up.next_ask().expect("left alone");
+        for _ in 0..20 {
+            assert_eq!(set_up.came_at_once(now), None, "pictures three seconds apart");
+            assert!(set_up.may_ask(now));
+            now += Duration::from_secs(3);
+        }
+    }
+
+    #[test]
+    fn a_window_that_is_used_has_its_surface_asked_within_a_second() {
+        let start = Instant::now();
+        let mut set_up = SetUp::new(config(800, 600), 8192, start, |_| true);
+        // A window that is shown is not held back by being used.
+        set_up.stirred();
+        assert!(set_up.may_ask(start));
+        // Left alone for half a minute after it kept the thread waiting time after time…
+        let mut now = start;
+        for _ in 0..8 {
+            now += Duration::from_secs(1);
+            set_up.kept_waiting(now);
+            now = set_up.next_ask().expect("left alone");
+        }
+        now += Duration::from_secs(1);
+        set_up.kept_waiting(now);
+        assert_eq!(set_up.next_ask(), Some(now + Duration::from_secs(30)));
+        // …the pointer moves over it: asked a second after the last time, not thirty.
+        set_up.stirred();
+        assert!(!set_up.may_ask(now + Duration::from_millis(900)));
+        assert!(set_up.may_ask(now + Duration::from_secs(1)));
+        // Still nothing, and the pointer goes on moving: once a second at most, then less often
+        // again when it stops.
+        now += Duration::from_secs(2);
+        set_up.kept_waiting(now);
+        set_up.stirred();
+        assert_eq!(set_up.next_ask(), Some(now + Duration::from_secs(1)));
+        now += Duration::from_secs(2);
+        set_up.kept_waiting(now);
+        assert_eq!(set_up.next_ask(), Some(now + Duration::from_secs(2)));
     }
 }

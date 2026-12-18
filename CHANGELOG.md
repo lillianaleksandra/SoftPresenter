@@ -7,6 +7,324 @@ Versions are numbered 0.x until version 1, and until then things may still chang
 
 Nothing yet.
 
+## 0.9.0-dev.39 — 18 December 2026 (development build)
+
+Opening SoftPresenter on a Mac no longer brings up the Keychain's password window, and on Linux the sound comes back by itself after SoftPresenter is held up.
+
+### Better
+
+- **No Keychain password window when SoftPresenter opens on a Mac.** Sign-ins saved by the unsigned builds before dev.37 trust only those builds, so macOS asked for the Mac's password at every start until someone chose Always Allow. Now SoftPresenter never brings up macOS's question by itself: if macOS won't let it read a sign-in, Notices says so, and the question comes only after you press something, such as Try Again. Once a sign-in can be read, SoftPresenter keeps it in a Keychain item of its own, which later builds read without asking. If you go back to an older build, you may have to pair TimelyChurch again.
+
+### Fixed
+
+- **The first open after an update on macOS 11.** After an update put in at quit, macOS 11 could refuse to open SoftPresenter the first time. The updater now registers the new copy with macOS.
+- **Sound on Linux after a hold-up.** When SoftPresenter was held up for a moment, on a busy computer for example, the sound card could run dry. From then on nothing was heard, and the sound thread took a whole processor core. The sound output is now opened again by itself, and a playing video's sound is back in step with its pictures.
+- **VoxLive's Disconnect on a Mac.** If macOS won't let SoftPresenter remove the key, Disconnect says so and keeps the connection, instead of looking disconnected with the key still saved.
+
+## 0.9.0-dev.38 — 17 December 2026 (development build)
+
+Copies from GitHub's releases can now update themselves, checking every download before it goes in. A Mac copy offers to move itself into Applications, and on a Mac only NDI's own library is ever opened.
+
+### New
+
+- **SoftPresenter updates itself.** A copy from GitHub's releases (a Mac app in Applications, or a Windows program in a folder you can write to) downloads a newer version and puts it in only after you choose Update When I Quit in Settings › About: at the next quit, or at once with Update and Restart. Nothing goes in while anything is on the screens. Development builds keep their own updater.
+- **Each update is checked before it goes in.** A release carries a manifest signed with SoftPresenter's release key. The app checks that signature, the download's size and SHA-256, the system's own signature (on a Mac the Developer ID and Apple's notarization; on Windows every program and library, with revocation checked), and that the build is the version its release names. If a check fails, nothing changes and the app says why.
+- **A check once a day.** A copy from GitHub's releases asks once a day whether a newer version is out, never while anything is on the screens. "Check once a day" in Settings › About turns it off. A check sends only "SoftPresenter/<version>".
+- **Copies that can't update themselves say why.** A Mac copy on its disk image or in Downloads, a copy in a folder you can't write to, the Linux package (updated through the system's updates, or with its updates turned off) and a build from source are offered the release's page, with the reason.
+- **Move to Applications.** Started from a disk image, Downloads or elsewhere, SoftPresenter on a Mac offers to move itself into the Applications folder, replacing an older copy, then ejects the disk image and puts the download in the Trash. Only a copy signed by SoftPresenter and notarized is moved.
+
+### Better
+
+- **Linux web boxes on newer libraries.** Web boxes on Linux use gtk 0.19 and webkit2gtk 3.1, on glib 0.22, with the same system libraries as before. The older glib had an unsound function (RUSTSEC-2024-0429) that nothing in SoftPresenter called.
+
+### Fixed
+
+- **NDI on a Mac.** SoftPresenter opens an NDI runtime only if it carries NDI's own signature, wherever it is, so another program can't put its own library in NDI's place.
+- **Going back a version keeps your settings.** An older version used to leave out of the settings whatever it didn't know when it saved them, so going forward again lost them. From this build on, SoftPresenter notes its version in the library, and a build that opens a library a newer one used last first copies the settings files, as they are, into "Settings from SoftPresenter" and that version's number, in the library. Notices says so once.
+
+## 0.9.0-dev.37 — 16 December 2026 (development build)
+
+SoftPresenter is now signed on the Mac and on Windows, looping videos keep their sound in step on every pass, Linux decodes videos on the graphics chip, and the libraries underneath are brought up to date.
+
+### New
+
+- **Signed and notarized on the Mac.** SoftPresenter is signed with the project's Developer ID and checked by Apple, so macOS opens a downloaded copy without warning that it can't check the developer. Because the signature changes, after this update macOS asks once more before SoftPresenter can read each saved sign-in (choose Always Allow), and may ask again for the camera, Keynote or PowerPoint, and the local network.
+- **Signed on Windows.** SoftPresenter.exe is signed and timestamped, so Windows shows its publisher instead of "Unknown Publisher".
+- **NDI installs by itself on macOS 11 and 12.** NDI 6 needs macOS 13, so on those Macs SoftPresenter fetches NDI 5.6.1 (419 MB, checked against a fixed size and checksum) and keeps only what it runs, with no window or password. The download starts when NDI is needed: for an NDI screen, an NDI source on screen or in the media strip, or the Add Video Input window. A media strip holding only a camera doesn't start it. Show on an NDI source meanwhile says "Getting NDI ready…" and puts it on screen once NDI is in.
+
+### Better
+
+- **Linux decodes videos on the graphics chip.** SoftPresenter's FFmpeg for Linux has the VA-API and NVIDIA decoders. Above 1080p and for AV1, the chip that draws the screens decodes, and when it can't, the processor takes over from the same point. On the test machine, a 4K video took about half the processor time. A chip that fails once, for example when it runs short of memory, is tried again for the next video. Above 1080p, FFmpeg uses fewer threads when playing from the start, which cuts a 4K video's memory by about a third.
+- **One notice for saved sign-ins.** When macOS keeps SoftPresenter from reading its saved sign-ins, Notices shows one amber entry naming them all, with one Try Again key. If the menu-bar display is an audience screen and something is on it, Try Again asks nothing and says to clear the screens first, so macOS's question never shows to the room.
+- **Post-quantum key exchange.** Remote Control's connections use post-quantum key exchange (X25519MLKEM768) with browsers that offer it.
+- **Up to date underneath.** Rust 1.100.1, egui 0.38.1, Vello 0.12.1 and Parley 0.14, and most other libraries at their newest compatible versions. Three are replaced: moving to the Trash uses each system's own call (the trash library was archived on 13 December), dates and times use jiff instead of chrono, and encryption uses aws-lc-rs instead of ring.
+- **Remote Control for programs.** A command can say which state it relied on, and is refused if that changed. A command the window confirms comes back as the window's question, and the answer holds for that item only. Undo and Redo from a page share the computer's history and say whose change they take back ([docs/remote-api.md](docs/remote-api.md)).
+
+### Fixed
+
+- **A looping video's sound stays with its pictures on every pass.** Before, a video played through FFmpeg (on Windows and Linux, and MKV or WebM on the Mac) moved a few milliseconds against its pictures on every pass: 0.6 s after ten minutes of a 10-second loop. MKV and WebM videos also keep their first moment of sound, which had put the sound 20 to 23 ms ahead. On the test iMac, an MKV video's sound stayed within 11 ms of its pictures over 49 loops. If a pass's sound can't start, the video plays silence until it can. A short loop reuses its first pass's sound, which saved about a third of a processor core on the test PC.
+- **The camera search no longer holds on to memory.** On a Mac it looks for cameras once a second while video inputs are looked for, and each look kept 1 to 2 KB: 4 to 7 MB an hour.
+
+## 0.9.0-dev.36 — 15 December 2026 (development build)
+
+Cameras and capture cards come in as video inputs, web boxes come to Windows and Linux, videos take less of the processor, and the Remote Control page takes the new look, with a view of its own on a phone.
+
+### New
+
+- **Cameras and capture cards as video inputs.** Add Video Input lists the cameras and capture cards on this computer beside the NDI sources, on the Mac and Windows, and one you add plays behind the words like a video. A camera opens only while something shows it, and Notices says plainly when one can't open. Its sound isn't brought in yet.
+- **Web boxes on Windows and Linux.** A web page box on a slide now shows its page on Windows, with Microsoft's WebView2 (part of Windows 11), and on Linux, with the system's WebKitGTK. Its sound plays on this computer's speakers, as on the Mac.
+- **AI assistants set screens up.** With your yes each time, an AI assistant can rename a screen, set an NDI or DeckLink output's frame rate and format, and switch a screen off; it can read each NDI output's and source's frame rate, size, receivers and dropped pictures.
+- **The new Remote Control page.** The page takes the main window's new look, with a Messages card for the screens and the stage and the video controls under the preview. On a phone it has a view of its own: Remote, Service and Screen over Prev, Clear All and Next. The phone view is a first version.
+
+### Better
+
+- **4K videos take far less of the processor on Windows.** The graphics chip shrinks them to the screen's size. On a test PC with Intel graphics, an H.264 4K video went from about one and a half processor cores to under half of one.
+- **Videos in slide boxes and on Announcements take less of the processor.** Their colours are worked out on the graphics chip, as for the video behind the words. On the same PC, a video in a box went from about one core to under half of one.
+- **Videos on Linux go straight to the graphics chip.** FFmpeg hands each picture over as it decodes it, without the processor rearranging it first.
+- **Web page notices.** When web pages can't be shown, Notices says why once, in the app's language, on Windows and Linux, and a web box's settings say what a page can't do.
+- **Key glow and shadows.** A lit key's glow and a layer key's shadow fade the way the design draws them.
+- **Wrong passwords stay in Notices.** Wrong Remote Control passwords no longer show in red in the main window's top bar; Notices says so, as before.
+- **`sp status` shows the stage message.** While a message is on the stage screen, `status` names it, and `messages --json` says which message is the quick one.
+
+### Fixed
+
+- **Escape takes the slide off in the Like SoftProjector key layout.** It used to hide only the words, leaving the slide up. F4 still brings it back, and Hide the Words can still be put on any key in Settings › Keys.
+- **Outside web pages kept off this computer.** A web page from the internet in a web box can no longer send requests to this computer or the local network (OBS, Companion or Home Assistant, say). Pages the app opens on this computer still work.
+- **Video slides on Windows.** Going to a slide with a video no longer holds the window for about half a second.
+- **Quitting on slow graphics.** On a computer without a graphics driver, Quit answers at once while a screen's window is still being set up.
+- **Phone preview on slow graphics.** On a computer without a graphics driver, the phone pages' live preview no longer stays on the previous picture.
+- **`sp audio play` says what happened.** When another track or Stop comes while a track is still opening, the reply says so instead of "Playing".
+- **Presentations without slides.** A presentation saved with no slides opens as an empty one, instead of being marked as can't be read at every start.
+- **`sp remote` lists the pages connected.** Each page connected to Remote Control is listed with the number `sp remote disconnect` takes.
+
+## 0.9.0-dev.35 — 13 December 2026 (development build)
+
+The main window takes the new look and its own typefaces, the playing video gets controls under the preview, and video inputs from NDI go in the media bin.
+
+### New
+
+- **Video inputs from NDI.** The Add Video Input tile at the end of the media strip opens a window with every NDI source on the network, each with its live picture; a click on one adds it to the media. A click on its tile shows it behind the words like a video, it can go in a media playlist, and its sound plays unless the item is muted. While one is on screen, the preview has a sound meter for each channel, its Sound key, and a Stats box with the picture's size and rate, the pictures received and dropped, and the sound's channels and rate.
+- **A song report for CCLI.** File › Song Report… on a Mac, or Settings › Slides › Song Report on Windows and Linux, saves which songs were shown in a date range, with their CCLI numbers and how many times each was used (once for each playlist item a day), ready for CCLI reporting.
+- **OpenLyrics songs.** Song files in the open OpenLyrics format (.xml) import like other song files, with their sections, order, authors, CCLI number and a second language.
+- **A backdrop instead of black.** One picture can stand where the audience screens would be black: choose it in Settings › Screens, or with Use as Backdrop in a picture's ⋯ menu. Clear All comes back to it, and keyed outputs and stage screens never show it.
+- **NDI over Wi-Fi.** When NDI goes over Wi-Fi, or may because Wi-Fi is on beside a wired network, a notice says it can make NDI video jittery and what keeps it steady.
+- **Put playlists and libraries in order.** Drag a playlist or a library up or down in the left column, as songs in a playlist are dragged; the order is kept, and is the same on the phone page.
+
+### Better
+
+- **The new look.** The top bar and the right column take the new dashboard look: keys with lamps, and cards whose settings fold out in place, in Timers, Messages, Stage, Props, Macros, Audio and Translation. Settings opens inside the main window, with Screens as one of its pages.
+- **The same letters on every computer.** The window is set in two typefaces built into the app, Inter and JetBrains Mono, so a Mac, Windows and Linux draw the same words at the same width, weight and height in a key. A letter neither has (Hebrew or Arabic, say) still comes from the computer's own font, and the Bible page's book typeface is still the computer's own.
+- **The playing video's controls.** Under the preview: play/pause, where the video is, time left (amber in the last 30 seconds, orange in the last 10) and Sound. CONTROLS opens the rest: what happens at the end (stop, clear, loop, next; in a media playlist, the playlist decides), jumps, how loud videos play, and where the video starts and ends, kept with the video. Settings › Sound has the same level.
+- **The readout under the preview.** With a picture, a video or a media playlist on screen and no slide, it names what is on and shows a video's time left and what it does at the end. It no longer says "No slide on screen" then, or shows "Next:" when nothing is waiting. The "Next:" line stands beside the slide's number, under its name.
+- **One row over the media.** The bar under the slides is gone. Its keys are now in one row at the top of the media panel: All Media (choose a media playlist, play it, rename it), Hide, undo, redo, Transitions (how slides and media go on, and what Next does at a song's end) and View (pictures, words or a table, in three sizes). An Add tile follows the last picture, a video's tile shows whether it loops, and a tile's menu is grouped under three headings, with At the End for a video.
+- **Media dragged into a song.** A picture or video carried over a song's slides shows one bar where the new slide will stand, or a ring on the slide it will go behind. The slide that lands is ringed for a moment. A picture's slide is labelled with the file's name, as a video's is.
+- **Slides' lamps and the list's marks.** Each slide in the grid has a lamp lit in its group's colour, red while the slide is on screen. A playlist's rows have redrawn marks for a video, a picture, a media playlist, a Bible passage and an empty place.
+- **One Import, and it goes where you are.** The Import files key (File › Import… on a Mac) opens the file chooser straight away and brings in songs, PDFs, presentations, pictures and videos, each its own way, without asking first; what you import goes into the playlist or library you're in (in a playlist, after the item that's open), and the left column stays where it is. A song pack still makes its own playlist.
+- **Find a song by its number.** Typing a hymn number (the number a song's title starts with) lists that song first, then the songs whose numbers begin with it, in number order, then the other matches. Thanks to lillianaleksandra on GitHub, who built it in her own copy first.
+- **Time left in a media playlist.** In a playing media playlist's view, the item on screen counts down how long it has left before the playlist moves on; the phone page and sp status show it too.
+- **New Presentation.** The window takes the dashboard look. Its Theme menu has Blank first: plain black, with no background, picture or theme boxes, and it stays plain when the main theme changes. Blank slides starts with one empty slide ready to lay out. While the window is open, the page behind it is dimmed and takes no clicks.
+- **Lighter when nothing changes.** The window redraws and wakes far less often while the show sits still.
+- **Slide changes over a video.** A Dissolve or Fade from one slide to the next over a playing video blends the two slides over the video; the words are not drawn again at each step. On an Intel iMac these fades went from about 22 pictures a second to 60.
+- **The preview over a video.** The preview beside the slides draws a slide over a playing video once and lays it over each picture of the video, as the screens already did. On an Intel iMac, showing words over a video took 26 % of a processor core, down from 58 %.
+- **Faster start with a large library.** Songs are read several at a time, and each file is checked once. On a test PC, 10,000 songs were read in 0.2 seconds, down from 0.7.
+- **Videos start sooner.** A video the media bin has already listed starts without being examined again. On a test PC its first picture came in 129–199 ms where it took 175–248 ms.
+- **A video's sound starts with its picture.** When a video is slow to start, its sound waits for the first picture (up to 2 seconds), so the two begin together.
+- **Starting on Windows.** The main window appears with its first picture, already in front, instead of standing empty while the app gets ready.
+- **Less memory with built-in graphics on Windows.** On a test PC whose graphics are part of the processor, the app used 360–390 MB with a video playing, where it used about 420.
+- **In the background on Windows.** SoftPresenter asks Windows not to slow it down while another program is in front.
+- **Commands that wait finish sooner.** A command that waits for a job (`--wait`, `update check`, `songs find`, installing a Bible) checks on it 25 ms after the reply, not half a second later.
+- **DeckLink outputs say why.** When a DeckLink output isn't going out, at start or later, a notice says why (Desktop Video missing or too old, no DeckLink device seen, the chosen device missing or in use by another program, or a profile, format or keying it can't do) and what to do, and another says when it goes out again.
+- **Book suggestions in your Bibles' languages.** Typing a book on the Bible page suggests names only in the languages of the Bibles in use and the language the page reads in, not in every language SoftPresenter knows.
+- **Add songs keys.** Import Folder and Free Songbooks at the end of the list of playlists and libraries are now two clear keys under ADD SONGS, each saying what it does.
+- **More Quick Help.** With ? on, the clock in the top bar and the editor's alignment keys say what they do.
+
+### Fixed
+
+- **VoxLive's live display in song packs.** A song or theme exported in a pack leaves out a VoxLive live display box, whose address can start paid captions, and the export says so; the log never holds that address either.
+- **The Shows row in Settings › Screens.** When the window is narrow, its ticks wrap to a second line instead of being cut off.
+- **The time on a timer's card.** Turning Runs over on or off no longer changes its width.
+- **Stage preview.** With a stage screen on, the Stage picture in the Program preview showed a video from the audience screen as a still picture; now it plays, as it does on the stage screen.
+- **Preview with the audience screens off.** With Audience off, a playing video stood still or went black in the Program preview; now it keeps playing there while the screens stay black.
+- **Quick Help at once.** With ? on, pointing at something showed what it does only after half a second, and after a click sometimes not until the pointer moved again; now it shows as soon as the pointer is on it.
+- **What a program paired to run the show can change.** A program paired with the Buttons role is refused `video loop` and muting an NDI item on screen, because both are now kept with the item; it can still play, pause, jump in and mute a video.
+- **VoxLive's screens over the network.** `voxlive screens` from the phone page or a paired program no longer includes each screen's id.
+- **Song and slide files that are slow to read.** A song file or a presentation's slide with more than 64 attributes on one tag, or with too many namespace declarations, is refused before it is read, because the time to read such a file grows much faster than its size.
+- **The SLIDE key while the words are hidden.** While a slide's words are hidden (Esc, with Settings › Keys set to Like SoftProjector), the SLIDE key is dark, since the audience sees no words. Show Again lights it again, and a click on it still clears the slide.
+- **Videos starting on PCs with built-in graphics.** The first picture of a video could freeze the screens and the window for up to a second. In 19 test runs on such a PC it didn't happen.
+- **Playing audio from a phone, a script or an assistant.** The window no longer freezes for up to five seconds while the track opens.
+- **A verse past the end of its chapter.** On the Bible page, a verse typed past the end of its chapter (Psalm 20:11, where Psalm 20 has 9 verses) opened a verse of the next psalm when the first Bible numbers the psalms differently; it now opens the chapter's last verse and says how many verses the chapter has.
+- **Playlist titles follow their songs.** A song in a playlist kept the title it had when it was added, so a song renamed or repaired in the library (such as a Russian title garbled by an old import) still showed the old title there; it now shows the song's title.
+- **Apostrophes in pasted lyrics.** Lyrics pasted from a web page, an email or a message could show HTML codes on the slides ("you&#39;re" for "you're"); SoftPresenter now turns them into the characters they stand for when lyrics are pasted, typed into a new song or imported, and repairs songs already saved with them.
+- **Smooth shadows.** A box's or shape's shadow with a large blur showed as hard bands; boxes now get a true blur and other shapes a fine, smooth one, and the shadow of words fades evenly.
+- **Looping turned on while a video plays.** A video set to loop while it was playing held its last picture at its end, for seconds on a long video, while the time said it had started again, and then went on from the middle; it now goes round from its beginning, and a video whose sound is longer than its pictures goes round with both together.
+
+## 0.9.0-dev.34 — 9 December 2026 (development build)
+
+TimelyChurch connects with a pairing code, and every editor has the same settings.
+
+### New
+
+- **TimelyChurch for every church.** Settings › Integrations › TimelyChurch now asks only for the pairing code an administrator makes in TimelyChurch under Worship › Setlists › Devices, with TimelyChurch's address built in, for churches on its Growth or Pro plan.
+- **A stage timer's Format.** A stage layout's Timer has the Format menu a timer text box has; Automatic shows 25:00, not 00:25:00.
+- **Sharp or round corners.** A rectangle's Shape tab has a Corners slider, from 0% (sharp) to 100% (fully round ends).
+- **Show For on videos.** In a media playlist, a video can be given a time, after which the playlist goes on to the next item, or at the video's end if that comes first.
+- **New Presentation.** Command-N (Ctrl-N on Windows and Linux) opens New Presentation, where you name it and start from words, a blank slide, or pictures, a PDF or a presentation file. The app now calls them all presentations, with songs as one kind. The library lists All Presentations, a library holding both can show only Songs or Other, and the find box marks each result SONG or SLIDES.
+- **The same song twice in a playlist.** A song or Bible passage can go into a playlist again, where it is sung or read again later in the service, and each copy runs from its own place.
+- **Back to stage look.** A clock, timer or other item added to a stage layout starts with its look from the built-in layouts (the clock on the right, a timer green), and its More menu's Back to stage look puts that look back, as a slide's box has Back to theme.
+
+### Better
+
+- **TimelyChurch's speed limit.** When TimelyChurch asks SoftPresenter to slow down, SoftPresenter asks it nothing more, Check Now included, until the time it gave is up.
+- **Pairing codes checked first.** A TimelyChurch pairing code that isn't 8 to 12 characters is refused before it is sent, so a typing slip doesn't use up one of TimelyChurch's five wrong tries an hour.
+- **TimelyChurch keeps its connection.** When TimelyChurch briefly doesn't recognise the computer, or the keyring is locked at start, SoftPresenter pauses and tries again instead of dropping the connection and needing a new pairing code.
+- **TimelyChurch settings are clearer.** A playlist waiting for its song says so in its row, a pairing code of the wrong length stays in its field with Connect greyed, and after Deny on the Mac's Keychain question the page says to press Check Now and choose Always Allow.
+- **Shapes are easier to find.** Add › Shape shows a small picture of each shape beside its name, with the plain rectangle first.
+- **An Add tile in the media bin.** After the last picture or video in All Media, a dashed Add tile the size of a picture opens the file window, and takes files dropped on it.
+- **Auto-start is a switch.** In the editor, a timer box's Auto-start is now a green switch you can see is on or off.
+- **Play is in the media playlist's own view.** A media playlist now shows Play and how long each picture stays, right above its pictures, and each picture says its time while the playlist plays.
+- **Videos slow to start.** On a Mac, the notice that a video hasn't started now says macOS may be asking to open its folder, and SoftPresenter does less work while it waits.
+- **Hidden window on Linux.** A window the desktop isn't showing no longer makes `sp`, the phone remote and the keys wait a second, or fills the log.
+- **Screens recover from a fault.** If the part of SoftPresenter that draws the screens, NDI and DeckLink hits an error, it starts again by itself and draws what was on screen again; if that brings the error back at once, the slide, media, announcement, props and message are taken off with a notice. The outputs never go dark: if errors keep coming with nothing on screen, they keep their last picture until SoftPresenter is restarted.
+- **The Theme Editor shows what each box holds.** Each text box in a template has a small tag naming the words it holds, a line under the slide warns when songs would go on screen without their main words, and Real song shows a song from your library as the screens will draw it.
+- **TimelyChurch pairing code.** The pairing code is typed into boxes laid out like the code (four, a dash, four); letters turn to capitals and a pasted code fills every box. Filling the last box connects without pressing Connect, once for each code, so a code TimelyChurch refused doesn't use up another of its five wrong tries an hour when typed again; a longer code still needs Connect or Return.
+- **Clocks.** A clock has the same settings wherever it is (on a slide, a theme, a prop or the stage): 12-hour, 24-hour or the computer's choice, with or without seconds.
+- **Songs in two languages.** Songs written in two languages (English with Russian or Ukrainian, either way round) import with each slide's translation on the same slide. Import as written brings a song in with its languages as the file has them. In every text import, a chorus written out again comes in once, sung in the order written.
+- **The same settings in every editor.** Linked text (the clock, timers, notes, the next slide, the song title and the rest) is added the same way and has the same settings in the slide, prop, theme and stage editors.
+- **Outline, gradient and corners match everywhere.** A shape's outline and a fill's gradient have the same controls in every editor, and a screen picture on a stage layout has the same Corners slider as a rectangle.
+- **The top bar's timer.** With several timers running, a click on the top bar's timer shows the next one running, in the Timers tab's order.
+- **The clock in messages.** {Clock} in a message shows the time the way the computer's clock is set, 12-hour or 24-hour.
+
+### Fixed
+
+- **Lower thirds with a box of your own.** A song template whose only box was one you added, even one named Main, drew a song's translation over the main words; the main words now go in that box and the translation is left off that screen. With such a template a Bible passage shows only its first translation, without its reference; Not shown with this template › Add a Box brings each back.
+- **Timers show only their time.** A stage layout's timer read "Sermon  00:24:10" and a box showing a timer read "[Timer: Countdown]" in the slides' pictures; both now show the time alone (in a picture, the time the timer starts from, such as 05:00).
+- **Video over NDI.** A video behind the words at about half an NDI screen's rate (30 a second at 59.94 or 60, 25 or 24 at 50) no longer moves unevenly.
+- **A quick find box on a big library.** Typing in the find box lagged a fifth of a second a key on a library of about 10,000 songs; the library is now searched beside the window, so typing stays quick, the results stay in sight while it searches, and Return opens the result that was highlighted.
+- **Countdown to a time of day.** Its time is typed and shown the way the computer's clock is set, 12-hour or 24-hour. It now counts only while it runs, like the other timers, so press Start before the service; stopped, it holds still on its card, the stage, the slides and messages alike.
+- **Timers on the phone page.** A box showing a timer shows its time alone there too, not the timer's name.
+- **VoxLive's saved key.** If you said No when the computer asked to use VoxLive's saved key, VoxLive just showed "Not connected"; now Settings and the notices say the key couldn't be read, and Try Again reads it again.
+- **NDI after an update.** On Linux, NDI installed by an earlier version is used again.
+- **Starting with a big song library.** Each song file is read once at start, not twice, so a big library starts faster.
+- **Web pages on props.** A web page box on a prop shows on the screens; before, its page closed once the prop was out of the editor.
+- **VoxLive's paid live display address.** sp and the phone no longer give the address of a VoxLive live display when they read a slide or a stage layout; they name the display and its host instead.
+- **Linked text in announcements.** An announcement shows the time, the date, a timer or the stage message its boxes are linked to; it showed "[Timer]" or "[Timer: name]".
+
+## 0.9.0-dev.33 — 7 December 2026 (development build)
+
+Stage screens show the words you choose, and slides start timers and macros.
+
+### New
+
+- **Which words the stage shows.** Current Slide and Next Slide on a stage layout can show only a song's main language or only its translation, and only a Bible passage's main translation, set separately for songs and for the Bible. Words in two languages now show as two blocks, the main words above, instead of run together.
+- **Macros and timers on slides.** Drag a macro's card from the Macros tab onto a slide and the slide runs that macro each time it goes on screen; drag a timer's card there and the slide starts that timer. In the editor, a text box that shows a timer has an Auto-start key that does the same; a finished timer starts again from the top only when you put the slide on yourself (Go to Next leaves it at zero), a stopped one goes on from where it stopped, and nothing starts on the Announcements layer.
+- **Timer formats.** A text box that shows a timer has a Format menu, which chooses the parts of the time it shows, such as minutes and seconds only. Automatic, which every box starts with, shows hours only when there are any, so a 30-minute countdown reads 30:00 instead of 00:30:00.
+- **Loops with items turned off, and a time for each picture.** In a media playlist's own view, Turn Off in an item's menu keeps the item in the playlist but out of the loop, and Show For gives a picture a time of its own. Each Picture, in the menu beside MEDIA, sets the time for all the playlist's pictures, on the media layer and the Announcements layer alike.
+- **Pictures and videos into a song.** Drag pictures or videos from Media between a song's slides and each becomes a slide of its own, in Media's order. Dropped on a song's row or its bar, they go at its end, and in the words and table views a picture dropped on a slide now goes behind its words, where before nothing happened.
+- **A Blank template, and a text box's own background.** Blank, first in the list when you choose a template for a slide, adds no boxes and no background, for slides you lay out yourself. A text box's own Behind colour or gradient now shows in place of its template box's background, and clearing it brings the template's back.
+- **Command-D duplicates slides and songs.** Command-D (Ctrl-D on Windows and Linux) copies the slides you picked, just after them, or the open song, as Duplicate in their menus does. A song picked in a playlist gets its copy just after it, in the same order and look; if that song is on screen, it stays open, so the next slide still comes from it. In the editor, with an object picked, it still copies the object.
+- **A picture's own file name, and another file in its place.** The Picture and Video tabs show the name of the file you added, instead of the code it was stored under, and a click on the name chooses another file for the same box, keeping its place, size, fit and effects. A theme's background picture changes the same way, and a right-click on Media in the Add toolbar places a picture or video from the media bin.
+
+### Better
+
+- **Timer settings with a click.** A click on a timer's card in the Timers tab opens its settings under it, as ⋯ › Edit… does, and a second click folds them away. The card's Start, Stop, Reset and ⋯ keys still do only their own thing.
+- **Typing on the slide.** Double-click a text box in the editor and you type in its words where they are, in their own font, size, colour and line breaks, as the screens will show them, instead of in a plain field over them.
+- **A click shows your edits.** A click on the slide on screen, or Enter, now puts its latest edits on the screens, with no new transition when nothing changed; before, it did nothing. A message or prop on screen that you edit stays as it was until you click its card, though Hide or its number still takes it off at once, and Theme Editor changes reach the screens with the next slide or a click on the slide on screen.
+- **The running timer in the top bar.** With several timers running, the top bar shows the one on a screen first, then the countdown with the least time left, then the one started first, where before it showed the first in the Timers list. It now has room for a name of usual length, which was cut after a few letters, and pointing at it with Quick Help on lists every running timer.
+- **New songs go into the playlist.** A song made with New Song while the left column shows a playlist goes into it, just after the open item, and opens there, so you no longer drag it in.
+- **A large drop waits for Add.** When one drop would put more than 30 songs into a playlist, they go into the library only, and the notices ask whether to add them to the playlist too; Add puts them where they were dropped, and Library Only leaves the playlist as it was.
+- **Every choice in the Shows menu.** A text box's Shows menu in the editor was too short for its list, so the timers at its end looked missing; it now opens as tall as the window allows, with the timers together under a Timers heading.
+- **Recent fonts first.** The Font menu, in every editor, lists the eight fonts you chose last at its top, newest first, above the full list. It keeps them between starts.
+- **The verse you pick, in the middle.** A reference typed on the Bible page, or a verse found by its words, now brings that verse to the middle of the slides or the page at once.
+- **The Bible page follows Russian and Ukrainian too.** With SoftPresenter set to Russian or Ukrainian, the Bible page reads book names and references in that language when nothing typed says otherwise, as it does for German and Spanish. In Spanish, "Cantar de los Cantares", or its start, finds the Song of Songs.
+- **Song documents bring their pictures and videos.** A song imported from a song document now brings the pictures and videos its slides show, behind and under its words, copied into SoftPresenter's library (at most 300 MB a file and 1 GB an import; anything larger is used from where it is). Documents of pictures and videos with no words, such as sermon or children's programme slides, weren't imported; they now come in as slides.
+- **What's new in your language.** What's new shows each version's notes in SoftPresenter's language (Spanish, Russian, Ukrainian or German) once that version is translated, as this one and the three before it are, and in English otherwise. No native speaker has read the translations yet.
+- **TimelyChurch.** SoftPresenter checks TimelyChurch as often as TimelyChurch asks (every 30 seconds when a service is today or tomorrow), fetches a song again only when it has changed there, waits longer each time TimelyChurch can't be reached, and picks up a paused connection by itself. TimelyChurch is still offered only for trying in this build.
+
+### Fixed
+
+- **Presentations dropped on a playlist.** A PowerPoint, a PDF or a folder of pictures dragged onto a playlist was made into slides in the library alone, and the left column switched to the library, so it looked as if nothing had happened. Now the slides go into the playlist where they were dropped, and songs or slides dropped on a playlist that isn't the open one go into it without changing what the window shows.
+- **Theme versions stay as set.** With a song on screen in a theme version, adding songs, a Bible passage, a picture or a video to the playlist above it could switch the next slide back to the usual look; it stays in the version now. A version chosen for the item on screen now reaches the screens with the next slide you show from it, where before only opening another song and coming back did.
+- **Screens that stopped for good.** The screens, NDI and DeckLink could all stop for good when a screen was hidden, turned off or moved at the wrong moment, and at quit this showed as a crash; they keep going now.
+- **Dissolves that cut.** After SoftPresenter started, the first slide whose theme has a picture behind the words cut onto every screen, NDI and DeckLink included, instead of dissolving like the slides after it. A stage screen sent over NDI or DeckLink that shows a picture of an audience screen flashed the new slide before its dissolve, or cut; both dissolve now.
+- **Main words in theme versions.** In a theme version whose Main box was a copy (the original deleted), songs showed only their translation on screen, though the previews showed both; they show both now. In the Theme Editor, a copy kept beside the Main box is called "Main (own box)".
+- **Return and Space go on with the show.** If Clear All, a layer key, a message's or prop's Show, a macro's Run or another button that changes the screens had the keyboard, Return or Space pressed it; now only a click does, and those keys go on running the show.
+- **A prop's timer leaves with the prop.** A timer shown in a prop stayed on the screens when the prop's time to clear itself ran out; now the prop and its timer go together, and the timer keeps counting.
+- **Files dragged from a chat program on a Mac.** A song bundle or other file dragged straight out of a chat program, which macOS wouldn't let SoftPresenter open, was said not to be a song bundle. SoftPresenter now tries again, then asks you to pick that file once in the Open window, which takes only the file you dropped (never a folder or another file), and if it still can't open it, says to save it to Downloads first.
+- **Edit opens without scrolling.** Going into the Edit view, the song list and the slides scrolled from the bottom to the top; they now open with the chosen song and slide already in view.
+- **Values centred in the editor.** In the editor's right column, some values, such as the font style and what a box shows, sat off-centre in their boxes; they are centred now, as the others are.
+- **Pasting pictures in the editor.** A picture copied in the editor pasted nothing into another slide or a template; pictures and videos now paste between song slides, templates, props and stage layouts, in the same place and look.
+- **Choosing white for words.** With words in several colours, choosing white (or the first word's colour) as the text colour changed nothing; now it sets every word to it.
+- **Playlists saved with the window minimised.** With SoftPresenter's window minimised or not being drawn, a change to a playlist, such as a song moved, was saved only at quit; it is now saved a second after the last change.
+- **Pictures and videos on slides of their own.** A slide that shows only a picture or video from Media, such as one dragged into a song or added with Add to Song as Slide, looked faint when the theme puts a shade behind the words. Such slides now use the Blank template, so the theme's shade, logo and background stay off them, as when the same file plays from Media; choosing a template for the slide by name brings them back.
+
+## 0.9.0-dev.32 — 30 November 2026 (development build)
+
+Each screen shows only its theme's boxes, and the translations read better.
+
+### New
+
+- **Spanish Bible references.** The Bible page now reads references typed in Spanish, with the books' names and short forms as the Reina-Valera writes them ("Juan 3:16", "1 Corintios 13", "Sal 23", "Hch 2:1"), an accent typed or not ("Genesis" finds Génesis), and with a Spanish Bible in use names the books and passages in Spanish. A Spanish name typed only in part ("Ecles 3") reads when the first Bible is Spanish, so words you search for, such as "can", aren't taken for a book. `sp bible language es` and the Аа menu read the page in Spanish. A Spanish speaker hasn't checked the names yet; please tell us of any that read wrong.
+
+### Better
+
+- **Messages and announcements by the transition set.** A message, a prop or the copyright line put over a song played the song's own transition again (with Push, the whole screen pushed), and announcements always dissolved; they now go on by the one chosen under the slides. A song or slide with its own transition still uses it for its slides, and hiding and showing the words still dissolve.
+- **VoxLive's captions fade in.** Put on screen, VoxLive's captions came in at once, after an empty slide faded in; the screens now keep the slide they showed until the captions' page has drawn (10 seconds at most), so the fade goes to the captions themselves. Switching the screens off, hiding the words or changing the media meanwhile still happens at once.
+- **VoxLive tab.** A click anywhere on a VoxLive screen's card puts its captions on the screens, and a second click leaves them there. The card on screen has an Off Screen button, the only control in the tab that takes them off. The line of capitals under the cards is gone.
+- **VoxLive's page stays out of sight.** The window VoxLive's captions are drawn in is kept off every display. Should the computer move it onto one, as when displays change, it is now put back at once, so it can't show the captions over the operator's window.
+- **Words you search the Bible for stand out.** In the verses the Bible page finds for words you type, the words you typed are now a little lighter than the rest of each verse, so the eye finds the phrase; a verse too long for its line starts a word or two before them instead of cutting them off. The search no longer minds accents, ё and е, or punctuation: "еще" finds "ещё", "cancion" finds "canción", and "beginning God" finds "beginning, God". The find box's Bible verses are found the same way.
+- **The Bible page follows SoftPresenter's language.** With SoftPresenter set to German or Spanish, the Bible page reads book names and references in that language when nothing typed says otherwise, whatever the computer's language; it followed only the computer's. German Bibles' other names (Genesis, Exodus, Levitikus, Sprichwörter, Hohelied, Joël) now read too. A German speaker hasn't checked the names yet.
+- **The Stage tab with no stage screen.** The Stage tab used to show only a line and a Set Up Screens… button until a stage screen was set up; it now shows the stage layouts as pictures of what a stage screen would show, as many rows of them as fit without scrolling, with Add a Stage Screen… beside its heading, which adds one and opens it in the Screens window so you can choose where it goes.
+- **What a template leaves out.** When a theme's template has no box for words that are in use, such as a third Bible translation or a song's translation, the theme editor now says so with nothing picked: Not shown with this template, each kind of words by name, and an Add a Box button beside each that adds a box for it. A template that leaves nothing out says nothing.
+
+### Fixed
+
+- **Bible verses found by words, under Slides.** With the Bible page set to Slides, words typed in its field listed the verses found as lines to read, as the Page view does; they are now shown as slides, each verse as it will look on screen, with its name and a line of its words under it. Click one to open it among its chapter's slides, picked for Enter. The Page view keeps its list.
+- **Each screen shows only the boxes its theme has.** Words a screen's theme has no box for, such as a third Bible translation on a lower third made for two, or a song's translation on a theme with only a Main box, were drawn in the Main box, over its words; that screen now leaves them off. It works on the themes you have, with nothing to change, and boxes dragged off the screen to hide such words are no longer needed. A text box you added to a slide yourself, or moved to a place of its own, shows as before. On a theme whose Main box you deleted and replaced with a box of your own, the main words go in your box.
+- **Words that said the wrong thing.** Some lines in the other languages said something the English doesn't: in German, the note in The end of a song window said the mark is left out when there's no room (it moves down, and the words or the mark get a little smaller); in Ukrainian, Fly In said "fly out" and Margins said "text boxes"; in Russian, the Delete key's line called the media bin the Trash and a placeholder was called a draft. These, and about two hundred smaller ones (grammar, the same word for the same thing, a name that would have needed an ending), now read as they should.
+- **NDI and DeckLink freezing.** NDI screens and DeckLink outputs could freeze on one picture until SoftPresenter was started again, most likely after its window was resized while a video or a fade was on screen; the screens on HDMI went on. They keep going now.
+- **Edit Words keeps what you typed.** Words typed in Edit Words were thrown away, without a word, if SoftPresenter quit before Done was clicked, or if something else opened in its place: a song or Bible passage found with the find box, a catalog song, a prop to edit, or Edit Words for another song. Now they wait with their song, not yet put in it (it may be on screen), and come back when you open that song's Edit Words again; at quit they are kept as Done keeps them, unless the song's words were changed another way meanwhile. Cancel and Escape still throw them away.
+- **A name typed just before quitting.** A playlist's or a library's new name, typed but not yet finished with Return, was lost when SoftPresenter quit; it is kept now.
+- **VoxLive's captions start fresh.** Taken off the screens and put back, VoxLive's captions still showed the earlier lines, because their page kept running for 15 minutes after it left the screens. It now closes as soon as the captions leave every screen (Off Screen, Clear, another slide, or their screen switched off), and opens anew each time they go back on, so they start with none of the earlier lines.
+- **VoxLive came on by a key.** Return or Space could put VoxLive's captions on when a card in the VoxLive tab had the keyboard; now only a click on the card, or its number, puts them on.
+- **What the room sees and VoxLive.** The Program preview showed VoxLive's captions even with the room's screen set to leave them out (while another screen, a stream, showed them); it now shows them only when the room's screen does.
+
+## 0.9.0-dev.31 — 29 November 2026 (development build)
+
+Pictures and videos in rows, and a way to report a problem from the app.
+
+### New
+
+- **Media in rows.** The media section now lays its pictures and videos in rows, each at its usual size, and shows a row and a half so you can see there is more. Scroll it up and down, or drag its top edge to show a row more, up to three and a half; it remembers the height. In a picture's ⋯ menu, Move Left and Move Right are now Move Earlier and Move Later.
+- **Report a Problem or Ask for Something.** One window now tells the SoftPresenter project what isn't working, an idea, or an app or device your church would connect, and it takes Request an Integration's place. Open it with Report or Request… under Settings' list (where Set up SoftPresenter… was), in Settings › About, or from the Integrations card. While "Include this computer's details and its recent log" is ticked, it also sends SoftPresenter's version, the system, the processor, the memory, the graphics, the displays and screens, the app's language, and up to 200 lines of the log about the graphics, the screens and video, cleaned as the anonymous reports are: no song words, no Bible text, no file names. See What's Sent shows all of it; untick it and only what you typed goes, with the version and the system. No name, no email, and nobody writes back: fixes and new things show in What's new. Set up SoftPresenter… is now a row in Settings › About, and in the Help menu on a Mac.
+- **Pair with a code.** `sp remote pair` opens a one-time code of six figures, valid two minutes, that a program (a button panel's, say) types in to run the show without the Remote Control password. It is remembered as a device of its own that only runs the show: nothing it sends makes, edits or deletes anything kept, though a macro it runs does the steps you gave it; `sp remote pair --editing` lets it edit too. Five wrong codes close the pairing, and `sp remote` lists a paired program with what it may do.
+- **Remote Control on this computer.** `sp remote listen this-computer` keeps Remote Control listening on this computer only, for a remote that runs here; other devices can't connect. `sp remote listen network` goes back to every network.
+
+### Better
+
+- **Animation tab in two rows.** The Edit view's Animation tab is now two rows that never move, Comes on and Goes off, each an effect with a line under it saying what will happen ("On a click of Next, a paragraph at a time, over 0.5 s."). The dots beside an effect open the rest in a small panel over the rows: From or To for a fly, Starts, Lasts, Delay, and By paragraph for text. Click order is below, as before. Nothing saved changes.
+- **A picked box shows on light.** A picked box's white outline in the Edit view now has a thin dark edge, so it shows on the Light backdrop and on a light slide.
+- **A mark under each language in the end-mark window.** For a song with a translation, with Under set to Each language, the small slide in The end of a song window, and the one in Settings › Slides, now show a mark under each language, each in its own words' size and colour, as the screens do; they showed one mark whatever was chosen. A large mark is drawn smaller where the small slide has no room for it.
+- **The setup's Bibles step without a pause.** The John 3:16 picture beside the Bibles is now read away from the window, so the window doesn't wait while it is read when you choose a Bible; the picture shows as soon as that Bible is read.
+
+### Fixed
+
+- **Videos opening on a Mac.** On a Mac, a video the Mac's own player opens (an MP4 or MOV), such as the Announcements layer's video at start, no longer holds up the window, `sp` or the screens while the Mac reads the file: until it has opened, the Announcements layer shows the video's still, and the media layer keeps what was on screen. A Mac kept one waiting for minutes behind a macOS question about the Documents folder that nobody had answered. One the Mac's own player hasn't opened within 10 seconds is now handed to FFmpeg instead, and on a Mac the Announcements layer now says, as the media layer does, when its video hasn't started after 10 seconds, and takes that back once it starts or the layer goes on to something else. A video in a followed folder that the Mac's own player plays also goes round again, rather than stopping on its last picture, while a new file is still opening. Windows and Linux are unchanged.
+- **Dissolves go on when a screen's window is uncovered.** When another window moved off one of the screens' windows during a dissolve, the dissolve stopped part-way and jumped to the new slide, on every screen and over NDI; it now goes on to its end.
+- **Media that isn't there stays in the bin.** A picture or video the media bin had whose file couldn't be reached when SoftPresenter started (on a drive not plugged in, a cloud file not on the computer, a library carried to another computer) left the bin without a word, and the slides and playlists that showed it lost it for good; it now stays, its tile saying Missing (or Can't be read) with Locate… to find the file, a notice says how many, it never goes on screen meanwhile, and it comes back by itself once its drive is plugged in again.
+- **Songs that can't be read stay in the library.** A song file SoftPresenter couldn't read at start (cut short by a power cut, saved by a newer version, a cloud file not on the computer) disappeared from the library without a word, so it looked gone before a service; it now stays, with its title, a notice says so at start, with why, and bringing the same song file in again never makes a second copy or writes over it.
+- **Search and A–Z in your language.** Typing е didn't find ё, jesus didn't find Jesús, and A–Z put Ё, Є, І, Ї, Ґ, Ñ and the accented letters after all the others; the find box, the library's filter and `sp search` now find a word written with or without ё or its accents, and A–Z puts every letter where its alphabet does (Ё with Е, Ґ after Г, Є after Е, І and Ї after И, Ñ after N, á with a).
+- **A start the graphics stop is reported.** When the graphics stopped SoftPresenter starting, no anonymous report went; now, on a Mac or Linux, where anonymous reports are on, one goes with what went wrong before SoftPresenter closes.
+- **Skipping the setup's Bibles step.** On a new install, skipping the Bibles step left the Bible page with the Russian Synodal on top and the King James below, even for a church that shows only English. It now takes the recommended Bibles for your first two languages that are already on the computer (SoftPresenter comes with English and Russian ones; nothing is downloaded), and Ready says they are the recommended ones. A church whose languages have no Bible on the computer yet still starts with the Synodal and the King James, and a Bible page saved before (on a computer set up before there was a setup) is left as it is. When you run the setup again, Skip still changes nothing.
+- **Try Again on the setup's last page.** When a free songbook's download had failed, Try Again on Ready could download the songbooks that were only ticked on the Songs step, even if you had skipped it. It now asks again only for the songbooks you chose with Continue on the Songs step, and when there are none, the line has Change instead.
+- **What went wrong bringing songs in, on the setup's last page.** When songs found on this computer didn't all come in, only a notice said so, hidden behind a first start's setup. Ready's Songs line now says what the notice says too, in amber, after how many did come in, with Change to go back to Songs.
+- **The setup's tips name the right click.** The tips at the foot of Ready chose "Double-click a slide" by the key layout, not by Show a slide with, so where One Click had been chosen with SoftProjector's keys (or A Double-Click with the Standard keys) they named the wrong click. They now name the click Show a slide with will have once the setup is finished.
+- **Taps on the phone remote show on the phone at once.** What a tap on the phone remote changed, or a command from `sp`, reached the phone only once SoftPresenter had done what came after it, drawing its window again among that: half a second to three and a half seconds later on a computer that draws without a graphics card. It is sent at once now. A key pressed in SoftPresenter's window, and changes to the song list, the playlists and the theme versions, still come a moment later, as before.
+- **TimelyChurch refusing for now.** When TimelyChurch turns SoftPresenter's requests down because the church's subscription isn't active or its plan doesn't include it, Settings › Integrations › TimelyChurch and the notices now show TimelyChurch's own message, the connection is kept, and nothing more is asked until you press Check Now or start SoftPresenter again; songs shown meanwhile are still told to TimelyChurch once it answers. Before, SoftPresenter forgot the connection as if the computer had been disconnected there, so it had to be paired again; now only a computer disconnected in TimelyChurch does. TimelyChurch is still offered only for trying, until its Worship API ships.
+- **Settings' list always says how each page stands.** Where a page's name is long, its row could show only its green light and leave out what it stands at (Phone remote in Russian, Ukrainian, Spanish or German, with someone connected; AI assistants in English and Spanish); it now shows a shorter form, down to the number alone, or On.
+- **The Updates row keeps its height.** In Settings › About, the Updates row could grow taller the moment a newer version turned up whose name is longer than your copy's (0.9.0 finding 0.10.0-dev.12), moving what is under it; it keeps its height now.
+- **Anonymous reports and file names with a space before the ending.** A problem with a video whose file name had a space before its ending, such as "Smith funeral .mp4", could put the words of that name in an anonymous report. Such a line is now left out, as every line that names a file already was.
+- **Testing switches left set.** The switches for trying out failures (pictures given up, NDI pictures lost, a slow disk, the app quitting by itself, made-up NDI or DeckLink devices) worked in any copy of SoftPresenter when one was left set on the computer, as Windows keeps them; they now work only in a test copy with a data folder of its own, and the log says, as SoftPresenter starts, which are set and which it left alone.
+
 ## 0.9.0-dev.30 — 28 November 2026 (development build)
 
 A new first-start setup, SoftPresenter in German, Quick Help on everything, slides shown with a click or a double-click, NDI installed from inside SoftPresenter, a redesigned Edit view, VoxLive captions kept off the screens you choose, song parts in your language, and SoftPresenter on older Intel Macs.

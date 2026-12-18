@@ -6,8 +6,9 @@
 //! and how anonymous reports stand. It is shown once, on the first start, filling the window,
 //! and can be opened again from Settings (and the SoftPresenter menu on a Mac), as a sheet over
 //! the window. Every choice is the same one Settings, the import menu and the Bible page make,
-//! so nothing here is kept apart from them, and a step left with Skip or Back changes nothing.
-//! Its words fit the system it runs on (`System`).
+//! so nothing here is kept apart from them, and a step left with Skip or Back changes nothing,
+//! but for Skip on Bibles on a first start, which gives a Bible page as a new install leaves it
+//! the recommended Bibles already on this computer. Its words fit the system it runs on (`System`).
 
 mod bibles;
 mod languages;
@@ -107,7 +108,8 @@ pub struct Setup {
     again: Option<bool>,
     /// The furthest step reached: the steps along the top up to it can be clicked.
     seen: usize,
-    /// The steps left with Skip, which changed nothing.
+    /// The steps left with Skip, which changed nothing (but Bibles on a first start, which may
+    /// have taken the recommended ones on this computer).
     skipped: Vec<Step>,
     /// The languages the church shows, the one on top first, as chosen on the Languages step.
     /// They are saved, and choose the recommendations outside the setup too, once that step is
@@ -119,6 +121,9 @@ pub struct Setup {
     pub free_songs: crate::songbooks::Picked,
     /// The free songbooks shared by churches ticked on the Songs step.
     pub shared: crate::free_songbooks::Picked,
+    /// Those of them ticked when the Songs step was last passed with its key: the ones the
+    /// person asked for, and all Ready's Try Again asks for again.
+    songbooks_confirmed: Vec<&'static str>,
     /// The Bibles chosen on the Bibles step, given to the Bible page when it is passed.
     bibles: bibles::Choice,
     /// Which of Ready's folds is open, and whether it was opened by this drawing's click (it is
@@ -150,6 +155,7 @@ impl Setup {
             songs_said: None,
             free_songs: crate::songbooks::Picked::default(),
             shared: crate::free_songbooks::Picked::default(),
+            songbooks_confirmed: Vec::new(),
             bibles: bibles::Choice::default(),
             fold: None,
             fold_opened: false,
@@ -370,6 +376,12 @@ pub fn setup_ui_in(ctx: &egui::Context, show: &Show, state: &mut HomeState, comm
             Some(Pressed::Leave) => open = false,
             Some(Pressed::Back) => go(&mut setup, state, step.at().saturating_sub(1), env, ui.ctx()),
             Some(Pressed::Skip) => {
+                // On a first start, Skip on Bibles gives a Bible page as a new install leaves it
+                // the recommended Bibles already on this computer, so a church that skips it
+                // still reads its own language; any other Skip changes nothing.
+                if step == Step::Bibles && !again {
+                    bibles::skipped_on_first_start(&mut setup, state);
+                }
                 if !setup.skipped.contains(&step) {
                     setup.skipped.push(step);
                 }
@@ -561,7 +573,7 @@ fn foot_keys(ui: &mut egui::Ui, foot: Rect, setup: &Setup, state: &HomeState, sh
                 Flat::Plain,
                 can,
             )
-            .hint(t("quickhelp.setup.test_slide", "Put the first slide of the song open on the screens."))
+            .hint(t("quickhelp.setup.test_slide", "Put the first slide of the presentation open on the screens."))
             .clicked()
             {
                 pressed = Some(Pressed::TestSlide);
@@ -825,6 +837,17 @@ pub(crate) fn keys_will_be(setup: &Setup, state: &HomeState) -> (crate::key_tabl
     }
 }
 
+/// What will put a slide on screen with the pointer once the setup is finished: a changed answer
+/// to "Coming from SoftProjector?" makes Show a slide with follow the new key layout again
+/// ([`answered_from_softprojector`]); otherwise it stays as it is, the person's own choice in
+/// Settings › Keys or the layout's.
+pub(crate) fn click_will_be(setup: &Setup, state: &HomeState) -> crate::key_table::SlideClick {
+    match setup.from_softprojector {
+        Some(yes) if yes != setup.softprojector_was => keys_will_be(setup, state).0.slide_click(),
+        _ => state.slide_click(),
+    }
+}
+
 /// The setup was finished with a changed answer to "Coming from SoftProjector?": Yes gives
 /// SoftProjector's key layout, its double-click to show a slide and the end of a song's mark;
 /// No the standard layout, one click and no mark. The one place that answer is acted on: the
@@ -835,17 +858,17 @@ pub(crate) fn answered_from_softprojector(state: &mut HomeState, yes: bool) {
     state.end_mark = yes;
 }
 
-/// What Yes to "Coming from SoftProjector?" keeps, said under it: a Mac's F keys are its own, so
+/// What Yes to "Coming from SoftProjector?" selects, said under it: a Mac's F keys are its own, so
 /// there it speaks of Esc alone.
 fn from_softprojector_words(system: System) -> &'static str {
     match system {
         System::Mac => t(
             "setup.from.line.mac",
-            "Yes keeps SoftProjector\u{2019}s Esc, which hides the words and leaves the background up, its double-click to show a slide, and its *\u{a0}*\u{a0}* under a song\u{2019}s last slide. All can be changed in Settings \u{203a} Keys and Settings \u{203a} Slides.",
+            "Yes selects the Like SoftProjector key layout (Esc clears the slide), a double-click to show a slide, and *\u{a0}*\u{a0}* under a song\u{2019}s last slide. All can be changed in Settings \u{203a} Keys and Settings \u{203a} Slides.",
         ),
         System::Windows | System::Linux => t(
             "setup.from.line",
-            "Yes keeps SoftProjector\u{2019}s keys (Esc hides the words, F5 shows, F2 adds to the playlist), its double-click to show a slide, and its *\u{a0}*\u{a0}* under a song\u{2019}s last slide. All can be changed in Settings \u{203a} Keys and Settings \u{203a} Slides.",
+            "Yes selects the Like SoftProjector key layout (Esc clears the slide, F5 shows, F2 adds to the playlist), a double-click to show a slide, and *\u{a0}*\u{a0}* under a song\u{2019}s last slide. All can be changed in Settings \u{203a} Keys and Settings \u{203a} Slides.",
         ),
     }
 }

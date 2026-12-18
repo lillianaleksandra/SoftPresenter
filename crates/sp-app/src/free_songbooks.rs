@@ -3,7 +3,7 @@
 //! SoftPresenter keeps no copy of them: a church that chooses one fetches it from the page's own
 //! site, over HTTPS only, and it is installed only when it is byte for byte the file this version
 //! expects (its size and SHA-256 are built in below, measured on 25 November 2026). Its songs then
-//! come in through the songbook import File › Import Songs uses (`load::import_songbook`, and
+//! come in through the songbook import File › Import uses (`load::import_songbook`, and
 //! `App::take_songs`): one library for the songbook, each song keeping its number before its title.
 //!
 //! Each song brought in is marked with where it came from (`Presentation::catalog`, source
@@ -326,8 +326,7 @@ pub fn base() -> String {
     // Testing aid: SOFTPRESENTER_SONGBOOK_URL=<address> fetches the free songbooks from there (a
     // local test server, where plain http is allowed) instead of the site that shares them; each
     // file must still have the size and checksum this version expects.
-    std::env::var("SOFTPRESENTER_SONGBOOK_URL")
-        .ok()
+    crate::testing_aids::var("SOFTPRESENTER_SONGBOOK_URL")
         .filter(|url| !url.is_empty())
         .unwrap_or_else(|| DOWNLOADS.to_owned())
 }
@@ -359,7 +358,7 @@ pub fn checksum(bytes: &[u8]) -> String {
 fn changed(book: &Offered) -> String {
     tf(
         "freesongbooks.changed",
-        "The file for {name} on the site that shares it has changed since this version of SoftPresenter was made, so it was not installed. A copy you trust can be brought in with Import Songs \u{203a} Song Files\u{2026}",
+        "The file for {name} on the site that shares it has changed since this version of SoftPresenter was made, so it was not installed. A copy you trust can be brought in with the Import files button (File \u{203a} Import\u{2026} on a Mac).",
         &[("name", book.name)],
     )
 }
@@ -470,7 +469,7 @@ pub fn download(base: &str, book: &Offered, progress: Option<&Progress>) -> Resu
     Ok(bytes)
 }
 
-/// Reads a songbook's checked bytes into songs with the songbook import File › Import Songs uses,
+/// Reads a songbook's checked bytes into songs with the songbook import File › Import uses,
 /// from a file of their own in a folder of its own inside `folder` (the data folder), which is
 /// gone again once read; each song is marked with where it came from (see [`mark`]).
 pub fn read(book: &Offered, bytes: &[u8], folder: &Path, now: i64) -> Result<Vec<Presentation>, String> {
@@ -855,6 +854,20 @@ pub fn setup_closed(picked: &Picked, view: &mut View) {
     }
 }
 
+/// Of the songbooks the setup's Songs step confirmed (`confirmed`), those neither installed,
+/// on their way nor asked for: what the setup's Try Again asks for again.
+pub fn setup_to_retry(confirmed: &[&'static str], view: &View) -> Vec<&'static str> {
+    confirmed.iter().copied().filter(|id| !view.known.here(id) && !view.asks.contains(&Ask::Install(id))).collect()
+}
+
+/// The setup's Try Again: the songbooks confirmed that didn't come ([`setup_to_retry`]) are
+/// asked for again, and nothing else.
+pub fn setup_retry(confirmed: &[&'static str], view: &mut View) {
+    for id in setup_to_retry(confirmed, view) {
+        view.install(id);
+    }
+}
+
 /// The songbooks as the setup's Songs step lists them: every one offered, those of the church's
 /// languages (`languages`, from [`church_languages_offered`]) first, a language at a time.
 pub fn in_setup_order(languages: &[&'static str]) -> Vec<&'static Offered> {
@@ -1049,7 +1062,11 @@ mod tests {
         let mut other = words.clone();
         other[0] ^= 1;
         let refused = download(&serve_once(other, words.len()), &book, None).unwrap_err();
-        assert!(refused.contains("has changed since this version") && refused.contains("Song Files"), "{refused}");
+        assert!(
+            refused.contains("has changed since this version")
+                && refused.contains("the Import files button (File › Import… on a Mac)"),
+            "{refused}"
+        );
         // A file of another size is refused by its length, before it is read.
         let longer = [words.clone(), b" and more".to_vec()].concat();
         let refused = download(&serve_once(longer.clone(), longer.len()), &book, None).unwrap_err();
@@ -1077,7 +1094,7 @@ mod tests {
     }
 
     fn song(title: &str, words: &str) -> Presentation {
-        sp_model::import_song_text(title, words)
+        sp_model::import_song_text(title, words, sp_model::SongTextMode::AsWritten).0
     }
 
     #[test]

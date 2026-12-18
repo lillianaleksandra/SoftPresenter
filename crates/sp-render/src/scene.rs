@@ -1,7 +1,7 @@
 use parley::{Alignment, AlignmentOptions, FontWeight, Layout, LineHeight, PositionedLayoutItem, StyleProperty};
 use sp_model::{
-    Align, BoxStyle, ImageFit, Object, ObjectKind, Rgba, SLIDE_HEIGHT, SLIDE_WIDTH, Scaling, Shape, Slide, SlideRect,
-    TextSpan, Theme, VAlign,
+    Align, BoxStyle, ImageFit, Object, ObjectKind, Rgba, SLIDE_HEIGHT, SLIDE_WIDTH, Scaling, Shadow, Shape, Slide,
+    SlideRect, TextSpan, Theme, VAlign,
 };
 use vello::kurbo::{Affine, BezPath, CircleSegment, Ellipse, Join, Rect, RoundedRect, Shape as _, Stroke};
 use vello::peniko::{Color, Fill, Mix};
@@ -36,6 +36,7 @@ pub fn fit_rect(target_w: u32, target_h: u32) -> (f64, f64, f64, f64) {
 pub struct Layers<'a> {
     /// A picture behind the words, placed on the slide as `media_fit` says.
     pub media: Option<&'a Picture>,
+    pub ndi_media: Option<&'a str>,
     pub media_fit: ImageFit,
     pub slide: Option<&'a Slide>,
     /// Words over everything else, such as a message. Its objects carry their own places and
@@ -45,6 +46,11 @@ pub struct Layers<'a> {
     pub time: f32,
     /// The colour where nothing is drawn, instead of black.
     pub backdrop: Option<Rgba>,
+    /// The picture that stands where the screen would be that colour (the operator's Backdrop),
+    /// and how it fills the slide: over the colour, under the theme's colour, the media and
+    /// everything else. A theme's own picture covers it, and so does a theme's background
+    /// colour, unless that is the plain black a screen is anyway.
+    pub backdrop_picture: Option<(&'a Picture, ImageFit)>,
     /// How much of each edge of the slide to cover with the backdrop, in slide units: left, top,
     /// right, bottom. For screens whose edges are cut off or hidden.
     pub mask: [f32; 4],
@@ -61,10 +67,12 @@ pub fn build_scene(fonts: &mut Fonts, slide: Option<&Slide>, theme: &Theme, targ
         &Layers {
             media_fit: sp_model::ImageFit::Fill,
             media: None,
+            ndi_media: None,
             slide,
             overlay: None,
             time: 0.0,
             backdrop: None,
+            backdrop_picture: None,
             mask: [0.0; 4],
             announcement: None,
         },
@@ -106,6 +114,52 @@ pub fn build_under(layers: &Layers, theme: &Theme, target_w: u32, target_h: u32)
     let mut scene = Scene::new();
     paint_under(&mut scene, layers, theme, target_w, target_h);
     scene
+}
+
+/// What the lower part of a picture ([`Parts::under`]) is drawn from, for a target of a size:
+/// two pictures with the same answer have the same lower part, whatever their slides. A fade
+/// between two slides kept over a playing video draws that part once for both
+/// ([`FadeBlend::draw_over`](crate::FadeBlend::draw_over)), which is right only then.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnderOf {
+    size: (u32, u32),
+    backdrop: Option<Rgba>,
+    /// The Backdrop's picture, by the name of its pixels, and how it is fitted.
+    backdrop_picture: Option<(u64, ImageFit)>,
+    /// The theme's colour, where it is drawn under the media.
+    colour: Option<Rgba>,
+    ndi: Option<String>,
+    /// The media's picture, by the name of its pixels (a moving picture keeps one name), and
+    /// how it is fitted.
+    media: Option<(u64, ImageFit)>,
+    /// The theme's own picture, shown while there is no media.
+    theme_picture: Option<String>,
+}
+
+/// What [`build_under`] draws these layers' lower part from.
+pub fn under_of(layers: &Layers, theme: &Theme, target_w: u32, target_h: u32) -> UnderOf {
+    let themed = themed_slide(layers, theme).is_some();
+    let ndi = layers.ndi_media.map(str::to_owned);
+    // (The NDI media takes the place of both pictures.)
+    let media = layers.media.filter(|_| ndi.is_none()).map(|picture| (picture.image.data.id(), layers.media_fit));
+    let theme_picture = theme.background_picture.clone().filter(|_| themed && ndi.is_none() && layers.media.is_none());
+    UnderOf {
+        size: (target_w, target_h),
+        backdrop: layers.backdrop,
+        backdrop_picture: layers.backdrop_picture.map(|(picture, fit)| (picture.image.data.id(), fit)),
+        colour: theme.background.filter(|_| themed && theme_colour_drawn(layers, theme)),
+        ndi,
+        media,
+        theme_picture,
+    }
+}
+
+/// The slide whose theme's background colour and picture are drawn under it, if they are.
+fn themed_slide<'a>(layers: &Layers<'a>, theme: &Theme) -> Option<&'a Slide> {
+    layers.slide.filter(|slide| {
+        (theme.background.is_some() || theme.background_picture.is_some())
+            && theme.template_for(slide).is_none_or(|template| !template.free_form)
+    })
 }
 
 /// What the Edit view draws behind the slide it is editing, in place of the black a screen has
@@ -165,12 +219,49 @@ pub fn build_layers_for_editor(
     Built { scene, overflow }
 }
 
-/// The backdrop, the theme's colour under the media, and the media (or the theme's picture).
+/// The backdrop (the screen's colour, then the Backdrop's picture), the theme's colour under
+/// the media, and the media (or the theme's picture).
 fn paint_under(scene: &mut Scene, layers: &Layers, theme: &Theme, target_w: u32, target_h: u32) {
     let whole = Rect::new(0.0, 0.0, f64::from(target_w), f64::from(target_h));
     let backdrop = layers.backdrop.map_or(Color::BLACK, color);
     scene.fill(Fill::NonZero, Affine::IDENTITY, backdrop, None, &whole);
-    paint_theme_and_media(scene, layers, theme, true, target_w, target_h);
+    if let Some((picture, fit)) = layers.backdrop_picture {
+        let (x, y, w, _) = fit_rect(target_w, target_h);
+        let to_target = Affine::translate((x, y)) * Affine::scale(w / f64::from(SLIDE_WIDTH));
+        draw_fitted(scene, to_target, picture, fit);
+    }
+    paint_theme_and_media(scene, layers, theme, theme_colour_drawn(layers, theme), target_w, target_h);
+}
+
+/// Whether a screen draws the theme's background colour under a themed slide: always, but
+/// for the plain black a screen is anyway while the Backdrop's picture stands there, which
+/// that black would only hide (the words go over the picture, as they go over media).
+fn theme_colour_drawn(layers: &Layers, theme: &Theme) -> bool {
+    layers.backdrop_picture.is_none() || !plain_black(theme.background)
+}
+
+/// A picture over the whole slide, as `fit` says, cut to the slide's edges.
+fn draw_fitted(scene: &mut Scene, to_target: Affine, picture: &Picture, fit: ImageFit) {
+    let (slide_w, slide_h) = (f64::from(SLIDE_WIDTH), f64::from(SLIDE_HEIGHT));
+    let (pic_w, pic_h) = (f64::from(picture.width()), f64::from(picture.height()));
+    let (scale_x, scale_y) = match fit {
+        ImageFit::Fill => {
+            let cover = (slide_w / pic_w).max(slide_h / pic_h);
+            (cover, cover)
+        }
+        ImageFit::Fit => {
+            let inside = (slide_w / pic_w).min(slide_h / pic_h);
+            (inside, inside)
+        }
+        ImageFit::Stretch => (slide_w / pic_w, slide_h / pic_h),
+    };
+    let offset = ((slide_w - pic_w * scale_x) / 2.0, (slide_h - pic_h * scale_y) / 2.0);
+    scene.push_clip_layer(Fill::NonZero, to_target, &Rect::new(0.0, 0.0, slide_w, slide_h));
+    scene.draw_image(
+        &picture.image,
+        to_target * Affine::translate(offset) * Affine::scale_non_uniform(scale_x, scale_y),
+    );
+    scene.pop_layer();
 }
 
 /// The theme's colour under the media (when `colour` says to draw it), and the media (or the
@@ -186,40 +277,30 @@ fn paint_theme_and_media(
     let (x, y, w, _) = fit_rect(target_w, target_h);
     let to_target = Affine::translate((x, y)) * Affine::scale(w / f64::from(SLIDE_WIDTH));
 
-    // The theme's background colour fills the slide, under the media. A cleared screen stays black.
-    if let (Some(background), Some(_), true) = (theme.background, layers.slide, colour) {
+    let themed_slide = themed_slide(layers, theme);
+
+    // The theme's background colour fills the slide, under the media.
+    if let (Some(background), Some(_), true) = (theme.background, themed_slide, colour) {
         let slide_area = Rect::new(0.0, 0.0, f64::from(SLIDE_WIDTH), f64::from(SLIDE_HEIGHT));
         scene.fill(Fill::NonZero, to_target, color(background), None, &slide_area);
     }
 
+    if let Some(source) = layers.ndi_media {
+        let rect = sp_model::WHOLE_SLIDE;
+        let outline = Rect::new(0.0, 0.0, f64::from(rect.w), f64::from(rect.h)).to_path(0.1);
+        paint_ndi_picture(scene, to_target, crate::pictures::ndi_shown(source), layers.media_fit, rect, &outline);
+        return;
+    }
+
     // The media, or while none is showing, the theme's own picture behind its slides.
-    let theme_picture = match (layers.media, layers.slide, theme.background_picture.as_deref()) {
+    let theme_picture = match (layers.media, themed_slide, theme.background_picture.as_deref()) {
         (None, Some(_), Some(file)) => crate::pictures::picture_at(file, w),
         _ => None,
     };
     if let Some(picture) = layers.media.or(theme_picture.as_ref()) {
-        let (slide_w, slide_h) = (f64::from(SLIDE_WIDTH), f64::from(SLIDE_HEIGHT));
-        let (pic_w, pic_h) = (f64::from(picture.width()), f64::from(picture.height()));
         // The theme's picture always covers the slide; media as it is set to.
         let fit = if layers.media.is_some() { layers.media_fit } else { ImageFit::Fill };
-        let (scale_x, scale_y) = match fit {
-            ImageFit::Fill => {
-                let cover = (slide_w / pic_w).max(slide_h / pic_h);
-                (cover, cover)
-            }
-            ImageFit::Fit => {
-                let inside = (slide_w / pic_w).min(slide_h / pic_h);
-                (inside, inside)
-            }
-            ImageFit::Stretch => (slide_w / pic_w, slide_h / pic_h),
-        };
-        let offset = ((slide_w - pic_w * scale_x) / 2.0, (slide_h - pic_h * scale_y) / 2.0);
-        scene.push_clip_layer(Fill::NonZero, to_target, &Rect::new(0.0, 0.0, slide_w, slide_h));
-        scene.draw_image(
-            &picture.image,
-            to_target * Affine::translate(offset) * Affine::scale_non_uniform(scale_x, scale_y),
-        );
-        scene.pop_layer();
+        draw_fitted(scene, to_target, picture, fit);
     }
 }
 
@@ -250,7 +331,9 @@ fn paint_over(
     }
     if let Some((announcement, own_theme)) = layers.announcement {
         // Its theme's background covers what is under it, as an announcement takes the screen.
-        if let Some(background) = own_theme.background {
+        if let Some(background) = own_theme.background
+            && own_theme.template_for(announcement).is_none_or(|template| !template.free_form)
+        {
             let slide_area = Rect::new(0.0, 0.0, f64::from(SLIDE_WIDTH), f64::from(SLIDE_HEIGHT));
             scene.fill(Fill::NonZero, to_target, color(background), None, &slide_area);
         }
@@ -301,7 +384,13 @@ fn layout_slide(slide: &Slide, theme: &Theme, in_front: Option<bool>) -> Option<
         .iter()
         .filter(|object| in_front.is_none_or(|front| template.in_front.contains(&object.id) == front))
         .filter(|object| !object.hidden && !slide.objects.iter().any(|own| own.id == object.id))
-        .cloned()
+        .map(|object| {
+            let mut object = object.clone();
+            if let Some((_, text)) = slide.layout_link_text.iter().find(|(id, _)| *id == object.id) {
+                object.set_text(text);
+            }
+            object
+        })
         .collect();
     if objects.is_empty() {
         return None;
@@ -807,12 +896,17 @@ fn draw_objects(
     time: f32,
 ) -> Painted {
     let mut overflow = false;
-    // Where the words lie is kept only for a slide that gets the mark.
-    let marking = (slide.end_mark.is_some() && !slide.words_hidden) || cfg!(test);
-    let mut words = Vec::new();
     // The slide is drawn with one of the theme's templates: the one it names, or the one
     // that suits what is on it.
     let template = theme.template_for(slide);
+    // Without the words the template has no box for, on every screen: they would otherwise be
+    // drawn in another's box, over its words (`ThemeTemplate::shown`). Everything below sees
+    // the slide as it is shown.
+    let shown = template.map(|template| template.shown(slide));
+    let slide: &Slide = shown.as_deref().unwrap_or(slide);
+    // Where the words lie is kept only for a slide that gets the mark.
+    let marking = (slide.end_mark.is_some() && !slide.words_hidden) || cfg!(test);
+    let mut words = Vec::new();
     // Where the marks go. A last slide too full for one: the words it goes under are fitted to
     // a shorter box, so they move up in theirs, or come out a little smaller, and leave it room.
     let plan = match (slide.end_mark, template) {
@@ -825,19 +919,18 @@ fn draw_objects(
         let Some(template) = template else { continue };
         let rect = object.frame.unwrap_or_else(|| template.place_for(object.role.as_ref()));
         // A text box set to fit its text grows or shrinks about its middle to the text's height.
-        let rect = match &object.kind {
-            ObjectKind::Text { text, style, spans } => match template.text_style(object.role.as_ref(), style) {
-                Some(look) if look.scaling == Scaling::ContainerUpOrDown => {
-                    fitted_container(fonts, text, spans, &look, rect)
-                }
-                _ => rect,
-            },
-            ObjectKind::Shape { .. }
-            | ObjectKind::Image { .. }
-            | ObjectKind::Web { .. }
-            | ObjectKind::Ndi { .. }
-            | ObjectKind::Mirror { .. }
-            | ObjectKind::Screen { .. } => rect,
+        let text_look = object.text_style().and_then(|style| {
+            if object.is_linked_text() {
+                template.object_text_base(object).map(|base| style.over(&base))
+            } else {
+                template.text_style(object.role.as_ref(), style)
+            }
+        });
+        let rect = match (&object.kind, &text_look) {
+            (ObjectKind::Text { text, spans, .. }, Some(look)) if look.scaling == Scaling::ContainerUpOrDown => {
+                fitted_container(fonts, text, spans, look, rect)
+            }
+            _ => rect,
         };
         // Turn the object about its own centre.
         let centre = (f64::from(rect.x + rect.w / 2.0), f64::from(rect.y + rect.h / 2.0));
@@ -851,46 +944,56 @@ fn draw_objects(
             scene.push_layer(Fill::NonZero, Mix::Normal, object.opacity.clamp(0.0, 1.0), to_target, &whole_slide);
         }
         // The object's outline: its shape, or the box a text object sits in.
-        let outline = match &object.kind {
-            ObjectKind::Shape { shape } => shape_path(*shape, rect),
-            ObjectKind::Screen { corner, .. } if *corner > 0.0 => {
-                let (x, y) = (f64::from(rect.x), f64::from(rect.y));
-                let radius = f64::from(corner.min(rect.w.min(rect.h) / 2.0));
-                RoundedRect::new(x, y, x + f64::from(rect.w), y + f64::from(rect.h), radius).to_path(0.1)
-            }
-            ObjectKind::Text { .. }
-            | ObjectKind::Image { .. }
-            | ObjectKind::Web { .. }
-            | ObjectKind::Ndi { .. }
-            | ObjectKind::Mirror { .. }
-            | ObjectKind::Screen { .. } => {
-                let (x, y) = (f64::from(rect.x), f64::from(rect.y));
-                Rect::new(x, y, x + f64::from(rect.w), y + f64::from(rect.h)).to_path(0.1)
-            }
+        let (x, y, w, h) = (f64::from(rect.x), f64::from(rect.y), f64::from(rect.w), f64::from(rect.h));
+        let bounds = Rect::new(x, y, x + w, y + h);
+        let radius = match &object.kind {
+            ObjectKind::Shape { shape: Shape::Rectangle, .. } => Some(0.0),
+            ObjectKind::Shape { shape: Shape::RoundedRect, corner } => Some(rounded_radius(w, h, *corner)),
+            ObjectKind::Shape { .. } => None,
+            ObjectKind::Screen { corner, .. } => Some(f64::from(corner.max(0.0)).min(w.min(h) / 2.0)),
+            _ => Some(0.0),
         };
-        // A soft shadow under the box or shape: several faint, widening layers, offset.
-        if let Some(look) = object.shadow.filter(|look| look.opacity > 0.0) {
-            let fall = f64::from(look.angle).to_radians();
-            let offset = (f64::from(look.offset) * fall.cos(), -f64::from(look.offset) * fall.sin());
-            let layer_alpha = 1.0 - (1.0 - look.opacity.clamp(0.0, 1.0)).powf(1.0 / 6.0);
-            let mut shade = look.color;
-            shade.a = (f32::from(shade.a) * layer_alpha).round() as u8;
-            let shadowed = placed * Affine::translate(offset);
-            let spread = f64::from(look.blur.max(0.0)) / 3.0;
-            for step in 1..=6 {
-                scene.fill(Fill::NonZero, shadowed, color(shade), None, &outline);
-                if spread > 0.0 {
-                    let edge = Stroke::new(f64::from(step) * spread).with_join(Join::Round);
-                    scene.stroke(&edge, shadowed, color(shade), None, &outline);
+        let outline = match &object.kind {
+            ObjectKind::Shape { shape, corner } => shape_path(*shape, *corner, rect),
+            _ => box_path(bounds, radius.unwrap_or_default()),
+        };
+        if let Some(look) = object.shadow {
+            let alpha = shadow_alpha(look);
+            if alpha > 0.0 {
+                let shadowed = placed * shadow_offset(look);
+                let std_dev = f64::from(look.blur.max(0.0)) / 2.0;
+                let ink = color(Rgba { a: 255, ..look.color });
+                match (std_dev, radius) {
+                    (0.0, _) => scene.fill(Fill::NonZero, shadowed, ink.multiply_alpha(alpha), None, &outline),
+                    (_, Some(radius)) => {
+                        scene.draw_blurred_rounded_rect(shadowed, bounds, ink.multiply_alpha(alpha), radius, std_dev);
+                    }
+                    _ => {
+                        // Limit repeated path tessellation to one fill and at most 23 strokes.
+                        let count = shadow_layer_count(alpha, 24);
+                        let reach = 2.5 * std_dev;
+                        // Apply opacity to the silhouette and its halo together. The strokes
+                        // inside the outline then leave the filled silhouette at the chosen alpha.
+                        scene.push_layer(Fill::NonZero, Mix::Normal, alpha, shadowed, &bounds.inflate(reach, reach));
+                        for (width, layer_alpha) in shadow_layers(std_dev, alpha, alpha, count).take(count - 1) {
+                            let stroke = Stroke::new(width).with_join(Join::Round);
+                            scene.stroke(&stroke, shadowed, ink.multiply_alpha(layer_alpha), None, &outline);
+                        }
+                        scene.fill(Fill::NonZero, shadowed, ink, None, &outline);
+                        scene.pop_layer();
+                    }
                 }
             }
         }
-        if let Some(fill) = object.fill {
-            match object.gradient.filter(sp_model::Gradient::on) {
+        // A box's own fill and gradient replace the template's together.
+        let (fill, gradient) = match (&text_look, object.fill) {
+            (Some(look), None) => (look.background, look.background_gradient),
+            _ => (object.fill, object.gradient),
+        };
+        if let Some(fill) = fill {
+            match gradient.filter(sp_model::Gradient::on) {
                 Some(gradient) => {
-                    let (x, y) = (f64::from(rect.x), f64::from(rect.y));
-                    let area = Rect::new(x, y, x + f64::from(rect.w), y + f64::from(rect.h));
-                    scene.fill(Fill::NonZero, placed, &gradient_brush(&gradient, fill, area), None, &outline);
+                    scene.fill(Fill::NonZero, placed, &gradient_brush(&gradient, fill, bounds), None, &outline);
                 }
                 None => scene.fill(Fill::NonZero, placed, color(fill), None, &outline),
             }
@@ -898,7 +1001,7 @@ fn draw_objects(
         if let Some(line) = object.stroke.filter(|line| line.width > 0.0) {
             scene.stroke(&Stroke::new(f64::from(line.width)), placed, color(line.color), None, &outline);
         }
-        if let ObjectKind::Image { file, fit } = &object.kind {
+        if let ObjectKind::Image { file, fit, .. } = &object.kind {
             draw_picture(scene, placed, file, *fit, rect, &outline);
         }
         if let ObjectKind::Web { .. } = &object.kind {
@@ -919,11 +1022,10 @@ fn draw_objects(
         // While the slide's words are hidden, the box (its place, worked out from its words when
         // it is fitted to them, and its own fill, outline and shadow) is drawn as ever, and its
         // words are not: their fill, outline and shadow, and the bands behind their lines.
-        if let ObjectKind::Text { text, style, spans } = &object.kind
+        if let ObjectKind::Text { text, spans, .. } = &object.kind
+            && let Some(style) = text_look
             && !slide.words_hidden
         {
-            // The theme's style for the object's role, with the object's own settings over it.
-            let Some(style) = template.text_style(object.role.as_ref(), style) else { continue };
             // The words that make room for the mark are fitted to a shorter box than theirs
             // (the box itself, drawn above, is as ever).
             let words_rect = match plan.as_ref().and_then(|plan| plan.cut_for(at)) {
@@ -1300,15 +1402,7 @@ fn draw_ndi(
     let operator = PLACEHOLDERS.with(std::cell::Cell::get);
     let shown = crate::pictures::ndi_shown(source);
     if !operator {
-        if let Some(picture) = shown.picture.filter(|_| shown.visible > 0.0) {
-            if shown.visible < 1.0 {
-                scene.push_layer(Fill::NonZero, Mix::Normal, shown.visible, placed, outline);
-                paint_picture(scene, placed, &picture, fit, rect, outline);
-                scene.pop_layer();
-            } else {
-                paint_picture(scene, placed, &picture, fit, rect, outline);
-            }
-        }
+        paint_ndi_picture(scene, placed, shown, fit, rect, outline);
         return;
     }
     let name = sp_model::ndi_short_name(source);
@@ -1338,6 +1432,25 @@ fn draw_ndi(
         }
     }
     draw_ndi_tag(scene, fonts, placed, &tag, stopped, template, rect, outline);
+}
+
+fn paint_ndi_picture(
+    scene: &mut Scene,
+    placed: Affine,
+    shown: crate::pictures::NdiShown,
+    fit: ImageFit,
+    rect: SlideRect,
+    outline: &BezPath,
+) {
+    if let Some(picture) = shown.picture.filter(|_| shown.visible > 0.0) {
+        if shown.visible < 1.0 {
+            scene.push_layer(Fill::NonZero, Mix::Normal, shown.visible, placed, outline);
+            paint_picture(scene, placed, &picture, fit, rect, outline);
+            scene.pop_layer();
+        } else {
+            paint_picture(scene, placed, &picture, fit, rect, outline);
+        }
+    }
 }
 
 /// An AirPlay box: on the screens, the mirrored screen's newest picture (held and
@@ -1532,8 +1645,20 @@ fn fitted_container(fonts: &mut Fonts, text: &str, spans: &[TextSpan], style: &B
     SlideRect { y: rect.y + (rect.h - height) / 2.0, h: height.max(1.0), ..rect }
 }
 
-/// A shape filling a place on the slide, as a path in slide units.
-fn shape_path(shape: Shape, rect: SlideRect) -> BezPath {
+fn rounded_radius(w: f64, h: f64, corner: Option<f32>) -> f64 {
+    // Keep the same default radius for shapes saved before corners could be set.
+    w.min(h) * corner.map_or(0.12, |corner| f64::from(corner.clamp(0.0, Shape::CORNER_MOST)))
+}
+
+fn box_path(bounds: Rect, radius: f64) -> BezPath {
+    if radius > 0.0 { RoundedRect::from_rect(bounds, radius).to_path(0.1) } else { bounds.to_path(0.1) }
+}
+
+/// A shape filling a place on the slide, as a path in slide units. `corner` is what a rounded
+/// rectangle sets for its corners, a share of its shorter side (the `corner` of
+/// [`ObjectKind::Shape`]): with none set it has its usual corner, and set to 0 it is drawn as a
+/// plain rectangle.
+fn shape_path(shape: Shape, corner: Option<f32>, rect: SlideRect) -> BezPath {
     let (x, y, w, h) = (f64::from(rect.x), f64::from(rect.y), f64::from(rect.w), f64::from(rect.h));
     let bounds = Rect::new(x, y, x + w, y + h);
     match (shape, shape.corners()) {
@@ -1551,7 +1676,7 @@ fn shape_path(shape: Shape, rect: SlideRect) -> BezPath {
             path
         }
         (Shape::Ellipse, None) => Ellipse::from_rect(bounds).to_path(0.1),
-        (_, None) => RoundedRect::from_rect(bounds, w.min(h) * 0.12).to_path(0.1),
+        (_, None) => box_path(bounds, rounded_radius(w, h, corner)),
     }
 }
 
@@ -1923,9 +2048,11 @@ fn scrolled(way: sp_model::Scroll, time: f32, room: f32, length: f32) -> f32 {
 
 /// True when a slide has text that scrolls, so it is drawn again at each refresh.
 pub fn scrolls(slide: &Slide, theme: &Theme) -> bool {
+    // Words left off the screen are not drawn, so they never scroll there.
+    let slide = theme.shown(slide);
     slide.objects.iter().filter(|object| !object.hidden).any(|object| match &object.kind {
         ObjectKind::Text { style, .. } => theme
-            .text_style_on(slide, object.role.as_ref(), style)
+            .text_style_on(&slide, object.role.as_ref(), style)
             .is_some_and(|look| look.scroll != sp_model::Scroll::None),
         _ => false,
     })
@@ -2052,6 +2179,44 @@ fn color(c: Rgba) -> Color {
     Color::from_rgba8(c.r, c.g, c.b, c.a)
 }
 
+fn shadow_alpha(look: Shadow) -> f32 {
+    f32::from(look.color.a) / 255.0 * look.opacity.clamp(0.0, 1.0)
+}
+
+fn shadow_offset(look: Shadow) -> Affine {
+    let fall = f64::from(look.angle).to_radians();
+    let offset = f64::from(look.offset);
+    // The angle is counted anticlockwise, and the slide's y runs downwards.
+    Affine::translate((offset * fall.cos(), -offset * fall.sin()))
+}
+
+fn shadow_layer_count(alpha: f32, cap: usize) -> usize {
+    ((255.0 * alpha).ceil() as usize).clamp(1, cap)
+}
+
+/// Outermost first. Sample the Gaussian at equal steps of composited alpha, placing each
+/// stroke halfway between the two levels it separates. Cut off at the same 2.5 sigma as Vello.
+fn shadow_layers(std_dev: f64, alpha: f32, group_alpha: f32, count: usize) -> impl Iterator<Item = (f64, f32)> {
+    let tail = (-0.5_f64 * 2.5 * 2.5).exp();
+    let mut coverage = 0.0;
+    (1..=count).map(move |step| {
+        // The first, faintest layer reaches furthest out: its level sits at the tail.
+        let weight = (step as f64 - 0.5) / count as f64;
+        let radius = std_dev * (-2.0 * (tail + (1.0 - tail) * weight).ln()).sqrt();
+        let level = (f64::from(alpha) * 255.0 * step as f64 / count as f64).round();
+        let target = level / (255.0 * f64::from(group_alpha));
+        // Vello packs the brush into 8 bits. Carry the actual accumulated alpha forward so
+        // quantising one brush does not move all the following levels off target.
+        let brush = if coverage < 1.0 {
+            (255.0 * (target - coverage) / (1.0 - coverage)).round().clamp(0.0, 255.0) / 255.0
+        } else {
+            0.0
+        };
+        coverage += (1.0 - coverage) * brush;
+        (2.0 * radius, brush as f32)
+    })
+}
+
 /// Draws one box: soft shadow, then outline, then fill. Returns whether the text overflowed,
 /// and where the words it drew lie: `None` when it drew none (no words, or none of their
 /// paragraphs shown yet), or when they scroll and so lie nowhere for long.
@@ -2082,18 +2247,42 @@ fn measure_text_box(
     text_box(None, fonts, Affine::IDENTITY, words, style, rect, time, paragraphs)
 }
 
-/// [`draw_text_box`], or with no scene only its fitting and placing ([`measure_text_box`]).
-#[allow(clippy::too_many_arguments)]
-fn text_box(
-    scene: Option<&mut Scene>,
+/// A box's words fitted to their box and placed in it: what [`text_box`] draws, and what a caret
+/// typed among them is placed by ([`crate::edit`]), so the two can never differ.
+pub(crate) struct Placed {
+    /// The words as they are drawn (lines changed, list marks put in, caps).
+    pub text: String,
+    pub layout: Layout<Ink>,
+    pub overflow: bool,
+    /// The size the words came to.
+    pub size: f32,
+    /// The box inside its margins.
+    pub rect: SlideRect,
+    /// Where the layout's own corner lies on the slide.
+    pub left: f64,
+    pub top: f64,
+    /// The paragraph spacing at that size: each line lies lower by one for each line break
+    /// above it.
+    pub spacing: f64,
+    /// The height of the words, their paragraph spacing with them.
+    pub block_height: f32,
+}
+
+impl Placed {
+    /// How much lower than the layout says a line starting at `line_start` lies.
+    pub fn gap_before(&self, line_start: usize) -> f64 {
+        self.spacing * paragraph_of(&self.text, line_start) as f64
+    }
+}
+
+/// Fits a box's words to `rect` and places them in it, `time` seconds after they were put on.
+pub(crate) fn place_text(
     fonts: &mut Fonts,
-    to_target: Affine,
     words: (&str, &[TextSpan]),
     style: &BoxStyle,
     rect: SlideRect,
     time: f32,
-    paragraphs: Option<usize>,
-) -> (bool, Option<Laid>) {
+) -> Placed {
     // Text moving sideways runs on one long line.
     let drawn = style.drawn(words.0, words.1, style.scroll.sideways());
     let (text, spans) = (&*drawn.text, &*drawn.spans);
@@ -2115,9 +2304,6 @@ fn text_box(
     // Paragraph spacing moves each line down by a gap for each line break above it.
     let spacing = f64::from(spacing_at(style, size));
     let block_height = layout.height() + gaps_total(text, style, size);
-    let gap_before = |line_start: usize| spacing * paragraph_of(text, line_start) as f64;
-    // A build delivered bullet by bullet shows only the paragraphs it has reached.
-    let shows = |line_start: usize| paragraphs.is_none_or(|shown| paragraph_of(text, line_start) < shown);
     // Place the text block in its box (in the middle it may spill both ways when it overflows).
     let spare = f64::from(rect.h) - f64::from(block_height);
     let mut left = f64::from(rect.x);
@@ -2134,6 +2320,63 @@ fn text_box(
     }
     // The baseline raises (or lowers) the whole block, in proportion to the size it is drawn at.
     top -= f64::from(style.baseline * size / style.size.max(1.0));
+    Placed { text: drawn.text.into_owned(), layout, overflow, size, rect, left, top, spacing, block_height }
+}
+
+/// The words of one text object of a slide, fitted and placed as [`draw_objects`] draws them:
+/// in the slide's template, without the words the template has no box for, in the box fitted to
+/// its text when it is set so, and in the shorter box that makes room for the end of a song's
+/// mark. With them, the look they are drawn in, the box, and the object as it is shown. `None`
+/// for an object that isn't there, isn't text, or has no look in the template.
+pub(crate) fn place_object_words(
+    fonts: &mut Fonts,
+    slide: &Slide,
+    theme: &Theme,
+    id: sp_model::Uuid,
+    time: f32,
+) -> Option<(Placed, BoxStyle, SlideRect, Object)> {
+    let template = theme.template_for(slide)?;
+    let shown = template.shown(slide);
+    let slide: &Slide = &shown;
+    let (at, object) = slide.objects.iter().enumerate().find(|(_, object)| object.id == id)?;
+    let ObjectKind::Text { text, style, spans } = &object.kind else { return None };
+    let look = template.text_style(object.role.as_ref(), style)?;
+    let rect = object.frame.unwrap_or_else(|| template.place_for(object.role.as_ref()));
+    let rect = if look.scaling == Scaling::ContainerUpOrDown {
+        fitted_container(fonts, text, spans, &look, rect)
+    } else {
+        rect
+    };
+    let plan = match slide.end_mark {
+        Some(floor) if !slide.words_hidden => Some(end_mark_plan(fonts, slide, template, &theme.end_look, floor, time)),
+        _ => None,
+    };
+    let words_rect = match plan.as_ref().and_then(|plan| plan.cut_for(at)) {
+        Some(cut) => SlideRect { h: (rect.h - cut).max(1.0), ..rect },
+        None => rect,
+    };
+    let placed = place_text(fonts, (text, spans), &look, words_rect, time);
+    Some((placed, look, rect, object.clone()))
+}
+
+/// [`draw_text_box`], or with no scene only its fitting and placing ([`measure_text_box`]).
+#[allow(clippy::too_many_arguments)]
+fn text_box(
+    scene: Option<&mut Scene>,
+    fonts: &mut Fonts,
+    to_target: Affine,
+    words: (&str, &[TextSpan]),
+    style: &BoxStyle,
+    rect: SlideRect,
+    time: f32,
+    paragraphs: Option<usize>,
+) -> (bool, Option<Laid>) {
+    let Placed { text, layout, overflow, size, rect, left, top, spacing, block_height } =
+        place_text(fonts, words, style, rect, time);
+    let (text, layout, scroll) = (text.as_str(), &layout, style.scroll);
+    let gap_before = |line_start: usize| spacing * paragraph_of(text, line_start) as f64;
+    // A build delivered bullet by bullet shows only the paragraphs it has reached.
+    let shows = |line_start: usize| paragraphs.is_none_or(|shown| paragraph_of(text, line_start) < shown);
     // Where the words lie: from the first line shown to the last, each with the gaps above it.
     let mut laid: Option<Laid> = None;
     if scroll == sp_model::Scroll::None && !text.trim().is_empty() {
@@ -2171,12 +2414,22 @@ fn text_box(
         if style.gradient.on() { gradient_brush(&style.gradient, style.fill, block) } else { color(style.fill).into() };
     let outline_color = color(style.outline_color);
     let look = style.shadow_look;
-    let fall = f64::from(look.angle).to_radians();
-    // The angle is counted anticlockwise, and the slide's y runs downwards.
-    let shadow_offset = (f64::from(look.offset) * fall.cos(), -f64::from(look.offset) * fall.sin());
-    // Six faint layers add up to the wanted opacity where they all overlap.
-    let layer_alpha = 1.0 - (1.0 - look.opacity.clamp(0.0, 1.0)).powf(1.0 / 6.0);
-    let spread = f64::from(look.blur.max(0.0)) / 3.0;
+    let alpha = shadow_alpha(look);
+    let std_dev = f64::from(look.blur.max(0.0)) / 2.0;
+    let shadow_ink = color(Rgba { a: 255, ..look.color });
+    let shadow_place = shadow_offset(look);
+    let mut layers = Vec::new();
+    if style.shadow && alpha > 0.0 {
+        // Each pass repeats the glyph outlines. Keep the text cap lower than the shape cap
+        // so that a slide with many words has a bounded cost per glyph run.
+        // Words keep the six passes their shadow has always cost (it is on most slides); only how
+        // wide each is and how dark changes, so the six fade evenly.
+        let count = if std_dev > 0.0 { shadow_layer_count(alpha, 6) } else { 1 };
+        layers.extend(
+            shadow_layers(std_dev, alpha, 1.0, count)
+                .map(|(width, alpha)| (Stroke::new(outline_width * 2.0 + width).with_join(Join::Round), alpha)),
+        );
+    }
 
     // A band of colour behind each line: under its words, or across the box.
     if style.line_fill.on {
@@ -2206,7 +2459,7 @@ fn text_box(
     }
 
     for pass in [Pass::Shadow, Pass::Outline, Pass::Fill] {
-        if (pass == Pass::Shadow && !style.shadow) || (pass == Pass::Outline && outline_width <= 0.0) {
+        if (pass == Pass::Shadow && layers.is_empty()) || (pass == Pass::Outline && outline_width <= 0.0) {
             continue;
         }
         for line in layout.lines() {
@@ -2231,20 +2484,20 @@ fn text_box(
                 let glyphs: Vec<Glyph> = run.positioned_glyphs().map(|g| Glyph { id: g.id, x: g.x, y: g.y }).collect();
                 match pass {
                     Pass::Shadow => {
-                        // The renderer cannot blur glyphs, so a soft shadow is several faint,
-                        // widening strokes, offset down and to the right.
-                        let shadow = origin * Affine::translate(shadow_offset);
-                        for step in 1..=6 {
-                            let stroke =
-                                Stroke::new(outline_width * 2.0 + f64::from(step) * spread).with_join(Join::Round);
-                            scene
+                        let shadow = origin * shadow_place;
+                        for (stroke, alpha) in &layers {
+                            let glyphs_for_shadow = scene
                                 .draw_glyphs(font)
                                 .font_size(size)
                                 .transform(shadow)
                                 .normalized_coords(&coords)
-                                .brush(color(look.color))
-                                .brush_alpha(layer_alpha)
-                                .draw(&stroke, glyphs.iter().copied());
+                                .brush(shadow_ink)
+                                .brush_alpha(*alpha);
+                            if stroke.width > 0.0 {
+                                glyphs_for_shadow.draw(stroke, glyphs.iter().copied());
+                            } else {
+                                glyphs_for_shadow.draw(Fill::NonZero, glyphs.iter().copied());
+                            }
                         }
                     }
                     Pass::Outline => scene
@@ -2304,6 +2557,114 @@ mod tests {
     use sp_model::Role;
 
     #[test]
+    fn shadow_alpha_steps_use_the_available_layers() {
+        for (cap, grouped, uncapped_alpha, capped_step) in [(24, true, 0.0681, 9), (16, false, 0.0341, 13)] {
+            for (alpha, max_step) in [(uncapped_alpha, 1), (0.8, capped_step)] {
+                let count = shadow_layer_count(alpha, cap);
+                let group_alpha = if grouped { alpha } else { 1.0 };
+                let mut coverage = 0.0;
+                let mut previous = 0;
+                let mut previous_width = 250.0;
+                for (index, (width, brush)) in shadow_layers(50.0, alpha, group_alpha, count).enumerate() {
+                    assert!(width > 0.0 && width < previous_width);
+                    if grouped && index == count - 1 {
+                        coverage = 1.0; // The shape's solid fill is its last layer.
+                    } else {
+                        coverage += (1.0 - coverage) * brush;
+                    }
+                    let level = (255.0 * coverage * group_alpha).round() as i32;
+                    assert!((0..=max_step).contains(&(level - previous)), "{alpha}: {previous} to {level}");
+                    previous = level;
+                    previous_width = width;
+                }
+                assert_eq!(previous, (255.0 * alpha).round() as i32);
+            }
+        }
+    }
+
+    /// Two slides over the same video have the same lower part, so a fade between them may
+    /// draw it once for both; anything that changes that part gives another answer.
+    #[test]
+    fn the_lower_part_is_the_same_for_two_slides_over_one_video_and_no_other() {
+        let theme = Theme::builtin();
+        let video = Picture::from_rgba(2, 2, vec![255; 16]).expect("picture");
+        let other = Picture::from_rgba(2, 2, vec![255; 16]).expect("picture");
+        let (first, second) = (slide("We lift our voices", None), slide("To the King of kings", None));
+        fn of<'a>(media: Option<&'a Picture>, words: &'a Slide, change: &dyn Fn(&mut Layers<'a>)) -> Layers<'a> {
+            let mut layers = Layers { media_fit: ImageFit::Fill, media, slide: Some(words), ..Layers::default() };
+            change(&mut layers);
+            layers
+        }
+        let same = |_: &mut Layers| {};
+        let base = under_of(&of(Some(&video), &first, &same), &theme, 1920, 1080);
+        assert_eq!(base, under_of(&of(Some(&video), &second, &same), &theme, 1920, 1080), "another slide");
+        assert_eq!(base, under_of(&of(Some(&video), &first, &|l| l.time = 3.0), &theme, 1920, 1080));
+        // Another picture (even one that looks the same), no picture, another fit, backdrop or size.
+        assert_ne!(base, under_of(&of(Some(&other), &first, &same), &theme, 1920, 1080));
+        assert_ne!(base, under_of(&of(None, &first, &same), &theme, 1920, 1080));
+        assert_ne!(base, under_of(&of(Some(&video), &first, &|l| l.media_fit = ImageFit::Fit), &theme, 1920, 1080));
+        let grey = Rgba { r: 9, g: 9, b: 9, a: 255 };
+        assert_ne!(base, under_of(&of(Some(&video), &first, &|l| l.backdrop = Some(grey)), &theme, 1920, 1080));
+        assert_ne!(base, under_of(&of(Some(&video), &first, &same), &theme, 1280, 720));
+        assert_ne!(base, under_of(&of(Some(&video), &first, &|l| l.ndi_media = Some("cam")), &theme, 1920, 1080));
+        // A theme with a background colour of its own draws it under the media.
+        let mut coloured = Theme::builtin();
+        coloured.background = Some(Rgba { r: 0, g: 0, b: 90, a: 255 });
+        let with_colour = under_of(&of(Some(&video), &first, &same), &coloured, 1920, 1080);
+        if themed_slide(&of(Some(&video), &first, &same), &coloured).is_some() {
+            assert_ne!(base, with_colour);
+        }
+        // The theme's own picture counts only while there is no media.
+        let mut pictured = Theme::builtin();
+        pictured.background = None;
+        pictured.background_picture = Some("hills.jpg".to_owned());
+        let plain = Theme { background: None, ..Theme::builtin() };
+        assert_eq!(
+            under_of(&of(Some(&video), &first, &same), &pictured, 1920, 1080),
+            under_of(&of(Some(&video), &first, &same), &plain, 1920, 1080)
+        );
+        if themed_slide(&of(None, &first, &same), &pictured).is_some() {
+            assert_ne!(
+                under_of(&of(None, &first, &same), &pictured, 1920, 1080),
+                under_of(&of(None, &first, &same), &plain, 1920, 1080)
+            );
+        }
+    }
+
+    /// The Backdrop's picture is part of the lower part; a theme's plain black is not drawn
+    /// over it (the words go over the picture), and any other theme colour still is.
+    #[test]
+    fn the_backdrops_picture_is_in_the_lower_part_and_shows_through_a_plain_black_theme() {
+        let photo = Picture::from_rgba(2, 2, vec![255; 16]).expect("picture");
+        let other = Picture::from_rgba(2, 2, vec![255; 16]).expect("picture");
+        let words = slide("We lift our voices", None);
+        let black = Theme { background: Some(Rgba { r: 0, g: 0, b: 0, a: 255 }), ..Theme::builtin() };
+        let blue = Theme { background: Some(Rgba { r: 0, g: 0, b: 90, a: 255 }), ..Theme::builtin() };
+        let plain = Layers { slide: Some(&words), ..Layers::default() };
+        let with = |picture, fit| Layers { backdrop_picture: Some((picture, fit)), ..plain };
+        let of = |layers: &Layers, theme: &Theme| under_of(layers, theme, 1920, 1080);
+        assert_ne!(of(&plain, &black), of(&with(&photo, ImageFit::Fill), &black), "the picture");
+        assert_ne!(of(&with(&photo, ImageFit::Fill), &black), of(&with(&other, ImageFit::Fill), &black));
+        assert_ne!(of(&with(&photo, ImageFit::Fill), &black), of(&with(&photo, ImageFit::Fit), &black), "its fit");
+        // Without it a theme's colour is drawn as ever, plain black too.
+        assert!(theme_colour_drawn(&plain, &black) && theme_colour_drawn(&plain, &blue));
+        // With it, plain black (or no colour) leaves the picture showing; a colour covers it.
+        assert!(!theme_colour_drawn(&with(&photo, ImageFit::Fill), &black));
+        assert!(theme_colour_drawn(&with(&photo, ImageFit::Fill), &blue));
+        assert_eq!(of(&with(&photo, ImageFit::Fill), &black).colour, None);
+        assert_eq!(of(&with(&photo, ImageFit::Fill), &blue).colour, blue.background);
+        // The drawing itself: the picture adds to the lower part, with a slide up or not.
+        let bare = build_under(&Layers::default(), &black, 1920, 1080);
+        let shown = build_under(
+            &Layers { backdrop_picture: Some((&photo, ImageFit::Fill)), ..Layers::default() },
+            &black,
+            1920,
+            1080,
+        );
+        assert!(shown.encoding().n_paths > bare.encoding().n_paths, "the picture is drawn");
+    }
+
+    #[test]
     fn the_editors_backdrop_shows_only_through_no_background_or_plain_black() {
         // No background colour, or the plain black a screen is anyway: the backdrop shows.
         assert!(plain_black(None));
@@ -2324,7 +2685,9 @@ mod tests {
             overlay: None,
             time: 0.0,
             backdrop: None,
+            backdrop_picture: None,
             mask: [0.0; 4],
+            ndi_media: None,
             announcement: None,
         };
         let on_screen = build_layers(&mut fonts, &layers, &theme, 1920, 1080);
@@ -2365,6 +2728,34 @@ mod tests {
         // None kept in front: none drawn there.
         theme.templates[0].in_front.clear();
         assert_eq!(ids(layout_layer(&song, &theme, true)), None);
+    }
+
+    #[test]
+    fn a_templates_fixed_text_is_drawn_with_its_layout_on_every_slide_it_draws() {
+        // As the Theme Editor leaves it: a text box with no role, added last, so in front.
+        let mut theme = Theme::builtin();
+        let mut label = Object::text(Role::primary(), "Welcome");
+        label.role = None;
+        label.frame = Some(SlideRect { x: 100.0, y: 40.0, w: 600.0, h: 90.0 });
+        let mut edited = theme.templates[0].as_slide("Text");
+        edited.objects.push(label.clone());
+        theme.templates[0] = theme.templates[0].with_slide(&edited);
+        let song = slide("Words", Some("Слова"));
+        // It is among what the layout draws in front of the song's words, with its own words,
+        // and has a look to be drawn with.
+        let in_front = layout_layer(&song, &theme, true).expect("the layout has something in front");
+        let [drawn] = in_front.objects.as_slice() else { panic!("one object") };
+        assert_eq!((drawn.id, drawn.as_text()), (label.id, Some("Welcome")));
+        let template = theme.template_for(&in_front).expect("the layout's template");
+        assert_eq!(template.id, theme.templates[0].id);
+        assert!(template.text_style(None, drawn.text_style().expect("text")).is_some());
+        // The picture with it is not the picture without it.
+        let runs_of_letters = |theme: &Theme| {
+            build_scene(&mut Fonts::new(), Some(&song), theme, 1920, 1080).scene.encoding().resources.patches.len()
+        };
+        assert!(runs_of_letters(&theme) > runs_of_letters(&Theme::builtin()));
+        // A song in one language is drawn with another template, which has none.
+        assert!(layout_layer(&slide("Words", None), &theme, true).is_none());
     }
 
     #[test]
@@ -2492,6 +2883,127 @@ mod tests {
         assert!(!build_scene(&mut fonts, None, &theme, 1920, 1080).overflow);
         assert!(!build_scene(&mut fonts, Some(&Slide::new(vec![])), &theme, 1920, 1080).overflow);
         assert!(!build_scene(&mut fonts, None, &theme, 0, 0).overflow);
+    }
+
+    #[test]
+    fn a_screen_draws_no_words_its_template_has_no_box_for() {
+        // What is drawn: how many shapes, and how many runs of letters.
+        let drawn_under = |slide: &Slide, theme: &Theme| {
+            let built = build_scene(&mut Fonts::new(), Some(slide), theme, 1920, 1080);
+            (built.scene.encoding().n_paths, built.scene.encoding().resources.patches.len())
+        };
+        // A passage in three languages, and the same without the third.
+        let (words, reference) = (Role("spanish".to_owned()), Role("spanish-reference".to_owned()));
+        let objects = [
+            (Role::primary(), "Words of the first"),
+            (Role::translation(), "Words of the second"),
+            (words.clone(), "Words of the third"),
+            (Role::reference(), "First 1:1"),
+            (Role::translation_reference(), "Second 1:1"),
+            (reference.clone(), "Third 1:1"),
+        ];
+        let passage = Slide {
+            template: Some(sp_model::BIBLE_TEMPLATE),
+            ..Slide::new(objects.into_iter().map(|(role, text)| Object::text(role, text)).collect())
+        };
+        let third = |object: &Object| object.role == Some(words.clone()) || object.role == Some(reference.clone());
+        let two = Slide { objects: passage.objects.iter().filter(|o| !third(o)).cloned().collect(), ..passage.clone() };
+        // Two languages with their references: the third is drawn nowhere, not in the main box.
+        let four = Theme::builtin_bible();
+        assert_eq!(four.templates[0].boxes.len(), 4);
+        assert_eq!(drawn_under(&passage, &four), drawn_under(&two, &four), "the third language is left off");
+        // Six boxes: it is drawn, in its own.
+        let mut six = four.clone();
+        let more = [(Role::translation(), words.clone()), (Role::translation_reference(), reference.clone())]
+            .map(|(like, role)| BoxStyle { role, ..six.templates[0].style_for(&like).unwrap().clone() });
+        six.templates[0].boxes.extend(more);
+        let (all, without) = (drawn_under(&passage, &six), drawn_under(&two, &six));
+        assert!(all.1 > without.1, "drawn in boxes of its own: {all:?} {without:?}");
+        // A text box with no role is drawn as ever, in the main box.
+        let mut own = Object::text(Role::primary(), "A box of my own");
+        own.role = None;
+        let with_own = Slide { objects: passage.objects.iter().cloned().chain([own]).collect(), ..passage.clone() };
+        let (mine, theirs) = (drawn_under(&with_own, &four), drawn_under(&passage, &four));
+        assert!(mine.1 > theirs.1, "{mine:?} {theirs:?}");
+    }
+
+    #[test]
+    fn a_slide_on_blank_draws_only_its_own_objects() {
+        let plain = Theme::builtin();
+        let blank = plain.templates.iter().find(|template| template.free_form).unwrap();
+        let mut theme = plain.clone();
+        theme.background = Some(Rgba::rgb(20, 40, 60));
+        theme.templates[0].objects.push(Object::shape(sp_model::Shape::Ellipse));
+        let mut slide = slide("Theme words", Some("More theme words"));
+        slide.template = Some(blank.id);
+        let empty = blank.as_slide("Sample");
+        assert_eq!(drawn_scene(&slide, &theme), drawn_scene(&empty, &plain));
+        assert!(theme.left_out_of(&slide).unwrap().1.contains(&Role::primary()));
+
+        let mut placed = Object::text(Role::primary(), "Placed words");
+        placed.frame = Some(SlideRect { x: 10.0, y: 20.0, w: 700.0, h: 150.0 });
+        let mut unassigned = Object::text(Role::primary(), "Added words");
+        unassigned.role = None;
+        let own =
+            Slide { objects: vec![placed, unassigned, Object::shape(sp_model::Shape::Rectangle)], ..empty.clone() };
+        slide.objects.extend(own.objects.iter().cloned());
+        assert_eq!(drawn_scene(&slide, &theme), drawn_scene(&own, &plain));
+        let without = |index| {
+            let mut objects = own.objects.clone();
+            objects.remove(index);
+            Slide { objects, ..own.clone() }
+        };
+        for index in 0..own.objects.len() {
+            assert_ne!(drawn_scene(&own, &plain), drawn_scene(&without(index), &plain));
+        }
+
+        slide.objects[0].build_in = Some(sp_model::Build::of(sp_model::BuildEffect::Zoom));
+        let clock = sp_model::BuildClock { step: 0, since_on: Some(0.1), since_step: 0.0 };
+        let (building, _) = slide.built(&theme, clock);
+        assert_eq!(drawn_scene(&building, &theme), drawn_scene(&own, &plain));
+    }
+
+    #[test]
+    fn a_text_box_draws_its_own_fill_in_place_of_the_templates_fill() {
+        let plain = Theme::builtin();
+        let mut theme = plain.clone();
+        let inherited = Rgba::rgb(20, 40, 60);
+        for template in &mut theme.templates {
+            for style in &mut template.boxes {
+                style.background = Some(inherited);
+            }
+        }
+        let original = slide("Words", None);
+        let mut filled = original.clone();
+        filled.objects[0].fill = Some(inherited);
+        assert_eq!(drawn_scene(&original, &theme), drawn_scene(&filled, &plain));
+        assert_ne!(drawn_scene(&original, &theme), drawn_scene(&original, &plain));
+
+        for template in &mut theme.templates {
+            for style in &mut template.boxes {
+                style.background_gradient =
+                    Some(sp_model::Gradient { kind: sp_model::GradientKind::Linear, ..sp_model::Gradient::default() });
+            }
+        }
+        filled.objects[0].fill = Some(Rgba::rgb(80, 100, 160));
+        assert_eq!(drawn_scene(&filled, &theme), drawn_scene(&filled, &plain));
+        assert_ne!(drawn_scene(&filled, &theme), drawn_scene(&original, &theme));
+    }
+
+    #[test]
+    fn a_songs_translation_is_not_drawn_under_a_template_with_only_a_main_box() {
+        // A song with a translation, on a screen whose template has only a main box: the main
+        // language's words alone are drawn.
+        let mut main_only = Theme::builtin();
+        let main = main_only.templates[1].style_for(&Role::primary()).unwrap().clone();
+        main_only.templates = vec![sp_model::ThemeTemplate { boxes: vec![main], ..main_only.templates[1].clone() }];
+        let song = slide("Words", Some("Palabras"));
+        let drawn = |theme: &Theme| {
+            let painted = draw_objects(&mut Scene::new(), &mut Fonts::new(), Affine::IDENTITY, &song, theme, 0.0);
+            painted.words.iter().map(|(at, _, _)| song.objects[*at].role.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(drawn(&main_only), [Some(Role::primary())]);
+        assert_eq!(drawn(&Theme::builtin()), [Some(Role::primary()), Some(Role::translation())]);
     }
 
     #[test]
@@ -2710,6 +3222,60 @@ mod tests {
         assert!(grown.h > 300.0, "{grown:?}");
         assert!((grown.y + grown.h / 2.0 - 450.0).abs() < 0.5, "about its middle");
         assert_eq!((grown.x, grown.w), (place.x, place.w));
+    }
+
+    /// Words typed on the slide get their caret from [`crate::edit::text_place`]: it must say the
+    /// words lie where a drawing of the slide laid them, at the size it fitted them to.
+    #[test]
+    fn words_typed_on_the_slide_lie_where_the_slide_draws_them() {
+        let paragraph = "and every valley sings ".repeat(14);
+        let spaced = {
+            let mut theme = tall(Scaling::TextDown);
+            for look in theme.templates.iter_mut().flat_map(|template| &mut template.boxes) {
+                look.paragraph_spacing = 30.0;
+                look.caps = sp_model::Caps::AllCaps;
+                look.list = sp_model::ListStyle::Bullets;
+            }
+            theme
+        };
+        let marked = |words: &str| Slide { end_mark: Some(FLOOR), ..slide(words, None) };
+        let cases: Vec<(&str, Slide, Theme)> = vec![
+            ("one line", slide("Light rises over the hills", None), Theme::builtin()),
+            (
+                "two languages",
+                slide("Light rises\nover the hills", Some("Other words\nfor the same")),
+                Theme::builtin(),
+            ),
+            ("a paragraph that wraps", slide(paragraph.trim(), None), tall(Scaling::None)),
+            ("a paragraph made smaller", slide(&paragraph.repeat(3), None), tall(Scaling::TextDown)),
+            ("words made bigger", slide("Light", None), tall(Scaling::TextUp)),
+            ("a full last slide with its mark", marked(&lines(10)), tall(Scaling::TextDown)),
+            ("a last slide with room for its mark", marked(&lines(3)), tall(Scaling::TextDown)),
+            ("a box fitted to its text", slide("One\nTwo\nThree", None), tall(Scaling::ContainerUpOrDown)),
+            ("spaced, in capitals, with bullets", slide("One\nTwo and more\nThree", None), spaced),
+        ];
+        for (said, song, theme) in cases {
+            let drawn = draw_objects(&mut Scene::new(), &mut Fonts::new(), Affine::IDENTITY, &song, &theme, 0.0);
+            assert!(!drawn.words.is_empty(), "{said}: words were drawn");
+            for (at, laid, _) in &drawn.words {
+                let shown = theme.shown(&song);
+                let id = shown.objects[*at].id;
+                let place = crate::edit::text_place(&mut Fonts::new(), &song, &theme, id)
+                    .unwrap_or_else(|| panic!("{said}: the words are placed"));
+                let rows = place.lines();
+                let left = rows.iter().map(|row| row.left).fold(f32::INFINITY, f32::min);
+                let right = rows.iter().map(|row| row.right).fold(f32::NEG_INFINITY, f32::max);
+                assert!((place.size() - laid.size).abs() < 0.001, "{said}: sized {} for {laid:?}", place.size());
+                for (edge, typed, drawn) in [
+                    ("top", rows[0].top, laid.top),
+                    ("bottom", rows[rows.len() - 1].bottom, laid.bottom),
+                    ("left", left, laid.left),
+                    ("right", right, laid.right),
+                ] {
+                    assert!((typed - drawn).abs() < 0.01, "{said}: the {edge} is {typed}, drawn at {drawn}");
+                }
+            }
+        }
     }
 
     /// A song's last slide as an audience screen draws it with the end of a song marked, the
@@ -3770,11 +4336,49 @@ mod tests {
         }
     }
 
+    /// A rounded rectangle with its corner set to 0 is the plain rectangle's four straight
+    /// sides; with none set it has the corner it always had, 12% of its shorter side; set
+    /// rounder, the corner is that share of the shorter side at any size, to ends fully round.
+    #[test]
+    fn a_rounded_rectangle_is_drawn_with_the_corner_it_sets() {
+        use vello::kurbo::PathEl;
+        let rect = SlideRect { x: 100.0, y: 200.0, w: 400.0, h: 300.0 };
+        let bounds = Rect::new(100.0, 200.0, 500.0, 500.0);
+        let sharp = shape_path(Shape::RoundedRect, Some(0.0), rect);
+        assert!(
+            sharp.elements().iter().all(|el| matches!(el, PathEl::MoveTo(_) | PathEl::LineTo(_) | PathEl::ClosePath))
+        );
+        assert_eq!(sharp.bounding_box(), bounds);
+        assert!((sharp.area().abs() - 400.0 * 300.0).abs() < 1e-6, "{}", sharp.area());
+        // What it always was, to the last bit.
+        let usual = shape_path(Shape::RoundedRect, None, rect);
+        assert_eq!(usual.elements(), RoundedRect::from_rect(bounds, 300.0 * 0.12).to_path(0.1).elements());
+        // The very corner is inside the sharp one alone; the middle of a side is inside all.
+        let corner = vello::kurbo::Point::new(102.0, 202.0);
+        let half = shape_path(Shape::RoundedRect, Some(0.5), rect);
+        assert!(sharp.contains(corner) && !usual.contains(corner) && !half.contains(corner));
+        for path in [&sharp, &usual, &half] {
+            assert!(path.contains(vello::kurbo::Point::new(300.0, 201.0)));
+        }
+        // Fully round: the short ends are half circles, so the middle of one is its outermost point.
+        assert!(half.contains(vello::kurbo::Point::new(101.0, 350.0)));
+        assert!(!half.contains(vello::kurbo::Point::new(110.0, 215.0)));
+        // A share of the shorter side: twice the size, twice the corner.
+        let twice = shape_path(Shape::RoundedRect, Some(0.25), SlideRect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 });
+        let once = shape_path(Shape::RoundedRect, Some(0.25), SlideRect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 });
+        assert_eq!(twice.elements(), RoundedRect::new(0.0, 0.0, 800.0, 600.0, 150.0).to_path(0.1).elements());
+        assert_eq!(once.elements(), RoundedRect::new(0.0, 0.0, 400.0, 300.0, 75.0).to_path(0.1).elements());
+        // Past its range it is held there, and a plain rectangle takes no corner.
+        assert_eq!(shape_path(Shape::RoundedRect, Some(4.0), rect).elements(), half.elements());
+        assert_eq!(shape_path(Shape::Rectangle, Some(0.4), rect).bounding_box(), bounds);
+        assert!((shape_path(Shape::Rectangle, Some(0.4), rect).area().abs() - 120_000.0).abs() < 1e-6);
+    }
+
     #[test]
     fn every_shape_is_drawn_inside_its_place() {
         for shape in Shape::ALL {
             let rect = SlideRect { x: 100.0, y: 200.0, w: 400.0, h: 300.0 };
-            let bounds = shape_path(shape, rect).bounding_box();
+            let bounds = shape_path(shape, None, rect).bounding_box();
             assert!(bounds.width() > 300.0 && bounds.height() > 200.0, "{shape:?} is too small: {bounds:?}");
             assert!(bounds.x0 >= 99.9 && bounds.y0 >= 199.9 && bounds.x1 <= 500.1 && bounds.y1 <= 500.1, "{shape:?}");
         }
