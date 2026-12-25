@@ -1,0 +1,6 @@
+name = "softpresenter"
+product-name = "SoftPresenter"
+identifier = "com.example.softpresenter"
+version = "1.0.0"
+formats = ["nsis"]
+before-packaging-command = "cargo build --release"
