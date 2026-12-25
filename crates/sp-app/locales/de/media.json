@@ -102,5 +102,7 @@
   "media.samples.no_name": "Für {name} wurde im Ordner Media kein freier Dateiname gefunden.",
   "media.samples.no_place": "Auf diesem Computer wurde kein Ort zum Speichern von Bildern gefunden.",
   "media.empty_inside": "das Bild ist leer",
-  "media.remove_some": "{n} Einträge aus {name} entfernen"
+  "media.remove_some": "{n} Einträge aus {name} entfernen",
+  "media.turn_off.key": "Ausschalten: Die Medienliste überspringt es beim Abspielen, und es bleibt in der Liste",
+  "media.turn_on.key": "Wieder einschalten: Die Medienliste spielt es ab"
 }

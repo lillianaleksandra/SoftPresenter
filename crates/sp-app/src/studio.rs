@@ -8496,6 +8496,47 @@ pub fn media_strip(
                             );
                             ui.painter().rect_filled(place, 6.0, Color32::from_black_alpha(178));
                             let more = more_button(ui, place, ui.scope_id().with(("media more", item.id)), near);
+                            // In a media playlist's own view, a key beside it turns the picture off in
+                            // this playlist (a cross), or on again (a tick while it is off): one click,
+                            // where the menu's Turn Off takes a right-click and a choice. A picture
+                            // picked out with others turns them all off or on.
+                            if let Some(playlist) = &shown {
+                                let off = playlist.is_off(&item.path);
+                                let off_place = Rect::from_min_size(
+                                    pos2(place.min.x - 4.0 - MORE_BUTTON, place.min.y),
+                                    egui::Vec2::splat(MORE_BUTTON),
+                                );
+                                ui.painter().rect_filled(off_place, 6.0, Color32::from_black_alpha(178));
+                                let off_key = icon_button(
+                                    ui,
+                                    off_place,
+                                    ui.scope_id().with(("media off", item.id)),
+                                    if off { Icon::Check } else { Icon::Close },
+                                    if near || off { 1.0 } else { 0.5 },
+                                    false,
+                                )
+                                .hint(if off {
+                                    t("media.turn_on.key", "Turn on again: the playlist plays it")
+                                } else {
+                                    t(
+                                        "media.turn_off.key",
+                                        "Turn off: the playlist passes over it when it plays, and it stays in the playlist",
+                                    )
+                                });
+                                if off_key.clicked() {
+                                    let these: Vec<usize> = if picked { state.picked_media.clone() } else { vec![index] };
+                                    let paths: Vec<std::path::PathBuf> =
+                                        these.iter().filter_map(|at| show.media().get(*at)).map(|have| have.path.clone()).collect();
+                                    let id = playlist.id;
+                                    if let Some(mine) = state.media_playlists.iter_mut().find(|have| have.id == id) {
+                                        let mut changed = false;
+                                        for path in &paths {
+                                            changed |= mine.set_off(path, !off);
+                                        }
+                                        state.media_playlists_changed |= changed;
+                                    }
+                                }
+                            }
                             // Testing aid: SOFTPRESENTER_CAPTURE_MEDIA_ITEM_MENU=N opens the menu
                             // of the strip's Nth tile once, for a capture.
                             static ITEM_MENU_OPENED: std::sync::atomic::AtomicBool =

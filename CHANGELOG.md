@@ -17,6 +17,7 @@ Your changes on 1.0.0: Announce on songs and playlists, keys for stage layouts a
 - **Clear after zero.** A countdown can put itself back, and take its message off the screens, a number of seconds after it gets to zero.
 - **Bible names.** A template box's Holds menu offers Bible 1, Reference 1, Bible 2 and Reference 2.
 - **Scroll bars you can drag.** A thin bar floats at the edge of anything that scrolls, so you can drag it as well as use the wheel.
+- **Turn a picture off in one click.** In a media playlist's own view each picture has a cross beside its three dots: one click turns it off in the playlist (it stays, and is passed over when the playlist plays), and a tick turns it back on.
 - **A copy of what you add.** A picture, video or track added from outside the library, a flash drive say, is copied into it.
 
 ### Fixed

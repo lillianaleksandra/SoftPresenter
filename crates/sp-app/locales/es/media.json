@@ -102,5 +102,7 @@
   "media.samples.no_name": "No se encontró un nombre para {name} en la carpeta Media.",
   "media.samples.no_place": "No se encontró dónde guardar las imágenes en este ordenador.",
   "media.empty_inside": "la imagen está vacía",
-  "media.remove_some": "Quitar {n} elementos de {name}"
+  "media.remove_some": "Quitar {n} elementos de {name}",
+  "media.turn_off.key": "Desactivar: la lista lo salta al reproducirse y sigue en la lista",
+  "media.turn_on.key": "Volver a activar: la lista lo reproduce"
 }
